@@ -11,22 +11,17 @@ use std::collections::VecDeque;
 // simulation backends that rely on bit masking.
 
 /**
- * Represents an item on a conveyor belt. Each item keeps track of what it is carrying, if it is
- * part of a group (a series of contiguous items), and if it is at the end of a group (meaning
- * there is a gap to the next item on the belt) it also contains the distance to the next item.
- * This allows for efficient tracking and management of items on the belt in the typical cases
- * where items will be processed in groups, and most accesses are at the ends of the belt.
+ * Represents an item on a conveyor belt. Each item keeps track of what it is carrying, the
+ * distance to the next item (if any), and the size of the contiguous group it belongs to. This
+ * allows for efficient tracking and management of items on the belt in the typical cases where
+ * items will be processed in groups, and most accesses are at the ends of the belt.
  */
 #[derive(Debug, Clone)]
 struct BeltItem {
     stack: Stack,
     // distance to the next item on the belt
     next_item_dist: Option<u32>,
-    // if we are the head of the group
-    is_group_head: bool,
-    // if we are the tail of the group
-    is_group_tail: bool,
-    // if we are head or tail of the group, track the group size
+    // Track the group size
     group_size: u32,
 }
 
@@ -105,12 +100,10 @@ impl Belt {
             return false;
         }
 
-        let mut is_group_head = true;
         let mut group_size = 1;
         match self.items.back_mut() {
             Some(item) => {
                 debug_assert_eq!(item.next_item_dist, None);
-                debug_assert!(item.is_group_tail);
                 let spacing = self.empty_space_back - ITEM_WIDTH;
                 if spacing == 0 && item.stack == stack {
                     item.stack.multiplicity += stack.multiplicity;
@@ -120,8 +113,6 @@ impl Belt {
                 item.next_item_dist = Some(spacing);
                 // check if we are extending a group
                 if spacing == 0 {
-                    item.is_group_tail = false;
-                    is_group_head = false;
                     group_size = item.group_size + 1;
 
                     // now update the group head's record of group size
@@ -143,8 +134,6 @@ impl Belt {
             stack,
             next_item_dist: None,
             group_size,
-            is_group_head,
-            is_group_tail: true,
         });
 
         true
@@ -158,7 +147,6 @@ impl Belt {
         }
 
         let front_item = self.items.front_mut()?;
-        debug_assert!(front_item.is_group_head);
         debug_assert!(front_item.stack.multiplicity > 0);
         let mut stack = front_item.stack.clone();
         stack.multiplicity = 1;
@@ -279,7 +267,6 @@ impl Belt {
             && let Some(next_item) = self.items.front_mut()
         {
             // Promotion logic: the next physical item becomes the new group head and inherits the shrunk group size.
-            next_item.is_group_head = true;
             next_item.group_size = item.group_size - 1;
         }
 
@@ -519,8 +506,6 @@ impl Belt {
                     for idx in group_start..=group_tail_index {
                         let item = &mut self.items[idx];
                         item.group_size = group_size;
-                        item.is_group_head = idx == group_start;
-                        item.is_group_tail = idx == group_tail_index;
                         if idx < group_tail_index {
                             item.next_item_dist = Some(0);
                         } else {
@@ -535,8 +520,6 @@ impl Belt {
                         // the trailing items remain individual belt slots.
                         let item = &mut self.items[idx];
                         item.group_size = new_group_size;
-                        item.is_group_head = idx == group_start;
-                        item.is_group_tail = idx == new_tail_index;
                         if idx < new_tail_index {
                             item.next_item_dist = Some(0);
                         } else {
@@ -552,8 +535,6 @@ impl Belt {
                     // Every slot now belongs to one larger group so the head continues marching.
                     let item = &mut self.items[idx];
                     item.group_size = new_group_size;
-                    item.is_group_head = idx == group_start;
-                    item.is_group_tail = idx == new_tail_index;
                     if idx < new_tail_index {
                         item.next_item_dist = Some(0);
                     } else {
@@ -614,8 +595,6 @@ impl Belt {
                 stack,
                 next_item_dist: None,
                 group_size: 1,
-                is_group_head: true,
-                is_group_tail: true,
             });
             return;
         }
@@ -625,7 +604,6 @@ impl Belt {
         if let Some(tail) = self.items.back_mut() {
             // Keep the existing group contiguous; this new stack slides in immediately after.
             tail.next_item_dist = Some(0);
-            tail.is_group_tail = false;
         }
 
         let group_head_index = self.items.len() - tail_group_size as usize;
@@ -633,16 +611,12 @@ impl Belt {
         for idx in group_head_index..self.items.len() {
             let item = &mut self.items[idx];
             item.group_size = new_group_size;
-            item.is_group_tail = false;
-            item.is_group_head = idx == group_head_index;
         }
 
         self.items.push_back(BeltItem {
             stack,
             next_item_dist: None,
             group_size: new_group_size,
-            is_group_head: false,
-            is_group_tail: true,
         });
     }
 
@@ -738,8 +712,6 @@ mod tests {
 
         let head = belt.items.front().expect("item present");
         assert_eq!(head.stack, sample_stack(42));
-        assert!(head.is_group_head);
-        assert!(head.is_group_tail);
         assert_eq!(head.group_size, 1);
         assert_eq!(head.next_item_dist, None);
 
@@ -851,7 +823,7 @@ mod tests {
         assert_eq!(belt.item_count(), 1);
         let head = belt.items.front().unwrap();
         assert_eq!(head.stack, sample_stack(2));
-        assert!(head.is_group_head);
+        assert_eq!(head.group_size, 1);
 
         let to_front = belt.empty_space_front;
         run_distance(&mut belt, to_front);
@@ -883,12 +855,10 @@ mod tests {
         run_distance(&mut belt, to_front);
         belt.sanity_check();
 
-        assert!(belt.items[0].is_group_head);
-        assert!(!belt.items[0].is_group_tail);
-        assert!(!belt.items[1].is_group_head);
-        assert!(belt.items[1].is_group_tail);
         assert_eq!(belt.items[0].group_size, 2);
         assert_eq!(belt.items[1].group_size, 2);
+        assert_eq!(belt.items[0].next_item_dist, Some(0));
+        assert_eq!(belt.items[1].next_item_dist, None);
 
         let first = belt.remove_item().expect("first item available");
         assert_eq!(first, sample_stack(1));
@@ -896,7 +866,7 @@ mod tests {
         assert_eq!(belt.item_count(), 1);
         let head = belt.items.front().unwrap();
         assert_eq!(head.stack, sample_stack(2));
-        assert!(head.is_group_head);
+        assert_eq!(head.group_size, 1);
 
         // no item to remove, should fail
         assert_eq!(belt.remove_item(), None);
@@ -1017,29 +987,25 @@ mod tests {
         // Validate the initial pattern has mixed groups and gaps.
         // as before, group of two
         assert_eq!(belt.items[0].stack, sample_stack(1));
-        assert!(belt.items[0].is_group_head);
         assert_eq!(belt.items[0].group_size, 2);
+        assert_eq!(belt.items[0].next_item_dist, Some(slot_distance(0)));
         assert_eq!(belt.items[1].stack, sample_stack(2));
-        assert!(belt.items[1].is_group_tail);
         assert_eq!(belt.items[1].next_item_dist, Some(slot_distance(2)));
 
         // then a lone item, two spaces away
         assert_eq!(belt.items[2].stack, sample_stack(3));
-        assert!(belt.items[2].is_group_head);
         assert_eq!(belt.items[2].group_size, 1);
         assert_eq!(belt.items[2].next_item_dist, Some(slot_distance(1)));
 
         // then a group of two, one space away
         assert_eq!(belt.items[3].stack, sample_stack(4));
-        assert!(belt.items[3].is_group_head);
         assert_eq!(belt.items[3].group_size, 2);
+        assert_eq!(belt.items[3].next_item_dist, Some(slot_distance(0)));
         assert_eq!(belt.items[4].stack, sample_stack(5));
-        assert!(belt.items[4].is_group_tail);
         assert_eq!(belt.items[4].next_item_dist, Some(slot_distance(3)));
 
         // final item, three spaces away
         assert_eq!(belt.items[5].stack, sample_stack(6));
-        assert!(belt.items[5].is_group_head);
         assert_eq!(belt.items[5].group_size, 1);
 
         // drain the first two items (two ticks should do it)
@@ -1047,7 +1013,6 @@ mod tests {
         assert_eq!(drained, vec![sample_stack(1), sample_stack(2)]);
         assert_eq!(belt.empty_space_front, slot_distance(2));
         assert_eq!(belt.items[0].stack, sample_stack(3));
-        assert!(belt.items[0].is_group_head);
         assert_eq!(belt.items[0].group_size, 1);
         assert_eq!(
             belt.items[0].next_item_dist,
@@ -1061,9 +1026,6 @@ mod tests {
         assert_eq!(belt.item_count(), 4);
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.items[0].group_size, 4);
-        assert!(belt.items[0].is_group_head);
-        assert!(!belt.items[3].is_group_head);
-        assert!(belt.items[3].is_group_tail);
         assert_eq!(belt.items[3].next_item_dist, None);
         assert_eq!(belt.empty_space_back, slot_distance(8));
     }
@@ -1168,7 +1130,7 @@ mod tests {
 
         let next = belt.items.front().expect("expected trailing stack");
         assert_eq!(next.stack, stack_b);
-        assert!(next.is_group_head);
+        assert_eq!(next.group_size, 1);
         assert_eq!(belt.empty_space_back, prior_back + slot_distance(2));
         assert_eq!(belt.item_count(), 1);
     }
@@ -1204,8 +1166,6 @@ mod tests {
         let head = belt.items.front().expect("expected merged stack");
         assert_eq!(head.stack.multiplicity, 3);
         assert_eq!(head.group_size, 1);
-        assert!(head.is_group_head);
-        assert!(head.is_group_tail);
         assert_eq!(belt.item_count(), 3);
     }
 
@@ -1304,24 +1264,18 @@ mod tests {
         let front = &belt.items[0];
         assert_eq!(front.stack, large_stack);
         assert_eq!(front.stack.multiplicity, 3);
-        assert!(front.is_group_head);
-        assert!(!front.is_group_tail);
         assert_eq!(front.next_item_dist, Some(0));
 
         // The middle singleton remains its own entry but becomes part of the contiguous group.
         let middle = &belt.items[1];
         assert_eq!(middle.stack, small_stack);
         assert_eq!(middle.stack.multiplicity, 1);
-        assert!(!middle.is_group_head);
-        assert!(!middle.is_group_tail);
         assert_eq!(middle.next_item_dist, Some(0));
 
         // The final two stacks merge into a multiplicity-two tail that shares the same group.
         let tail = &belt.items[2];
         assert_eq!(tail.stack, large_stack);
         assert_eq!(tail.stack.multiplicity, 2);
-        assert!(!tail.is_group_head);
-        assert!(tail.is_group_tail);
         assert_eq!(tail.next_item_dist, None);
 
         // Every entry now shares a single group of length three despite their different multiplicities.
