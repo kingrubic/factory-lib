@@ -1,0 +1,252 @@
+use crate::logistics::belt_connection::{BeltInputConnection, BeltOutputConnection, Connection};
+use crate::types::{ItemBatch, ItemType};
+
+#[derive(Debug, Clone)]
+pub struct Factory {
+    // The items this factory consumes per cycle.
+    input_requirements: Vec<ItemBatch>,
+    // The input belt connections providing items to this factory.
+    input_connections: Vec<BeltInputConnection>,
+
+    // The items this factory produces per cycle.
+    output_products: Vec<ItemBatch>,
+    // The output belt connections receiving items from this factory.
+    output_connections: Vec<BeltOutputConnection>,
+
+    // The number of ticks it takes to complete one production cycle.
+    ticks_per_cycle: u32,
+    // The number of ticks remaining in the current production cycle.
+    remaining_ticks_in_cycle: u32,
+}
+
+impl Factory {
+    pub fn new(
+        input_requirements: Vec<ItemBatch>,
+        input_connections: Vec<BeltInputConnection>,
+        output_products: Vec<ItemBatch>,
+        output_connections: Vec<BeltOutputConnection>,
+        ticks_per_cycle: u32,
+    ) -> Self {
+        Self {
+            input_requirements,
+            input_connections,
+            output_products,
+            output_connections,
+            ticks_per_cycle,
+            remaining_ticks_in_cycle: 0,
+        }
+    }
+
+    /// Advances the factory by the given number of `ticks`, consuming inputs and producing outputs
+    /// whenever a full production cycle can be completed. The factory stalls if it lacks inputs
+    /// or output capacity.
+    pub fn run(&mut self, mut ticks: u32) {
+        if self.ticks_per_cycle == 0 {
+            return;
+        }
+
+        // TODO: batch processing for efficiency if ticks is large compared to ticks_per_cycle
+        while ticks > 0 {
+            if self.remaining_ticks_in_cycle > 0 {
+                let spent = self.remaining_ticks_in_cycle.min(ticks);
+                self.remaining_ticks_in_cycle -= spent;
+                ticks -= spent;
+
+                if self.remaining_ticks_in_cycle > 0 {
+                    break;
+                }
+
+                // Cycle completes; push products to outputs before potentially starting the next cycle.
+                self.emit_outputs();
+            }
+
+            if ticks == 0 {
+                break;
+            }
+
+            if !self.can_start_cycle() {
+                break;
+            }
+
+            self.consume_inputs();
+            self.remaining_ticks_in_cycle = self.ticks_per_cycle;
+        }
+    }
+
+    fn can_start_cycle(&self) -> bool {
+        // Check that all input requirements are buffered across the available inputs.
+        let inputs_satisfied = self
+            .input_requirements
+            .iter()
+            .all(|req| self.available_input_items(req.item_type) >= req.quantity);
+        if !inputs_satisfied {
+            return false;
+        }
+
+        // Ensure there is room to place all outputs when the cycle completes.
+        self.output_products
+            .iter()
+            .all(|product| self.available_output_capacity(product.item_type) >= product.quantity)
+    }
+
+    fn available_input_items(&self, item_type: ItemType) -> u32 {
+        self.input_connections
+            .iter()
+            .filter(|c| c.current_item_type() == Some(item_type))
+            .map(|c| c.buffered_item_count() as u32)
+            .sum()
+    }
+
+    fn available_output_capacity(&self, item_type: ItemType) -> u32 {
+        self.output_connections
+            .iter()
+            .filter(|c| c.can_take_item_type(item_type))
+            .map(|c| c.max_acceptable_item_count() as u32)
+            .sum()
+    }
+
+    fn consume_inputs(&mut self) {
+        for req in &self.input_requirements {
+            let mut remaining = req.quantity;
+            for connection in self.input_connections.iter_mut() {
+                if remaining == 0 {
+                    break;
+                }
+
+                if connection.current_item_type() != Some(req.item_type) {
+                    continue;
+                }
+
+                let available = connection.buffered_item_count() as u32;
+                if available == 0 {
+                    continue;
+                }
+
+                let mut to_take = available.min(remaining);
+                while to_take > 0 {
+                    let chunk = to_take.min(u16::MAX as u32) as u16;
+                    let leftover = connection.dec_item_count(chunk);
+                    let removed = chunk as u32 - leftover as u32;
+                    remaining = remaining.saturating_sub(removed);
+                    to_take = to_take.saturating_sub(removed);
+
+                    if leftover > 0 {
+                        break;
+                    }
+                }
+            }
+
+            debug_assert!(
+                remaining == 0,
+                "inputs were validated before consuming; unexpected shortage"
+            );
+        }
+    }
+
+    fn emit_outputs(&mut self) {
+        for product in &self.output_products {
+            let mut remaining = product.quantity;
+            for connection in self.output_connections.iter_mut() {
+                if remaining == 0 {
+                    break;
+                }
+
+                if !connection.can_take_item_type(product.item_type) {
+                    continue;
+                }
+
+                let capacity = connection.max_acceptable_item_count() as u32;
+                if capacity == 0 {
+                    continue;
+                }
+
+                let mut to_give = remaining.min(capacity);
+                while to_give > 0 {
+                    let chunk = to_give.min(u16::MAX as u32) as u16;
+                    let leftover = connection.inc_item_count(product.item_type, chunk);
+                    let added = chunk as u32 - leftover as u32;
+                    remaining = remaining.saturating_sub(added);
+                    to_give = to_give.saturating_sub(added);
+
+                    if leftover > 0 {
+                        break;
+                    }
+                }
+            }
+
+            debug_assert!(
+                remaining == 0,
+                "outputs were validated before emitting; unexpected blockage"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INPUT_TYPE: ItemType = 1;
+    const OUTPUT_TYPE: ItemType = 2;
+
+    fn sample_factory(ticks_per_cycle: u32) -> Factory {
+        Factory::new(
+            vec![ItemBatch {
+                item_type: INPUT_TYPE,
+                quantity: 2,
+            }],
+            vec![BeltInputConnection::new(10, None)],
+            vec![ItemBatch {
+                item_type: OUTPUT_TYPE,
+                quantity: 3,
+            }],
+            vec![BeltOutputConnection::new(10, 3, None)],
+            ticks_per_cycle,
+        )
+    }
+
+    #[test]
+    fn stalls_without_inputs_or_outputs() {
+        let mut factory = sample_factory(3);
+
+        // No inputs buffered yet.
+        factory.run(5);
+        assert_eq!(factory.remaining_ticks_in_cycle, 0);
+        assert!(factory.output_connections[0].is_empty());
+
+        // Add inputs but limit output capacity so we cannot start.
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 2);
+        factory.output_connections[0].set_item_filter(Some(vec![99])); // disallow output type
+        factory.run(5);
+        assert_eq!(factory.remaining_ticks_in_cycle, 0);
+        assert_eq!(factory.input_connections[0].buffered_item_count(), 2);
+        assert!(factory.output_connections[0].is_empty());
+    }
+
+    #[test]
+    fn completes_cycle_and_emits_products() {
+        let mut factory = sample_factory(3);
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 2);
+
+        factory.run(2);
+        assert_eq!(factory.remaining_ticks_in_cycle, 1);
+        assert!(factory.output_connections[0].is_empty());
+        assert_eq!(factory.input_connections[0].buffered_item_count(), 0);
+
+        factory.run(1);
+        assert_eq!(factory.remaining_ticks_in_cycle, 0);
+        assert_eq!(factory.output_connections[0].buffered_item_count(), 3);
+    }
+
+    #[test]
+    fn runs_multiple_cycles_when_resources_allow() {
+        let mut factory = sample_factory(2);
+        // Enough inputs for two cycles.
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 4);
+        factory.run(4);
+
+        assert_eq!(factory.remaining_ticks_in_cycle, 0);
+        assert_eq!(factory.output_connections[0].buffered_item_count(), 6);
+        assert!(factory.input_connections[0].is_empty());
+    }
+}
