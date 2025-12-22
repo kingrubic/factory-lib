@@ -1,7 +1,7 @@
 use std::slice;
 
 use crate::logistics::{BeltInputConnection, BeltOutputConnection, Connection};
-use crate::types::ItemType;
+use crate::types::{ItemType, Runnable};
 
 /**
  * Represents a splitter that divides incoming item stacks into multiple output belts. Inputs are prioritized
@@ -226,7 +226,7 @@ impl BufferedSplitter {
     /// 2. Drain from rr inputs to priority outputs
     /// 3. Assign item types based on rr inputs and rr outputs
     /// 4. Drain from rr inputs to rr outputs
-    pub fn run(&mut self) {
+    fn run_once(&mut self) {
         // First drain priority inputs
         for input in self.priority_inputs.iter_mut() {
             // filter output connections by item type, skip if none
@@ -303,6 +303,14 @@ impl BufferedSplitter {
                 self.rr_outputs.as_mut_slice(),
                 &mut self.output_rr_index,
             );
+        }
+    }
+}
+
+impl Runnable for BufferedSplitter {
+    fn run(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.run_once();
         }
     }
 }
@@ -454,7 +462,7 @@ mod tests {
             vec![output_1, output_2],
         );
 
-        splitter.run();
+        splitter.run(1);
 
         assert_eq!(splitter.rr_inputs[0].buffered_item_count(), 0);
         assert_eq!(splitter.rr_inputs[1].buffered_item_count(), 0);
@@ -483,7 +491,7 @@ mod tests {
             vec![output_1, output_2],
         );
 
-        splitter.run();
+        splitter.run(1);
 
         let rr_item_count = item_count * 3 / 2;
         assert_eq!(splitter.rr_inputs[0].buffered_item_count(), 0);
@@ -515,7 +523,7 @@ mod tests {
             vec![output_1, output_2],
         );
 
-        splitter.run();
+        splitter.run(1);
 
         let rr_item_count = item_count * 2;
         assert_eq!(splitter.rr_inputs[0].buffered_item_count(), 0);
@@ -584,7 +592,7 @@ mod tests {
 
         let mut splitter =
             BufferedSplitter::new(priority_inputs, rr_inputs, priority_outputs, rr_outputs);
-        splitter.run();
+        splitter.run(1);
 
         let actual_priority_outputs = [
             splitter.priority_outputs[0].buffered_item_count(),
@@ -683,7 +691,7 @@ mod tests {
 
         let mut splitter =
             BufferedSplitter::new(priority_inputs, rr_inputs, priority_outputs, rr_outputs);
-        splitter.run();
+        splitter.run(1);
 
         let actual_priority_output = [splitter.priority_outputs[0].buffered_item_count()];
         let actual_rr_outputs = [
@@ -775,7 +783,7 @@ mod tests {
 
         let mut splitter =
             BufferedSplitter::new(priority_inputs, rr_inputs, priority_outputs, rr_outputs);
-        splitter.run();
+        splitter.run(1);
 
         let actual_priority_counts = [
             splitter.priority_outputs[0].buffered_item_count(),
@@ -887,7 +895,7 @@ mod tests {
 
         let mut splitter =
             BufferedSplitter::new(priority_inputs, rr_inputs, priority_outputs, rr_outputs);
-        splitter.run();
+        splitter.run(1);
 
         let actual_priority_outputs = [
             splitter.priority_outputs[0].buffered_item_count(),

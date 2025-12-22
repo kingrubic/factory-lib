@@ -1,20 +1,35 @@
 use crate::logistics::{Belt, Stack};
+use crate::types::Runnable;
 
-/**
- * A splitter that interacts directly with belts instead of intermediate buffers.
- * Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
- * Priority groups are processed greedily in order, while RR groups advance internal indices
- * to maintain round-robin fairness between ticks.
- */
-#[derive(Debug, Default)]
-pub struct Splitter {
+/// A splitter that interacts directly with belts instead of intermediate buffers.
+/// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
+/// Priority groups are processed greedily in order, while RR groups advance internal indices
+/// to maintain round-robin fairness between ticks.
+///
+/// The splitter holds mutable references to belts and is tied to their lifetime.
+#[derive(Debug)]
+pub struct Splitter<'a> {
+    priority_inputs: Vec<&'a mut Belt>,
+    rr_inputs: Vec<&'a mut Belt>,
+    priority_outputs: Vec<&'a mut Belt>,
+    rr_outputs: Vec<&'a mut Belt>,
     input_rr_index: usize,
     output_rr_index: usize,
 }
 
-impl Splitter {
-    pub fn new() -> Self {
+impl<'a> Splitter<'a> {
+    /// Creates a new splitter with the given belt references.
+    pub fn new(
+        priority_inputs: Vec<&'a mut Belt>,
+        rr_inputs: Vec<&'a mut Belt>,
+        priority_outputs: Vec<&'a mut Belt>,
+        rr_outputs: Vec<&'a mut Belt>,
+    ) -> Self {
         Self {
+            priority_inputs,
+            rr_inputs,
+            priority_outputs,
+            rr_outputs,
             input_rr_index: 0,
             output_rr_index: 0,
         }
@@ -24,77 +39,61 @@ impl Splitter {
     /// the head of input belts and appended to the tail of output belts.
     /// Priority inputs feed priority outputs first, then RR outputs. Round-robin inputs fill
     /// any remaining priority outputs before participating in RR distribution.
-    pub fn run(
-        &mut self,
-        priority_inputs: &mut [&mut Belt],
-        rr_inputs: &mut [&mut Belt],
-        priority_outputs: &mut [&mut Belt],
-        rr_outputs: &mut [&mut Belt],
-    ) {
-        if rr_inputs.is_empty() {
+    fn run_once(&mut self) {
+        if self.rr_inputs.is_empty() {
             self.input_rr_index = 0;
-        } else if self.input_rr_index >= rr_inputs.len() {
-            self.input_rr_index %= rr_inputs.len();
+        } else if self.input_rr_index >= self.rr_inputs.len() {
+            self.input_rr_index %= self.rr_inputs.len();
         }
 
-        if rr_outputs.is_empty() {
+        if self.rr_outputs.is_empty() {
             self.output_rr_index = 0;
-        } else if self.output_rr_index >= rr_outputs.len() {
-            self.output_rr_index %= rr_outputs.len();
+        } else if self.output_rr_index >= self.rr_outputs.len() {
+            self.output_rr_index %= self.rr_outputs.len();
         }
 
-        self.drain_priority_inputs(priority_inputs, priority_outputs, rr_outputs);
-        self.drain_rr_inputs_to_priority(rr_inputs, priority_outputs);
-        self.drain_rr_inputs_to_rr(rr_inputs, rr_outputs);
+        self.drain_priority_inputs();
+        self.drain_rr_inputs_to_priority();
+        self.drain_rr_inputs_to_rr();
     }
 
-    fn drain_priority_inputs(
-        &mut self,
-        priority_inputs: &mut [&mut Belt],
-        priority_outputs: &mut [&mut Belt],
-        rr_outputs: &mut [&mut Belt],
-    ) {
-        for input in priority_inputs.iter_mut() {
-            let belt = &mut **input;
+    fn drain_priority_inputs(&mut self) {
+        // Process priority inputs one at a time to work around borrow checker
+        for input_idx in 0..self.priority_inputs.len() {
             loop {
-                let Some((stack, _)) = belt.peek_front_stack() else {
+                let Some((stack, _)) = self.priority_inputs[input_idx].peek_front_stack() else {
                     break;
                 };
 
-                if !self.try_assign_full(&stack, priority_outputs, rr_outputs) {
+                if !self.try_assign_full(&stack) {
                     break;
                 }
 
-                let removed = belt.remove_item();
+                let removed = self.priority_inputs[input_idx].remove_item();
                 debug_assert!(removed.is_some());
             }
         }
     }
 
-    fn drain_rr_inputs_to_priority(
-        &mut self,
-        rr_inputs: &mut [&mut Belt],
-        priority_outputs: &mut [&mut Belt],
-    ) {
-        if priority_outputs.is_empty() {
+    fn drain_rr_inputs_to_priority(&mut self) {
+        if self.priority_outputs.is_empty() {
             return;
         }
 
         let mut progress = true;
         while progress {
             progress = false;
-            for input in rr_inputs.iter_mut() {
-                let belt = &mut **input;
+            for input_idx in 0..self.rr_inputs.len() {
                 loop {
-                    let Some((stack, _)) = belt.peek_front_stack() else {
+                    let Some((stack, _)) = self.rr_inputs[input_idx].peek_front_stack() else {
                         break;
                     };
 
-                    if !Self::try_assign_priority(&stack, priority_outputs) {
+                    if !self.try_assign_priority(&stack) {
                         break;
                     }
 
-                    let removed = belt.remove_item();
+                    let removed = self.rr_inputs[input_idx].remove_item();
                     debug_assert!(removed.is_some());
                     progress = true;
                 }
@@ -102,9 +101,9 @@ impl Splitter {
         }
     }
 
-    fn drain_rr_inputs_to_rr(&mut self, rr_inputs: &mut [&mut Belt], rr_outputs: &mut [&mut Belt]) {
-        let input_len = rr_inputs.len();
-        if input_len == 0 || rr_outputs.is_empty() {
+    fn drain_rr_inputs_to_rr(&mut self) {
+        let input_len = self.rr_inputs.len();
+        if input_len == 0 || self.rr_outputs.is_empty() {
             return;
         }
 
@@ -118,15 +117,15 @@ impl Splitter {
 
             for _ in 0..input_len {
                 let idx = self.input_rr_index;
-                let belt_slot = rr_inputs
-                    .get_mut(idx)
-                    .expect("index must be within rr_inputs bounds");
-                let belt = &mut **belt_slot;
 
-                if let Some((stack, _)) = belt.peek_front_stack()
-                    && self.try_assign_rr(&stack, rr_outputs)
-                {
-                    let removed = belt.remove_item();
+                let assigned = if let Some((stack, _)) = self.rr_inputs[idx].peek_front_stack() {
+                    self.try_assign_rr(&stack)
+                } else {
+                    false
+                };
+
+                if assigned {
+                    let removed = self.rr_inputs[idx].remove_item();
                     debug_assert!(removed.is_some());
                     progress = true;
                 }
@@ -136,24 +135,19 @@ impl Splitter {
         }
     }
 
-    fn try_assign_full(
-        &mut self,
-        stack: &Stack,
-        priority_outputs: &mut [&mut Belt],
-        rr_outputs: &mut [&mut Belt],
-    ) -> bool {
-        if Self::try_assign_priority(stack, priority_outputs) {
+    fn try_assign_full(&mut self, stack: &Stack) -> bool {
+        if self.try_assign_priority(stack) {
             return true;
         }
 
-        self.try_assign_rr(stack, rr_outputs)
+        self.try_assign_rr(stack)
     }
 
-    fn try_assign_priority(stack: &Stack, priority_outputs: &mut [&mut Belt]) -> bool {
+    fn try_assign_priority(&mut self, stack: &Stack) -> bool {
         let item_type = stack.item_type;
         let item_count = stack.item_count;
 
-        for output in priority_outputs.iter_mut() {
+        for output in self.priority_outputs.iter_mut() {
             if output.add_item(Stack::new(item_type, item_count)) {
                 return true;
             }
@@ -162,8 +156,8 @@ impl Splitter {
         false
     }
 
-    fn try_assign_rr(&mut self, stack: &Stack, rr_outputs: &mut [&mut Belt]) -> bool {
-        let len = rr_outputs.len();
+    fn try_assign_rr(&mut self, stack: &Stack) -> bool {
+        let len = self.rr_outputs.len();
         if len == 0 {
             return false;
         }
@@ -177,13 +171,23 @@ impl Splitter {
 
         for offset in 0..len {
             let idx = (self.output_rr_index + offset) % len;
-            if rr_outputs[idx].add_item(Stack::new(item_type, item_count)) {
+            if self.rr_outputs[idx].add_item(Stack::new(item_type, item_count)) {
                 self.output_rr_index = (idx + 1) % len;
                 return true;
             }
         }
 
         false
+    }
+}
+
+impl Runnable for Splitter<'_> {
+    /// Advances the splitter by just one tick since the belts need to be run separately.
+    /// Without running the belts, no new items will arrive at the splitter inputs,
+    /// and no items will be moved along the belts after being output by the splitter.
+    /// This means there is no benefit to running multiple ticks at once.
+    fn run(&mut self, _ticks: u32) {
+        self.run_once();
     }
 }
 
@@ -198,28 +202,16 @@ mod tests {
 
     #[test]
     fn priority_input_to_priority_output() {
-        let mut splitter = Splitter::new();
         let mut input = Belt::new(ITEM_WIDTH, 1);
         let mut output = Belt::new(ITEM_WIDTH * 2, 1);
 
         assert!(input.add_item(stack(10, 3)));
 
-        let mut priority_inputs = vec![&mut input];
-        let mut rr_inputs: Vec<&mut Belt> = Vec::new();
-        let mut priority_outputs = vec![&mut output];
-        let mut rr_outputs: Vec<&mut Belt> = Vec::new();
+        let mut splitter = Splitter::new(vec![&mut input], vec![], vec![&mut output], vec![]);
 
-        splitter.run(
-            priority_inputs.as_mut_slice(),
-            rr_inputs.as_mut_slice(),
-            priority_outputs.as_mut_slice(),
-            rr_outputs.as_mut_slice(),
-        );
+        splitter.run(1);
 
-        drop(priority_inputs);
-        drop(rr_inputs);
-        drop(priority_outputs);
-        drop(rr_outputs);
+        drop(splitter);
 
         assert!(input.is_empty());
         assert_eq!(output.item_count(), 1);
@@ -227,40 +219,34 @@ mod tests {
 
     #[test]
     fn priority_input_round_robins_outputs() {
-        let mut splitter = Splitter::new();
-        let mut input = Belt::new(ITEM_WIDTH, 1);
+        let mut input_a = Belt::new(ITEM_WIDTH, 1);
+        let mut input_b = Belt::new(ITEM_WIDTH, 1);
         let mut output_a = Belt::new(ITEM_WIDTH, 1);
         let mut output_b = Belt::new(ITEM_WIDTH, 1);
 
-        for _ in 0..2 {
-            assert!(input.add_item(stack(1, 1)));
+        // Use two priority inputs, each with one item at the front
+        assert!(input_a.add_item(stack(1, 1)));
+        assert!(input_b.add_item(stack(1, 1)));
 
-            let mut priority_inputs = vec![&mut input];
-            let mut rr_inputs: Vec<&mut Belt> = Vec::new();
-            let mut priority_outputs: Vec<&mut Belt> = Vec::new();
-            let mut rr_outputs = vec![&mut output_a, &mut output_b];
-
-            splitter.run(
-                priority_inputs.as_mut_slice(),
-                rr_inputs.as_mut_slice(),
-                priority_outputs.as_mut_slice(),
-                rr_outputs.as_mut_slice(),
+        {
+            let mut splitter = Splitter::new(
+                vec![&mut input_a, &mut input_b],
+                vec![],
+                vec![],
+                vec![&mut output_a, &mut output_b],
             );
 
-            drop(priority_inputs);
-            drop(rr_inputs);
-            drop(priority_outputs);
-            drop(rr_outputs);
+            splitter.run(1);
         }
 
-        assert!(input.is_empty());
+        assert!(input_a.is_empty());
+        assert!(input_b.is_empty());
         assert_eq!(output_a.item_count(), 1);
         assert_eq!(output_b.item_count(), 1);
     }
 
     #[test]
     fn rr_inputs_fill_priority_outputs_first() {
-        let mut splitter = Splitter::new();
         let mut input_a = Belt::new(ITEM_WIDTH, 1);
         let mut input_b = Belt::new(ITEM_WIDTH, 1);
         let mut priority_output_a = Belt::new(ITEM_WIDTH, 1);
@@ -269,22 +255,16 @@ mod tests {
         assert!(input_a.add_item(stack(5, 1)));
         assert!(input_b.add_item(stack(5, 1)));
 
-        let mut priority_inputs: Vec<&mut Belt> = Vec::new();
-        let mut rr_inputs = vec![&mut input_a, &mut input_b];
-        let mut priority_outputs = vec![&mut priority_output_a, &mut priority_output_b];
-        let mut rr_outputs: Vec<&mut Belt> = Vec::new();
+        {
+            let mut splitter = Splitter::new(
+                vec![],
+                vec![&mut input_a, &mut input_b],
+                vec![&mut priority_output_a, &mut priority_output_b],
+                vec![],
+            );
 
-        splitter.run(
-            priority_inputs.as_mut_slice(),
-            rr_inputs.as_mut_slice(),
-            priority_outputs.as_mut_slice(),
-            rr_outputs.as_mut_slice(),
-        );
-
-        drop(priority_inputs);
-        drop(rr_inputs);
-        drop(priority_outputs);
-        drop(rr_outputs);
+            splitter.run(1);
+        }
 
         assert!(input_a.is_empty());
         assert!(input_b.is_empty());
@@ -294,7 +274,6 @@ mod tests {
 
     #[test]
     fn rr_inputs_round_robin_to_rr_outputs() {
-        let mut splitter = Splitter::new();
         let mut input_a = Belt::new(ITEM_WIDTH, 1);
         let mut input_b = Belt::new(ITEM_WIDTH, 1);
         let mut rr_output_a = Belt::new(ITEM_WIDTH, 1);
@@ -303,22 +282,16 @@ mod tests {
         assert!(input_a.add_item(stack(7, 2)));
         assert!(input_b.add_item(stack(7, 2)));
 
-        let mut priority_inputs: Vec<&mut Belt> = Vec::new();
-        let mut rr_inputs = vec![&mut input_a, &mut input_b];
-        let mut priority_outputs: Vec<&mut Belt> = Vec::new();
-        let mut rr_outputs = vec![&mut rr_output_a, &mut rr_output_b];
+        {
+            let mut splitter = Splitter::new(
+                vec![],
+                vec![&mut input_a, &mut input_b],
+                vec![],
+                vec![&mut rr_output_a, &mut rr_output_b],
+            );
 
-        splitter.run(
-            priority_inputs.as_mut_slice(),
-            rr_inputs.as_mut_slice(),
-            priority_outputs.as_mut_slice(),
-            rr_outputs.as_mut_slice(),
-        );
-
-        drop(priority_inputs);
-        drop(rr_inputs);
-        drop(priority_outputs);
-        drop(rr_outputs);
+            splitter.run(1);
+        }
 
         assert!(input_a.is_empty());
         assert!(input_b.is_empty());
@@ -328,29 +301,17 @@ mod tests {
 
     #[test]
     fn input_stalls_when_outputs_full() {
-        let mut splitter = Splitter::new();
         let mut input = Belt::new(ITEM_WIDTH, 1);
         let mut output = Belt::new(ITEM_WIDTH, 1);
 
         assert!(input.add_item(stack(3, 2)));
         assert!(output.add_item(stack(3, 2)));
 
-        let mut priority_inputs = vec![&mut input];
-        let mut rr_inputs: Vec<&mut Belt> = Vec::new();
-        let mut priority_outputs = vec![&mut output];
-        let mut rr_outputs: Vec<&mut Belt> = Vec::new();
+        {
+            let mut splitter = Splitter::new(vec![&mut input], vec![], vec![&mut output], vec![]);
 
-        splitter.run(
-            priority_inputs.as_mut_slice(),
-            rr_inputs.as_mut_slice(),
-            priority_outputs.as_mut_slice(),
-            rr_outputs.as_mut_slice(),
-        );
-
-        drop(priority_inputs);
-        drop(rr_inputs);
-        drop(priority_outputs);
-        drop(rr_outputs);
+            splitter.run(1);
+        }
 
         assert_eq!(input.item_count(), 1);
         assert_eq!(output.item_count(), 1);

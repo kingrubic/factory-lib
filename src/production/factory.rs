@@ -1,5 +1,5 @@
 use crate::logistics::belt_connection::{BeltInputConnection, BeltOutputConnection, Connection};
-use crate::types::{ItemBatch, ItemType};
+use crate::types::{ItemBatch, ItemType, Runnable};
 
 #[derive(Debug, Clone)]
 pub struct Factory {
@@ -40,7 +40,7 @@ impl Factory {
     /// Advances the factory by the given number of `ticks`, consuming inputs and producing outputs
     /// whenever a full production cycle can be completed. The factory stalls if it lacks inputs
     /// or output capacity.
-    pub fn run(&mut self, mut ticks: u32) {
+    fn run_internal(&mut self, mut ticks: u32) {
         if self.ticks_per_cycle == 0 {
             return;
         }
@@ -179,6 +179,12 @@ impl Factory {
                 "outputs were validated before emitting; unexpected blockage"
             );
         }
+    }
+}
+
+impl Runnable for Factory {
+    fn run(&mut self, ticks: u32) {
+        self.run_internal(ticks);
     }
 }
 

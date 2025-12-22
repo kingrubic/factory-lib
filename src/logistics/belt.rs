@@ -2,7 +2,7 @@ use crate::logistics::Stack;
 use crate::logistics::belt_connection::{
     BeltInputConnection, BeltOutputConnection, Connection, OutputBatch,
 };
-use crate::types::{ITEM_WIDTH, ItemType};
+use crate::types::{ITEM_WIDTH, ItemType, Runnable};
 use std::collections::VecDeque;
 
 // Physical width of a single stack on the belt measured in belt distance units.
@@ -284,8 +284,8 @@ impl Belt {
     }
 
     /// Runs the belt forward for `ticks`, compacting item groups while coordinating with
-    /// attached connections. Returns `None` to mirror other APIs while updating internal state.
-    pub fn run(&mut self, ticks: u32) -> Option<()> {
+    /// attached connections.
+    fn run_internal(&mut self, ticks: u32) {
         // The main belt update loop has three phases:
         //   1. Hand the front of the belt to the output connection while distance and output connection allows.
         //   2. Advance any remaining belt distance locally, merging adjacent groups.
@@ -315,8 +315,6 @@ impl Belt {
         self.empty_space_back = 0;
 
         self.apply_input_connection(total_back_space);
-
-        None
     }
 
     fn drain_to_output(
@@ -664,6 +662,12 @@ impl Belt {
         }
 
         debug_assert_eq!(cur_pos + self.empty_space_back, self.length);
+    }
+}
+
+impl Runnable for Belt {
+    fn run(&mut self, ticks: u32) {
+        self.run_internal(ticks);
     }
 }
 
