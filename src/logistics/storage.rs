@@ -1,4 +1,5 @@
 use crate::logistics::Stack;
+use crate::logistics::buffer::Buffer;
 use crate::types::ItemType;
 use std::collections::{HashMap, VecDeque};
 
@@ -224,6 +225,28 @@ impl Storage {
         }
 
         result
+    }
+}
+
+impl Buffer for Storage {
+    fn buffer_is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    fn buffer_current_type(&self) -> Option<ItemType> {
+        let slot = match self.mode {
+            StorageMode::Fifo => self.slots.front(),
+            StorageMode::Lifo => self.slots.back(),
+        };
+        slot.map(|s| s.item_type)
+    }
+
+    fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        Storage::push(self, item_type, item_count)
+    }
+
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+        Storage::pull(self, max_stacks, stack_size)
     }
 }
 

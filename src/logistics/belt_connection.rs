@@ -1,4 +1,5 @@
 use crate::logistics::Stack;
+use crate::logistics::buffer::Buffer;
 use crate::types::ItemType;
 
 #[derive(Debug, Clone)]
@@ -274,6 +275,58 @@ impl Connection for BeltInputConnection {
     }
 }
 
+impl Buffer for BeltInputConnection {
+    fn buffer_is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    fn buffer_current_type(&self) -> Option<ItemType> {
+        self.state.current_item_type()
+    }
+
+    fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
+    }
+
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+        if max_stacks == 0 || stack_size == 0 {
+            return Vec::new();
+        }
+
+        let mut result = Vec::new();
+        let mut stacks_remaining = max_stacks;
+
+        while stacks_remaining > 0 {
+            let available = self.state.buffered_item_count();
+            if available == 0 {
+                break;
+            }
+
+            let item_type = match self.state.current_item_type() {
+                Some(t) => t,
+                None => break,
+            };
+
+            let to_take = available.min(stack_size);
+            let leftover = self.state.dec_item_count(to_take);
+            let taken = to_take - leftover;
+
+            if taken > 0 {
+                result.push(Stack {
+                    item_type,
+                    item_count: taken,
+                    multiplicity: 1,
+                });
+                stacks_remaining -= 1;
+            } else {
+                break;
+            }
+        }
+
+        result
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BeltOutputConnection {
     state: ConnectionState,
@@ -461,6 +514,61 @@ impl Connection for BeltOutputConnection {
 
     fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
         self.state.max_acceptable_stacks(stack)
+    }
+}
+
+impl Buffer for BeltOutputConnection {
+    fn buffer_is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    fn buffer_current_type(&self) -> Option<ItemType> {
+        self.state.current_item_type()
+    }
+
+    fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
+    }
+
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+        if max_stacks == 0 || stack_size == 0 {
+            return Vec::new();
+        }
+
+        let mut result = Vec::new();
+        let mut stacks_remaining = max_stacks;
+
+        // Use the configured output_stack_size, but cap at requested stack_size
+        let effective_stack_size = self.output_stack_size.min(stack_size);
+
+        while stacks_remaining > 0 {
+            let available = self.state.buffered_item_count();
+            if available == 0 {
+                break;
+            }
+
+            let item_type = match self.state.current_item_type() {
+                Some(t) => t,
+                None => break,
+            };
+
+            let to_take = available.min(effective_stack_size);
+            let leftover = self.state.dec_item_count(to_take);
+            let taken = to_take - leftover;
+
+            if taken > 0 {
+                result.push(Stack {
+                    item_type,
+                    item_count: taken,
+                    multiplicity: 1,
+                });
+                stacks_remaining -= 1;
+            } else {
+                break;
+            }
+        }
+
+        result
     }
 }
 
