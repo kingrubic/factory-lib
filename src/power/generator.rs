@@ -2,33 +2,55 @@
 
 use crate::logistics::BufferedInputConnection;
 use crate::logistics::buffered_connection::Connection;
-use crate::types::{Energy, ItemType};
+use crate::types::{Energy, ItemType, Ticks};
 
 /// A generator that produces constant power regardless of demand.
 #[derive(Debug, Clone)]
 pub struct ConstantGenerator {
     /// Power output in Joules per tick.
     output_per_tick: Energy,
+    /// Maximum energy stored in the generator buffer.
+    buffer_capacity: Energy,
+    /// Refill trigger threshold for the buffer.
+    refill_threshold: Energy,
     /// Whether the generator is currently enabled.
     enabled: bool,
 }
 
 impl ConstantGenerator {
-    /// Creates a new constant generator with the specified output per tick.
-    pub fn new(output_per_tick: Energy) -> Self {
+    /// Creates a new constant generator with the specified output per tick and buffer settings.
+    pub fn new(output_per_tick: Energy, buffer_capacity: Energy, refill_threshold: Energy) -> Self {
+        assert!(
+            output_per_tick < buffer_capacity,
+            "output per tick must be less than buffer capacity"
+        );
+        assert!(
+            refill_threshold <= buffer_capacity,
+            "refill threshold must not exceed buffer capacity"
+        );
+
         Self {
             output_per_tick,
+            buffer_capacity,
+            refill_threshold,
             enabled: true,
         }
     }
 
-    /// Returns the energy produced over the given number of ticks.
-    pub fn generate(&self, ticks: u32) -> Energy {
-        if self.enabled {
-            self.output_per_tick * ticks as u64
-        } else {
-            0
+    /// Produces energy by drawing from the generator buffer.
+    pub fn produce(&self, ticks: Ticks, buffer: &mut Energy) -> Energy {
+        if !self.enabled {
+            return 0;
         }
+
+        if *buffer < self.refill_threshold {
+            *buffer = self.buffer_capacity;
+        }
+
+        let desired = self.output_per_tick * ticks as u64;
+        let produced = desired.min(*buffer);
+        *buffer -= produced;
+        produced
     }
 
     /// Enables or disables the generator.
@@ -45,6 +67,16 @@ impl ConstantGenerator {
     pub fn output_per_tick(&self) -> Energy {
         self.output_per_tick
     }
+
+    /// Returns the buffer capacity.
+    pub fn buffer_capacity(&self) -> Energy {
+        self.buffer_capacity
+    }
+
+    /// Returns the refill threshold.
+    pub fn refill_threshold(&self) -> Energy {
+        self.refill_threshold
+    }
 }
 
 /// A generator that consumes fuel items to produce power.
@@ -58,6 +90,10 @@ pub struct FuelGenerator {
     joules_per_fuel_item: Energy,
     /// Maximum power output per tick (throttles consumption).
     max_output_per_tick: Energy,
+    /// Maximum energy stored in the generator buffer.
+    buffer_capacity: Energy,
+    /// Refill trigger threshold for the buffer.
+    refill_threshold: Energy,
     /// Whether the generator is currently enabled.
     enabled: bool,
 }
@@ -69,12 +105,25 @@ impl FuelGenerator {
         fuel_buffer_capacity: u16,
         joules_per_fuel_item: Energy,
         max_output_per_tick: Energy,
+        buffer_capacity: Energy,
+        refill_threshold: Energy,
     ) -> Self {
+        assert!(
+            max_output_per_tick < buffer_capacity,
+            "max output per tick must be less than buffer capacity"
+        );
+        assert!(
+            refill_threshold <= buffer_capacity,
+            "refill threshold must not exceed buffer capacity"
+        );
+
         Self {
             fuel_input: BufferedInputConnection::new(fuel_buffer_capacity, Some(vec![fuel_type])),
             fuel_type,
             joules_per_fuel_item,
             max_output_per_tick,
+            buffer_capacity,
+            refill_threshold,
             enabled: true,
         }
     }
@@ -89,35 +138,37 @@ impl FuelGenerator {
         &self.fuel_input
     }
 
-    /// Generate power by consuming fuel. Returns actual energy produced.
-    pub fn generate(&mut self, ticks: u32) -> Energy {
+    /// Produce energy by drawing from the generator buffer, refilling from fuel when needed.
+    pub fn produce(&mut self, ticks: Ticks, buffer: &mut Energy) -> Energy {
         if !self.enabled {
             return 0;
         }
 
-        let max_energy = self.max_output_per_tick * ticks as u64;
+        if *buffer < self.refill_threshold {
+            // assume we have the correct fuel type, as the connection filters it
+            debug_assert_eq!(self.fuel_input.item_filter(), Some(&[self.fuel_type][..]));
 
-        // Check if we have the right fuel type
-        if self.fuel_input.current_item_type() != Some(self.fuel_type) {
-            return 0;
+            if self.fuel_input.current_item_type() == Some(self.fuel_type)
+                && self.joules_per_fuel_item > 0
+            {
+                let missing = self.buffer_capacity.saturating_sub(*buffer);
+                let fuel_needed = missing.div_ceil(self.joules_per_fuel_item);
+                let available_fuel = self.fuel_input.buffered_item_count() as u64;
+                let fuel_to_consume = available_fuel.min(fuel_needed) as u16;
+
+                if fuel_to_consume > 0 {
+                    let leftover = self.fuel_input.dec_item_count(fuel_to_consume);
+                    let consumed = fuel_to_consume - leftover;
+                    let added = consumed as u64 * self.joules_per_fuel_item;
+                    *buffer = (*buffer + added).min(self.buffer_capacity);
+                }
+            }
         }
 
-        // Calculate how much fuel we need for max output
-        let fuel_needed = max_energy.div_ceil(self.joules_per_fuel_item) as u16;
-        let available_fuel = self.fuel_input.buffered_item_count();
-        let fuel_to_consume = fuel_needed.min(available_fuel);
-
-        if fuel_to_consume == 0 {
-            return 0;
-        }
-
-        // Consume fuel
-        let leftover = self.fuel_input.dec_item_count(fuel_to_consume);
-        let consumed = fuel_to_consume - leftover;
-
-        // Calculate actual energy (may be less than max due to fuel shortage)
-        let actual_energy = consumed as u64 * self.joules_per_fuel_item;
-        actual_energy.min(max_energy)
+        let desired = self.max_output_per_tick * ticks as u64;
+        let produced = desired.min(*buffer);
+        *buffer -= produced;
+        produced
     }
 
     /// Enables or disables the generator.
@@ -144,6 +195,16 @@ impl FuelGenerator {
     pub fn max_output_per_tick(&self) -> Energy {
         self.max_output_per_tick
     }
+
+    /// Returns the buffer capacity.
+    pub fn buffer_capacity(&self) -> Energy {
+        self.buffer_capacity
+    }
+
+    /// Returns the refill threshold.
+    pub fn refill_threshold(&self) -> Energy {
+        self.refill_threshold
+    }
 }
 
 #[cfg(test)]
@@ -152,47 +213,63 @@ mod tests {
 
     #[test]
     fn constant_generator_produces_energy() {
-        let generator = ConstantGenerator::new(100);
-        assert_eq!(generator.generate(1), 100);
-        assert_eq!(generator.generate(5), 500);
+        let generator = ConstantGenerator::new(100, 1000, 200);
+        let mut buffer = 0;
+        assert_eq!(generator.produce(1, &mut buffer), 100);
+        assert_eq!(generator.produce(5, &mut buffer), 500);
     }
 
     #[test]
     fn constant_generator_disabled_produces_nothing() {
-        let mut generator = ConstantGenerator::new(100);
+        let mut generator = ConstantGenerator::new(100, 1000, 200);
         generator.set_enabled(false);
-        assert_eq!(generator.generate(5), 0);
+        let mut buffer = 0;
+        assert_eq!(generator.produce(5, &mut buffer), 0);
     }
 
     #[test]
     fn fuel_generator_consumes_fuel_and_produces_energy() {
-        let mut generator = FuelGenerator::new(1, 100, 1000, 500);
+        let mut generator = FuelGenerator::new(1, 100, 1000, 500, 1000, 200);
+        let mut buffer = 0;
 
         // Add fuel
         generator.fuel_input_mut().inc_item_count(1, 10);
 
         // Generate for 1 tick (max 500J, needs 1 fuel item at 1000J/item)
-        let energy = generator.generate(1);
+        let energy = generator.produce(1, &mut buffer);
         assert_eq!(energy, 500); // Capped at max_output_per_tick
         assert_eq!(generator.fuel_input().buffered_item_count(), 9);
     }
 
     #[test]
     fn fuel_generator_without_fuel_produces_nothing() {
-        let mut generator = FuelGenerator::new(1, 100, 1000, 500);
+        let mut generator = FuelGenerator::new(1, 100, 1000, 500, 1000, 200);
+        let mut buffer = 0;
 
-        let energy = generator.generate(1);
+        let energy = generator.produce(1, &mut buffer);
         assert_eq!(energy, 0);
     }
 
     #[test]
     fn fuel_generator_wrong_fuel_type_produces_nothing() {
-        let mut generator = FuelGenerator::new(1, 100, 1000, 500);
+        let mut generator = FuelGenerator::new(1, 100, 1000, 500, 1000, 200);
+        let mut buffer = 0;
 
         // Add wrong fuel type
         generator.fuel_input_mut().inc_item_count(2, 10);
 
-        let energy = generator.generate(1);
+        let energy = generator.produce(1, &mut buffer);
         assert_eq!(energy, 0);
+    }
+
+    #[test]
+    fn fuel_generator_large_ticks_consumes_available_fuel() {
+        let mut generator = FuelGenerator::new(1, u16::MAX, 1, 1, u16::MAX as u64, 1);
+        let mut buffer = 0;
+        generator.fuel_input_mut().inc_item_count(1, u16::MAX);
+
+        let energy = generator.produce(u16::MAX, &mut buffer);
+        assert_eq!(energy, u16::MAX as u64);
+        assert_eq!(generator.fuel_input().buffered_item_count(), 0);
     }
 }

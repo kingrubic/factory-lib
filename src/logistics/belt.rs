@@ -2,7 +2,7 @@ use crate::logistics::buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
 use crate::logistics::{Stack, Storage};
-use crate::types::{ITEM_WIDTH, ItemType};
+use crate::types::{ITEM_WIDTH, ItemType, Ticks};
 use std::collections::VecDeque;
 
 // Physical width of a single stack on the belt measured in belt distance units.
@@ -201,11 +201,11 @@ impl Belt {
     /// TODO: Is this useful? I'm not sure what the API should be for pushing / pulling bulk items. (multiple ticks)
     pub fn remove_while_run(
         &mut self,
-        ticks: u32,
+        ticks: Ticks,
         items_filter: Option<&[ItemType]>,
         total_items_limit: Option<u32>,
     ) -> Vec<Stack> {
-        let mut distance_to_move = ticks * self.speed;
+        let mut distance_to_move = u32::from(ticks) * self.speed;
         let mut removed_items = Vec::new();
 
         let mut total_removed: u32 = 0;
@@ -306,12 +306,12 @@ impl Belt {
 
     /// Runs the belt forward for `ticks`, compacting item groups while coordinating with
     /// the provided endpoints.
-    pub fn run_with_endpoints(&mut self, ticks: u32, endpoints: BeltEndpoints<'_>) {
+    pub fn run_with_endpoints(&mut self, ticks: Ticks, endpoints: BeltEndpoints<'_>) {
         // The main belt update loop has three phases:
         //   1. Hand the front of the belt to the output connection while distance and output connection allows.
         //   2. Advance any remaining belt distance locally, merging adjacent groups.
         //   3. Feed new stacks from the input connection into the space that opened up.
-        let total_distance = ticks * self.speed;
+        let total_distance = u32::from(ticks) * self.speed;
 
         let mut distance_remaining = total_distance;
 
@@ -758,11 +758,11 @@ mod tests {
         slots * ITEM_WIDTH
     }
 
-    fn ticks_for_distance(belt: &Belt, distance: u32) -> u32 {
+    fn ticks_for_distance(belt: &Belt, distance: u32) -> Ticks {
         if distance == 0 {
             0
         } else {
-            distance.div_ceil(belt.speed)
+            Ticks::try_from(distance.div_ceil(belt.speed)).expect("distance fits in Ticks")
         }
     }
 
@@ -1072,7 +1072,11 @@ mod tests {
         assert_eq!(belt.items[5].group_size, 1);
 
         // drain the first two items (two ticks should do it)
-        let drained = belt.remove_while_run(slot_distance(2), None, None);
+        let drained = belt.remove_while_run(
+            Ticks::try_from(slot_distance(2)).expect("slot distance fits in Ticks"),
+            None,
+            None,
+        );
         assert_eq!(drained, vec![sample_stack(1), sample_stack(2)]);
         assert_eq!(belt.empty_space_front, slot_distance(2));
         assert_eq!(belt.items[0].stack, sample_stack(3));
@@ -1085,7 +1089,10 @@ mod tests {
         assert_eq!(belt.item_count(), 4);
 
         // now squeeze the residual 4 items into one group
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         assert_eq!(belt.item_count(), 4);
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.items[0].group_size, 4);
@@ -1104,7 +1111,10 @@ mod tests {
         assert!(belt.add_item(stack.clone()));
 
         // Compact the belt so the two stacks meet and merge.
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         #[cfg(debug_assertions)]
         belt.sanity_check();
 
@@ -1141,7 +1151,10 @@ mod tests {
         assert!(belt.add_item(stack.clone()));
 
         // Compact and bring the merged stack to the front.
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1152,7 +1165,11 @@ mod tests {
         assert_eq!(belt.empty_space_front, 0);
 
         let prior_back = belt.empty_space_back;
-        let removed = belt.remove_while_run(slot_distance(1), None, None);
+        let removed = belt.remove_while_run(
+            Ticks::try_from(slot_distance(1)).expect("slot distance fits in Ticks"),
+            None,
+            None,
+        );
         assert_eq!(removed, vec![stack.clone()]);
 
         let head = belt.items.front().expect("expected remaining stack");
@@ -1175,7 +1192,10 @@ mod tests {
         assert!(belt.add_item(stack_b.clone()));
 
         // Merge identical stacks and position them at the front.
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1186,7 +1206,11 @@ mod tests {
         assert_eq!(belt.item_count(), 3);
 
         let prior_back = belt.empty_space_back;
-        let removed = belt.remove_while_run(slot_distance(2), None, None);
+        let removed = belt.remove_while_run(
+            Ticks::try_from(slot_distance(2)).expect("slot distance fits in Ticks"),
+            None,
+            None,
+        );
         let mut expected_removed = stack_a.clone();
         expected_removed.multiplicity = 2;
         assert_eq!(removed, vec![expected_removed]);
@@ -1216,7 +1240,10 @@ mod tests {
         assert!(belt.items.iter().any(|item| item.next_item_dist.is_some()));
 
         // Compact the belt so that the three stacks meet and merge into one multiplicity group.
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1257,7 +1284,10 @@ mod tests {
         assert_eq!(belt.items[3].stack, stack_other);
 
         // Compact and merge the separated identical stacks at the front while keeping the trailing stack intact.
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1312,7 +1342,10 @@ mod tests {
             );
         }
 
-        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            Ticks::try_from(belt.length).expect("belt length fits in Ticks"),
+            BeltEndpoints::disconnected(),
+        );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);

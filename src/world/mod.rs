@@ -1,6 +1,7 @@
 pub mod segment;
 
 use crate::power::{PowerNetwork, PowerNetworkId};
+use crate::types::Ticks;
 use segment::Segment;
 
 /// Identifier for a segment within the world.
@@ -77,7 +78,7 @@ impl World {
     /// 1. Generate power from all networks
     /// 2. Distribute power to segment-local buffers
     /// 3. Run all segments independently
-    pub fn run(&mut self, ticks: u32) {
+    pub fn run(&mut self, ticks: Ticks) {
         // Phase 1: Generate power from all networks
         for network in &mut self.power_networks {
             network.generate(ticks);
@@ -156,7 +157,7 @@ mod tests {
 
         // Create power network with enough power
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(ConstantGenerator::new(200)); // 200 J per tick
+        network.add_constant_generator(ConstantGenerator::new(200, 2000, 400)); // 200 J per tick
         let power_network_id = world.add_power_network(network);
 
         // Create a factory that requires power
