@@ -1,8 +1,8 @@
-use crate::logistics::Stack;
-use crate::logistics::belt_connection::{
-    BeltInputConnection, BeltOutputConnection, Connection, OutputBatch,
+use crate::logistics::buffered_connection::{
+    BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
-use crate::types::{ITEM_WIDTH, ItemType, Runnable};
+use crate::logistics::{Stack, Storage};
+use crate::types::{ITEM_WIDTH, ItemType};
 use std::collections::VecDeque;
 
 // Physical width of a single stack on the belt measured in belt distance units.
@@ -38,8 +38,63 @@ pub struct Belt {
     empty_space_front: u32,
     // how many trailing empty spaces in the belt
     empty_space_back: u32,
-    input_connection: Option<BeltOutputConnection>,
-    output_connection: Option<BeltInputConnection>,
+}
+
+/// Optional endpoints used when running a belt. Endpoints are borrowed from upstream/downstream
+/// components rather than owned by the belt.
+pub enum BeltInputEndpoint<'a> {
+    Buffered(&'a mut BufferedOutputConnection),
+    Storage(&'a mut Storage),
+}
+
+pub enum BeltOutputEndpoint<'a> {
+    Buffered(&'a mut BufferedInputConnection),
+    Storage(&'a mut Storage),
+}
+
+pub struct BeltEndpoints<'a> {
+    pub input: Option<BeltInputEndpoint<'a>>,
+    pub output: Option<BeltOutputEndpoint<'a>>,
+}
+
+impl<'a> BeltEndpoints<'a> {
+    pub fn new(
+        input: Option<BeltInputEndpoint<'a>>,
+        output: Option<BeltOutputEndpoint<'a>>,
+    ) -> Self {
+        Self { input, output }
+    }
+
+    pub fn disconnected() -> Self {
+        Self {
+            input: None,
+            output: None,
+        }
+    }
+}
+
+impl<'a> From<&'a mut BufferedOutputConnection> for BeltInputEndpoint<'a> {
+    fn from(conn: &'a mut BufferedOutputConnection) -> Self {
+        BeltInputEndpoint::Buffered(conn)
+    }
+}
+
+impl<'a> From<&'a mut Storage> for BeltInputEndpoint<'a> {
+    fn from(storage: &'a mut Storage) -> Self {
+        BeltInputEndpoint::Storage(storage)
+    }
+}
+
+impl<'a> From<&'a mut BufferedInputConnection> for BeltOutputEndpoint<'a> {
+    fn from(conn: &'a mut BufferedInputConnection) -> Self {
+        BeltOutputEndpoint::Buffered(conn)
+    }
+}
+
+impl<'a> From<&'a mut Storage> for BeltOutputEndpoint<'a> {
+    fn from(storage: &'a mut Storage) -> Self {
+        BeltOutputEndpoint::Storage(storage)
+    }
 }
 
 impl Belt {
@@ -52,41 +107,7 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
-            input_connection: None,
-            output_connection: None,
         }
-    }
-
-    /// Attaches an input connection to the back of the belt. Passing `None` detaches the
-    /// existing connection.
-    pub fn set_input_connection(&mut self, connection: Option<BeltOutputConnection>) {
-        self.input_connection = connection;
-    }
-
-    /// Attaches an output connection to the front of the belt. Passing `None` detaches the
-    /// existing connection.
-    pub fn set_output_connection(&mut self, connection: Option<BeltInputConnection>) {
-        self.output_connection = connection;
-    }
-
-    /// Returns an immutable reference to the attached input connection, if any.
-    pub fn input_connection(&self) -> Option<&BeltOutputConnection> {
-        self.input_connection.as_ref()
-    }
-
-    /// Returns a mutable reference to the attached input connection, if any.
-    pub fn input_connection_mut(&mut self) -> Option<&mut BeltOutputConnection> {
-        self.input_connection.as_mut()
-    }
-
-    /// Returns an immutable reference to the attached output connection, if any.
-    pub fn output_connection(&self) -> Option<&BeltInputConnection> {
-        self.output_connection.as_ref()
-    }
-
-    /// Returns a mutable reference to the attached output connection, if any.
-    pub fn output_connection_mut(&mut self) -> Option<&mut BeltInputConnection> {
-        self.output_connection.as_mut()
     }
 
     /// Adds an item to the back of the belt without advancing the belt.
@@ -284,8 +305,8 @@ impl Belt {
     }
 
     /// Runs the belt forward for `ticks`, compacting item groups while coordinating with
-    /// attached connections.
-    fn run_internal(&mut self, ticks: u32) {
+    /// the provided endpoints.
+    pub fn run_with_endpoints(&mut self, ticks: u32, endpoints: BeltEndpoints<'_>) {
         // The main belt update loop has three phases:
         //   1. Hand the front of the belt to the output connection while distance and output connection allows.
         //   2. Advance any remaining belt distance locally, merging adjacent groups.
@@ -293,9 +314,8 @@ impl Belt {
         let total_distance = ticks * self.speed;
 
         let mut distance_remaining = total_distance;
-        let mut output_connection = self.output_connection.take();
 
-        if let Some(connection) = output_connection.as_mut() {
+        if let Some(connection) = endpoints.output {
             let (consumed, blocked) = self.drain_to_output(distance_remaining, connection);
             distance_remaining = distance_remaining.saturating_sub(consumed);
 
@@ -309,18 +329,53 @@ impl Belt {
             self.advance_without_connections(distance_remaining);
         }
 
-        self.output_connection = output_connection;
-
         let total_back_space = self.empty_space_back;
         self.empty_space_back = 0;
 
-        self.apply_input_connection(total_back_space);
+        self.apply_input_connection(total_back_space, endpoints.input);
+    }
+
+    fn storage_max_acceptable_stacks(storage: &Storage, stack: &Stack) -> u32 {
+        if stack.item_count > storage.stack_limit_for(stack.item_type) {
+            return 0;
+        }
+
+        let mut capacity = storage.free_slots();
+
+        // If the tail slot matches the item type and has room, we can squeeze one extra stack in.
+        if let Some(back) = storage.slots().back()
+            && back.item_type == stack.item_type
+            && back.multiplicity == 1
+        {
+            let limit = storage.stack_limit_for(stack.item_type);
+            if back.item_count < limit {
+                capacity = capacity.saturating_add(1);
+            }
+        }
+
+        capacity
+    }
+
+    fn storage_accept_stack(storage: &mut Storage, stack: &Stack) -> bool {
+        if stack.item_count > storage.stack_limit_for(stack.item_type) {
+            return false;
+        }
+
+        let mut remaining = stack.multiplicity;
+        while remaining > 0 {
+            let leftover = storage.push(stack.item_type, stack.item_count);
+            if leftover != 0 {
+                return false;
+            }
+            remaining -= 1;
+        }
+        true
     }
 
     fn drain_to_output(
         &mut self,
         mut distance_to_move: u32,
-        connection: &mut BeltInputConnection,
+        mut connection: BeltOutputEndpoint<'_>,
     ) -> (u32, bool) {
         let mut consumed = 0u32;
         let mut blocked = false;
@@ -368,7 +423,12 @@ impl Belt {
             }
 
             // Phase 2: ask the output connection how many stacks it can accept right now.
-            let max_by_connection = connection.max_acceptable_stacks(&stack);
+            let max_by_connection = match &mut connection {
+                BeltOutputEndpoint::Buffered(conn) => conn.max_acceptable_stacks(&stack),
+                BeltOutputEndpoint::Storage(storage) => {
+                    Self::storage_max_acceptable_stacks(storage, &stack)
+                }
+            };
             if max_by_connection == 0 {
                 blocked = true;
                 break;
@@ -386,7 +446,10 @@ impl Belt {
             }
 
             stack.multiplicity = removable;
-            let accepted = connection.accept_stack(&stack);
+            let accepted = match &mut connection {
+                BeltOutputEndpoint::Buffered(conn) => conn.accept_stack(&stack),
+                BeltOutputEndpoint::Storage(storage) => Self::storage_accept_stack(storage, &stack),
+            };
             debug_assert!(
                 accepted,
                 "connection rejected stack batch after capacity check"
@@ -543,33 +606,47 @@ impl Belt {
         }
     }
 
-    fn apply_input_connection(&mut self, total_space: u32) {
-        let mut input_connection = self.input_connection.take();
+    fn apply_input_connection(
+        &mut self,
+        total_space: u32,
+        mut input_connection: Option<BeltInputEndpoint<'_>>,
+    ) {
+        match input_connection.as_mut() {
+            Some(BeltInputEndpoint::Buffered(connection)) => {
+                let available_slots = total_space / ITEM_WIDTH;
+                let leftover_units = total_space % ITEM_WIDTH;
 
-        if let Some(connection) = input_connection.as_mut() {
-            let available_slots = total_space / ITEM_WIDTH;
-            let leftover_units = total_space % ITEM_WIDTH;
-
-            let mut leftover_space = leftover_units;
-            if available_slots > 0 {
-                // Pull a batch from the connection sized to the free slots; any unused slots
-                // convert back into empty trailing space.
-                if let Some(batch) = connection.take_output_batch(available_slots) {
-                    let used_slots = batch.num_stacks();
-                    self.append_output_batch(batch);
-                    let unused_slots = available_slots.saturating_sub(used_slots);
-                    leftover_space += unused_slots * ITEM_WIDTH;
-                } else {
-                    leftover_space += available_slots * ITEM_WIDTH;
+                let mut leftover_space = leftover_units;
+                if available_slots > 0 {
+                    // Pull a batch from the connection sized to the free slots; any unused slots
+                    // convert back into empty trailing space.
+                    if let Some(batch) = connection.take_output_batch(available_slots) {
+                        let used_slots = batch.num_stacks();
+                        self.append_output_batch(batch);
+                        let unused_slots = available_slots.saturating_sub(used_slots);
+                        leftover_space += unused_slots * ITEM_WIDTH;
+                    } else {
+                        leftover_space += available_slots * ITEM_WIDTH;
+                    }
                 }
+
+                self.empty_space_back += leftover_space;
             }
-
-            self.empty_space_back += leftover_space;
-        } else {
-            self.empty_space_back += total_space;
+            Some(BeltInputEndpoint::Storage(storage)) => {
+                let available_slots = total_space / ITEM_WIDTH;
+                let stacks = storage.pull(available_slots, u16::MAX);
+                let used_slots = stacks.len() as u32;
+                for stack in stacks {
+                    self.append_stack_from_connection(stack);
+                }
+                let consumed_space = used_slots * ITEM_WIDTH;
+                let leftover = total_space.saturating_sub(consumed_space);
+                self.empty_space_back += leftover;
+            }
+            None => {
+                self.empty_space_back += total_space;
+            }
         }
-
-        self.input_connection = input_connection;
     }
 
     fn append_output_batch(&mut self, batch: OutputBatch) {
@@ -665,12 +742,6 @@ impl Belt {
     }
 }
 
-impl Runnable for Belt {
-    fn run(&mut self, ticks: u32) {
-        self.run_internal(ticks);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,7 +769,7 @@ mod tests {
     fn run_distance(belt: &mut Belt, distance: u32) {
         let ticks = ticks_for_distance(belt, distance);
         if ticks > 0 {
-            belt.run(ticks);
+            belt.run_with_endpoints(ticks, BeltEndpoints::disconnected());
         }
     }
 
@@ -747,19 +818,18 @@ mod tests {
     #[test]
     fn input_connection_feeds_belt() {
         let mut belt = belt_with_slots(5, ITEM_WIDTH);
-        let mut connection = BeltOutputConnection::new(10, 3, None);
+        let mut connection = BufferedOutputConnection::new(10, 3, None);
 
         assert!(connection.accept_stack(&Stack::new(42, 6)));
-        belt.set_input_connection(Some(connection));
 
-        belt.run(1);
+        belt.run_with_endpoints(1, BeltEndpoints::new(Some((&mut connection).into()), None));
 
         assert_eq!(belt.item_count(), 2);
         let head = belt.items.front().expect("expected head stack");
         assert_eq!(head.stack.item_type, 42);
         assert_eq!(head.stack.item_count, 3);
         assert_eq!(head.stack.multiplicity, 2);
-        assert!(belt.input_connection().unwrap().is_empty());
+        assert!(connection.is_empty());
     }
 
     #[test]
@@ -775,26 +845,15 @@ mod tests {
         run_distance(&mut belt, to_front);
         assert_eq!(belt.empty_space_front, 0);
 
-        let connection = BeltInputConnection::new(3, None);
-        belt.set_output_connection(Some(connection));
+        let mut connection = BufferedInputConnection::new(3, None);
 
-        belt.run(0);
-        assert_eq!(
-            belt.output_connection()
-                .expect("output connection attached")
-                .buffered_item_count(),
-            2
-        );
+        belt.run_with_endpoints(0, BeltEndpoints::new(None, Some((&mut connection).into())));
+        assert_eq!(connection.buffered_item_count(), 2);
         assert_eq!(belt.item_count(), 1);
 
         let to_front = belt.empty_space_front;
         run_distance(&mut belt, to_front);
-        assert_eq!(
-            belt.output_connection()
-                .expect("output connection attached")
-                .buffered_item_count(),
-            2
-        );
+        assert_eq!(connection.buffered_item_count(), 2);
         assert_eq!(belt.item_count(), 1);
     }
 
@@ -1026,7 +1085,7 @@ mod tests {
         assert_eq!(belt.item_count(), 4);
 
         // now squeeze the residual 4 items into one group
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         assert_eq!(belt.item_count(), 4);
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.items[0].group_size, 4);
@@ -1045,7 +1104,7 @@ mod tests {
         assert!(belt.add_item(stack.clone()));
 
         // Compact the belt so the two stacks meet and merge.
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         #[cfg(debug_assertions)]
         belt.sanity_check();
 
@@ -1082,7 +1141,7 @@ mod tests {
         assert!(belt.add_item(stack.clone()));
 
         // Compact and bring the merged stack to the front.
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1116,7 +1175,7 @@ mod tests {
         assert!(belt.add_item(stack_b.clone()));
 
         // Merge identical stacks and position them at the front.
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1157,7 +1216,7 @@ mod tests {
         assert!(belt.items.iter().any(|item| item.next_item_dist.is_some()));
 
         // Compact the belt so that the three stacks meet and merge into one multiplicity group.
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1198,7 +1257,7 @@ mod tests {
         assert_eq!(belt.items[3].stack, stack_other);
 
         // Compact and merge the separated identical stacks at the front while keeping the trailing stack intact.
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);
@@ -1253,7 +1312,7 @@ mod tests {
             );
         }
 
-        belt.run(belt.length);
+        belt.run_with_endpoints(belt.length, BeltEndpoints::disconnected());
         let to_front = belt.empty_space_front;
         if to_front > 0 {
             run_distance(&mut belt, to_front);

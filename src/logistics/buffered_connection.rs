@@ -205,11 +205,11 @@ pub trait Connection {
 }
 
 #[derive(Debug, Clone)]
-pub struct BeltInputConnection {
+pub struct BufferedInputConnection {
     state: ConnectionState,
 }
 
-impl BeltInputConnection {
+impl BufferedInputConnection {
     pub fn new(item_limit: u16, item_filter: Option<Vec<ItemType>>) -> Self {
         Self {
             state: ConnectionState::new(item_limit, item_filter),
@@ -217,7 +217,7 @@ impl BeltInputConnection {
     }
 }
 
-impl Connection for BeltInputConnection {
+impl Connection for BufferedInputConnection {
     fn item_limit(&self) -> u16 {
         self.state.item_limit
     }
@@ -275,15 +275,7 @@ impl Connection for BeltInputConnection {
     }
 }
 
-impl Buffer for BeltInputConnection {
-    fn buffer_is_empty(&self) -> bool {
-        self.state.is_empty()
-    }
-
-    fn buffer_current_type(&self) -> Option<ItemType> {
-        self.state.current_item_type()
-    }
-
+impl Buffer for BufferedInputConnection {
     fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
         self.state.inc_item_count(item_type, item_count)
     }
@@ -328,12 +320,12 @@ impl Buffer for BeltInputConnection {
 }
 
 #[derive(Debug, Clone)]
-pub struct BeltOutputConnection {
+pub struct BufferedOutputConnection {
     state: ConnectionState,
     output_stack_size: u16,
 }
 
-impl BeltOutputConnection {
+impl BufferedOutputConnection {
     pub fn new(
         item_limit: u16,
         output_stack_size: u16,
@@ -459,7 +451,7 @@ impl BeltOutputConnection {
     }
 }
 
-impl Connection for BeltOutputConnection {
+impl Connection for BufferedOutputConnection {
     fn item_limit(&self) -> u16 {
         self.state.item_limit
     }
@@ -517,15 +509,7 @@ impl Connection for BeltOutputConnection {
     }
 }
 
-impl Buffer for BeltOutputConnection {
-    fn buffer_is_empty(&self) -> bool {
-        self.state.is_empty()
-    }
-
-    fn buffer_current_type(&self) -> Option<ItemType> {
-        self.state.current_item_type()
-    }
-
+impl Buffer for BufferedOutputConnection {
     fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
         self.state.inc_item_count(item_type, item_count)
     }
@@ -601,7 +585,7 @@ mod tests {
 
     #[test]
     fn accept_stack_respects_limit_and_type_for_output() {
-        let mut connection = BeltInputConnection::new(10, None);
+        let mut connection = BufferedInputConnection::new(10, None);
 
         let stack_a = sample_stack(1, 6);
         let stack_a_small = sample_stack(1, 4);
@@ -619,7 +603,7 @@ mod tests {
 
     #[test]
     fn item_filter_blocks_disallowed_items_for_input() {
-        let mut connection = BeltOutputConnection::new(5, 3, Some(vec![1]));
+        let mut connection = BufferedOutputConnection::new(5, 3, Some(vec![1]));
 
         assert!(connection.accept_stack(&sample_stack(1, 2)));
         assert_eq!(connection.buffered_item_count(), 2);
@@ -628,7 +612,7 @@ mod tests {
 
     #[test]
     fn taking_output_consumes_items() {
-        let mut connection = BeltOutputConnection::new(6, 2, None);
+        let mut connection = BufferedOutputConnection::new(6, 2, None);
         assert!(connection.accept_stack(&sample_stack(3, 5)));
 
         let first = connection.take_next_output().expect("stack available");

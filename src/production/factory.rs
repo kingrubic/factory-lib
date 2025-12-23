@@ -1,4 +1,4 @@
-use crate::logistics::belt_connection::{BeltInputConnection, BeltOutputConnection, Connection};
+use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::types::{ItemBatch, ItemType, Runnable};
 
 #[derive(Debug, Clone)]
@@ -6,12 +6,12 @@ pub struct Factory {
     // The items this factory consumes per cycle.
     input_requirements: Vec<ItemBatch>,
     // The input belt connections providing items to this factory.
-    input_connections: Vec<BeltInputConnection>,
+    input_connections: Vec<BufferedInputConnection>,
 
     // The items this factory produces per cycle.
     output_products: Vec<ItemBatch>,
     // The output belt connections receiving items from this factory.
-    output_connections: Vec<BeltOutputConnection>,
+    output_connections: Vec<BufferedOutputConnection>,
 
     // The number of ticks it takes to complete one production cycle.
     ticks_per_cycle: u32,
@@ -22,9 +22,9 @@ pub struct Factory {
 impl Factory {
     pub fn new(
         input_requirements: Vec<ItemBatch>,
-        input_connections: Vec<BeltInputConnection>,
+        input_connections: Vec<BufferedInputConnection>,
         output_products: Vec<ItemBatch>,
-        output_connections: Vec<BeltOutputConnection>,
+        output_connections: Vec<BufferedOutputConnection>,
         ticks_per_cycle: u32,
     ) -> Self {
         Self {
@@ -35,6 +35,16 @@ impl Factory {
             ticks_per_cycle,
             remaining_ticks_in_cycle: 0,
         }
+    }
+
+    /// Borrows a specific input connection if it exists.
+    pub fn input_connection_mut(&mut self, index: usize) -> Option<&mut BufferedInputConnection> {
+        self.input_connections.get_mut(index)
+    }
+
+    /// Borrows a specific output connection if it exists.
+    pub fn output_connection_mut(&mut self, index: usize) -> Option<&mut BufferedOutputConnection> {
+        self.output_connections.get_mut(index)
     }
 
     /// Advances the factory by the given number of `ticks`, consuming inputs and producing outputs
@@ -201,12 +211,12 @@ mod tests {
                 item_type: INPUT_TYPE,
                 quantity: 2,
             }],
-            vec![BeltInputConnection::new(10, None)],
+            vec![BufferedInputConnection::new(10, None)],
             vec![ItemBatch {
                 item_type: OUTPUT_TYPE,
                 quantity: 3,
             }],
-            vec![BeltOutputConnection::new(10, 3, None)],
+            vec![BufferedOutputConnection::new(10, 3, None)],
             ticks_per_cycle,
         )
     }

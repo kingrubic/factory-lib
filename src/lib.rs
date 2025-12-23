@@ -4,3 +4,5 @@ pub mod logistics;
 pub mod production;
 /// Shared primitive types.
 pub mod types;
+/// World simulation primitives (segments, world state).
+pub mod world;

@@ -11,15 +11,6 @@ use crate::types::ItemType;
 /// Implementations may have different internal representations and optimizations,
 /// but all support the core operations of pushing items in and pulling stacks out.
 pub trait Buffer {
-    /// Returns `true` if the buffer contains no items.
-    fn buffer_is_empty(&self) -> bool;
-
-    /// Returns the item type currently at the pull position, if any.
-    ///
-    /// For single-type buffers, this is the type of all items.
-    /// For multi-type buffers, this is the type that would be pulled next.
-    fn buffer_current_type(&self) -> Option<ItemType>;
-
     /// Pushes items into the buffer.
     ///
     /// Returns the number of items that could not be stored (due to capacity limits

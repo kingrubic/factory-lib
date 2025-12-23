@@ -1,6 +1,6 @@
 use std::slice;
 
-use crate::logistics::{BeltInputConnection, BeltOutputConnection, Connection};
+use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::types::{ItemType, Runnable};
 
 /**
@@ -11,11 +11,11 @@ use crate::types::{ItemType, Runnable};
  */
 #[derive(Debug)]
 pub struct BufferedSplitter {
-    priority_inputs: Vec<BeltInputConnection>,
-    rr_inputs: Vec<BeltInputConnection>,
+    priority_inputs: Vec<BufferedInputConnection>,
+    rr_inputs: Vec<BufferedInputConnection>,
     input_rr_index: usize,
-    priority_outputs: Vec<BeltOutputConnection>,
-    rr_outputs: Vec<BeltOutputConnection>,
+    priority_outputs: Vec<BufferedOutputConnection>,
+    rr_outputs: Vec<BufferedOutputConnection>,
     output_rr_index: usize,
 }
 
@@ -23,10 +23,10 @@ pub struct BufferedSplitter {
 /// and round-robin strategy. Assumes input connections are all equal priority.
 fn drain_connections(
     item_type: ItemType,
-    rr_inputs: &mut [BeltInputConnection],
+    rr_inputs: &mut [BufferedInputConnection],
     input_rr_index: &mut usize,
-    priority_outputs: &mut [BeltOutputConnection],
-    rr_outputs: &mut [BeltOutputConnection],
+    priority_outputs: &mut [BufferedOutputConnection],
+    rr_outputs: &mut [BufferedOutputConnection],
     output_rr_index: &mut usize,
 ) -> Option<()> {
     if rr_inputs.is_empty() {
@@ -94,8 +94,8 @@ fn drain_connections(
 fn distribute_items(
     mut remaining_item_count: u16,
     item_type: ItemType,
-    priority_outputs: &mut [BeltOutputConnection],
-    rr_outputs: &mut [BeltOutputConnection],
+    priority_outputs: &mut [BufferedOutputConnection],
+    rr_outputs: &mut [BufferedOutputConnection],
     rr_index: &mut usize,
 ) -> u16 {
     // first attempt to fill priority outputs in order
@@ -160,8 +160,8 @@ fn distribute_items(
 
 /// Runs the round robin loop once.
 fn rr_loop_once(
-    rr_inputs: &mut [BeltInputConnection],
-    rr_outputs: &mut [BeltOutputConnection],
+    rr_inputs: &mut [BufferedInputConnection],
+    rr_outputs: &mut [BufferedOutputConnection],
     input_rr_index: &mut usize,
     output_rr_index: &mut usize,
 ) {
@@ -202,10 +202,10 @@ fn rr_loop_once(
 
 impl BufferedSplitter {
     pub fn new(
-        priority_inputs: Vec<BeltInputConnection>,
-        rr_inputs: Vec<BeltInputConnection>,
-        priority_outputs: Vec<BeltOutputConnection>,
-        rr_outputs: Vec<BeltOutputConnection>,
+        priority_inputs: Vec<BufferedInputConnection>,
+        rr_inputs: Vec<BufferedInputConnection>,
+        priority_outputs: Vec<BufferedOutputConnection>,
+        rr_outputs: Vec<BufferedOutputConnection>,
     ) -> Self {
         Self {
             priority_inputs,
@@ -215,6 +215,42 @@ impl BufferedSplitter {
             rr_outputs,
             output_rr_index: 0,
         }
+    }
+
+    /// Borrows a priority input connection, if present.
+    pub fn priority_input_mut(&mut self, index: usize) -> Option<&mut BufferedInputConnection> {
+        self.priority_inputs.get_mut(index)
+    }
+
+    /// Borrows a round-robin input connection, if present.
+    pub fn rr_input_mut(&mut self, index: usize) -> Option<&mut BufferedInputConnection> {
+        self.rr_inputs.get_mut(index)
+    }
+
+    /// Borrows a priority output connection, if present.
+    pub fn priority_output_mut(&mut self, index: usize) -> Option<&mut BufferedOutputConnection> {
+        self.priority_outputs.get_mut(index)
+    }
+
+    /// Borrows a round-robin output connection, if present.
+    pub fn rr_output_mut(&mut self, index: usize) -> Option<&mut BufferedOutputConnection> {
+        self.rr_outputs.get_mut(index)
+    }
+
+    pub fn priority_input_len(&self) -> usize {
+        self.priority_inputs.len()
+    }
+
+    pub fn rr_input_len(&self) -> usize {
+        self.rr_inputs.len()
+    }
+
+    pub fn priority_output_len(&self) -> usize {
+        self.priority_outputs.len()
+    }
+
+    pub fn rr_output_len(&self) -> usize {
+        self.rr_outputs.len()
     }
 
     /// Runs a single "tick" of the buffered splitter, processing inputs and distributing items to outputs.
@@ -323,20 +359,20 @@ mod tests {
     /// A reference implementation of the buffered splitter logic for testing purposes.
     /// Processes items one at a time in the expected order.
     struct TestSplitter {
-        priority_inputs: Vec<BeltInputConnection>,
-        rr_inputs: Vec<BeltInputConnection>,
-        priority_outputs: Vec<BeltOutputConnection>,
-        rr_outputs: Vec<BeltOutputConnection>,
+        priority_inputs: Vec<BufferedInputConnection>,
+        rr_inputs: Vec<BufferedInputConnection>,
+        priority_outputs: Vec<BufferedOutputConnection>,
+        rr_outputs: Vec<BufferedOutputConnection>,
         input_rr_index: usize,
         output_rr_index: usize,
     }
 
     impl TestSplitter {
         fn new(
-            priority_inputs: Vec<BeltInputConnection>,
-            rr_inputs: Vec<BeltInputConnection>,
-            priority_outputs: Vec<BeltOutputConnection>,
-            rr_outputs: Vec<BeltOutputConnection>,
+            priority_inputs: Vec<BufferedInputConnection>,
+            rr_inputs: Vec<BufferedInputConnection>,
+            priority_outputs: Vec<BufferedOutputConnection>,
+            rr_outputs: Vec<BufferedOutputConnection>,
         ) -> Self {
             Self {
                 priority_inputs,
@@ -444,10 +480,10 @@ mod tests {
     #[test]
     fn test_buffered_splitter_rr_simple() {
         let input_limits = 10;
-        let mut input_1 = BeltInputConnection::new(input_limits, None);
-        let mut input_2 = BeltInputConnection::new(input_limits, None);
-        let output_1 = BeltOutputConnection::new(input_limits, 1, None);
-        let output_2 = BeltOutputConnection::new(input_limits, 1, None);
+        let mut input_1 = BufferedInputConnection::new(input_limits, None);
+        let mut input_2 = BufferedInputConnection::new(input_limits, None);
+        let output_1 = BufferedOutputConnection::new(input_limits, 1, None);
+        let output_2 = BufferedOutputConnection::new(input_limits, 1, None);
 
         let item_type = 1;
         let item_count = 5;
@@ -475,10 +511,10 @@ mod tests {
         let item_type = 1;
         let item_count: u16 = 6;
         let item_limit = item_count * 2;
-        let mut input_1 = BeltInputConnection::new(item_limit, None);
-        let mut input_2 = BeltInputConnection::new(item_limit, None);
-        let output_1 = BeltOutputConnection::new(item_limit, 1, None);
-        let output_2 = BeltOutputConnection::new(item_limit, 1, None);
+        let mut input_1 = BufferedInputConnection::new(item_limit, None);
+        let mut input_2 = BufferedInputConnection::new(item_limit, None);
+        let output_1 = BufferedOutputConnection::new(item_limit, 1, None);
+        let output_2 = BufferedOutputConnection::new(item_limit, 1, None);
 
         input_1.inc_item_count(item_type, item_count);
         input_2.inc_item_count(item_type, item_count * 2);
@@ -505,11 +541,11 @@ mod tests {
         let item_type = 1;
         let item_count: u16 = 6;
         let item_limit = item_count * 2;
-        let mut input_1 = BeltInputConnection::new(item_limit, None);
-        let mut input_2 = BeltInputConnection::new(item_limit, None);
-        let mut input_3 = BeltInputConnection::new(item_limit, None);
-        let output_1 = BeltOutputConnection::new(item_limit, 1, None);
-        let output_2 = BeltOutputConnection::new(item_limit, 1, None);
+        let mut input_1 = BufferedInputConnection::new(item_limit, None);
+        let mut input_2 = BufferedInputConnection::new(item_limit, None);
+        let mut input_3 = BufferedInputConnection::new(item_limit, None);
+        let output_1 = BufferedOutputConnection::new(item_limit, 1, None);
+        let output_2 = BufferedOutputConnection::new(item_limit, 1, None);
 
         input_1.inc_item_count(item_type, item_count);
         input_2.inc_item_count(item_type, item_count);
@@ -546,8 +582,8 @@ mod tests {
         // Priority belts start with 4 and 3 items, guaranteeing that priority outputs
         // should fill completely before any round-robin outputs receive items.
         let mut priority_inputs = vec![
-            BeltInputConnection::new(PRIORITY_OUTPUT_LIMIT, None),
-            BeltInputConnection::new(PRIORITY_OUTPUT_LIMIT, None),
+            BufferedInputConnection::new(PRIORITY_OUTPUT_LIMIT, None),
+            BufferedInputConnection::new(PRIORITY_OUTPUT_LIMIT, None),
         ];
         assert_eq!(
             priority_inputs[0].inc_item_count(ITEM_TYPE, PRIORITY_INPUT_COUNTS[0]),
@@ -561,8 +597,8 @@ mod tests {
         // Round-robin belts are intentionally unbalanced (5 and 2 items) so we can confirm
         // that the splitter evens out the leftovers after priority outputs fill up.
         let mut rr_inputs = vec![
-            BeltInputConnection::new(RR_OUTPUT_LIMIT, None),
-            BeltInputConnection::new(RR_OUTPUT_LIMIT, None),
+            BufferedInputConnection::new(RR_OUTPUT_LIMIT, None),
+            BufferedInputConnection::new(RR_OUTPUT_LIMIT, None),
         ];
         assert_eq!(
             rr_inputs[0].inc_item_count(ITEM_TYPE, RR_INPUT_COUNTS[0]),
@@ -574,12 +610,12 @@ mod tests {
         );
 
         let priority_outputs = vec![
-            BeltOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
-            BeltOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
         ];
         let rr_outputs = vec![
-            BeltOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
-            BeltOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
         ];
 
         let mut reference = TestSplitter::new(
@@ -654,7 +690,7 @@ mod tests {
 
         // Priority input begins with three items so it can fully occupy the first output
         // before any round-robin redistribution occurs.
-        let mut priority_inputs = vec![BeltInputConnection::new(PRIORITY_OUTPUT_LIMIT, None)];
+        let mut priority_inputs = vec![BufferedInputConnection::new(PRIORITY_OUTPUT_LIMIT, None)];
         assert_eq!(
             priority_inputs[0].inc_item_count(ITEM_TYPE, PRIORITY_INPUT_COUNT),
             0
@@ -663,8 +699,8 @@ mod tests {
         // Round-robin inputs are unbalanced (7 vs. 2 items) to verify that the splitter
         // drains them proportionally even when the outputs have asymmetric capacities.
         let mut rr_inputs = vec![
-            BeltInputConnection::new(RR_OUTPUT_STRONG_LIMIT, None),
-            BeltInputConnection::new(RR_OUTPUT_WEAK_LIMIT, None),
+            BufferedInputConnection::new(RR_OUTPUT_STRONG_LIMIT, None),
+            BufferedInputConnection::new(RR_OUTPUT_WEAK_LIMIT, None),
         ];
         assert_eq!(
             rr_inputs[0].inc_item_count(ITEM_TYPE, RR_INPUT_HEAVY_COUNT),
@@ -675,10 +711,14 @@ mod tests {
             0
         );
 
-        let priority_outputs = vec![BeltOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None)];
+        let priority_outputs = vec![BufferedOutputConnection::new(
+            PRIORITY_OUTPUT_LIMIT,
+            1,
+            None,
+        )];
         let rr_outputs = vec![
-            BeltOutputConnection::new(RR_OUTPUT_STRONG_LIMIT, 1, None),
-            BeltOutputConnection::new(RR_OUTPUT_WEAK_LIMIT, 1, None),
+            BufferedOutputConnection::new(RR_OUTPUT_STRONG_LIMIT, 1, None),
+            BufferedOutputConnection::new(RR_OUTPUT_WEAK_LIMIT, 1, None),
         ];
 
         let mut reference = TestSplitter::new(
@@ -742,10 +782,10 @@ mod tests {
 
         // Priority inputs start with a mix of ITEM_A and ITEM_B. Priority outputs should
         // be filled first, with the second output already primed to accept only ITEM_B.
-        let priority_inputs: Vec<BeltInputConnection> = PRIORITY_INPUTS
+        let priority_inputs: Vec<BufferedInputConnection> = PRIORITY_INPUTS
             .iter()
             .map(|&(item_type, count)| {
-                let mut connection = BeltInputConnection::new(PRIORITY_OUTPUT_LIMIT, None);
+                let mut connection = BufferedInputConnection::new(PRIORITY_OUTPUT_LIMIT, None);
                 assert_eq!(connection.inc_item_count(item_type, count), 0);
                 connection
             })
@@ -753,24 +793,24 @@ mod tests {
 
         // Round-robin inputs continue the mixed scenario. They introduce more items of each type,
         // ensuring the splitter has to interleave ITEM_A and ITEM_B while respecting existing types.
-        let rr_inputs: Vec<BeltInputConnection> = RR_INPUTS
+        let rr_inputs: Vec<BufferedInputConnection> = RR_INPUTS
             .iter()
             .map(|&(item_type, count)| {
-                let mut connection = BeltInputConnection::new(RR_OUTPUT_LIMIT, None);
+                let mut connection = BufferedInputConnection::new(RR_OUTPUT_LIMIT, None);
                 assert_eq!(connection.inc_item_count(item_type, count), 0);
                 connection
             })
             .collect();
 
         let mut priority_outputs = vec![
-            BeltOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
-            BeltOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(PRIORITY_OUTPUT_LIMIT, 1, None),
         ];
         assert_eq!(priority_outputs[1].inc_item_count(ITEM_B, 1), 0);
 
         let rr_outputs = vec![
-            BeltOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
-            BeltOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
+            BufferedOutputConnection::new(RR_OUTPUT_LIMIT, 1, None),
         ];
 
         let mut reference = TestSplitter::new(
@@ -849,37 +889,37 @@ mod tests {
         const EXPECTED_RR_INPUT_REMAINDER: [u16; 2] = [20, 0];
 
         // Priority inputs are intentionally empty so the rr inputs can demonstrate partial draining.
-        let priority_inputs: Vec<BeltInputConnection> = (0..2)
-            .map(|_| BeltInputConnection::new(PRIORITY_INPUT_LIMIT, None))
+        let priority_inputs: Vec<BufferedInputConnection> = (0..2)
+            .map(|_| BufferedInputConnection::new(PRIORITY_INPUT_LIMIT, None))
             .collect();
 
         // Round-robin inputs begin with large buffers so one of them still holds items after a single tick.
-        let rr_inputs: Vec<BeltInputConnection> = RR_INPUT_COUNTS
+        let rr_inputs: Vec<BufferedInputConnection> = RR_INPUT_COUNTS
             .iter()
             .map(|&count| {
-                let mut connection = BeltInputConnection::new(RR_INPUT_LIMIT, None);
+                let mut connection = BufferedInputConnection::new(RR_INPUT_LIMIT, None);
                 assert_eq!(connection.inc_item_count(ITEM_TYPE, count), 0);
                 connection
             })
             .collect();
 
         // Priority outputs start partially filled, leaving 100 free slots each for ITEM_TYPE.
-        let priority_outputs: Vec<BeltOutputConnection> = PRIORITY_OUTPUT_LIMITS
+        let priority_outputs: Vec<BufferedOutputConnection> = PRIORITY_OUTPUT_LIMITS
             .iter()
             .zip(PRIORITY_OUTPUT_START.iter())
             .map(|(&limit, &start)| {
-                let mut connection = BeltOutputConnection::new(limit, 1, None);
+                let mut connection = BufferedOutputConnection::new(limit, 1, None);
                 assert_eq!(connection.inc_item_count(ITEM_TYPE, start), 0);
                 connection
             })
             .collect();
 
         // Round-robin outputs also begin with inventory, constraining how many items can be drained overall.
-        let rr_outputs: Vec<BeltOutputConnection> = RR_OUTPUT_LIMITS
+        let rr_outputs: Vec<BufferedOutputConnection> = RR_OUTPUT_LIMITS
             .iter()
             .zip(RR_OUTPUT_START.iter())
             .map(|(&limit, &start)| {
-                let mut connection = BeltOutputConnection::new(limit, 1, None);
+                let mut connection = BufferedOutputConnection::new(limit, 1, None);
                 assert_eq!(connection.inc_item_count(ITEM_TYPE, start), 0);
                 connection
             })
