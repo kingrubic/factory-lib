@@ -1,7 +1,8 @@
 use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
 use crate::logistics::{Belt, BeltEndpoints, BufferedSplitter, Storage};
+use crate::power::PowerNetworkId;
 use crate::production::Factory;
-use crate::types::Runnable;
+use crate::types::{Energy, Runnable};
 use std::collections::{HashMap, HashSet};
 
 /// Identifiers used by a segment to address its internal components.
@@ -16,6 +17,131 @@ pub struct StorageId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SplitterId(pub usize);
+
+/// Identifier for a power consumer within a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SegmentConsumerId(pub usize);
+
+/// Segment-local energy storage for power consumers.
+/// Data layout is SIMD-friendly with parallel arrays.
+#[derive(Default)]
+pub struct SegmentPowerBuffers {
+    /// Current energy in each consumer's buffer (Joules).
+    energy_buffers: Vec<Energy>,
+    /// Maximum capacity per consumer.
+    energy_capacities: Vec<Energy>,
+    /// Energy consumed per tick when running.
+    energy_per_tick: Vec<Energy>,
+    /// Which power network each consumer belongs to (None = no power).
+    network_ids: Vec<Option<PowerNetworkId>>,
+}
+
+impl SegmentPowerBuffers {
+    pub fn new() -> Self {
+        Self {
+            energy_buffers: Vec::new(),
+            energy_capacities: Vec::new(),
+            energy_per_tick: Vec::new(),
+            network_ids: Vec::new(),
+        }
+    }
+
+    /// Registers a consumer and returns its segment-local ID.
+    pub fn add_consumer(
+        &mut self,
+        network_id: Option<PowerNetworkId>,
+        buffer_capacity: Energy,
+        energy_per_tick: Energy,
+    ) -> SegmentConsumerId {
+        let id = SegmentConsumerId(self.energy_buffers.len());
+        self.energy_buffers.push(0);
+        self.energy_capacities.push(buffer_capacity);
+        self.energy_per_tick.push(energy_per_tick);
+        self.network_ids.push(network_id);
+        id
+    }
+
+    /// Check if consumer has enough energy for the given ticks.
+    pub fn can_consume(&self, id: SegmentConsumerId, ticks: u32) -> bool {
+        let idx = id.0;
+        if idx >= self.energy_buffers.len() {
+            return false;
+        }
+        let required = self.energy_per_tick[idx] * ticks as u64;
+        self.energy_buffers[idx] >= required
+    }
+
+    /// Consume energy from a consumer's buffer. Returns actual ticks powered.
+    pub fn consume(&mut self, id: SegmentConsumerId, ticks: u32) -> u32 {
+        let idx = id.0;
+        if idx >= self.energy_buffers.len() {
+            return 0;
+        }
+
+        let per_tick = self.energy_per_tick[idx];
+        if per_tick == 0 {
+            return ticks; // No power requirement
+        }
+
+        let required = per_tick * ticks as u64;
+        let available = self.energy_buffers[idx];
+
+        if available >= required {
+            self.energy_buffers[idx] -= required;
+            ticks
+        } else {
+            // Not enough energy - stall completely
+            0
+        }
+    }
+
+    /// Calculate total demand for a specific network.
+    pub fn demand_for_network(&self, network_id: PowerNetworkId) -> Energy {
+        let mut total = 0;
+        for i in 0..self.network_ids.len() {
+            if self.network_ids[i] == Some(network_id) {
+                let space = self.energy_capacities[i].saturating_sub(self.energy_buffers[i]);
+                total += space;
+            }
+        }
+        total
+    }
+
+    /// Fill buffers for a specific network with proportional share.
+    pub fn fill_from_network(
+        &mut self,
+        network_id: PowerNetworkId,
+        available_energy: Energy,
+        total_demand: Energy,
+    ) {
+        if total_demand == 0 || available_energy == 0 {
+            return;
+        }
+
+        for i in 0..self.network_ids.len() {
+            if self.network_ids[i] == Some(network_id) {
+                let space = self.energy_capacities[i].saturating_sub(self.energy_buffers[i]);
+                if space == 0 {
+                    continue;
+                }
+
+                if available_energy >= total_demand {
+                    // Enough power: fill completely
+                    self.energy_buffers[i] += space;
+                } else {
+                    // Not enough: distribute proportionally
+                    let share = (available_energy * space) / total_demand;
+                    self.energy_buffers[i] += share;
+                }
+            }
+        }
+    }
+
+    /// Returns the current buffer level for a consumer.
+    pub fn buffer_level(&self, id: SegmentConsumerId) -> Energy {
+        self.energy_buffers.get(id.0).copied().unwrap_or(0)
+    }
+}
 
 /// Nodes that can participate in a segment execution graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,12 +241,14 @@ pub struct Segment {
     edges: Vec<Edge>,
     incoming_edges_by_node: HashMap<NodeId, Vec<usize>>,
     sinks: SegmentSinks,
+    /// Segment-local power buffers for all power consumers.
+    power_buffers: SegmentPowerBuffers,
 }
 
 impl Segment {
     pub fn new(
         belts: Vec<Belt>,
-        factories: Vec<Factory>,
+        mut factories: Vec<Factory>,
         splitters: Vec<BufferedSplitter>,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
@@ -132,6 +260,19 @@ impl Segment {
                 .entry(edge.to.node)
                 .or_default()
                 .push(idx);
+        }
+
+        // Auto-register powered factories with segment-local power buffers
+        let mut power_buffers = SegmentPowerBuffers::new();
+        for factory in &mut factories {
+            if factory.energy_per_tick() > 0 {
+                let consumer_id = power_buffers.add_consumer(
+                    factory.network_id(),
+                    factory.energy_buffer_capacity(),
+                    factory.energy_per_tick(),
+                );
+                factory.set_power_consumer(consumer_id);
+            }
         }
 
         // Order must match NODE_TYPE_* constants
@@ -147,10 +288,11 @@ impl Segment {
             edges,
             incoming_edges_by_node,
             sinks,
+            power_buffers,
         }
     }
 
-    fn factories_mut(&mut self) -> &mut [Factory] {
+    pub fn factories_mut(&mut self) -> &mut [Factory] {
         self.node_arrays[NODE_TYPE_FACTORY]
             .as_factories_mut()
             .unwrap()
@@ -204,8 +346,27 @@ impl Segment {
 
         match node {
             NodeId::Factory(factory_id) => {
-                if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
-                    factory.run(ticks);
+                // Get consumer ID first to avoid borrow conflicts
+                let consumer_id = self
+                    .factories_mut()
+                    .get(factory_id.0)
+                    .and_then(|f| f.power_consumer_id());
+
+                if let Some(cid) = consumer_id {
+                    // Check power first
+                    let powered_ticks = self.power_buffers.consume(cid, ticks);
+                    if powered_ticks > 0 {
+                        // Then run factory
+                        if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
+                            factory.run(powered_ticks);
+                        }
+                    }
+                    // Factory stalls (does not run) if powered_ticks == 0
+                } else {
+                    // No power requirement - run normally
+                    if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
+                        factory.run(ticks);
+                    }
                 }
             }
             NodeId::Splitter(splitter_id) => {
@@ -220,6 +381,16 @@ impl Segment {
     /// Returns the nodes designated as sinks for this segment.
     pub fn sink_nodes(&self) -> Vec<NodeId> {
         self.sinks.sinks.clone()
+    }
+
+    /// Returns a reference to the segment's power buffers.
+    pub fn power_buffers(&self) -> &SegmentPowerBuffers {
+        &self.power_buffers
+    }
+
+    /// Returns a mutable reference to the segment's power buffers.
+    pub fn power_buffers_mut(&mut self) -> &mut SegmentPowerBuffers {
+        &mut self.power_buffers
     }
 }
 
@@ -427,21 +598,22 @@ mod tests {
     use super::*;
     use crate::logistics::buffered_connection::Connection;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+    use crate::production::FactoryCoreParams;
     use crate::types::ITEM_WIDTH;
     use crate::types::ItemBatch;
 
     #[test]
     fn run_single_factory_produces_outputs() {
-        let factory = Factory::new(
-            vec![], // no inputs required
-            vec![BufferedInputConnection::new(10, None)],
-            vec![crate::types::ItemBatch {
+        let factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![], // no inputs required
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![crate::types::ItemBatch {
                 item_type: 2,
                 quantity: 2,
             }],
-            vec![BufferedOutputConnection::new(10, 1, None)],
-            1,
-        );
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
 
         let mut segment = Segment::new(
             vec![],
@@ -468,19 +640,19 @@ mod tests {
     #[test]
     fn factory_to_belt_to_storage_sink_is_storage() {
         let belts = vec![Belt::new(ITEM_WIDTH, 1)];
-        let mut factory = Factory::new(
-            vec![crate::types::ItemBatch {
+        let mut factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![crate::types::ItemBatch {
                 item_type: 1,
                 quantity: 1,
             }],
-            vec![BufferedInputConnection::new(10, None)],
-            vec![crate::types::ItemBatch {
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![crate::types::ItemBatch {
                 item_type: 2,
                 quantity: 1,
             }],
-            vec![BufferedOutputConnection::new(10, 1, None)],
-            1,
-        );
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
         // Prefill input so one cycle can run.
         factory
             .input_connection_mut(0)
@@ -544,8 +716,8 @@ mod tests {
             let input_a = 1 + i * 2;
             let input_b = 2 + i * 2;
             let output = 9 + i;
-            factories.push(Factory::new(
-                vec![
+            factories.push(Factory::new(FactoryCoreParams {
+                input_requirements: vec![
                     ItemBatch {
                         item_type: input_a as u16,
                         quantity: 1,
@@ -555,24 +727,24 @@ mod tests {
                         quantity: 1,
                     },
                 ],
-                vec![
+                input_connections: vec![
                     BufferedInputConnection::new(10, None),
                     BufferedInputConnection::new(10, None),
                 ],
-                vec![ItemBatch {
+                output_products: vec![ItemBatch {
                     item_type: output as u16,
                     quantity: 1,
                 }],
-                vec![BufferedOutputConnection::new(10, 1, None)],
-                1,
-            ));
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 1,
+            }));
         }
 
         // Mid layer: two factories combining bottom outputs.
         for i in 0..2 {
             let output = 13 + i;
-            factories.push(Factory::new(
-                vec![
+            factories.push(Factory::new(FactoryCoreParams {
+                input_requirements: vec![
                     ItemBatch {
                         item_type: (9 + i * 2) as u16,
                         quantity: 1,
@@ -582,22 +754,22 @@ mod tests {
                         quantity: 1,
                     },
                 ],
-                vec![
+                input_connections: vec![
                     BufferedInputConnection::new(10, None),
                     BufferedInputConnection::new(10, None),
                 ],
-                vec![ItemBatch {
+                output_products: vec![ItemBatch {
                     item_type: output as u16,
                     quantity: 1,
                 }],
-                vec![BufferedOutputConnection::new(10, 1, None)],
-                1,
-            ));
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 1,
+            }));
         }
 
         // Top layer: one factory combining mid outputs.
-        factories.push(Factory::new(
-            vec![
+        factories.push(Factory::new(FactoryCoreParams {
+            input_requirements: vec![
                 ItemBatch {
                     item_type: 13,
                     quantity: 1,
@@ -607,17 +779,17 @@ mod tests {
                     quantity: 1,
                 },
             ],
-            vec![
+            input_connections: vec![
                 BufferedInputConnection::new(10, None),
                 BufferedInputConnection::new(10, None),
             ],
-            vec![ItemBatch {
+            output_products: vec![ItemBatch {
                 item_type: 15,
                 quantity: 1,
             }],
-            vec![BufferedOutputConnection::new(10, 1, None)],
-            1,
-        ));
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        }));
 
         // Prefill bottom layer inputs with one item each.
         for (i, factory) in factories.iter_mut().take(4).enumerate() {

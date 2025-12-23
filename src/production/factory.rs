@@ -1,5 +1,7 @@
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
-use crate::types::{ItemBatch, ItemType, Runnable};
+use crate::power::PowerNetworkId;
+use crate::types::{Energy, ItemBatch, ItemType, Runnable};
+use crate::world::segment::SegmentConsumerId;
 
 #[derive(Debug, Clone)]
 pub struct Factory {
@@ -17,24 +19,89 @@ pub struct Factory {
     ticks_per_cycle: u32,
     // The number of ticks remaining in the current production cycle.
     remaining_ticks_in_cycle: u32,
+
+    // Power system integration.
+    // Segment-local consumer ID (set during segment construction).
+    power_consumer_id: Option<SegmentConsumerId>,
+    // Energy required per tick of operation (Joules).
+    energy_per_tick: Energy,
+    // Energy buffer capacity (Joules).
+    energy_buffer_capacity: Energy,
+    // Which power network this factory belongs to (for segment registration).
+    network_id: Option<PowerNetworkId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryCoreParams {
+    pub input_requirements: Vec<ItemBatch>,
+    pub input_connections: Vec<BufferedInputConnection>,
+    pub output_products: Vec<ItemBatch>,
+    pub output_connections: Vec<BufferedOutputConnection>,
+    pub ticks_per_cycle: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FactoryPowerParams {
+    pub energy_per_tick: Energy,
+    pub energy_buffer_capacity: Energy,
+    pub network_id: PowerNetworkId,
 }
 
 impl Factory {
-    pub fn new(
-        input_requirements: Vec<ItemBatch>,
-        input_connections: Vec<BufferedInputConnection>,
-        output_products: Vec<ItemBatch>,
-        output_connections: Vec<BufferedOutputConnection>,
-        ticks_per_cycle: u32,
-    ) -> Self {
+    pub fn new(core: FactoryCoreParams) -> Self {
         Self {
-            input_requirements,
-            input_connections,
-            output_products,
-            output_connections,
-            ticks_per_cycle,
+            input_requirements: core.input_requirements,
+            input_connections: core.input_connections,
+            output_products: core.output_products,
+            output_connections: core.output_connections,
+            ticks_per_cycle: core.ticks_per_cycle,
             remaining_ticks_in_cycle: 0,
+            power_consumer_id: None,
+            energy_per_tick: 0,
+            energy_buffer_capacity: 0,
+            network_id: None,
         }
+    }
+
+    /// Creates a new factory with power requirements.
+    pub fn with_power(core: FactoryCoreParams, power: FactoryPowerParams) -> Self {
+        Self {
+            input_requirements: core.input_requirements,
+            input_connections: core.input_connections,
+            output_products: core.output_products,
+            output_connections: core.output_connections,
+            ticks_per_cycle: core.ticks_per_cycle,
+            remaining_ticks_in_cycle: 0,
+            power_consumer_id: None,
+            energy_per_tick: power.energy_per_tick,
+            energy_buffer_capacity: power.energy_buffer_capacity,
+            network_id: Some(power.network_id),
+        }
+    }
+
+    /// Sets the power consumer ID for this factory.
+    pub fn set_power_consumer(&mut self, consumer_id: SegmentConsumerId) {
+        self.power_consumer_id = Some(consumer_id);
+    }
+
+    /// Returns the power consumer ID if set.
+    pub fn power_consumer_id(&self) -> Option<SegmentConsumerId> {
+        self.power_consumer_id
+    }
+
+    /// Returns the energy required per tick of operation.
+    pub fn energy_per_tick(&self) -> Energy {
+        self.energy_per_tick
+    }
+
+    /// Returns the energy buffer capacity.
+    pub fn energy_buffer_capacity(&self) -> Energy {
+        self.energy_buffer_capacity
+    }
+
+    /// Returns the power network ID if set.
+    pub fn network_id(&self) -> Option<PowerNetworkId> {
+        self.network_id
     }
 
     /// Borrows a specific input connection if it exists.
@@ -206,19 +273,19 @@ mod tests {
     const OUTPUT_TYPE: ItemType = 2;
 
     fn sample_factory(ticks_per_cycle: u32) -> Factory {
-        Factory::new(
-            vec![ItemBatch {
+        Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
                 item_type: INPUT_TYPE,
                 quantity: 2,
             }],
-            vec![BufferedInputConnection::new(10, None)],
-            vec![ItemBatch {
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
                 item_type: OUTPUT_TYPE,
                 quantity: 3,
             }],
-            vec![BufferedOutputConnection::new(10, 3, None)],
+            output_connections: vec![BufferedOutputConnection::new(10, 3, None)],
             ticks_per_cycle,
-        )
+        })
     }
 
     #[test]

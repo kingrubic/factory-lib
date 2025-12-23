@@ -3,6 +3,12 @@
 // An item type is represented by a simple integer identifier.
 pub type ItemType = u16;
 
+/// Energy measured in Joules (J).
+pub type Energy = u64;
+
+/// Power measured in Watts (W) = Joules per tick in simulation terms.
+pub type Power = u64;
+
 /// A factory component that can be advanced by ticks.
 ///
 /// This trait is implemented by components that perform work over time,
