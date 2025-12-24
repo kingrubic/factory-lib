@@ -560,9 +560,20 @@ impl Segment {
         }
 
         // Query splitters
+        // NOTE: When splitters are present with items flowing through, we must run
+        // tick-by-tick to maintain determinism. This is because belt.run_with_endpoints
+        // feeds items from input at the END of its run, so in multi-tick batches,
+        // items from upstream don't reach downstream components in time.
         if let NodeArray::Splitters(splitters) = &self.node_arrays[NODE_TYPE_SPLITTER] {
             for splitter in splitters {
-                horizon = horizon.min(splitter.safe_horizon());
+                let splitter_horizon = splitter.safe_horizon();
+                horizon = horizon.min(splitter_horizon);
+
+                // If splitter has any items in buffers, limit to tick-by-tick
+                // to ensure correct item flow through the belt pipeline
+                if splitter_horizon < Ticks::MAX {
+                    horizon = horizon.min(1);
+                }
             }
         }
 

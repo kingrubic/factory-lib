@@ -4,19 +4,19 @@
 //! 1. Safe horizon computation matches expected values based on buffer states
 //! 2. Batch execution produces identical results to sequential execution
 //!
-//! Test factories are designed without splitters or cycles to validate the core
-//! batch execution logic.
+//! Test configurations include:
+//! - Simple factories without splitters (lone producer, linear chain, convergent, three-layer)
+//! - Splitter configurations (1:2 split, 2:1 merge, 1:3 load balancer)
 
 use factory_lib::logistics::buffered_connection::Connection;
-use factory_lib::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection};
+use factory_lib::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection, BufferedSplitter};
 use factory_lib::production::{Factory, FactoryCoreParams};
-use factory_lib::types::ItemBatch;
+use factory_lib::types::{ItemBatch, Ticks};
 use factory_lib::world::segment::{
     BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, Segment, SegmentSinks,
+    SplitterId,
 };
 use factory_lib::world::{SegmentId, World};
-
-use factory_lib::types::Ticks;
 
 /// Helper to create an output connection with a specific rate.
 fn output_conn(capacity: u16, rate: u16) -> BufferedOutputConnection {
@@ -45,6 +45,52 @@ fn factory_edge(
         belt: BeltId(belt_id),
         from: ConnectionHandle {
             node: NodeId::Factory(FactoryId(from_factory)),
+            kind: ConnectionKind::Output,
+            index: from_output,
+        },
+        to: ConnectionHandle {
+            node: NodeId::Factory(FactoryId(to_factory)),
+            kind: ConnectionKind::Input,
+            index: to_input,
+        },
+    }
+}
+
+/// Helper to create an edge from a factory output to a splitter input.
+fn factory_to_splitter_edge(
+    belt_id: usize,
+    from_factory: usize,
+    from_output: usize,
+    to_splitter: usize,
+    to_input: usize,
+) -> Edge {
+    Edge {
+        belt: BeltId(belt_id),
+        from: ConnectionHandle {
+            node: NodeId::Factory(FactoryId(from_factory)),
+            kind: ConnectionKind::Output,
+            index: from_output,
+        },
+        to: ConnectionHandle {
+            node: NodeId::Splitter(SplitterId(to_splitter)),
+            kind: ConnectionKind::Input,
+            index: to_input,
+        },
+    }
+}
+
+/// Helper to create an edge from a splitter output to a factory input.
+fn splitter_to_factory_edge(
+    belt_id: usize,
+    from_splitter: usize,
+    from_output: usize,
+    to_factory: usize,
+    to_input: usize,
+) -> Edge {
+    Edge {
+        belt: BeltId(belt_id),
+        from: ConnectionHandle {
+            node: NodeId::Splitter(SplitterId(from_splitter)),
             kind: ConnectionKind::Output,
             index: from_output,
         },
@@ -1043,4 +1089,679 @@ fn test_horizon_with_full_output_buffer() {
 
     // Full output doesn't limit horizon - factory just stalls deterministically
     assert!(horizon >= 1, "Safe horizon should be at least 1");
+}
+
+// ============================================================================
+// Test Factory 5: 1:2 Split (with splitter)
+// ============================================================================
+//
+// Configuration:
+//   [Producer] → belt → [Splitter] → belt → [Consumer A]
+//                                  → belt → [Consumer B]
+//
+// - Producer: Produces 2 items type 1 every 2 ticks
+//   - Output buffer: capacity=10, max_rate=2
+// - Splitter: 1 priority input, 2 round-robin outputs
+//   - Input buffer: capacity=8, max_rate=2, starts with 4 items
+//   - Output buffers: capacity=6 each, max_rate=1
+// - Consumer A & B: Each consumes 1 item per tick, produces 1 item type 2
+//   - Input buffers: capacity=6, max_rate=1, starts with 3 items each
+//   - Output buffers: capacity=20, max_rate=1
+//
+// Expected safe horizon:
+//   - Producer output: 10 / 2 = 5 ticks
+//   - Splitter input: 4 / 2 = 2 ticks
+//   - Splitter outputs: 6 / 1 = 6 ticks each
+//   - Consumer inputs: 3 / 1 = 3 ticks each
+//   - Consumer outputs: 20 / 1 = 20 ticks each
+//   - Minimum = 2 ticks (splitter input)
+
+#[test]
+fn test_split_1_to_2_safe_horizon() {
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    const SPLITTER_INPUT_INITIAL: u16 = 4;
+    const SPLITTER_INPUT_RATE: u16 = 2;
+    const CONSUMER_INPUT_INITIAL: u16 = 3;
+
+    // With splitters present and items in buffers, horizon is clamped to 1
+    // to ensure correct item flow through the belt pipeline
+    const EXPECTED_HORIZON: u16 = 1;
+
+    // Producer
+    let producer = Factory::new(FactoryCoreParams {
+        input_requirements: vec![],
+        input_connections: vec![],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 2,
+        }],
+        output_connections: vec![output_conn(10, 2)],
+        ticks_per_cycle: 2,
+    });
+
+    // Splitter: 1 priority input, 2 RR outputs
+    let mut splitter_input = input_conn(8, SPLITTER_INPUT_RATE);
+    splitter_input.inc_item_count(TYPE_RAW, SPLITTER_INPUT_INITIAL);
+
+    let splitter = BufferedSplitter::new(
+        vec![splitter_input],          // priority inputs
+        vec![],                         // rr inputs
+        vec![],                         // priority outputs
+        vec![output_conn(6, 1), output_conn(6, 1)], // rr outputs
+    );
+
+    // Consumer A
+    let mut consumer_a_input = input_conn(6, 1);
+    consumer_a_input.inc_item_count(TYPE_RAW, CONSUMER_INPUT_INITIAL);
+
+    let consumer_a = Factory::new(FactoryCoreParams {
+        input_requirements: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 1,
+        }],
+        input_connections: vec![consumer_a_input],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_PRODUCT,
+            quantity: 1,
+        }],
+        output_connections: vec![output_conn(20, 1)],
+        ticks_per_cycle: 1,
+    });
+
+    // Consumer B
+    let mut consumer_b_input = input_conn(6, 1);
+    consumer_b_input.inc_item_count(TYPE_RAW, CONSUMER_INPUT_INITIAL);
+
+    let consumer_b = Factory::new(FactoryCoreParams {
+        input_requirements: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 1,
+        }],
+        input_connections: vec![consumer_b_input],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_PRODUCT,
+            quantity: 1,
+        }],
+        output_connections: vec![output_conn(20, 1)],
+        ticks_per_cycle: 1,
+    });
+
+    // Belts: Producer→Splitter, Splitter→ConsumerA, Splitter→ConsumerB
+    let belts = vec![
+        test_belt(256, 128),
+        test_belt(256, 128),
+        test_belt(256, 128),
+    ];
+
+    // Edges
+    let edges = vec![
+        factory_to_splitter_edge(0, 0, 0, 0, 0), // Producer → Splitter (priority input 0)
+        splitter_to_factory_edge(1, 0, 0, 1, 0), // Splitter (rr output 0) → Consumer A
+        splitter_to_factory_edge(2, 0, 1, 2, 0), // Splitter (rr output 1) → Consumer B
+    ];
+
+    let segment = Segment::new(
+        belts,
+        vec![producer, consumer_a, consumer_b],
+        vec![splitter],
+        vec![],
+        edges,
+        SegmentSinks {
+            sinks: vec![
+                NodeId::Factory(FactoryId(1)),
+                NodeId::Factory(FactoryId(2)),
+            ],
+        },
+    );
+
+    let horizon = segment.compute_safe_horizon();
+
+    assert_eq!(
+        horizon, EXPECTED_HORIZON,
+        "1:2 Split: expected horizon {} (splitter input: {} items / rate {}), got {}",
+        EXPECTED_HORIZON, SPLITTER_INPUT_INITIAL, SPLITTER_INPUT_RATE, horizon
+    );
+}
+
+#[test]
+fn test_split_1_to_2_batch_equivalence() {
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    fn create_split_1_to_2() -> World {
+        let producer = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 2,
+            }],
+            output_connections: vec![output_conn(50, 2)],
+            ticks_per_cycle: 2,
+        });
+
+        let mut splitter_input = input_conn(30, 2);
+        splitter_input.inc_item_count(TYPE_RAW, 15);
+
+        let splitter = BufferedSplitter::new(
+            vec![splitter_input],
+            vec![],
+            vec![],
+            vec![output_conn(20, 1), output_conn(20, 1)],
+        );
+
+        let mut consumer_a_input = input_conn(20, 1);
+        consumer_a_input.inc_item_count(TYPE_RAW, 10);
+
+        let consumer_a = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_a_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(50, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        let mut consumer_b_input = input_conn(20, 1);
+        consumer_b_input.inc_item_count(TYPE_RAW, 10);
+
+        let consumer_b = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_b_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(50, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        let belts = vec![
+            test_belt(256, 128),
+            test_belt(256, 128),
+            test_belt(256, 128),
+        ];
+
+        let edges = vec![
+            factory_to_splitter_edge(0, 0, 0, 0, 0),
+            splitter_to_factory_edge(1, 0, 0, 1, 0),
+            splitter_to_factory_edge(2, 0, 1, 2, 0),
+        ];
+
+        let segment = Segment::new(
+            belts,
+            vec![producer, consumer_a, consumer_b],
+            vec![splitter],
+            vec![],
+            edges,
+            SegmentSinks {
+                sinks: vec![
+                    NodeId::Factory(FactoryId(1)),
+                    NodeId::Factory(FactoryId(2)),
+                ],
+            },
+        );
+
+        let mut world = World::new();
+        world.add_segment(segment);
+        world
+    }
+
+    assert_batch_equivalence(
+        create_split_1_to_2,
+        40,
+        &[OutputToCheck::new(1, 0), OutputToCheck::new(2, 0)],
+        "1:2 Split",
+    );
+}
+
+// ============================================================================
+// Test Factory 6: 2:1 Merge (with splitter)
+// ============================================================================
+//
+// Configuration:
+//   [Producer A] → belt → [Splitter] → belt → [Consumer]
+//   [Producer B] → belt ↗
+//
+// - Producer A & B: Each produces 1 item type 1 every 2 ticks
+//   - Output buffers: capacity=8, max_rate=1
+// - Splitter: 2 round-robin inputs, 1 priority output
+//   - Input buffers: capacity=6 each, max_rate=1, starts with 3 items each
+//   - Output buffer: capacity=12, max_rate=2
+// - Consumer: Consumes 2 items per tick, produces 1 item type 2
+//   - Input buffer: capacity=10, max_rate=2, starts with 6 items
+//   - Output buffer: capacity=20, max_rate=1
+//
+// Expected safe horizon:
+//   - Producer outputs: 8 / 1 = 8 ticks each
+//   - Splitter inputs: 3 / 1 = 3 ticks each
+//   - Splitter output: 12 / 2 = 6 ticks
+//   - Consumer input: 6 / 2 = 3 ticks
+//   - Consumer output: 20 / 1 = 20 ticks
+//   - Minimum = 3 ticks (splitter inputs or consumer input)
+
+#[test]
+fn test_merge_2_to_1_safe_horizon() {
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    const SPLITTER_INPUT_INITIAL: u16 = 3;
+    const CONSUMER_INPUT_INITIAL: u16 = 6;
+
+    // With splitters present and items in buffers, horizon is clamped to 1
+    const EXPECTED_HORIZON: u16 = 1;
+
+    // Producer A
+    let producer_a = Factory::new(FactoryCoreParams {
+        input_requirements: vec![],
+        input_connections: vec![],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 1,
+        }],
+        output_connections: vec![output_conn(8, 1)],
+        ticks_per_cycle: 2,
+    });
+
+    // Producer B
+    let producer_b = Factory::new(FactoryCoreParams {
+        input_requirements: vec![],
+        input_connections: vec![],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 1,
+        }],
+        output_connections: vec![output_conn(8, 1)],
+        ticks_per_cycle: 2,
+    });
+
+    // Splitter: 2 RR inputs, 1 priority output
+    let mut splitter_input_a = input_conn(6, 1);
+    splitter_input_a.inc_item_count(TYPE_RAW, SPLITTER_INPUT_INITIAL);
+
+    let mut splitter_input_b = input_conn(6, 1);
+    splitter_input_b.inc_item_count(TYPE_RAW, SPLITTER_INPUT_INITIAL);
+
+    let splitter = BufferedSplitter::new(
+        vec![],                                        // priority inputs
+        vec![splitter_input_a, splitter_input_b],      // rr inputs
+        vec![output_conn(12, 2)],                      // priority outputs
+        vec![],                                        // rr outputs
+    );
+
+    // Consumer
+    let mut consumer_input = input_conn(10, 2);
+    consumer_input.inc_item_count(TYPE_RAW, CONSUMER_INPUT_INITIAL);
+
+    let consumer = Factory::new(FactoryCoreParams {
+        input_requirements: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 2,
+        }],
+        input_connections: vec![consumer_input],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_PRODUCT,
+            quantity: 1,
+        }],
+        output_connections: vec![output_conn(20, 1)],
+        ticks_per_cycle: 1,
+    });
+
+    // Belts
+    let belts = vec![
+        test_belt(256, 128), // Producer A → Splitter
+        test_belt(256, 128), // Producer B → Splitter
+        test_belt(256, 128), // Splitter → Consumer
+    ];
+
+    // Edges (RR inputs are indexed after priority inputs)
+    let edges = vec![
+        factory_to_splitter_edge(0, 0, 0, 0, 0), // Producer A → Splitter (rr input 0)
+        factory_to_splitter_edge(1, 1, 0, 0, 1), // Producer B → Splitter (rr input 1)
+        splitter_to_factory_edge(2, 0, 0, 2, 0), // Splitter (priority output 0) → Consumer
+    ];
+
+    let segment = Segment::new(
+        belts,
+        vec![producer_a, producer_b, consumer],
+        vec![splitter],
+        vec![],
+        edges,
+        SegmentSinks {
+            sinks: vec![NodeId::Factory(FactoryId(2))],
+        },
+    );
+
+    let horizon = segment.compute_safe_horizon();
+
+    assert_eq!(
+        horizon, EXPECTED_HORIZON,
+        "2:1 Merge: expected horizon {}, got {}",
+        EXPECTED_HORIZON, horizon
+    );
+}
+
+#[test]
+fn test_merge_2_to_1_batch_equivalence() {
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    fn create_merge_2_to_1() -> World {
+        let producer_a = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(30, 1)],
+            ticks_per_cycle: 2,
+        });
+
+        let producer_b = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(30, 1)],
+            ticks_per_cycle: 2,
+        });
+
+        let mut splitter_input_a = input_conn(20, 1);
+        splitter_input_a.inc_item_count(TYPE_RAW, 10);
+
+        let mut splitter_input_b = input_conn(20, 1);
+        splitter_input_b.inc_item_count(TYPE_RAW, 10);
+
+        let splitter = BufferedSplitter::new(
+            vec![],
+            vec![splitter_input_a, splitter_input_b],
+            vec![output_conn(40, 2)],
+            vec![],
+        );
+
+        let mut consumer_input = input_conn(30, 2);
+        consumer_input.inc_item_count(TYPE_RAW, 20);
+
+        let consumer = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 2,
+            }],
+            input_connections: vec![consumer_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(50, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        let belts = vec![
+            test_belt(256, 128),
+            test_belt(256, 128),
+            test_belt(256, 128),
+        ];
+
+        let edges = vec![
+            factory_to_splitter_edge(0, 0, 0, 0, 0),
+            factory_to_splitter_edge(1, 1, 0, 0, 1),
+            splitter_to_factory_edge(2, 0, 0, 2, 0),
+        ];
+
+        let segment = Segment::new(
+            belts,
+            vec![producer_a, producer_b, consumer],
+            vec![splitter],
+            vec![],
+            edges,
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(2))],
+            },
+        );
+
+        let mut world = World::new();
+        world.add_segment(segment);
+        world
+    }
+
+    assert_batch_equivalence(
+        create_merge_2_to_1,
+        50,
+        &[OutputToCheck::new(2, 0)],
+        "2:1 Merge",
+    );
+}
+
+// ============================================================================
+// Test Factory 7: 1:3 Load Balancer (with splitter)
+// ============================================================================
+//
+// Configuration:
+//   [Producer] → belt → [Splitter] → belt → [Consumer A]
+//                                  → belt → [Consumer B]
+//                                  → belt → [Consumer C]
+//
+// - Producer: Produces 3 items type 1 every 3 ticks
+//   - Output buffer: capacity=12, max_rate=3
+// - Splitter: 1 priority input, 3 round-robin outputs
+//   - Input buffer: capacity=9, max_rate=3, starts with 6 items
+//   - Output buffers: capacity=4 each, max_rate=1
+// - Consumer A, B, C: Each consumes 1 item per tick, produces 1 item type 2
+//   - Input buffers: capacity=5, max_rate=1, starts with 2 items each
+//   - Output buffers: capacity=15, max_rate=1
+//
+// Expected safe horizon:
+//   - Producer output: 12 / 3 = 4 ticks
+//   - Splitter input: 6 / 3 = 2 ticks
+//   - Splitter outputs: 4 / 1 = 4 ticks each
+//   - Consumer inputs: 2 / 1 = 2 ticks each
+//   - Consumer outputs: 15 / 1 = 15 ticks each
+//   - Minimum = 2 ticks (splitter input or consumer inputs)
+
+#[test]
+fn test_load_balancer_1_to_3_safe_horizon() {
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    const SPLITTER_INPUT_INITIAL: u16 = 6;
+    const SPLITTER_INPUT_RATE: u16 = 3;
+    const CONSUMER_INPUT_INITIAL: u16 = 2;
+
+    // With splitters present and items in buffers, horizon is clamped to 1
+    const EXPECTED_HORIZON: u16 = 1;
+
+    // Producer
+    let producer = Factory::new(FactoryCoreParams {
+        input_requirements: vec![],
+        input_connections: vec![],
+        output_products: vec![ItemBatch {
+            item_type: TYPE_RAW,
+            quantity: 3,
+        }],
+        output_connections: vec![output_conn(12, 3)],
+        ticks_per_cycle: 3,
+    });
+
+    // Splitter: 1 priority input, 3 RR outputs
+    let mut splitter_input = input_conn(9, SPLITTER_INPUT_RATE);
+    splitter_input.inc_item_count(TYPE_RAW, SPLITTER_INPUT_INITIAL);
+
+    let splitter = BufferedSplitter::new(
+        vec![splitter_input],
+        vec![],
+        vec![],
+        vec![output_conn(4, 1), output_conn(4, 1), output_conn(4, 1)],
+    );
+
+    // Consumers A, B, C
+    let mut consumers = vec![];
+    for _ in 0..3 {
+        let mut consumer_input = input_conn(5, 1);
+        consumer_input.inc_item_count(TYPE_RAW, CONSUMER_INPUT_INITIAL);
+
+        consumers.push(Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(15, 1)],
+            ticks_per_cycle: 1,
+        }));
+    }
+
+    // Belts
+    let belts = vec![
+        test_belt(256, 128), // Producer → Splitter
+        test_belt(256, 128), // Splitter → Consumer A
+        test_belt(256, 128), // Splitter → Consumer B
+        test_belt(256, 128), // Splitter → Consumer C
+    ];
+
+    // Edges
+    let edges = vec![
+        factory_to_splitter_edge(0, 0, 0, 0, 0), // Producer → Splitter
+        splitter_to_factory_edge(1, 0, 0, 1, 0), // Splitter → Consumer A
+        splitter_to_factory_edge(2, 0, 1, 2, 0), // Splitter → Consumer B
+        splitter_to_factory_edge(3, 0, 2, 3, 0), // Splitter → Consumer C
+    ];
+
+    let mut all_factories = vec![producer];
+    all_factories.extend(consumers);
+
+    let segment = Segment::new(
+        belts,
+        all_factories,
+        vec![splitter],
+        vec![],
+        edges,
+        SegmentSinks {
+            sinks: vec![
+                NodeId::Factory(FactoryId(1)),
+                NodeId::Factory(FactoryId(2)),
+                NodeId::Factory(FactoryId(3)),
+            ],
+        },
+    );
+
+    let horizon = segment.compute_safe_horizon();
+
+    assert_eq!(
+        horizon, EXPECTED_HORIZON,
+        "1:3 Load Balancer: expected horizon {}, got {}",
+        EXPECTED_HORIZON, horizon
+    );
+}
+
+#[test]
+fn test_load_balancer_1_to_3_batch_equivalence() {
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    fn create_load_balancer() -> World {
+        let producer = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 3,
+            }],
+            output_connections: vec![output_conn(50, 3)],
+            ticks_per_cycle: 3,
+        });
+
+        let mut splitter_input = input_conn(30, 3);
+        splitter_input.inc_item_count(TYPE_RAW, 18);
+
+        let splitter = BufferedSplitter::new(
+            vec![splitter_input],
+            vec![],
+            vec![],
+            vec![output_conn(15, 1), output_conn(15, 1), output_conn(15, 1)],
+        );
+
+        let mut consumers = vec![];
+        for _ in 0..3 {
+            let mut consumer_input = input_conn(15, 1);
+            consumer_input.inc_item_count(TYPE_RAW, 8);
+
+            consumers.push(Factory::new(FactoryCoreParams {
+                input_requirements: vec![ItemBatch {
+                    item_type: TYPE_RAW,
+                    quantity: 1,
+                }],
+                input_connections: vec![consumer_input],
+                output_products: vec![ItemBatch {
+                    item_type: TYPE_PRODUCT,
+                    quantity: 1,
+                }],
+                output_connections: vec![output_conn(40, 1)],
+                ticks_per_cycle: 1,
+            }));
+        }
+
+        let belts = vec![
+            test_belt(256, 128),
+            test_belt(256, 128),
+            test_belt(256, 128),
+            test_belt(256, 128),
+        ];
+
+        let edges = vec![
+            factory_to_splitter_edge(0, 0, 0, 0, 0),
+            splitter_to_factory_edge(1, 0, 0, 1, 0),
+            splitter_to_factory_edge(2, 0, 1, 2, 0),
+            splitter_to_factory_edge(3, 0, 2, 3, 0),
+        ];
+
+        let mut all_factories = vec![producer];
+        all_factories.extend(consumers);
+
+        let segment = Segment::new(
+            belts,
+            all_factories,
+            vec![splitter],
+            vec![],
+            edges,
+            SegmentSinks {
+                sinks: vec![
+                    NodeId::Factory(FactoryId(1)),
+                    NodeId::Factory(FactoryId(2)),
+                    NodeId::Factory(FactoryId(3)),
+                ],
+            },
+        );
+
+        let mut world = World::new();
+        world.add_segment(segment);
+        world
+    }
+
+    assert_batch_equivalence(
+        create_load_balancer,
+        60,
+        &[
+            OutputToCheck::new(1, 0),
+            OutputToCheck::new(2, 0),
+            OutputToCheck::new(3, 0),
+        ],
+        "1:3 Load Balancer",
+    );
 }
