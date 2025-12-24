@@ -1,7 +1,7 @@
 //! Power network that distributes energy from generators to consumers.
 
 use crate::power::generator::{ConstantGenerator, FuelGenerator};
-use crate::types::Energy;
+use crate::types::{Energy, Ticks};
 use crate::world::segment::Segment;
 
 /// Identifier for a power network.
@@ -14,7 +14,7 @@ pub struct GeneratorId(pub usize);
 
 /// A power network that generates energy and distributes it to segment-local buffers.
 ///
-/// The network operates in two phases per tick:
+/// The network operates in two phases per update:
 /// 1. **Generate**: Collect energy from all generators
 /// 2. **Distribute**: Fill segment-local consumer buffers proportionally
 ///
@@ -22,9 +22,11 @@ pub struct GeneratorId(pub usize);
 pub struct PowerNetwork {
     // === Generator storage ===
     constant_generators: Vec<ConstantGenerator>,
+    constant_buffers: Vec<Energy>,
     fuel_generators: Vec<FuelGenerator>,
+    fuel_buffers: Vec<Energy>,
 
-    /// Total energy available in the network this tick (regenerated each tick).
+    /// Total energy available in the network this update (regenerated each update).
     available_energy: Energy,
 }
 
@@ -33,7 +35,9 @@ impl PowerNetwork {
     pub fn new() -> Self {
         Self {
             constant_generators: Vec::new(),
+            constant_buffers: Vec::new(),
             fuel_generators: Vec::new(),
+            fuel_buffers: Vec::new(),
             available_energy: 0,
         }
     }
@@ -42,6 +46,7 @@ impl PowerNetwork {
     pub fn add_constant_generator(&mut self, generator: ConstantGenerator) -> GeneratorId {
         let id = GeneratorId(self.constant_generators.len());
         self.constant_generators.push(generator);
+        self.constant_buffers.push(0);
         id
     }
 
@@ -49,6 +54,7 @@ impl PowerNetwork {
     pub fn add_fuel_generator(&mut self, generator: FuelGenerator) -> GeneratorId {
         let id = GeneratorId(self.fuel_generators.len());
         self.fuel_generators.push(generator);
+        self.fuel_buffers.push(0);
         id
     }
 
@@ -66,17 +72,25 @@ impl PowerNetwork {
     ///
     /// This collects energy from all generators and stores it in `available_energy`.
     /// Fuel generators consume fuel during this phase.
-    pub fn generate(&mut self, ticks: u32) {
+    pub fn generate(&mut self, ticks: Ticks) {
         self.available_energy = 0;
 
         // Collect from constant generators
-        for generator in &self.constant_generators {
-            self.available_energy += generator.generate(ticks);
+        for (generator, buffer) in self
+            .constant_generators
+            .iter()
+            .zip(self.constant_buffers.iter_mut())
+        {
+            self.available_energy += generator.produce(ticks, buffer);
         }
 
         // Collect from fuel generators (consumes fuel)
-        for generator in &mut self.fuel_generators {
-            self.available_energy += generator.generate(ticks);
+        for (generator, buffer) in self
+            .fuel_generators
+            .iter_mut()
+            .zip(self.fuel_buffers.iter_mut())
+        {
+            self.available_energy += generator.produce(ticks, buffer);
         }
     }
 
@@ -154,7 +168,7 @@ mod tests {
     #[test]
     fn constant_generator_fills_network() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(ConstantGenerator::new(100));
+        network.add_constant_generator(ConstantGenerator::new(100, 1000, 200));
         network.generate(5);
         assert_eq!(network.available_energy(), 500);
     }

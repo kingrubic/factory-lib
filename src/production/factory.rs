@@ -1,6 +1,6 @@
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::PowerNetworkId;
-use crate::types::{Energy, ItemBatch, ItemType, Runnable};
+use crate::types::{Energy, ItemBatch, ItemType, Runnable, Ticks};
 use crate::world::segment::SegmentConsumerId;
 
 #[derive(Debug, Clone)]
@@ -16,9 +16,9 @@ pub struct Factory {
     output_connections: Vec<BufferedOutputConnection>,
 
     // The number of ticks it takes to complete one production cycle.
-    ticks_per_cycle: u32,
+    ticks_per_cycle: Ticks,
     // The number of ticks remaining in the current production cycle.
-    remaining_ticks_in_cycle: u32,
+    remaining_ticks_in_cycle: Ticks,
 
     // Power system integration.
     // Segment-local consumer ID (set during segment construction).
@@ -37,7 +37,7 @@ pub struct FactoryCoreParams {
     pub input_connections: Vec<BufferedInputConnection>,
     pub output_products: Vec<ItemBatch>,
     pub output_connections: Vec<BufferedOutputConnection>,
-    pub ticks_per_cycle: u32,
+    pub ticks_per_cycle: Ticks,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,7 +117,7 @@ impl Factory {
     /// Advances the factory by the given number of `ticks`, consuming inputs and producing outputs
     /// whenever a full production cycle can be completed. The factory stalls if it lacks inputs
     /// or output capacity.
-    fn run_internal(&mut self, mut ticks: u32) {
+    fn run_internal(&mut self, mut ticks: Ticks) {
         if self.ticks_per_cycle == 0 {
             return;
         }
@@ -260,7 +260,7 @@ impl Factory {
 }
 
 impl Runnable for Factory {
-    fn run(&mut self, ticks: u32) {
+    fn run(&mut self, ticks: Ticks) {
         self.run_internal(ticks);
     }
 }
@@ -272,7 +272,7 @@ mod tests {
     const INPUT_TYPE: ItemType = 1;
     const OUTPUT_TYPE: ItemType = 2;
 
-    fn sample_factory(ticks_per_cycle: u32) -> Factory {
+    fn sample_factory(ticks_per_cycle: Ticks) -> Factory {
         Factory::new(FactoryCoreParams {
             input_requirements: vec![ItemBatch {
                 item_type: INPUT_TYPE,

@@ -2,7 +2,7 @@ use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
 use crate::logistics::{Belt, BeltEndpoints, BufferedSplitter, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::Factory;
-use crate::types::{Energy, Runnable};
+use crate::types::{Energy, Runnable, Ticks};
 use std::collections::{HashMap, HashSet};
 
 /// Identifiers used by a segment to address its internal components.
@@ -62,7 +62,7 @@ impl SegmentPowerBuffers {
     }
 
     /// Check if consumer has enough energy for the given ticks.
-    pub fn can_consume(&self, id: SegmentConsumerId, ticks: u32) -> bool {
+    pub fn can_consume(&self, id: SegmentConsumerId, ticks: Ticks) -> bool {
         let idx = id.0;
         if idx >= self.energy_buffers.len() {
             return false;
@@ -72,7 +72,7 @@ impl SegmentPowerBuffers {
     }
 
     /// Consume energy from a consumer's buffer. Returns actual ticks powered.
-    pub fn consume(&mut self, id: SegmentConsumerId, ticks: u32) -> u32 {
+    pub fn consume(&mut self, id: SegmentConsumerId, ticks: Ticks) -> Ticks {
         let idx = id.0;
         if idx >= self.energy_buffers.len() {
             return 0;
@@ -315,7 +315,7 @@ impl Segment {
     ///
     /// This currently executes each belt with the endpoints wired via the segment graph,
     /// then advances factories that own buffered connections.
-    pub fn run(&mut self, ticks: u32) {
+    pub fn run(&mut self, ticks: Ticks) {
         // TODO: consider a data-oriented layout (SoA) and batched phases for SIMD-friendly runs.
         let mut visited = HashSet::new();
         for sink in self.sinks.sinks.clone() {
@@ -323,7 +323,7 @@ impl Segment {
         }
     }
 
-    fn run_node(&mut self, node: NodeId, ticks: u32, visited: &mut HashSet<NodeId>) {
+    fn run_node(&mut self, node: NodeId, ticks: Ticks, visited: &mut HashSet<NodeId>) {
         if visited.contains(&node) {
             return;
         }
@@ -693,7 +693,7 @@ mod tests {
         // for the stack to reach the storage.
         let mut segment = segment;
         segment.run(1);
-        segment.run(ITEM_WIDTH);
+        segment.run(Ticks::try_from(ITEM_WIDTH).expect("ITEM_WIDTH fits in Ticks"));
 
         assert_eq!(segment.storages_mut()[0].total_item_count(), 1);
         assert_eq!(

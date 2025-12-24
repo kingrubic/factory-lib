@@ -38,10 +38,14 @@ impl ConnectionState {
     }
 
     fn can_take_item_type(&self, item_type: ItemType) -> bool {
-        if let Some(filter) = &self.item_filter {
-            return filter.contains(&item_type);
-        } else if let Some(buffer) = &self.buffer {
-            return (buffer.item_type == item_type) && (buffer.item_count < self.item_limit);
+        if let Some(filter) = &self.item_filter
+            && !filter.contains(&item_type)
+        {
+            return false;
+        }
+
+        if let Some(buffer) = &self.buffer {
+            return buffer.item_type == item_type && buffer.item_count < self.item_limit;
         }
 
         true
@@ -85,12 +89,16 @@ impl ConnectionState {
             return false;
         }
 
+        let total_items = stack.item_count as u32 * stack.multiplicity;
         match self.buffer.as_mut() {
             Some(existing) => {
-                existing.item_count += stack.item_count;
+                existing.item_count += total_items as u16;
             }
             None => {
-                self.buffer = Some(stack.clone());
+                let mut buffer = stack.clone();
+                buffer.item_count = total_items as u16;
+                buffer.multiplicity = 1;
+                self.buffer = Some(buffer);
             }
         }
 
@@ -98,6 +106,12 @@ impl ConnectionState {
     }
 
     fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        if let Some(filter) = &self.item_filter
+            && !filter.contains(&item_type)
+        {
+            return item_count;
+        }
+
         let buffer = if let Some(buffer) = self.buffer.as_mut() {
             if buffer.item_type != item_type {
                 return item_count;
@@ -608,6 +622,34 @@ mod tests {
         assert!(connection.accept_stack(&sample_stack(1, 2)));
         assert_eq!(connection.buffered_item_count(), 2);
         assert!(!connection.accept_stack(&sample_stack(2, 1)));
+    }
+
+    #[test]
+    fn inc_item_count_respects_item_filter() {
+        let mut connection = BufferedInputConnection::new(5, Some(vec![1]));
+
+        let leftover = connection.inc_item_count(2, 3);
+        assert_eq!(leftover, 3);
+        assert_eq!(connection.buffered_item_count(), 0);
+    }
+
+    #[test]
+    fn can_take_item_type_considers_existing_buffer_type_with_filter() {
+        let mut connection = BufferedOutputConnection::new(5, 3, Some(vec![1, 2]));
+        connection.inc_item_count(1, 2);
+
+        assert!(!connection.can_take_item_type(2));
+        assert!(connection.can_take_item_type(1));
+    }
+
+    #[test]
+    fn accept_stack_counts_multiplicity() {
+        let mut connection = BufferedInputConnection::new(10, None);
+        let mut stack = sample_stack(1, 2);
+        stack.multiplicity = 3;
+
+        assert!(connection.accept_stack(&stack));
+        assert_eq!(connection.buffered_item_count(), 6);
     }
 
     #[test]

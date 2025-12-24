@@ -1,5 +1,5 @@
 use crate::logistics::{Belt, Stack};
-use crate::types::Runnable;
+use crate::types::{Runnable, Ticks};
 
 /// A splitter that interacts directly with belts instead of intermediate buffers.
 /// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
@@ -186,7 +186,7 @@ impl Runnable for Splitter<'_> {
     /// Without running the belts, no new items will arrive at the splitter inputs,
     /// and no items will be moved along the belts after being output by the splitter.
     /// This means there is no benefit to running multiple ticks at once.
-    fn run(&mut self, _ticks: u32) {
+    fn run(&mut self, _ticks: Ticks) {
         self.run_once();
     }
 }

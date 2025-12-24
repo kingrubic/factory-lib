@@ -1,7 +1,7 @@
 use std::slice;
 
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
-use crate::types::{ItemType, Runnable};
+use crate::types::{ItemType, Runnable, Ticks};
 
 /**
  * Represents a splitter that divides incoming item stacks into multiple output belts. Inputs are prioritized
@@ -33,11 +33,12 @@ fn drain_connections(
         return None;
     }
 
-    let item_count: u16 = rr_inputs
+    let item_count_u32: u32 = rr_inputs
         .iter()
         .filter(|c| c.current_item_type() == Some(item_type))
-        .map(|c| c.buffered_item_count())
+        .map(|c| c.buffered_item_count() as u32)
         .sum();
+    let item_count = item_count_u32.min(u16::MAX as u32) as u16;
     // distribute items. This does not consume from the inputs, which will be done next.
     let remaining_item_count = distribute_items(
         item_count,
@@ -55,6 +56,7 @@ fn drain_connections(
     while consumed_item_count > 0 {
         let non_empty_inputs = rr_inputs
             .iter()
+            .filter(|c| c.current_item_type() == Some(item_type))
             .map(|c| c.buffered_item_count())
             .filter(|&count| count > 0);
         let num_non_empty = non_empty_inputs.clone().count() as u16;
@@ -344,7 +346,7 @@ impl BufferedSplitter {
 }
 
 impl Runnable for BufferedSplitter {
-    fn run(&mut self, ticks: u32) {
+    fn run(&mut self, ticks: Ticks) {
         for _ in 0..ticks {
             self.run_once();
         }
@@ -475,6 +477,34 @@ mod tests {
                 self.input_rr_index = (self.input_rr_index + 1) % num_inputs;
             }
         }
+    }
+
+    #[test]
+    fn drain_connections_ignores_non_matching_inputs() {
+        let mut rr_inputs = vec![
+            BufferedInputConnection::new(10, None),
+            BufferedInputConnection::new(10, None),
+        ];
+        rr_inputs[0].inc_item_count(2, 1);
+        rr_inputs[1].inc_item_count(1, 1);
+
+        let mut priority_outputs = Vec::new();
+        let mut rr_outputs = vec![BufferedOutputConnection::new(10, 1, None)];
+        let mut input_rr_index = 0;
+        let mut output_rr_index = 0;
+
+        drain_connections(
+            1,
+            rr_inputs.as_mut_slice(),
+            &mut input_rr_index,
+            priority_outputs.as_mut_slice(),
+            rr_outputs.as_mut_slice(),
+            &mut output_rr_index,
+        );
+
+        assert_eq!(rr_inputs[0].buffered_item_count(), 1);
+        assert_eq!(rr_inputs[1].buffered_item_count(), 0);
+        assert_eq!(rr_outputs[0].buffered_item_count(), 1);
     }
 
     #[test]
