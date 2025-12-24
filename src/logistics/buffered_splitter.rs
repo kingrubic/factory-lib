@@ -275,6 +275,16 @@ impl BufferedSplitter {
         self.rr_outputs.len()
     }
 
+    /// Returns an immutable reference to a priority output connection by index.
+    pub fn priority_output(&self, index: usize) -> Option<&BufferedOutputConnection> {
+        self.priority_outputs.get(index)
+    }
+
+    /// Returns an immutable reference to a round-robin output connection by index.
+    pub fn rr_output(&self, index: usize) -> Option<&BufferedOutputConnection> {
+        self.rr_outputs.get(index)
+    }
+
     /// Returns true if any output buffer has items.
     pub fn has_output_items(&self) -> bool {
         self.priority_outputs.iter().any(|c| !c.is_empty())
@@ -291,45 +301,10 @@ impl BufferedSplitter {
     /// while maintaining determinism.
     ///
     /// The horizon is bounded by when any buffer (input or output) hits empty:
-    /// - Output buffer empty: RR type assignment is stateful. If items could flow
-    ///   through, we need tick-by-tick execution to correctly assign types.
-    /// - Output buffer could hit empty: The attached belt drains items. If empty,
-    ///   the type could switch on the next cycle (non-deterministic without running).
     /// - Input buffer empty: Needs to wait for belt to catch up.
     ///
     /// We conservatively assume belts run at max rate (worst case for emptying).
     pub fn safe_horizon(&self) -> Ticks {
-        // Type transition check: if any output is non-empty and
-        // any input has a different type, we need tick-by-tick
-        if self.has_pending_type_transition() {
-            return 1;
-        }
-
-        // Check if any output is empty AND there are input items that could flow.
-        // Empty outputs require tick-by-tick RR type assignment.
-        let has_input_items = self.has_input_items();
-        if has_input_items {
-            let any_output_empty = self
-                .priority_outputs
-                .iter()
-                .chain(self.rr_outputs.iter())
-                .any(|o| o.buffered_item_count() == 0);
-            if any_output_empty {
-                return 1;
-            }
-        }
-
-        let mut horizon = Ticks::MAX;
-
-        // Check all output buffers: ticks until belt empties them
-        // An output hits empty when: buffered_item_count / belt_drain_rate ticks pass
-        for output in self.priority_outputs.iter().chain(self.rr_outputs.iter()) {
-            if output.buffered_item_count() > 0 {
-                // ticks_until_empty gives us ticks until belt drains this buffer
-                horizon = horizon.min(output.ticks_until_empty());
-            }
-        }
-
         // Check input buffers: they could empty if outputs have enough headroom
         // to accept all input items after belts drain some output items.
         //
@@ -343,6 +318,7 @@ impl BufferedSplitter {
             .map(|o| o.max_rate() as u32)
             .sum();
 
+        let mut horizon: Ticks = Ticks::MAX;
         if total_output_rate > 0 {
             for input in self.priority_inputs.iter().chain(self.rr_inputs.iter()) {
                 let input_count = input.buffered_item_count() as u32;
@@ -355,35 +331,6 @@ impl BufferedSplitter {
         }
 
         horizon.max(1)
-    }
-
-    /// Returns true if a type transition is pending (new item type incoming
-    /// that doesn't match existing output buffer types).
-    fn has_pending_type_transition(&self) -> bool {
-        // Collect current output types (non-empty outputs)
-        let mut output_types: Vec<_> = self
-            .priority_outputs
-            .iter()
-            .chain(self.rr_outputs.iter())
-            .filter_map(|c| c.current_item_type())
-            .collect();
-        output_types.sort_unstable();
-        output_types.dedup();
-
-        if output_types.is_empty() {
-            return false; // No outputs assigned, no conflict
-        }
-
-        // Check if any input has a type not in outputs
-        for input in self.priority_inputs.iter().chain(self.rr_inputs.iter()) {
-            if let Some(input_type) = input.current_item_type()
-                && !output_types.contains(&input_type)
-            {
-                return true; // New type incoming, needs careful handling
-            }
-        }
-
-        false
     }
 
     /// Runs a single "tick" of the buffered splitter, processing inputs and distributing items to outputs.

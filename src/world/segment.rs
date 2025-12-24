@@ -548,7 +548,11 @@ impl Segment {
     /// Compute the minimum safe horizon across all nodes in this segment.
     ///
     /// The safe horizon is the maximum number of ticks that can be batched
-    /// while maintaining determinism (no buffer overflow/underflow).
+    /// while maintaining determinism (no buffer underflow).
+    ///
+    /// Note: We only care about underflow (buffers emptying), never overflow,
+    /// since the graph processes from producers to consumers and overflow is
+    /// handled by components correctly no-oping.
     pub fn compute_safe_horizon(&self) -> Ticks {
         let mut horizon = Ticks::MAX;
 
@@ -569,12 +573,58 @@ impl Segment {
         // Query power buffers (can stall factories)
         horizon = horizon.min(self.power_buffers.safe_horizon());
 
-        // Query belts (state changes at boundaries)
-        for belt in &self.belts {
-            horizon = horizon.min(belt.safe_horizon());
+        // Query belts with their source connection info
+        // Each belt's horizon depends on when its source buffer could empty
+        for edge in &self.edges {
+            let belt_idx = edge.belt.0;
+            if let Some(belt) = self.belts.get(belt_idx) {
+                let source_horizon = self.get_source_ticks_until_empty(&edge.from);
+                horizon = horizon.min(belt.safe_horizon_with_source(source_horizon));
+            }
         }
 
         horizon.max(1)
+    }
+
+    /// Get the ticks until the source connection buffer empties.
+    fn get_source_ticks_until_empty(&self, handle: &ConnectionHandle) -> Option<Ticks> {
+        // Source connections are output connections (they output to the belt)
+        if handle.kind != ConnectionKind::Output {
+            return None;
+        }
+
+        match handle.node {
+            NodeId::Factory(factory_id) => {
+                if let NodeArray::Factories(factories) = &self.node_arrays[NODE_TYPE_FACTORY] {
+                    factories
+                        .get(factory_id.0)
+                        .and_then(|f| f.output_connections().get(handle.index))
+                        .map(|conn| conn.ticks_until_empty())
+                } else {
+                    None
+                }
+            }
+            NodeId::Splitter(splitter_id) => {
+                if let NodeArray::Splitters(splitters) = &self.node_arrays[NODE_TYPE_SPLITTER] {
+                    splitters.get(splitter_id.0).and_then(|s| {
+                        // Splitter outputs: first priority_outputs, then rr_outputs
+                        let prio_len = s.priority_output_len();
+                        if handle.index < prio_len {
+                            s.priority_output(handle.index)
+                        } else {
+                            s.rr_output(handle.index - prio_len)
+                        }
+                        .map(|conn| conn.ticks_until_empty())
+                    })
+                } else {
+                    None
+                }
+            }
+            NodeId::Storage(_) => {
+                // Storages don't have buffered output connections in the same way
+                None
+            }
+        }
     }
 
     /// Execute the segment with automatic batching.

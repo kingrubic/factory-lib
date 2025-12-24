@@ -744,26 +744,32 @@ impl Belt {
         self.empty_space_back
     }
 
-    /// Compute the maximum number of ticks that can be safely batched
-    /// while maintaining determinism.
+    /// Compute the safe horizon considering the source buffer state.
     ///
-    /// The horizon is bounded by:
-    /// - Ticks until the front item reaches the output endpoint
-    /// - This is conservative: we batch until a state change point
-    pub fn safe_horizon(&self) -> Ticks {
-        if self.items.is_empty() {
-            return Ticks::MAX;
+    /// When a source buffer is connected, we need to account for:
+    /// - Belt items reaching the output (existing logic)
+    /// - Source buffer hitting empty (underflow) - this is when items stop entering
+    ///
+    /// We only care about underflow (buffers emptying), never overflow, since
+    /// the graph processes from producers to consumers and overflow is handled
+    /// by components correctly no-oping.
+    ///
+    /// `source_ticks_until_empty`: Ticks until the source buffer empties,
+    /// or None if there's no source connection.
+    pub fn safe_horizon_with_source(&self, source_ticks_until_empty: Option<Ticks>) -> Ticks {
+        let mut horizon = Ticks::MAX;
+
+        // If source buffer is connected and has items, horizon is limited by
+        // when the source empties (underflow boundary)
+        if let Some(source_horizon) = source_ticks_until_empty {
+            if source_horizon > 0 {
+                horizon = horizon.min(source_horizon);
+            }
+            // Note: source_horizon == 0 means source is already empty, which is fine -
+            // the belt just won't receive new items, which is deterministic.
         }
 
-        // Time for front item to reach the output end
-        if self.empty_space_front > 0 {
-            let ticks = self.empty_space_front / self.speed;
-            return (ticks as Ticks).max(1);
-        }
-
-        // Front item is already at the output - process tick by tick
-        // since we're at a boundary
-        1
+        horizon.max(1)
     }
 
     #[cfg(debug_assertions)]
