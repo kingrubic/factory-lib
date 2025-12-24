@@ -95,6 +95,55 @@ impl World {
             segment.run(ticks);
         }
     }
+
+    /// Compute the minimum safe horizon across all segments.
+    ///
+    /// The safe horizon is the maximum number of ticks that can be batched
+    /// while maintaining determinism (no buffer overflow/underflow).
+    pub fn compute_safe_horizon(&self) -> Ticks {
+        let mut horizon = Ticks::MAX;
+
+        for segment in &self.segments {
+            horizon = horizon.min(segment.compute_safe_horizon());
+        }
+
+        horizon.max(1)
+    }
+
+    /// Run the world with automatic batch optimization.
+    ///
+    /// This computes the safe horizon and runs in batches, recomputing
+    /// the horizon after each batch as buffer states change.
+    ///
+    /// Execution order per batch:
+    /// 1. Compute global safe horizon (minimum across all segments)
+    /// 2. Generate power from all networks for the batch
+    /// 3. Distribute power to segment-local buffers
+    /// 4. Run all segments for the batch
+    pub fn run_batched(&mut self, mut remaining: Ticks) {
+        while remaining > 0 {
+            // Phase 1: Compute global safe horizon
+            let batch = self.compute_safe_horizon().min(remaining);
+
+            // Phase 2: Generate power for this batch
+            for network in &mut self.power_networks {
+                network.generate(batch);
+            }
+
+            // Phase 3: Distribute power to segment-local buffers
+            for (network_idx, network) in self.power_networks.iter_mut().enumerate() {
+                let network_id = PowerNetworkId(network_idx);
+                network.distribute_to_segments(&mut self.segments, network_id);
+            }
+
+            // Phase 4: Run all segments for this batch
+            for segment in &mut self.segments {
+                segment.run(batch);
+            }
+
+            remaining -= batch;
+        }
+    }
 }
 
 impl Default for World {
@@ -263,5 +312,100 @@ mod tests {
                 .buffered_item_count(),
             0
         );
+    }
+
+    #[test]
+    fn run_batched_equivalent_to_sequential() {
+        // Test that run_batched produces the same result as repeated run(1)
+
+        // Create two identical worlds
+        fn create_test_world() -> World {
+            let mut world = World::new();
+
+            let factory = Factory::new(FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![BufferedInputConnection::new(10, None)],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(100, 1, None)],
+                ticks_per_cycle: 1,
+            });
+
+            let segment = Segment::new(
+                vec![],
+                vec![factory],
+                vec![],
+                vec![],
+                vec![],
+                SegmentSinks {
+                    sinks: vec![NodeId::Factory(FactoryId(0))],
+                },
+            );
+
+            world.add_segment(segment);
+            world
+        }
+
+        let mut world_batched = create_test_world();
+        let mut world_sequential = create_test_world();
+
+        // Run batched
+        world_batched.run_batched(10);
+
+        // Run sequential
+        for _ in 0..10 {
+            world_sequential.run(1);
+        }
+
+        // Compare output
+        let batched_output = world_batched.segment_mut(SegmentId(0)).unwrap().factories_mut()[0]
+            .output_connection_mut(0)
+            .unwrap()
+            .buffered_item_count();
+
+        let sequential_output = world_sequential.segment_mut(SegmentId(0)).unwrap().factories_mut()[0]
+            .output_connection_mut(0)
+            .unwrap()
+            .buffered_item_count();
+
+        assert_eq!(batched_output, sequential_output);
+    }
+
+    #[test]
+    fn compute_safe_horizon_returns_positive() {
+        let mut world = World::new();
+
+        let factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 2,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 3,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 2,
+        });
+
+        let segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+
+        world.add_segment(segment);
+
+        // Safe horizon should always be at least 1
+        let horizon = world.compute_safe_horizon();
+        assert!(horizon >= 1, "Safe horizon should be at least 1, got {}", horizon);
     }
 }

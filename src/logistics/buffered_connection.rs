@@ -1,12 +1,16 @@
 use crate::logistics::Stack;
 use crate::logistics::buffer::Buffer;
-use crate::types::ItemType;
+use crate::types::{ItemType, Ticks};
 
 #[derive(Debug, Clone)]
 struct ConnectionState {
     item_limit: u16,
     item_filter: Option<Vec<ItemType>>,
     buffer: Option<Stack>,
+    /// Maximum items per tick this connection can transfer.
+    /// Derived from attached belt: belt_speed / ITEM_WIDTH.
+    /// Default is 1 (conservative estimate).
+    max_rate: u16,
 }
 
 impl ConnectionState {
@@ -15,7 +19,45 @@ impl ConnectionState {
             item_limit,
             item_filter,
             buffer: None,
+            max_rate: 1,
         }
+    }
+
+    fn with_rate(item_limit: u16, item_filter: Option<Vec<ItemType>>, max_rate: u16) -> Self {
+        Self {
+            item_limit,
+            item_filter,
+            buffer: None,
+            max_rate: max_rate.max(1),
+        }
+    }
+
+    fn max_rate(&self) -> u16 {
+        self.max_rate
+    }
+
+    fn set_max_rate(&mut self, rate: u16) {
+        self.max_rate = rate.max(1);
+    }
+
+    /// Ticks until this buffer would underflow at max consumption rate.
+    /// Returns Ticks::MAX if buffer is empty (already at boundary).
+    fn ticks_until_empty(&self) -> Ticks {
+        let level = self.buffered_item_count();
+        if level == 0 {
+            return 0;
+        }
+        (level / self.max_rate) as Ticks
+    }
+
+    /// Ticks until this buffer would overflow at max production rate.
+    /// Returns Ticks::MAX if buffer is full (already at boundary).
+    fn ticks_until_full(&self) -> Ticks {
+        let headroom = self.max_acceptable_item_count();
+        if headroom == 0 {
+            return 0;
+        }
+        (headroom / self.max_rate) as Ticks
     }
 
     fn item_filter(&self) -> Option<&[ItemType]> {
@@ -229,6 +271,30 @@ impl BufferedInputConnection {
             state: ConnectionState::new(item_limit, item_filter),
         }
     }
+
+    pub fn with_rate(item_limit: u16, item_filter: Option<Vec<ItemType>>, max_rate: u16) -> Self {
+        Self {
+            state: ConnectionState::with_rate(item_limit, item_filter, max_rate),
+        }
+    }
+
+    pub fn max_rate(&self) -> u16 {
+        self.state.max_rate()
+    }
+
+    pub fn set_max_rate(&mut self, rate: u16) {
+        self.state.set_max_rate(rate);
+    }
+
+    /// Ticks until this buffer would underflow at max consumption rate.
+    pub fn ticks_until_empty(&self) -> Ticks {
+        self.state.ticks_until_empty()
+    }
+
+    /// Ticks until this buffer would overflow at max production rate.
+    pub fn ticks_until_full(&self) -> Ticks {
+        self.state.ticks_until_full()
+    }
 }
 
 impl Connection for BufferedInputConnection {
@@ -353,8 +419,40 @@ impl BufferedOutputConnection {
         }
     }
 
+    pub fn with_rate(
+        item_limit: u16,
+        output_stack_size: u16,
+        item_filter: Option<Vec<ItemType>>,
+        max_rate: u16,
+    ) -> Self {
+        debug_assert!(output_stack_size > 0, "output stack size must be non-zero");
+
+        Self {
+            state: ConnectionState::with_rate(item_limit, item_filter, max_rate),
+            output_stack_size,
+        }
+    }
+
     pub fn output_stack_size(&self) -> u16 {
         self.output_stack_size
+    }
+
+    pub fn max_rate(&self) -> u16 {
+        self.state.max_rate()
+    }
+
+    pub fn set_max_rate(&mut self, rate: u16) {
+        self.state.set_max_rate(rate);
+    }
+
+    /// Ticks until this buffer would underflow at max consumption rate.
+    pub fn ticks_until_empty(&self) -> Ticks {
+        self.state.ticks_until_empty()
+    }
+
+    /// Ticks until this buffer would overflow at max production rate.
+    pub fn ticks_until_full(&self) -> Ticks {
+        self.state.ticks_until_full()
     }
 
     pub fn take_output_batch(&mut self, max_stacks: u32) -> Option<OutputBatch> {

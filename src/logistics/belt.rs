@@ -674,7 +674,13 @@ impl Belt {
             return;
         }
 
-        let tail_group_size = self.items.back().map(|item| item.group_size).unwrap_or(1);
+        // Note: tail.group_size can be stale (larger than items.len()) because pop_front_entry
+        // only updates the new head's group_size, not all group members. Cap it to items.len().
+        let tail_group_size = self
+            .items
+            .back()
+            .map(|item| (item.group_size as usize).min(self.items.len()) as u32)
+            .unwrap_or(1);
 
         if let Some(tail) = self.items.back_mut() {
             // Keep the existing group contiguous; this new stack slides in immediately after.
@@ -706,6 +712,48 @@ impl Belt {
             .iter()
             .map(|item| item.stack.multiplicity as usize)
             .sum()
+    }
+
+    /// Returns the belt's movement speed (distance units per tick).
+    pub fn speed(&self) -> u32 {
+        self.speed
+    }
+
+    /// Returns the belt's total length in distance units.
+    pub fn length(&self) -> u32 {
+        self.length
+    }
+
+    /// Returns the empty space at the front of the belt (distance units).
+    pub fn empty_space_front(&self) -> u32 {
+        self.empty_space_front
+    }
+
+    /// Returns the empty space at the back of the belt (distance units).
+    pub fn empty_space_back(&self) -> u32 {
+        self.empty_space_back
+    }
+
+    /// Compute the maximum number of ticks that can be safely batched
+    /// while maintaining determinism.
+    ///
+    /// The horizon is bounded by:
+    /// - Ticks until the front item reaches the output endpoint
+    /// - This is conservative: we batch until a state change point
+    pub fn safe_horizon(&self) -> Ticks {
+        if self.items.is_empty() {
+            return Ticks::MAX;
+        }
+
+        // Time for front item to reach the output end
+        if self.empty_space_front > 0 {
+            let ticks = self.empty_space_front / self.speed;
+            return (ticks as Ticks).max(1);
+        }
+
+        // Front item is already at the output - process tick by tick
+        // since we're at a boundary
+        1
     }
 
     #[cfg(debug_assertions)]
