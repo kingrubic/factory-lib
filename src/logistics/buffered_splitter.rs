@@ -275,6 +275,80 @@ impl BufferedSplitter {
         self.rr_outputs.len()
     }
 
+    /// Compute the maximum number of ticks that can be safely batched
+    /// while maintaining determinism (no buffer overflow/underflow).
+    ///
+    /// The horizon is bounded by:
+    /// - Input buffers: ticks until any input empties
+    /// - Output buffers: ticks until any output fills
+    /// - Type consistency: if a type transition is pending, returns 1
+    pub fn safe_horizon(&self) -> Ticks {
+        // Type transition check: if any output is non-empty and
+        // any input has a different type, we need tick-by-tick
+        if self.has_pending_type_transition() {
+            return 1;
+        }
+
+        let mut horizon = Ticks::MAX;
+
+        // Check all input buffers for underflow
+        for input in &self.priority_inputs {
+            if input.buffered_item_count() > 0 {
+                horizon = horizon.min(input.ticks_until_empty());
+            }
+        }
+        for input in &self.rr_inputs {
+            if input.buffered_item_count() > 0 {
+                horizon = horizon.min(input.ticks_until_empty());
+            }
+        }
+
+        // Check all output buffers for overflow
+        for output in &self.priority_outputs {
+            let ticks = output.ticks_until_full();
+            if ticks > 0 {
+                horizon = horizon.min(ticks);
+            }
+        }
+        for output in &self.rr_outputs {
+            let ticks = output.ticks_until_full();
+            if ticks > 0 {
+                horizon = horizon.min(ticks);
+            }
+        }
+
+        horizon.max(1)
+    }
+
+    /// Returns true if a type transition is pending (new item type incoming
+    /// that doesn't match existing output buffer types).
+    fn has_pending_type_transition(&self) -> bool {
+        // Collect current output types (non-empty outputs)
+        let mut output_types: Vec<_> = self
+            .priority_outputs
+            .iter()
+            .chain(self.rr_outputs.iter())
+            .filter_map(|c| c.current_item_type())
+            .collect();
+        output_types.sort_unstable();
+        output_types.dedup();
+
+        if output_types.is_empty() {
+            return false; // No outputs assigned, no conflict
+        }
+
+        // Check if any input has a type not in outputs
+        for input in self.priority_inputs.iter().chain(self.rr_inputs.iter()) {
+            if let Some(input_type) = input.current_item_type() {
+                if !output_types.contains(&input_type) {
+                    return true; // New type incoming, needs careful handling
+                }
+            }
+        }
+
+        false
+    }
+
     /// Runs a single "tick" of the buffered splitter, processing inputs and distributing items to outputs.
     /// The algorithm first drains from priority inputs to priority outputs, then to rr outputs,
     /// and finally drains from rr inputs to priority outputs and rr outputs.

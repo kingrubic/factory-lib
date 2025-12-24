@@ -139,6 +139,50 @@ impl Factory {
         self.output_connections.get_mut(index)
     }
 
+    /// Returns a reference to all input connections.
+    pub fn input_connections(&self) -> &[BufferedInputConnection] {
+        &self.input_connections
+    }
+
+    /// Returns a reference to all output connections.
+    pub fn output_connections(&self) -> &[BufferedOutputConnection] {
+        &self.output_connections
+    }
+
+    /// Compute the maximum number of ticks that can be safely batched
+    /// while maintaining determinism (no buffer overflow/underflow).
+    ///
+    /// The horizon is bounded by:
+    /// - Input buffers: ticks until any required input empties
+    /// - Output buffers: ticks until any output fills
+    /// - Cycle state: if mid-cycle, bounded by remaining ticks in cycle
+    pub fn safe_horizon(&self) -> Ticks {
+        let mut horizon = Ticks::MAX;
+
+        // Input constraint: ticks until any input buffer empties
+        for conn in &self.input_connections {
+            if conn.buffered_item_count() > 0 {
+                horizon = horizon.min(conn.ticks_until_empty());
+            }
+        }
+
+        // Output constraint: ticks until any output buffer fills
+        for conn in &self.output_connections {
+            let ticks_until_full = conn.ticks_until_full();
+            if ticks_until_full > 0 {
+                horizon = horizon.min(ticks_until_full);
+            }
+        }
+
+        // Cycle boundary: if mid-cycle, we can batch until cycle completes
+        // (cycle completion itself is fine to batch through, but state changes)
+        if self.remaining_ticks_in_cycle > 0 {
+            horizon = horizon.min(self.remaining_ticks_in_cycle);
+        }
+
+        horizon.max(1)
+    }
+
     /// Advances the factory by the given number of `ticks`, consuming inputs and producing outputs
     /// whenever a full production cycle can be completed. The factory stalls if it lacks inputs
     /// or output capacity.
@@ -282,6 +326,155 @@ impl Factory {
             );
         }
     }
+
+    /// Compute the maximum number of complete production cycles that can be
+    /// executed given available inputs, output capacity, and time.
+    ///
+    /// This enables batch execution by computing how many cycles can run
+    /// without any intermediate state changes.
+    pub fn compute_completable_cycles(&self, ticks: Ticks) -> u32 {
+        if self.ticks_per_cycle == 0 {
+            return 0;
+        }
+
+        // Maximum cycles by available time
+        let max_by_time = (ticks / self.ticks_per_cycle) as u32;
+        if max_by_time == 0 {
+            return 0;
+        }
+
+        // Maximum cycles by input availability
+        let mut max_by_inputs = u32::MAX;
+        for req in &self.input_requirements {
+            if req.quantity > 0 {
+                let available = self.available_input_items(req.item_type);
+                let cycles = available / req.quantity;
+                max_by_inputs = max_by_inputs.min(cycles);
+            }
+        }
+
+        // Maximum cycles by output capacity
+        let mut max_by_outputs = u32::MAX;
+        for product in &self.output_products {
+            if product.quantity > 0 {
+                let capacity = self.available_output_capacity(product.item_type);
+                let cycles = capacity / product.quantity;
+                max_by_outputs = max_by_outputs.min(cycles);
+            }
+        }
+
+        max_by_time.min(max_by_inputs).min(max_by_outputs)
+    }
+
+    /// Consume inputs for multiple production cycles at once.
+    fn consume_inputs_batch(&mut self, cycles: u32) {
+        for req in &self.input_requirements {
+            let total_to_consume = req.quantity * cycles;
+            let mut remaining = total_to_consume;
+
+            for connection in self.input_connections.iter_mut() {
+                if remaining == 0 {
+                    break;
+                }
+
+                if connection.current_item_type() != Some(req.item_type) {
+                    continue;
+                }
+
+                let available = connection.buffered_item_count() as u32;
+                if available == 0 {
+                    continue;
+                }
+
+                let to_take = available.min(remaining);
+                // Handle u16 overflow by chunking
+                let mut remaining_to_take = to_take;
+                while remaining_to_take > 0 {
+                    let chunk = remaining_to_take.min(u16::MAX as u32) as u16;
+                    let leftover = connection.dec_item_count(chunk);
+                    let removed = chunk as u32 - leftover as u32;
+                    remaining = remaining.saturating_sub(removed);
+                    remaining_to_take = remaining_to_take.saturating_sub(removed);
+                    if leftover > 0 {
+                        break;
+                    }
+                }
+            }
+
+            debug_assert!(
+                remaining == 0,
+                "batch inputs were validated before consuming; unexpected shortage"
+            );
+        }
+    }
+
+    /// Emit outputs for multiple production cycles at once.
+    fn emit_outputs_batch(&mut self, cycles: u32) {
+        for product in &self.output_products {
+            let total_to_emit = product.quantity * cycles;
+            let mut remaining = total_to_emit;
+
+            for connection in self.output_connections.iter_mut() {
+                if remaining == 0 {
+                    break;
+                }
+
+                if !connection.can_take_item_type(product.item_type) {
+                    continue;
+                }
+
+                let capacity = connection.max_acceptable_item_count() as u32;
+                if capacity == 0 {
+                    continue;
+                }
+
+                let to_give = remaining.min(capacity);
+                // Handle u16 overflow by chunking
+                let mut remaining_to_give = to_give;
+                while remaining_to_give > 0 {
+                    let chunk = remaining_to_give.min(u16::MAX as u32) as u16;
+                    let leftover = connection.inc_item_count(product.item_type, chunk);
+                    let added = chunk as u32 - leftover as u32;
+                    remaining = remaining.saturating_sub(added);
+                    remaining_to_give = remaining_to_give.saturating_sub(added);
+                    if leftover > 0 {
+                        break;
+                    }
+                }
+            }
+
+            debug_assert!(
+                remaining == 0,
+                "batch outputs were validated before emitting; unexpected blockage"
+            );
+        }
+    }
+
+    /// Run with batch optimization when possible.
+    ///
+    /// This attempts to compute and execute multiple cycles at once when
+    /// the factory is not mid-cycle and has sufficient resources.
+    pub fn run_batched(&mut self, mut ticks: Ticks) {
+        if self.ticks_per_cycle == 0 {
+            return;
+        }
+
+        // If not mid-cycle, try to batch multiple complete cycles
+        if self.remaining_ticks_in_cycle == 0 {
+            let full_cycles = self.compute_completable_cycles(ticks);
+            if full_cycles > 0 {
+                self.consume_inputs_batch(full_cycles);
+                self.emit_outputs_batch(full_cycles);
+                let ticks_consumed = full_cycles * self.ticks_per_cycle as u32;
+                ticks -= ticks_consumed as Ticks;
+            }
+        }
+
+        // Handle remaining ticks with standard tick-by-tick logic
+        if ticks > 0 {
+            self.run_internal(ticks);
+        }
+    }
 }
 
 impl Runnable for Factory {
@@ -356,5 +549,85 @@ mod tests {
         assert_eq!(factory.remaining_ticks_in_cycle, 0);
         assert_eq!(factory.output_connections[0].buffered_item_count(), 6);
         assert!(factory.input_connections[0].is_empty());
+    }
+
+    #[test]
+    fn batch_execution_equivalent_to_sequential() {
+        // Run two identical factories: one with run_batched, one with repeated run(1)
+        let mut factory_batched = sample_factory(2);
+        let mut factory_sequential = sample_factory(2);
+
+        // Set up identical inputs for 5 cycles
+        factory_batched.input_connections[0].inc_item_count(INPUT_TYPE, 10);
+        factory_sequential.input_connections[0].inc_item_count(INPUT_TYPE, 10);
+
+        // Run batched version
+        factory_batched.run_batched(10);
+
+        // Run sequential version
+        for _ in 0..10 {
+            factory_sequential.run(1);
+        }
+
+        // Both should have identical state
+        assert_eq!(
+            factory_batched.input_connections[0].buffered_item_count(),
+            factory_sequential.input_connections[0].buffered_item_count()
+        );
+        assert_eq!(
+            factory_batched.output_connections[0].buffered_item_count(),
+            factory_sequential.output_connections[0].buffered_item_count()
+        );
+        assert_eq!(
+            factory_batched.remaining_ticks_in_cycle,
+            factory_sequential.remaining_ticks_in_cycle
+        );
+    }
+
+    #[test]
+    fn compute_completable_cycles_respects_inputs() {
+        let mut factory = sample_factory(2);
+        // 6 inputs / 2 per cycle = 3 cycles
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 6);
+
+        assert_eq!(factory.compute_completable_cycles(100), 3);
+    }
+
+    #[test]
+    fn compute_completable_cycles_respects_outputs() {
+        let mut factory = sample_factory(2);
+        // Plenty of inputs
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 100);
+        // Output capacity is 10, 3 per cycle = 3 cycles max
+        assert_eq!(factory.compute_completable_cycles(100), 3);
+    }
+
+    #[test]
+    fn compute_completable_cycles_respects_time() {
+        let mut factory = sample_factory(3);
+        // Plenty of inputs
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 100);
+        // 7 ticks / 3 per cycle = 2 cycles
+        assert_eq!(factory.compute_completable_cycles(7), 2);
+    }
+
+    #[test]
+    fn safe_horizon_bounded_by_inputs() {
+        let mut factory = sample_factory(2);
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 5);
+        // max_rate is 1 by default, so 5 items = 5 ticks
+        let horizon = factory.safe_horizon();
+        assert!(horizon >= 1);
+        assert!(horizon <= 5);
+    }
+
+    #[test]
+    fn safe_horizon_bounded_by_outputs() {
+        let mut factory = sample_factory(2);
+        factory.input_connections[0].inc_item_count(INPUT_TYPE, 100);
+        // Output has capacity 10, max_rate is 1, so 10 ticks
+        let horizon = factory.safe_horizon();
+        assert!(horizon >= 1);
+        assert!(horizon <= 10);
     }
 }

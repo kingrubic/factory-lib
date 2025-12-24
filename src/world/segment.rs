@@ -1,4 +1,5 @@
 use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
+use crate::logistics::buffered_connection::Connection;
 use crate::logistics::{Belt, BeltEndpoints, BufferedSplitter, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::Factory;
@@ -140,6 +141,118 @@ impl SegmentPowerBuffers {
     /// Returns the current buffer level for a consumer.
     pub fn buffer_level(&self, id: SegmentConsumerId) -> Energy {
         self.energy_buffers.get(id.0).copied().unwrap_or(0)
+    }
+
+    /// Compute the maximum number of ticks that can be safely batched
+    /// based on energy consumption rates.
+    ///
+    /// Returns Ticks::MAX if no consumers have power requirements.
+    pub fn safe_horizon(&self) -> Ticks {
+        let mut horizon = Ticks::MAX;
+
+        for i in 0..self.energy_buffers.len() {
+            if self.energy_per_tick[i] > 0 {
+                let ticks = (self.energy_buffers[i] / self.energy_per_tick[i]) as Ticks;
+                if ticks > 0 {
+                    horizon = horizon.min(ticks);
+                }
+            }
+        }
+
+        horizon
+    }
+}
+
+/// Parallel arrays for horizon computation across many buffers.
+/// Memory layout enables SIMD min-reduction operations.
+///
+/// This structure collects buffer state from across the segment
+/// into contiguous arrays that can be processed with vectorized
+/// operations.
+#[derive(Debug, Default)]
+pub struct BufferHorizonData {
+    /// Current fill level of each buffer (items or energy)
+    pub levels: Vec<u32>,
+    /// Capacity of each buffer
+    pub capacities: Vec<u32>,
+    /// Max rate (items/energy per tick) for each buffer
+    pub rates: Vec<u32>,
+    /// Direction: true = being filled (check overflow), false = being drained (check underflow)
+    pub filling: Vec<bool>,
+}
+
+impl BufferHorizonData {
+    /// Create a new empty BufferHorizonData.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create with pre-allocated capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            levels: Vec::with_capacity(capacity),
+            capacities: Vec::with_capacity(capacity),
+            rates: Vec::with_capacity(capacity),
+            filling: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Add a buffer entry for horizon computation.
+    pub fn push(&mut self, level: u32, capacity: u32, rate: u32, filling: bool) {
+        self.levels.push(level);
+        self.capacities.push(capacity);
+        self.rates.push(rate);
+        self.filling.push(filling);
+    }
+
+    /// Clear all entries while retaining allocated capacity.
+    pub fn clear(&mut self) {
+        self.levels.clear();
+        self.capacities.clear();
+        self.rates.clear();
+        self.filling.clear();
+    }
+
+    /// Compute horizon for all buffers, return minimum.
+    /// This inner loop is designed to be SIMD-friendly.
+    pub fn compute_min_horizon(&self) -> Ticks {
+        let mut min_horizon = Ticks::MAX;
+
+        for i in 0..self.levels.len() {
+            let horizon = if self.filling[i] {
+                // Filling: headroom / rate
+                let headroom = self.capacities[i].saturating_sub(self.levels[i]);
+                if self.rates[i] > 0 && headroom > 0 {
+                    headroom / self.rates[i]
+                } else if headroom == 0 {
+                    0 // Already at capacity
+                } else {
+                    u32::MAX
+                }
+            } else {
+                // Draining: level / rate
+                if self.rates[i] > 0 && self.levels[i] > 0 {
+                    self.levels[i] / self.rates[i]
+                } else if self.levels[i] == 0 {
+                    0 // Already empty
+                } else {
+                    u32::MAX
+                }
+            };
+            min_horizon = min_horizon.min(horizon as Ticks);
+        }
+
+        min_horizon
+    }
+
+    /// Returns the number of buffer entries.
+    pub fn len(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Returns true if there are no buffer entries.
+    pub fn is_empty(&self) -> bool {
+        self.levels.is_empty()
     }
 }
 
@@ -425,6 +538,102 @@ impl Segment {
     /// Returns a mutable reference to the segment's power buffers.
     pub fn power_buffers_mut(&mut self) -> &mut SegmentPowerBuffers {
         &mut self.power_buffers
+    }
+
+    /// Returns a reference to the belts in this segment.
+    pub fn belts(&self) -> &[Belt] {
+        &self.belts
+    }
+
+    /// Compute the minimum safe horizon across all nodes in this segment.
+    ///
+    /// The safe horizon is the maximum number of ticks that can be batched
+    /// while maintaining determinism (no buffer overflow/underflow).
+    pub fn compute_safe_horizon(&self) -> Ticks {
+        let mut horizon = Ticks::MAX;
+
+        // Query factories
+        if let NodeArray::Factories(factories) = &self.node_arrays[NODE_TYPE_FACTORY] {
+            for factory in factories {
+                horizon = horizon.min(factory.safe_horizon());
+            }
+        }
+
+        // Query splitters
+        if let NodeArray::Splitters(splitters) = &self.node_arrays[NODE_TYPE_SPLITTER] {
+            for splitter in splitters {
+                horizon = horizon.min(splitter.safe_horizon());
+            }
+        }
+
+        // Query power buffers (can stall factories)
+        horizon = horizon.min(self.power_buffers.safe_horizon());
+
+        // Query belts (state changes at boundaries)
+        for belt in &self.belts {
+            horizon = horizon.min(belt.safe_horizon());
+        }
+
+        horizon.max(1)
+    }
+
+    /// Execute the segment with automatic batching.
+    ///
+    /// This computes the safe horizon and runs in batches, recomputing
+    /// the horizon after each batch as buffer states change.
+    pub fn run_batched(&mut self, mut remaining: Ticks) {
+        while remaining > 0 {
+            // Recompute horizon each iteration (buffer states change)
+            let batch = self.compute_safe_horizon().min(remaining);
+            self.run(batch);
+            remaining -= batch;
+        }
+    }
+
+    /// Build a BufferHorizonData structure from the segment's buffers.
+    ///
+    /// This collects buffer state into contiguous arrays suitable for
+    /// SIMD-accelerated horizon computation.
+    pub fn build_horizon_data(&self) -> BufferHorizonData {
+        let mut data = BufferHorizonData::new();
+
+        // Collect from factories
+        if let NodeArray::Factories(factories) = &self.node_arrays[NODE_TYPE_FACTORY] {
+            for factory in factories {
+                // Input connections (being drained by factory)
+                for conn in factory.input_connections() {
+                    data.push(
+                        conn.buffered_item_count() as u32,
+                        conn.item_limit() as u32,
+                        conn.max_rate() as u32,
+                        false, // Factory drains inputs
+                    );
+                }
+                // Output connections (being filled by factory)
+                for conn in factory.output_connections() {
+                    data.push(
+                        conn.buffered_item_count() as u32,
+                        conn.item_limit() as u32,
+                        conn.max_rate() as u32,
+                        true, // Factory fills outputs
+                    );
+                }
+            }
+        }
+
+        // Collect from power buffers
+        for i in 0..self.power_buffers.energy_buffers.len() {
+            if self.power_buffers.energy_per_tick[i] > 0 {
+                data.push(
+                    self.power_buffers.energy_buffers[i] as u32,
+                    self.power_buffers.energy_capacities[i] as u32,
+                    self.power_buffers.energy_per_tick[i] as u32,
+                    false, // Power is consumed (drained)
+                );
+            }
+        }
+
+        data
     }
 }
 
