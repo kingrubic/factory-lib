@@ -361,12 +361,18 @@ mod tests {
         }
 
         // Compare output
-        let batched_output = world_batched.segment_mut(SegmentId(0)).unwrap().factories_mut()[0]
+        let batched_output = world_batched
+            .segment_mut(SegmentId(0))
+            .unwrap()
+            .factories_mut()[0]
             .output_connection_mut(0)
             .unwrap()
             .buffered_item_count();
 
-        let sequential_output = world_sequential.segment_mut(SegmentId(0)).unwrap().factories_mut()[0]
+        let sequential_output = world_sequential
+            .segment_mut(SegmentId(0))
+            .unwrap()
+            .factories_mut()[0]
             .output_connection_mut(0)
             .unwrap()
             .buffered_item_count();
@@ -407,6 +413,10 @@ mod tests {
 
         // Safe horizon should always be at least 1
         let horizon = world.compute_safe_horizon();
-        assert!(horizon >= 1, "Safe horizon should be at least 1, got {}", horizon);
+        assert!(
+            horizon >= 1,
+            "Safe horizon should be at least 1, got {}",
+            horizon
+        );
     }
 }

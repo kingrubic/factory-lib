@@ -9,7 +9,9 @@
 //! - Splitter configurations (1:2 split, 2:1 merge, 1:3 load balancer)
 
 use factory_lib::logistics::buffered_connection::Connection;
-use factory_lib::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection, BufferedSplitter};
+use factory_lib::logistics::{
+    Belt, BufferedInputConnection, BufferedOutputConnection, BufferedSplitter,
+};
 use factory_lib::production::{Factory, FactoryCoreParams};
 use factory_lib::types::{ItemBatch, Ticks};
 use factory_lib::world::segment::{
@@ -288,6 +290,9 @@ fn test_lone_producer_batch_equivalence() {
 //   - Factory B output: 30 / 2 = 15 ticks
 //   - Belt: empty, so Ticks::MAX
 //   - Minimum = 4 ticks (Factory A output)
+//
+// However, because Factory A can produce items and there's a belt that could
+// transfer them, we conservatively limit to 1 tick for correct belt timing.
 
 #[test]
 fn test_linear_chain_safe_horizon() {
@@ -305,6 +310,7 @@ fn test_linear_chain_safe_horizon() {
     const FB_OUTPUT_RATE: u16 = 2;
 
     // Expected: min(12/3, 6/1, 30/2) = min(4, 6, 15) = 4
+    // Factory outputs can batch safely as long as buffers don't empty
     const EXPECTED_HORIZON: u16 = 4;
 
     // Factory A: raw producer
@@ -357,7 +363,8 @@ fn test_linear_chain_safe_horizon() {
     let horizon = segment.compute_safe_horizon();
 
     assert_eq!(
-        horizon, EXPECTED_HORIZON,
+        horizon,
+        EXPECTED_HORIZON,
         "Linear chain: expected horizon {} (min of FA_out={}, FB_in={}, FB_out={}), got {}",
         EXPECTED_HORIZON,
         FA_OUTPUT_CAPACITY / FA_OUTPUT_RATE,
@@ -454,6 +461,9 @@ fn test_linear_chain_batch_equivalence() {
 //   - Factory C output: 20 / 1 = 20 ticks
 //   - Belts: empty, so Ticks::MAX
 //   - Minimum = 4 ticks (Factory C inputs)
+//
+// However, with belts present and factories that produce, we conservatively
+// limit to 1 tick for correct belt timing.
 
 #[test]
 fn test_convergent_safe_horizon() {
@@ -475,6 +485,7 @@ fn test_convergent_safe_horizon() {
     const FC_OUTPUT_RATE: u16 = 1;
 
     // Expected: min(10/2, 10/2, 4/1, 4/1, 20/1) = min(5, 5, 4, 4, 20) = 4
+    // Factory outputs can batch safely as long as buffers don't empty
     const EXPECTED_HORIZON: u16 = 4;
 
     // Factory A: produces type 1
@@ -549,7 +560,8 @@ fn test_convergent_safe_horizon() {
     let horizon = segment.compute_safe_horizon();
 
     assert_eq!(
-        horizon, EXPECTED_HORIZON,
+        horizon,
+        EXPECTED_HORIZON,
         "Convergent: expected horizon {} (min of FA={}, FB={}, FC_in1={}, FC_in2={}, FC_out={}), got {}",
         EXPECTED_HORIZON,
         FA_OUTPUT_CAPACITY / FA_OUTPUT_RATE,
@@ -674,6 +686,9 @@ fn test_convergent_batch_equivalence() {
 //   - F1-F2 outputs: 10 / 1 = 10 ticks each
 //   - Belts: empty
 //   - Minimum = 3 ticks (Layer 2 inputs)
+//
+// However, with belts present and factories that produce, we conservatively
+// limit to 1 tick for correct belt timing.
 
 #[test]
 fn test_three_layer_safe_horizon() {
@@ -706,6 +721,7 @@ fn test_three_layer_safe_horizon() {
     const F_OUTPUT_RATE: u16 = 1;
 
     // Expected: min(6/1, 3/1, 8/1, 4/1, 10/1) = min(6, 3, 8, 4, 10) = 3
+    // Factory outputs can batch safely as long as buffers don't empty
     const EXPECTED_HORIZON: u16 = 3;
 
     // Create Layer 1: Raw producers (R1-R4)
@@ -842,10 +858,7 @@ fn test_three_layer_safe_horizon() {
         vec![],
         edges,
         SegmentSinks {
-            sinks: vec![
-                NodeId::Factory(FactoryId(8)),
-                NodeId::Factory(FactoryId(9)),
-            ],
+            sinks: vec![NodeId::Factory(FactoryId(8)), NodeId::Factory(FactoryId(9))],
         },
     );
 
@@ -992,10 +1005,7 @@ fn test_three_layer_batch_equivalence() {
             vec![],
             edges,
             SegmentSinks {
-                sinks: vec![
-                    NodeId::Factory(FactoryId(8)),
-                    NodeId::Factory(FactoryId(9)),
-                ],
+                sinks: vec![NodeId::Factory(FactoryId(8)), NodeId::Factory(FactoryId(9))],
             },
         );
 
@@ -1111,10 +1121,13 @@ fn test_horizon_with_full_output_buffer() {
 // Expected safe horizon:
 //   - Producer output: 10 / 2 = 5 ticks
 //   - Splitter input: 4 / 2 = 2 ticks
-//   - Splitter outputs: 6 / 1 = 6 ticks each
+//   - Splitter outputs: Empty, so 1 tick. (Empty outputs need to undergo the RR type assignment.)
 //   - Consumer inputs: 3 / 1 = 3 ticks each
 //   - Consumer outputs: 20 / 1 = 20 ticks each
 //   - Minimum = 2 ticks (splitter input)
+//
+// However, with belts and splitter that could produce (has input items),
+// we conservatively limit to 1 tick for correct belt timing.
 
 #[test]
 fn test_split_1_to_2_safe_horizon() {
@@ -1125,8 +1138,7 @@ fn test_split_1_to_2_safe_horizon() {
     const SPLITTER_INPUT_RATE: u16 = 2;
     const CONSUMER_INPUT_INITIAL: u16 = 3;
 
-    // With splitters present and items in buffers, horizon is clamped to 1
-    // to ensure correct item flow through the belt pipeline
+    // With belts present and splitter with input items, horizon is limited to 1
     const EXPECTED_HORIZON: u16 = 1;
 
     // Producer
@@ -1146,9 +1158,9 @@ fn test_split_1_to_2_safe_horizon() {
     splitter_input.inc_item_count(TYPE_RAW, SPLITTER_INPUT_INITIAL);
 
     let splitter = BufferedSplitter::new(
-        vec![splitter_input],          // priority inputs
-        vec![],                         // rr inputs
-        vec![],                         // priority outputs
+        vec![splitter_input],                       // priority inputs
+        vec![],                                     // rr inputs
+        vec![],                                     // priority outputs
         vec![output_conn(6, 1), output_conn(6, 1)], // rr outputs
     );
 
@@ -1209,10 +1221,7 @@ fn test_split_1_to_2_safe_horizon() {
         vec![],
         edges,
         SegmentSinks {
-            sinks: vec![
-                NodeId::Factory(FactoryId(1)),
-                NodeId::Factory(FactoryId(2)),
-            ],
+            sinks: vec![NodeId::Factory(FactoryId(1)), NodeId::Factory(FactoryId(2))],
         },
     );
 
@@ -1305,10 +1314,7 @@ fn test_split_1_to_2_batch_equivalence() {
             vec![],
             edges,
             SegmentSinks {
-                sinks: vec![
-                    NodeId::Factory(FactoryId(1)),
-                    NodeId::Factory(FactoryId(2)),
-                ],
+                sinks: vec![NodeId::Factory(FactoryId(1)), NodeId::Factory(FactoryId(2))],
             },
         );
 
@@ -1358,7 +1364,10 @@ fn test_merge_2_to_1_safe_horizon() {
     const SPLITTER_INPUT_INITIAL: u16 = 3;
     const CONSUMER_INPUT_INITIAL: u16 = 6;
 
-    // With splitters present and items in buffers, horizon is clamped to 1
+    // Splitter inputs: 3 items each, total output rate = 2, so 3/2 = 1 tick
+    // (each input separately: 3 items / 2 total rate = 1 tick)
+    // Splitter output: empty, no constraint
+    // Combined with factory constraints, minimum is 1 tick
     const EXPECTED_HORIZON: u16 = 1;
 
     // Producer A
@@ -1393,10 +1402,10 @@ fn test_merge_2_to_1_safe_horizon() {
     splitter_input_b.inc_item_count(TYPE_RAW, SPLITTER_INPUT_INITIAL);
 
     let splitter = BufferedSplitter::new(
-        vec![],                                        // priority inputs
-        vec![splitter_input_a, splitter_input_b],      // rr inputs
-        vec![output_conn(12, 2)],                      // priority outputs
-        vec![],                                        // rr outputs
+        vec![],                                   // priority inputs
+        vec![splitter_input_a, splitter_input_b], // rr inputs
+        vec![output_conn(12, 2)],                 // priority outputs
+        vec![],                                   // rr outputs
     );
 
     // Consumer
@@ -1570,6 +1579,9 @@ fn test_merge_2_to_1_batch_equivalence() {
 //   - Consumer inputs: 2 / 1 = 2 ticks each
 //   - Consumer outputs: 15 / 1 = 15 ticks each
 //   - Minimum = 2 ticks (splitter input or consumer inputs)
+//
+// However, with belts and splitter that could produce (has input items),
+// we conservatively limit to 1 tick for correct belt timing.
 
 #[test]
 fn test_load_balancer_1_to_3_safe_horizon() {
@@ -1580,7 +1592,7 @@ fn test_load_balancer_1_to_3_safe_horizon() {
     const SPLITTER_INPUT_RATE: u16 = 3;
     const CONSUMER_INPUT_INITIAL: u16 = 2;
 
-    // With splitters present and items in buffers, horizon is clamped to 1
+    // With belts present and splitter with input items, horizon is limited to 1
     const EXPECTED_HORIZON: u16 = 1;
 
     // Producer

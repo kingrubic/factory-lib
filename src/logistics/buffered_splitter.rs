@@ -275,13 +275,29 @@ impl BufferedSplitter {
         self.rr_outputs.len()
     }
 
+    /// Returns true if any output buffer has items.
+    pub fn has_output_items(&self) -> bool {
+        self.priority_outputs.iter().any(|c| !c.is_empty())
+            || self.rr_outputs.iter().any(|c| !c.is_empty())
+    }
+
+    /// Returns true if any input buffer has items.
+    pub fn has_input_items(&self) -> bool {
+        self.priority_inputs.iter().any(|c| !c.is_empty())
+            || self.rr_inputs.iter().any(|c| !c.is_empty())
+    }
+
     /// Compute the maximum number of ticks that can be safely batched
-    /// while maintaining determinism (no buffer overflow/underflow).
+    /// while maintaining determinism.
     ///
-    /// The horizon is bounded by:
-    /// - Input buffers: ticks until any input empties
-    /// - Output buffers: ticks until any output fills
-    /// - Type consistency: if a type transition is pending, returns 1
+    /// The horizon is bounded by when any buffer (input or output) hits empty:
+    /// - Output buffer empty: RR type assignment is stateful. If items could flow
+    ///   through, we need tick-by-tick execution to correctly assign types.
+    /// - Output buffer could hit empty: The attached belt drains items. If empty,
+    ///   the type could switch on the next cycle (non-deterministic without running).
+    /// - Input buffer empty: Needs to wait for belt to catch up.
+    ///
+    /// We conservatively assume belts run at max rate (worst case for emptying).
     pub fn safe_horizon(&self) -> Ticks {
         // Type transition check: if any output is non-empty and
         // any input has a different type, we need tick-by-tick
@@ -289,31 +305,52 @@ impl BufferedSplitter {
             return 1;
         }
 
+        // Check if any output is empty AND there are input items that could flow.
+        // Empty outputs require tick-by-tick RR type assignment.
+        let has_input_items = self.has_input_items();
+        if has_input_items {
+            let any_output_empty = self
+                .priority_outputs
+                .iter()
+                .chain(self.rr_outputs.iter())
+                .any(|o| o.buffered_item_count() == 0);
+            if any_output_empty {
+                return 1;
+            }
+        }
+
         let mut horizon = Ticks::MAX;
 
-        // Check all input buffers for underflow
-        for input in &self.priority_inputs {
-            if input.buffered_item_count() > 0 {
-                horizon = horizon.min(input.ticks_until_empty());
-            }
-        }
-        for input in &self.rr_inputs {
-            if input.buffered_item_count() > 0 {
-                horizon = horizon.min(input.ticks_until_empty());
+        // Check all output buffers: ticks until belt empties them
+        // An output hits empty when: buffered_item_count / belt_drain_rate ticks pass
+        for output in self.priority_outputs.iter().chain(self.rr_outputs.iter()) {
+            if output.buffered_item_count() > 0 {
+                // ticks_until_empty gives us ticks until belt drains this buffer
+                horizon = horizon.min(output.ticks_until_empty());
             }
         }
 
-        // Check all output buffers for overflow
-        for output in &self.priority_outputs {
-            let ticks = output.ticks_until_full();
-            if ticks > 0 {
-                horizon = horizon.min(ticks);
-            }
-        }
-        for output in &self.rr_outputs {
-            let ticks = output.ticks_until_full();
-            if ticks > 0 {
-                horizon = horizon.min(ticks);
+        // Check input buffers: they could empty if outputs have enough headroom
+        // to accept all input items after belts drain some output items.
+        //
+        // Conservative estimate: assume the splitter can drain inputs at the
+        // combined rate of all output belt rates (worst case throughput).
+        // Input empties in: input_count / total_output_rate ticks
+        let total_output_rate: u32 = self
+            .priority_outputs
+            .iter()
+            .chain(self.rr_outputs.iter())
+            .map(|o| o.max_rate() as u32)
+            .sum();
+
+        if total_output_rate > 0 {
+            for input in self.priority_inputs.iter().chain(self.rr_inputs.iter()) {
+                let input_count = input.buffered_item_count() as u32;
+                if input_count > 0 {
+                    // Ticks until this input could be fully drained
+                    let ticks = input_count / total_output_rate;
+                    horizon = horizon.min(ticks as Ticks);
+                }
             }
         }
 
@@ -339,10 +376,10 @@ impl BufferedSplitter {
 
         // Check if any input has a type not in outputs
         for input in self.priority_inputs.iter().chain(self.rr_inputs.iter()) {
-            if let Some(input_type) = input.current_item_type() {
-                if !output_types.contains(&input_type) {
-                    return true; // New type incoming, needs careful handling
-                }
+            if let Some(input_type) = input.current_item_type()
+                && !output_types.contains(&input_type)
+            {
+                return true; // New type incoming, needs careful handling
             }
         }
 
