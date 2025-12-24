@@ -16,6 +16,8 @@ use factory_lib::world::segment::{
 };
 use factory_lib::world::{SegmentId, World};
 
+use factory_lib::types::Ticks;
+
 /// Helper to create an output connection with a specific rate.
 fn output_conn(capacity: u16, rate: u16) -> BufferedOutputConnection {
     BufferedOutputConnection::with_rate(capacity, 1, None, rate)
@@ -51,6 +53,79 @@ fn factory_edge(
             kind: ConnectionKind::Input,
             index: to_input,
         },
+    }
+}
+
+/// Specifies a factory output connection to compare in batch equivalence tests.
+struct OutputToCheck {
+    factory_idx: usize,
+    output_idx: usize,
+}
+
+impl OutputToCheck {
+    fn new(factory_idx: usize, output_idx: usize) -> Self {
+        Self {
+            factory_idx,
+            output_idx,
+        }
+    }
+}
+
+/// Verifies that `run_batched(ticks)` produces identical results to running
+/// `run(1)` sequentially for the specified number of ticks.
+///
+/// This helper:
+/// 1. Creates two identical worlds using the provided factory function
+/// 2. Runs one with `run_batched(ticks)`, the other with `run(1)` in a loop
+/// 3. Compares the specified factory outputs for equality
+///
+/// # Arguments
+/// * `create_world` - Function that creates a fresh World instance
+/// * `ticks` - Number of ticks to simulate
+/// * `outputs` - List of (factory_idx, output_idx) pairs to compare
+/// * `test_name` - Descriptive name for assertion error messages
+fn assert_batch_equivalence<F>(
+    create_world: F,
+    ticks: Ticks,
+    outputs: &[OutputToCheck],
+    test_name: &str,
+) where
+    F: Fn() -> World,
+{
+    let mut world_batched = create_world();
+    let mut world_sequential = create_world();
+
+    // Run batched
+    world_batched.run_batched(ticks);
+
+    // Run sequential
+    for _ in 0..ticks {
+        world_sequential.run(1);
+    }
+
+    // Compare specified outputs
+    for output in outputs {
+        let batched_count = world_batched
+            .segment_mut(SegmentId(0))
+            .unwrap()
+            .factories_mut()[output.factory_idx]
+            .output_connection_mut(output.output_idx)
+            .unwrap()
+            .buffered_item_count();
+
+        let sequential_count = world_sequential
+            .segment_mut(SegmentId(0))
+            .unwrap()
+            .factories_mut()[output.factory_idx]
+            .output_connection_mut(output.output_idx)
+            .unwrap()
+            .buffered_item_count();
+
+        assert_eq!(
+            batched_count, sequential_count,
+            "{}: factory[{}].output[{}] - batched ({}) != sequential ({})",
+            test_name, output.factory_idx, output.output_idx, batched_count, sequential_count
+        );
     }
 }
 
@@ -110,7 +185,6 @@ fn test_lone_producer_safe_horizon() {
 #[test]
 fn test_lone_producer_batch_equivalence() {
     const ITEM_TYPE: u16 = 1;
-    const TICKS_TO_RUN: u16 = 30;
 
     fn create_lone_producer() -> World {
         let factory = Factory::new(FactoryCoreParams {
@@ -140,37 +214,11 @@ fn test_lone_producer_batch_equivalence() {
         world
     }
 
-    let mut world_batched = create_lone_producer();
-    let mut world_sequential = create_lone_producer();
-
-    // Run batched
-    world_batched.run_batched(TICKS_TO_RUN);
-
-    // Run sequential
-    for _ in 0..TICKS_TO_RUN {
-        world_sequential.run(1);
-    }
-
-    let batched_output = world_batched
-        .segment_mut(SegmentId(0))
-        .unwrap()
-        .factories_mut()[0]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    let sequential_output = world_sequential
-        .segment_mut(SegmentId(0))
-        .unwrap()
-        .factories_mut()[0]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    assert_eq!(
-        batched_output, sequential_output,
-        "Lone producer: batched ({}) != sequential ({})",
-        batched_output, sequential_output
+    assert_batch_equivalence(
+        create_lone_producer,
+        30,
+        &[OutputToCheck::new(0, 0)],
+        "Lone producer",
     );
 }
 
@@ -277,7 +325,6 @@ fn test_linear_chain_safe_horizon() {
 fn test_linear_chain_batch_equivalence() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
-    const TICKS_TO_RUN: u16 = 50;
 
     fn create_linear_chain() -> World {
         let factory_a = Factory::new(FactoryCoreParams {
@@ -328,36 +375,11 @@ fn test_linear_chain_batch_equivalence() {
         world
     }
 
-    let mut world_batched = create_linear_chain();
-    let mut world_sequential = create_linear_chain();
-
-    world_batched.run_batched(TICKS_TO_RUN);
-
-    for _ in 0..TICKS_TO_RUN {
-        world_sequential.run(1);
-    }
-
-    // Compare Factory B's output
-    let batched_output = world_batched
-        .segment_mut(SegmentId(0))
-        .unwrap()
-        .factories_mut()[1]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    let sequential_output = world_sequential
-        .segment_mut(SegmentId(0))
-        .unwrap()
-        .factories_mut()[1]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    assert_eq!(
-        batched_output, sequential_output,
-        "Linear chain: batched output ({}) != sequential output ({})",
-        batched_output, sequential_output
+    assert_batch_equivalence(
+        create_linear_chain,
+        50,
+        &[OutputToCheck::new(1, 0)], // Factory B's output
+        "Linear chain",
     );
 }
 
@@ -498,7 +520,6 @@ fn test_convergent_batch_equivalence() {
     const TYPE_A: u16 = 1;
     const TYPE_B: u16 = 2;
     const TYPE_C: u16 = 3;
-    const TICKS_TO_RUN: u16 = 60;
 
     fn create_convergent() -> World {
         let factory_a = Factory::new(FactoryCoreParams {
@@ -570,36 +591,11 @@ fn test_convergent_batch_equivalence() {
         world
     }
 
-    let mut world_batched = create_convergent();
-    let mut world_sequential = create_convergent();
-
-    world_batched.run_batched(TICKS_TO_RUN);
-
-    for _ in 0..TICKS_TO_RUN {
-        world_sequential.run(1);
-    }
-
-    // Compare Factory C's output
-    let batched_output = world_batched
-        .segment_mut(SegmentId(0))
-        .unwrap()
-        .factories_mut()[2]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    let sequential_output = world_sequential
-        .segment_mut(SegmentId(0))
-        .unwrap()
-        .factories_mut()[2]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    assert_eq!(
-        batched_output, sequential_output,
-        "Convergent: batched output ({}) != sequential output ({})",
-        batched_output, sequential_output
+    assert_batch_equivalence(
+        create_convergent,
+        60,
+        &[OutputToCheck::new(2, 0)], // Factory C's output
+        "Convergent",
     );
 }
 
@@ -830,8 +826,6 @@ fn test_three_layer_batch_equivalence() {
     const FINAL_1: u16 = 21;
     const FINAL_2: u16 = 22;
 
-    const TICKS_TO_RUN: u16 = 100;
-
     fn create_three_layer() -> World {
         let raw_types = [RAW_1, RAW_2, RAW_3, RAW_4];
         let inter_types = [INTER_1, INTER_2, INTER_3, INTER_4];
@@ -964,47 +958,11 @@ fn test_three_layer_batch_equivalence() {
         world
     }
 
-    let mut world_batched = create_three_layer();
-    let mut world_sequential = create_three_layer();
-
-    world_batched.run_batched(TICKS_TO_RUN);
-
-    for _ in 0..TICKS_TO_RUN {
-        world_sequential.run(1);
-    }
-
-    // Compare final outputs from F1 and F2
-    let segment_b = world_batched.segment_mut(SegmentId(0)).unwrap();
-    let segment_s = world_sequential.segment_mut(SegmentId(0)).unwrap();
-
-    let f1_batched = segment_b.factories_mut()[8]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-    let f1_sequential = segment_s.factories_mut()[8]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    let f2_batched = segment_b.factories_mut()[9]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-    let f2_sequential = segment_s.factories_mut()[9]
-        .output_connection_mut(0)
-        .unwrap()
-        .buffered_item_count();
-
-    assert_eq!(
-        f1_batched, f1_sequential,
-        "Three-layer F1: batched ({}) != sequential ({})",
-        f1_batched, f1_sequential
-    );
-
-    assert_eq!(
-        f2_batched, f2_sequential,
-        "Three-layer F2: batched ({}) != sequential ({})",
-        f2_batched, f2_sequential
+    assert_batch_equivalence(
+        create_three_layer,
+        100,
+        &[OutputToCheck::new(8, 0), OutputToCheck::new(9, 0)], // F1 and F2 outputs
+        "Three-layer",
     );
 }
 
