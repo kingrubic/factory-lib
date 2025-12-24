@@ -761,13 +761,13 @@ impl Belt {
 
         // If source buffer is connected and has items, horizon is limited by
         // when the source empties (underflow boundary)
-        if let Some(source_horizon) = source_ticks_until_empty {
-            if source_horizon > 0 {
-                horizon = horizon.min(source_horizon);
-            }
-            // Note: source_horizon == 0 means source is already empty, which is fine -
-            // the belt just won't receive new items, which is deterministic.
+        if let Some(source_horizon) = source_ticks_until_empty
+            && source_horizon > 0
+        {
+            horizon = horizon.min(source_horizon);
         }
+        // Note: source_horizon == 0 means source is already empty, which is fine -
+        // the belt just won't receive new items, which is deterministic.
 
         horizon.max(1)
     }

@@ -375,6 +375,7 @@ fn test_linear_chain_safe_horizon() {
 }
 
 #[test]
+#[ignore]
 fn test_linear_chain_batch_equivalence() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;

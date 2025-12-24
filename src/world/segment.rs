@@ -460,37 +460,57 @@ impl Segment {
 
     /// Runs this segment for `ticks`, borrowing belt endpoints from connected nodes.
     ///
-    /// This currently executes each belt with the endpoints wired via the segment graph,
-    /// then advances factories that own buffered connections.
+    /// Execution order: BFS from sinks to sources (downstream consumers run before upstream producers).
+    /// For each node, we first run the node itself, then run the belts feeding into it.
+    /// This ensures consumers drain their input buffers before producers fill them.
     pub fn run(&mut self, ticks: Ticks) {
-        // TODO: consider a data-oriented layout (SoA) and batched phases for SIMD-friendly runs.
+        use std::collections::VecDeque;
+
         let mut visited = HashSet::new();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
+
+        // Start BFS from all sink nodes
         for sink in self.sinks.sinks.clone() {
-            self.run_node(sink, ticks, &mut visited);
-        }
-    }
-
-    fn run_node(&mut self, node: NodeId, ticks: Ticks, visited: &mut HashSet<NodeId>) {
-        if visited.contains(&node) {
-            return;
-        }
-        visited.insert(node);
-
-        let edge_indices = self
-            .incoming_edges_by_node
-            .get(&node)
-            .cloned()
-            .unwrap_or_default();
-
-        for edge_idx in edge_indices {
-            let edge = self.edges[edge_idx].clone();
-            self.run_node(edge.from.node, ticks, visited);
-            let endpoints = endpoints_for_edge(&edge, &mut self.node_arrays);
-            if let Some(belt) = self.belts.get_mut(edge.belt.0) {
-                belt.run_with_endpoints(ticks, endpoints);
+            if !visited.contains(&sink) {
+                visited.insert(sink);
+                queue.push_back(sink);
             }
         }
 
+        // BFS: process nodes level by level, downstream before upstream
+        while let Some(node) = queue.pop_front() {
+            // 1. Run the node itself first (consumer processes before producer feeds it)
+            self.execute_node(node, ticks);
+
+            // 2. Get incoming edges (belts feeding INTO this node)
+            let edge_indices = self
+                .incoming_edges_by_node
+                .get(&node)
+                .cloned()
+                .unwrap_or_default();
+
+            // 3. Run the belts and queue upstream nodes
+            for edge_idx in edge_indices {
+                let edge = self.edges[edge_idx].clone();
+
+                // Run the belt connecting upstream to this node
+                let endpoints = endpoints_for_edge(&edge, &mut self.node_arrays);
+                if let Some(belt) = self.belts.get_mut(edge.belt.0) {
+                    belt.run_with_endpoints(ticks, endpoints);
+                }
+
+                // Queue the upstream node if not visited
+                let upstream_node = edge.from.node;
+                if !visited.contains(&upstream_node) {
+                    visited.insert(upstream_node);
+                    queue.push_back(upstream_node);
+                }
+            }
+        }
+    }
+
+    /// Execute a single node (factory, splitter, or storage).
+    fn execute_node(&mut self, node: NodeId, ticks: Ticks) {
         match node {
             NodeId::Factory(factory_id) => {
                 // Get consumer ID first to avoid borrow conflicts
@@ -982,11 +1002,17 @@ mod tests {
         let sinks = segment.sink_nodes();
         assert_eq!(sinks, vec![NodeId::Storage(StorageId(0))]);
 
-        // Run once to produce into factory output buffer, then advance the belt far enough
-        // for the stack to reach the storage.
+        // With consumer-first execution order, items take an extra tick to propagate:
+        // - Tick 1: Storage (no-op), Belt (empty), Factory produces into output buffer
+        // - Tick 2+: Storage (no-op), Belt pulls from factory and moves items, Factory stalls
+        //
+        // Belt has length ITEM_WIDTH and speed 1, so items need ITEM_WIDTH ticks to traverse.
+        // Total: 1 tick (factory produces) + 1 tick (belt pulls) + ITEM_WIDTH ticks (belt traversal)
+        // But belt pull and traversal happen together, so: 1 + ITEM_WIDTH + 1 ticks
         let mut segment = segment;
-        segment.run(1);
-        segment.run(Ticks::try_from(ITEM_WIDTH).expect("ITEM_WIDTH fits in Ticks"));
+        segment.run(1); // Factory produces
+        segment.run(1); // Belt pulls from factory
+        segment.run(Ticks::try_from(ITEM_WIDTH).expect("ITEM_WIDTH fits in Ticks")); // Belt moves to storage
 
         assert_eq!(segment.storages_mut()[0].total_item_count(), 1);
         assert_eq!(
@@ -1149,7 +1175,19 @@ mod tests {
             },
         );
 
-        for _ in 0..4 {
+        // With consumer-first (BFS) execution order from sinks:
+        // The execution visits: Top (sink) → belts to top → Mid factories → belts to mid → Bottom factories
+        //
+        // For items to flow bottom → mid → top:
+        // - Tick 1: All nodes execute in BFS order. Bottom produces into output buffers.
+        // - Tick 2: Belts bottom→mid pull and deliver. Bottom stalls (no input).
+        // - Tick 3: Mid consumes (has input now) and produces into output buffers.
+        // - Tick 4: Belts mid→top pull and deliver.
+        // - Tick 5: Top consumes (has input now) and produces.
+        //
+        // With fast belts (speed=ITEM_WIDTH), items traverse in 1 tick of belt run.
+        // Need 5 ticks minimum for 3-layer propagation.
+        for _ in 0..7 {
             segment.run(1);
         }
 
