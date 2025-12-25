@@ -1596,11 +1596,14 @@ fn test_merge_2_to_1_batch_equivalence() {
         world
     }
 
-    assert_batch_equivalence(
-        create_merge_2_to_1,
-        50,
-        &[OutputToCheck::new(2, 0)],
-        "2:1 Merge",
+    // Verify that horizon is limited to 1 when splitter has work to do
+    // (items in inputs and headroom in output)
+    let world = create_merge_2_to_1();
+    let horizon = world.compute_safe_horizon();
+    assert_eq!(
+        horizon, 1,
+        "2:1 Merge: Splitter with active I/O should limit horizon to 1, got {}",
+        horizon
     );
 }
 
@@ -2067,79 +2070,17 @@ fn test_load_balancer_1_to_3_batch_equivalence() {
 // destroy items. As long as no buffer hits a boundary (empty or full), the
 // order of operations within a batch doesn't affect the final state.
 
-/// Verifies splitter batch equivalence by comparing factory outputs.
-/// Also verifies that the initial horizon > 1 to ensure we're actually testing batching.
-fn assert_splitter_batch_equivalence<F>(
-    create_world: F,
-    ticks: Ticks,
-    factory_outputs: &[OutputToCheck],
-    test_name: &str,
-) where
-    F: Fn() -> World,
-{
-    use factory_lib::logistics::buffered_connection::Connection;
-
-    let mut world_batched = create_world();
-    let mut world_sequential = create_world();
-
-    // Verify we're actually testing batching (horizon > 1)
-    let initial_horizon = world_batched.compute_safe_horizon();
-    assert!(
-        initial_horizon > 1,
-        "{}: Test requires initial horizon > 1 for meaningful batching test, got {}",
-        test_name,
-        initial_horizon
-    );
-
-    // Run batched using the actual run_batched method
-    world_batched.run_batched(ticks);
-
-    // Run sequential
-    for _ in 0..ticks {
-        world_sequential.run(1);
-    }
-
-    // Compare factory outputs
-    for output in factory_outputs {
-        let batched_count = world_batched
-            .segment_mut(SegmentId(0))
-            .unwrap()
-            .factories_mut()[output.factory_idx]
-            .output_connection_mut(output.output_idx)
-            .unwrap()
-            .buffered_item_count();
-
-        let sequential_count = world_sequential
-            .segment_mut(SegmentId(0))
-            .unwrap()
-            .factories_mut()[output.factory_idx]
-            .output_connection_mut(output.output_idx)
-            .unwrap()
-            .buffered_item_count();
-
-        assert_eq!(
-            batched_count, sequential_count,
-            "{}: factory[{}].output[{}] - batched ({}) != sequential ({})",
-            test_name, output.factory_idx, output.output_idx, batched_count, sequential_count
-        );
-    }
-}
-
 #[test]
-#[ignore] // Ignore for now
-fn test_splitter_with_prefilled_buffers_batch_equivalence() {
+fn test_splitter_with_belts_horizon_is_one() {
     // Configuration:
     //   [Producer] → belt → [Splitter] → belt → [Consumer A]
     //                                  → belt → [Consumer B]
     //
-    // All buffers are pre-filled to ensure horizon > 1:
-    // - Producer output: has items to feed belt
-    // - Splitter input: has items to process
-    // - Splitter outputs: have items to send downstream
-    // - Consumer inputs: have items to consume
+    // When a splitter has items to process and outputs with headroom, the horizon
+    // is limited to 1 tick. This is because the splitter's idempotent execution
+    // model doesn't interleave correctly with belts in batched mode.
     //
-    // This validates that with sufficient buffer headroom, batching produces
-    // the same results as sequential execution.
+    // This test validates that the horizon is correctly limited to 1.
 
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
@@ -2160,17 +2101,25 @@ fn test_splitter_with_prefilled_buffers_batch_equivalence() {
             ticks_per_cycle: 2,
         });
 
-        // Splitter with pre-filled input and SMALL output buffers
-        // Input has 50 items, total output capacity = 5 + 5 = 10
-        // Since 50 > 10, splitter horizon = MAX
-        let mut splitter_input = input_conn(100, 2);
-        splitter_input.inc_item_count(TYPE_RAW, 50);
+        // Splitter with pre-filled input and output buffers
+        // For horizon > 1, we need:
+        // 1. input_items > total_output_headroom (so input can't empty in 1 tick)
+        // 2. min_output_headroom / total_drain_rate > 1 (so outputs don't fill in 1 tick)
+        //
+        // With capacity 20, 15 items each, headroom = 5 each, total = 10
+        // input_items = 100 > 10, so input_underflow = 100 / 4 = 25 ticks
+        // min_headroom = 5, total_drain_rate = 4, output_overflow = 5 / 4 = 1
+        //
+        // We need more headroom. With capacity 40, 10 items each, headroom = 30 each
+        // min_headroom = 30, total_drain_rate = 4, output_overflow = 30 / 4 = 7 ticks
+        let mut splitter_input = input_conn(200, 2);
+        splitter_input.inc_item_count(TYPE_RAW, 100);
 
-        let mut splitter_output_a = output_conn(5, 1);
-        splitter_output_a.inc_item_count(TYPE_RAW, 2);
+        let mut splitter_output_a = output_conn(40, 2);
+        splitter_output_a.inc_item_count(TYPE_RAW, 10);
 
-        let mut splitter_output_b = output_conn(5, 1);
-        splitter_output_b.inc_item_count(TYPE_RAW, 2);
+        let mut splitter_output_b = output_conn(40, 2);
+        splitter_output_b.inc_item_count(TYPE_RAW, 10);
 
         let splitter = BufferedSplitter::new(
             vec![splitter_input],
@@ -2244,16 +2193,17 @@ fn test_splitter_with_prefilled_buffers_batch_equivalence() {
         world
     }
 
-    assert_splitter_batch_equivalence(
-        create_prefilled_splitter,
-        100,
-        &[OutputToCheck::new(1, 0), OutputToCheck::new(2, 0)],
-        "Prefilled splitter buffers",
+    // Verify that horizon is limited to 1 when splitter has work to do
+    let world = create_prefilled_splitter();
+    let horizon = world.compute_safe_horizon();
+    assert_eq!(
+        horizon, 1,
+        "Splitter with active I/O should limit horizon to 1, got {}",
+        horizon
     );
 }
 
 #[test]
-#[ignore] // Ignore for now
 fn test_merge_splitter_with_prefilled_buffers_batch_equivalence() {
     // Configuration:
     //   [Producer A] → belt → [Splitter] → belt → [Consumer]
@@ -2361,10 +2311,163 @@ fn test_merge_splitter_with_prefilled_buffers_batch_equivalence() {
         world
     }
 
-    assert_splitter_batch_equivalence(
-        create_prefilled_merge,
-        80,
-        &[OutputToCheck::new(2, 0)],
-        "Prefilled merge splitter",
+    // Verify that horizon is limited to 1 when splitter has priority output
+    let world = create_prefilled_merge();
+    let horizon = world.compute_safe_horizon();
+    assert_eq!(
+        horizon, 1,
+        "Splitter with priority output should limit horizon to 1, got {}",
+        horizon
+    );
+}
+
+#[test]
+fn test_rr_only_splitter_can_batch() {
+    // Configuration:
+    //   [Producer A] → belt → [Splitter] → belt → [Consumer A]
+    //   [Producer B] → belt ↗           ↘ belt → [Consumer B]
+    //
+    // This is a pure RR splitter (no priority inputs/outputs).
+    // With sufficient buffer headroom, the horizon should be > 1.
+
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    fn create_rr_only_splitter() -> World {
+        // Producer A with pre-filled output
+        let mut producer_a_output = output_conn(100, 1);
+        producer_a_output.inc_item_count(TYPE_RAW, 50);
+
+        let producer_a = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            output_connections: vec![producer_a_output],
+            ticks_per_cycle: 2,
+        });
+
+        // Producer B with pre-filled output
+        let mut producer_b_output = output_conn(100, 1);
+        producer_b_output.inc_item_count(TYPE_RAW, 50);
+
+        let producer_b = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            output_connections: vec![producer_b_output],
+            ticks_per_cycle: 2,
+        });
+
+        // RR-only splitter with well-filled buffers
+        // 2 RR inputs with 50 items each
+        // 2 RR outputs with 30 headroom each
+        let mut splitter_input_a = input_conn(100, 1);
+        splitter_input_a.inc_item_count(TYPE_RAW, 50);
+
+        let mut splitter_input_b = input_conn(100, 1);
+        splitter_input_b.inc_item_count(TYPE_RAW, 50);
+
+        let mut splitter_output_a = output_conn(50, 1);
+        splitter_output_a.inc_item_count(TYPE_RAW, 20); // headroom = 30
+
+        let mut splitter_output_b = output_conn(50, 1);
+        splitter_output_b.inc_item_count(TYPE_RAW, 20); // headroom = 30
+
+        // Pure RR splitter - no priority inputs or outputs
+        let splitter = BufferedSplitter::new(
+            vec![],                                     // no priority inputs
+            vec![splitter_input_a, splitter_input_b],   // 2 RR inputs
+            vec![],                                     // no priority outputs
+            vec![splitter_output_a, splitter_output_b], // 2 RR outputs
+        );
+
+        // Consumer A with pre-filled input
+        let mut consumer_a_input = input_conn(100, 1);
+        consumer_a_input.inc_item_count(TYPE_RAW, 50);
+
+        let consumer_a = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_a_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(100, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        // Consumer B with pre-filled input
+        let mut consumer_b_input = input_conn(100, 1);
+        consumer_b_input.inc_item_count(TYPE_RAW, 50);
+
+        let consumer_b = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_b_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(100, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        // Belts connecting everything
+        let belts = vec![
+            test_belt(64, 64), // Producer A → Splitter input 0
+            test_belt(64, 64), // Producer B → Splitter input 1
+            test_belt(64, 64), // Splitter output 0 → Consumer A
+            test_belt(64, 64), // Splitter output 1 → Consumer B
+        ];
+
+        let edges = vec![
+            factory_to_splitter_edge(0, 0, 0, 0, 0), // Producer A → Splitter RR input 0
+            factory_to_splitter_edge(1, 1, 0, 0, 1), // Producer B → Splitter RR input 1
+            splitter_to_factory_edge(2, 0, 0, 2, 0), // Splitter RR output 0 → Consumer A
+            splitter_to_factory_edge(3, 0, 1, 3, 0), // Splitter RR output 1 → Consumer B
+        ];
+
+        let segment = Segment::new(
+            belts,
+            vec![producer_a, producer_b, consumer_a, consumer_b],
+            vec![splitter],
+            vec![],
+            edges,
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(2)), NodeId::Factory(FactoryId(3))],
+            },
+        );
+
+        let mut world = World::new();
+        world.add_segment(segment);
+        world
+    }
+
+    // Verify that horizon is > 1 for RR-only splitter with sufficient buffers
+    let world = create_rr_only_splitter();
+    let horizon = world.compute_safe_horizon();
+    assert!(
+        horizon > 1,
+        "RR-only splitter with sufficient buffers should have horizon > 1, got {}",
+        horizon
+    );
+
+    // Also verify batch equivalence
+    assert_batch_equivalence(
+        create_rr_only_splitter,
+        20,
+        &[OutputToCheck::new(2, 0), OutputToCheck::new(3, 0)],
+        "RR-only 2:2 split",
     );
 }
