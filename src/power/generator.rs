@@ -43,14 +43,63 @@ impl ConstantGenerator {
             return 0;
         }
 
-        if *buffer < self.refill_threshold {
-            *buffer = self.buffer_capacity;
+        if ticks == 0 {
+            return 0;
         }
 
-        let desired = self.output_per_tick * ticks as u64;
-        let produced = desired.min(*buffer);
-        *buffer -= produced;
+        let rate = self.output_per_tick;
+        if rate == 0 {
+            if *buffer < self.refill_threshold {
+                *buffer = self.buffer_capacity;
+            }
+            return 0;
+        }
+
+        let mut remaining = ticks as u64;
+        let mut produced = 0;
+        while remaining > 0 {
+            if *buffer < self.refill_threshold {
+                *buffer = self.buffer_capacity;
+            }
+
+            if self.refill_threshold == 0 && *buffer == 0 {
+                break;
+            }
+
+            let block = if self.refill_threshold == 0 {
+                ticks_to_drain(*buffer, rate)
+            } else {
+                ticks_until_refill(*buffer, rate, self.refill_threshold)
+            }
+            .min(remaining);
+
+            let desired = rate.saturating_mul(block);
+            let produced_block = desired.min(*buffer);
+            *buffer -= produced_block;
+            produced += produced_block;
+            remaining -= block;
+
+            if self.refill_threshold == 0 && *buffer == 0 {
+                break;
+            }
+        }
+
         produced
+    }
+
+    /// Returns the max ticks that can be batched given the current buffer state.
+    pub fn safe_horizon(&self, buffer: Energy) -> Ticks {
+        if !self.enabled || self.output_per_tick == 0 {
+            return Ticks::MAX;
+        }
+
+        let available = if self.refill_threshold == 0 {
+            buffer
+        } else {
+            Energy::MAX
+        };
+
+        ticks_from_energy(available, self.output_per_tick)
     }
 
     /// Enables or disables the generator.
@@ -144,31 +193,65 @@ impl FuelGenerator {
             return 0;
         }
 
-        if *buffer < self.refill_threshold {
-            // assume we have the correct fuel type, as the connection filters it
-            debug_assert_eq!(self.fuel_input.item_filter(), Some(&[self.fuel_type][..]));
+        if ticks == 0 {
+            return 0;
+        }
 
-            if self.fuel_input.current_item_type() == Some(self.fuel_type)
-                && self.joules_per_fuel_item > 0
-            {
-                let missing = self.buffer_capacity.saturating_sub(*buffer);
-                let fuel_needed = missing.div_ceil(self.joules_per_fuel_item);
-                let available_fuel = self.fuel_input.buffered_item_count() as u64;
-                let fuel_to_consume = available_fuel.min(fuel_needed) as u16;
+        let rate = self.max_output_per_tick;
+        if rate == 0 {
+            if *buffer < self.refill_threshold {
+                self.try_refill(buffer);
+            }
+            return 0;
+        }
 
-                if fuel_to_consume > 0 {
-                    let leftover = self.fuel_input.dec_item_count(fuel_to_consume);
-                    let consumed = fuel_to_consume - leftover;
-                    let added = consumed as u64 * self.joules_per_fuel_item;
-                    *buffer = (*buffer + added).min(self.buffer_capacity);
+        let mut remaining = ticks as u64;
+        let mut produced = 0;
+        while remaining > 0 {
+            if *buffer < self.refill_threshold {
+                let refilled = self.try_refill(buffer);
+                if !refilled && *buffer == 0 {
+                    break;
                 }
+            }
+
+            let block = if self.refill_threshold == 0 || *buffer < self.refill_threshold {
+                ticks_to_drain(*buffer, rate)
+            } else {
+                ticks_until_refill(*buffer, rate, self.refill_threshold)
+            }
+            .min(remaining);
+
+            let desired = rate.saturating_mul(block);
+            let produced_block = desired.min(*buffer);
+            *buffer -= produced_block;
+            produced += produced_block;
+            remaining -= block;
+
+            if self.refill_threshold == 0 && *buffer == 0 {
+                break;
             }
         }
 
-        let desired = self.max_output_per_tick * ticks as u64;
-        let produced = desired.min(*buffer);
-        *buffer -= produced;
         produced
+    }
+
+    /// Returns the max ticks that can be batched given the current buffer and fuel state.
+    pub fn safe_horizon(&self, buffer: Energy) -> Ticks {
+        if !self.enabled || self.max_output_per_tick == 0 {
+            return Ticks::MAX;
+        }
+
+        let mut available = buffer;
+        if self.refill_threshold > 0
+            && self.joules_per_fuel_item > 0
+            && self.fuel_input.current_item_type() == Some(self.fuel_type)
+        {
+            let fuel_items = self.fuel_input.buffered_item_count() as u64;
+            available = available.saturating_add(fuel_items * self.joules_per_fuel_item);
+        }
+
+        ticks_from_energy(available, self.max_output_per_tick)
     }
 
     /// Enables or disables the generator.
@@ -205,6 +288,64 @@ impl FuelGenerator {
     pub fn refill_threshold(&self) -> Energy {
         self.refill_threshold
     }
+
+    fn try_refill(&mut self, buffer: &mut Energy) -> bool {
+        if *buffer >= self.refill_threshold {
+            return false;
+        }
+
+        // assume we have the correct fuel type, as the connection filters it
+        debug_assert_eq!(self.fuel_input.item_filter(), Some(&[self.fuel_type][..]));
+
+        if self.fuel_input.current_item_type() != Some(self.fuel_type)
+            || self.joules_per_fuel_item == 0
+        {
+            return false;
+        }
+
+        let missing = self.buffer_capacity.saturating_sub(*buffer);
+        if missing == 0 {
+            return false;
+        }
+
+        let fuel_needed = missing.div_ceil(self.joules_per_fuel_item);
+        let available_fuel = self.fuel_input.buffered_item_count() as u64;
+        let fuel_to_consume = available_fuel.min(fuel_needed) as u16;
+        if fuel_to_consume == 0 {
+            return false;
+        }
+
+        let leftover = self.fuel_input.dec_item_count(fuel_to_consume);
+        let consumed = fuel_to_consume - leftover;
+        let added = consumed as u64 * self.joules_per_fuel_item;
+        let before = *buffer;
+        *buffer = (*buffer + added).min(self.buffer_capacity);
+        *buffer > before
+    }
+}
+
+fn ticks_until_refill(buffer: Energy, rate: Energy, threshold: Energy) -> u64 {
+    if rate == 0 || buffer < threshold {
+        return 0;
+    }
+    let diff = buffer - threshold;
+    (diff / rate) + 1
+}
+
+fn ticks_to_drain(buffer: Energy, rate: Energy) -> u64 {
+    if rate == 0 || buffer == 0 {
+        return 0;
+    }
+    buffer.div_ceil(rate)
+}
+
+fn ticks_from_energy(available: Energy, rate: Energy) -> Ticks {
+    if available == 0 || rate == 0 {
+        return Ticks::MAX;
+    }
+    let ticks = available.div_ceil(rate);
+    let capped = ticks.min(Ticks::MAX as u64);
+    capped as Ticks
 }
 
 #[cfg(test)]
@@ -217,6 +358,28 @@ mod tests {
         let mut buffer = 0;
         assert_eq!(generator.produce(1, &mut buffer), 100);
         assert_eq!(generator.produce(5, &mut buffer), 500);
+    }
+
+    #[test]
+    fn constant_generator_batches_across_refills() {
+        let generator = ConstantGenerator::new(100, 250, 200);
+        let mut buffer = 0;
+
+        let produced = generator.produce(5, &mut buffer);
+        assert_eq!(produced, 500);
+        assert_eq!(buffer, 150);
+    }
+
+    #[test]
+    fn constant_generator_safe_horizon_unbounded_with_refill() {
+        let generator = ConstantGenerator::new(100, 250, 200);
+        assert_eq!(generator.safe_horizon(0), Ticks::MAX);
+    }
+
+    #[test]
+    fn constant_generator_safe_horizon_tracks_buffer_without_refill() {
+        let generator = ConstantGenerator::new(100, 250, 0);
+        assert_eq!(generator.safe_horizon(250), 3);
     }
 
     #[test]
@@ -239,6 +402,34 @@ mod tests {
         let energy = generator.produce(1, &mut buffer);
         assert_eq!(energy, 500); // Capped at max_output_per_tick
         assert_eq!(generator.fuel_input().buffered_item_count(), 9);
+    }
+
+    #[test]
+    fn fuel_generator_batches_across_refills() {
+        let mut generator = FuelGenerator::new(1, 100, 100, 100, 300, 200);
+        let mut buffer = 0;
+        generator.fuel_input_mut().inc_item_count(1, 10);
+
+        let produced = generator.produce(5, &mut buffer);
+        assert_eq!(produced, 500);
+        assert_eq!(buffer, 200);
+        assert_eq!(generator.fuel_input().buffered_item_count(), 3);
+    }
+
+    #[test]
+    fn fuel_generator_safe_horizon_includes_fuel_energy() {
+        let mut generator = FuelGenerator::new(1, 100, 100, 100, 300, 200);
+        generator.fuel_input_mut().inc_item_count(1, 3);
+
+        assert_eq!(generator.safe_horizon(50), 4);
+    }
+
+    #[test]
+    fn fuel_generator_safe_horizon_ignores_wrong_fuel() {
+        let mut generator = FuelGenerator::new(1, 100, 100, 100, 300, 200);
+        generator.fuel_input_mut().inc_item_count(2, 5);
+
+        assert_eq!(generator.safe_horizon(150), 2);
     }
 
     #[test]

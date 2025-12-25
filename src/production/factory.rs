@@ -139,16 +139,6 @@ impl Factory {
         self.output_connections.get_mut(index)
     }
 
-    /// Returns a reference to all input connections.
-    pub fn input_connections(&self) -> &[BufferedInputConnection] {
-        &self.input_connections
-    }
-
-    /// Returns a reference to all output connections.
-    pub fn output_connections(&self) -> &[BufferedOutputConnection] {
-        &self.output_connections
-    }
-
     /// Compute the maximum number of ticks that can be safely batched
     /// while maintaining determinism (no buffer overflow/underflow).
     ///

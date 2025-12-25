@@ -41,23 +41,23 @@ impl ConnectionState {
     }
 
     /// Ticks until this buffer would underflow at max consumption rate.
-    /// Returns Ticks::MAX if buffer is empty (already at boundary).
+    /// Returns 0 if the buffer is already empty.
     fn ticks_until_empty(&self) -> Ticks {
         let level = self.buffered_item_count();
         if level == 0 {
             return 0;
         }
-        (level / self.max_rate) as Ticks
+        (level.div_ceil(self.max_rate)) as Ticks
     }
 
     /// Ticks until this buffer would overflow at max production rate.
-    /// Returns Ticks::MAX if buffer is full (already at boundary).
+    /// Returns 0 if the buffer is already full.
     fn ticks_until_full(&self) -> Ticks {
         let headroom = self.max_acceptable_item_count();
         if headroom == 0 {
             return 0;
         }
-        (headroom / self.max_rate) as Ticks
+        (headroom.div_ceil(self.max_rate)) as Ticks
     }
 
     fn item_filter(&self) -> Option<&[ItemType]> {
@@ -748,6 +748,27 @@ mod tests {
 
         assert!(connection.accept_stack(&stack));
         assert_eq!(connection.buffered_item_count(), 6);
+    }
+
+    #[test]
+    fn ticks_until_empty_rounds_up() {
+        let mut connection = BufferedInputConnection::with_rate(10, None, 4);
+        connection.inc_item_count(1, 1);
+
+        assert_eq!(connection.ticks_until_empty(), 1);
+        assert_eq!(
+            BufferedInputConnection::with_rate(10, None, 4).ticks_until_empty(),
+            0
+        );
+    }
+
+    #[test]
+    fn ticks_until_full_rounds_up() {
+        let mut connection = BufferedOutputConnection::with_rate(10, 1, None, 4);
+        assert_eq!(connection.ticks_until_full(), 3);
+
+        connection.inc_item_count(1, 10);
+        assert_eq!(connection.ticks_until_full(), 0);
     }
 
     #[test]

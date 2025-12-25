@@ -724,16 +724,6 @@ impl Belt {
             .sum()
     }
 
-    /// Returns the belt's movement speed (distance units per tick).
-    pub fn speed(&self) -> u32 {
-        self.speed
-    }
-
-    /// Returns the belt's total length in distance units.
-    pub fn length(&self) -> u32 {
-        self.length
-    }
-
     /// Returns the empty space at the front of the belt (distance units).
     pub fn empty_space_front(&self) -> u32 {
         self.empty_space_front

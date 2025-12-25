@@ -560,11 +560,6 @@ impl Segment {
         &mut self.power_buffers
     }
 
-    /// Returns a reference to the belts in this segment.
-    pub fn belts(&self) -> &[Belt] {
-        &self.belts
-    }
-
     /// Compute the minimum safe horizon across all nodes in this segment.
     ///
     /// The safe horizon is the maximum number of ticks that can be batched
@@ -658,6 +653,13 @@ impl Segment {
             self.run(batch);
             remaining -= batch;
         }
+    }
+
+    /// Execute a single batch up to the safe horizon.
+    pub fn run_batched_once(&mut self, batch: Ticks) -> Ticks {
+        let batch = self.compute_safe_horizon().min(batch);
+        self.run(batch);
+        batch
     }
 
     /// Build a BufferHorizonData structure from the segment's buffers.

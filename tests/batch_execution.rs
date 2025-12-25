@@ -12,7 +12,8 @@ use factory_lib::logistics::buffered_connection::Connection;
 use factory_lib::logistics::{
     Belt, BufferedInputConnection, BufferedOutputConnection, BufferedSplitter,
 };
-use factory_lib::production::{Factory, FactoryCoreParams};
+use factory_lib::power::{FuelGenerator, GeneratorId, PowerNetwork};
+use factory_lib::production::{Factory, FactoryCoreParams, FactoryPowerParams};
 use factory_lib::types::{ItemBatch, Ticks};
 use factory_lib::world::segment::{
     BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, Segment, SegmentSinks,
@@ -124,8 +125,9 @@ impl OutputToCheck {
 ///
 /// This helper:
 /// 1. Creates two identical worlds using the provided factory function
-/// 2. Runs one with `run_batched(ticks)`, the other with `run(1)` in a loop
-/// 3. Compares the specified factory outputs for equality
+/// 2. Runs one with `run_batched_once` iteratively, the other with `run(1)` in a loop
+/// 3. Tracks batch sizes to identify where simulation might break down
+/// 4. Compares the specified factory outputs for equality
 ///
 /// # Arguments
 /// * `create_world` - Function that creates a fresh World instance
@@ -143,8 +145,17 @@ fn assert_batch_equivalence<F>(
     let mut world_batched = create_world();
     let mut world_sequential = create_world();
 
-    // Run batched
-    world_batched.run_batched(ticks);
+    // Run batched using run_batched_once to track batch sizes
+    let mut remaining = ticks;
+    let mut batch_history: Vec<(Ticks, Ticks)> = Vec::new(); // (tick_offset, batch_size)
+    let mut tick_offset: Ticks = 0;
+
+    while remaining > 0 {
+        let batch_size = world_batched.run_batched_once(remaining);
+        batch_history.push((tick_offset, batch_size));
+        tick_offset += batch_size;
+        remaining -= batch_size;
+    }
 
     // Run sequential
     for _ in 0..ticks {
@@ -169,11 +180,33 @@ fn assert_batch_equivalence<F>(
             .unwrap()
             .buffered_item_count();
 
-        assert_eq!(
-            batched_count, sequential_count,
-            "{}: factory[{}].output[{}] - batched ({}) != sequential ({})",
-            test_name, output.factory_idx, output.output_idx, batched_count, sequential_count
-        );
+        if batched_count != sequential_count {
+            let batched_yaml = world_batched
+                .segment_mut(SegmentId(0))
+                .unwrap()
+                .to_yaml()
+                .unwrap_or_else(|e| format!("Failed to serialize: {}", e));
+            let sequential_yaml = world_sequential
+                .segment_mut(SegmentId(0))
+                .unwrap()
+                .to_yaml()
+                .unwrap_or_else(|e| format!("Failed to serialize: {}", e));
+
+            panic!(
+                "{}: factory[{}].output[{}] - batched ({}) != sequential ({})\n\
+                Batch history: {:?}\n\n\
+                === BATCHED STATE ===\n{}\n\n\
+                === SEQUENTIAL STATE ===\n{}",
+                test_name,
+                output.factory_idx,
+                output.output_idx,
+                batched_count,
+                sequential_count,
+                batch_history,
+                batched_yaml,
+                sequential_yaml
+            );
+        }
     }
 }
 
@@ -375,12 +408,16 @@ fn test_linear_chain_safe_horizon() {
 }
 
 #[test]
-#[ignore]
 fn test_linear_chain_batch_equivalence() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
 
     fn create_linear_chain() -> World {
+        // Factory A output buffer starts with items so the belt can transfer
+        // immediately. This ensures horizon > 1 for meaningful batching.
+        let mut fa_output = output_conn(100, 3);
+        fa_output.inc_item_count(TYPE_RAW, 30); // Pre-fill output buffer
+
         let factory_a = Factory::new(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
@@ -388,7 +425,7 @@ fn test_linear_chain_batch_equivalence() {
                 item_type: TYPE_RAW,
                 quantity: 3,
             }],
-            output_connections: vec![output_conn(100, 3)],
+            output_connections: vec![fa_output],
             ticks_per_cycle: 2,
         });
 
@@ -1131,7 +1168,6 @@ fn test_horizon_with_full_output_buffer() {
 // we conservatively limit to 1 tick for correct belt timing.
 
 #[test]
-#[ignore = "reason: splitters broken for now"]
 fn test_split_1_to_2_safe_horizon() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
@@ -1237,7 +1273,6 @@ fn test_split_1_to_2_safe_horizon() {
 }
 
 #[test]
-#[ignore = "reason: splitters broken for now"]
 fn test_split_1_to_2_batch_equivalence() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
@@ -1360,7 +1395,6 @@ fn test_split_1_to_2_batch_equivalence() {
 //   - Minimum = 3 ticks (splitter inputs or consumer input)
 
 #[test]
-#[ignore = "reason: splitters broken for now"]
 fn test_merge_2_to_1_safe_horizon() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
@@ -1465,12 +1499,15 @@ fn test_merge_2_to_1_safe_horizon() {
 }
 
 #[test]
-#[ignore = "reason: splitters broken for now"]
 fn test_merge_2_to_1_batch_equivalence() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
 
     fn create_merge_2_to_1() -> World {
+        // Pre-fill producer outputs so belts can transfer immediately
+        let mut producer_a_output = output_conn(30, 1);
+        producer_a_output.inc_item_count(TYPE_RAW, 15);
+
         let producer_a = Factory::new(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
@@ -1478,9 +1515,12 @@ fn test_merge_2_to_1_batch_equivalence() {
                 item_type: TYPE_RAW,
                 quantity: 1,
             }],
-            output_connections: vec![output_conn(30, 1)],
+            output_connections: vec![producer_a_output],
             ticks_per_cycle: 2,
         });
+
+        let mut producer_b_output = output_conn(30, 1);
+        producer_b_output.inc_item_count(TYPE_RAW, 15);
 
         let producer_b = Factory::new(FactoryCoreParams {
             input_requirements: vec![],
@@ -1489,7 +1529,7 @@ fn test_merge_2_to_1_batch_equivalence() {
                 item_type: TYPE_RAW,
                 quantity: 1,
             }],
-            output_connections: vec![output_conn(30, 1)],
+            output_connections: vec![producer_b_output],
             ticks_per_cycle: 2,
         });
 
@@ -1499,12 +1539,17 @@ fn test_merge_2_to_1_batch_equivalence() {
         let mut splitter_input_b = input_conn(20, 1);
         splitter_input_b.inc_item_count(TYPE_RAW, 10);
 
-        let splitter = BufferedSplitter::new(
+        let mut splitter = BufferedSplitter::new(
             vec![],
             vec![splitter_input_a, splitter_input_b],
             vec![output_conn(40, 2)],
             vec![],
         );
+        // Pre-fill splitter output so belt can transfer immediately
+        splitter
+            .priority_output_mut(0)
+            .unwrap()
+            .inc_item_count(TYPE_RAW, 20);
 
         let mut consumer_input = input_conn(30, 2);
         consumer_input.inc_item_count(TYPE_RAW, 20);
@@ -1589,7 +1634,6 @@ fn test_merge_2_to_1_batch_equivalence() {
 // we conservatively limit to 1 tick for correct belt timing.
 
 #[test]
-#[ignore = "reason: splitters broken for now"]
 fn test_load_balancer_1_to_3_safe_horizon() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
@@ -1689,7 +1733,233 @@ fn test_load_balancer_1_to_3_safe_horizon() {
 }
 
 #[test]
-#[ignore = "reason: splitters broken for now"]
+fn test_safe_horizon_bounded_by_power_fuel() {
+    let mut world = World::new();
+
+    let mut generator = FuelGenerator::new(1, 10, 100, 100, 300, 200);
+    generator.fuel_input_mut().inc_item_count(1, 3);
+
+    let mut network = PowerNetwork::new();
+    let network_id = {
+        network.add_fuel_generator(generator);
+        world.add_power_network(network)
+    };
+
+    let factory = Factory::with_power(
+        FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        },
+        FactoryPowerParams {
+            energy_per_tick: 100,
+            energy_buffer_capacity: 1000,
+            network_id,
+        },
+    );
+
+    let segment = Segment::new(
+        vec![],
+        vec![factory],
+        vec![],
+        vec![],
+        vec![],
+        SegmentSinks {
+            sinks: vec![NodeId::Factory(FactoryId(0))],
+        },
+    );
+    world.add_segment(segment);
+
+    let horizon = world.compute_safe_horizon();
+    assert_eq!(horizon, 3);
+}
+
+#[test]
+fn test_powered_factory_batch_equivalence_with_fuel() {
+    fn create_world() -> World {
+        let mut world = World::new();
+
+        let mut generator = FuelGenerator::new(1, 10, 100, 100, 300, 200);
+        generator.fuel_input_mut().inc_item_count(1, 5);
+
+        let mut network = PowerNetwork::new();
+        let network_id = {
+            network.add_fuel_generator(generator);
+            world.add_power_network(network)
+        };
+
+        let factory = Factory::with_power(
+            FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![BufferedInputConnection::new(10, None)],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 1,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 100,
+                energy_buffer_capacity: 1000,
+                network_id,
+            },
+        );
+
+        let segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+        world.add_segment(segment);
+        world
+    }
+
+    assert_batch_equivalence(
+        create_world,
+        7,
+        &[OutputToCheck::new(0, 0)],
+        "powered factory with fuel batch equivalence",
+    );
+}
+
+#[test]
+fn test_powered_factory_batch_equivalence_with_buffered_power() {
+    fn create_world() -> World {
+        let mut world = World::new();
+
+        let mut generator = FuelGenerator::new(1, 10, 300, 100, 300, 200);
+        generator.fuel_input_mut().inc_item_count(1, 1);
+
+        let mut network = PowerNetwork::new();
+        let generator_id = network.add_fuel_generator(generator);
+        let network_id = world.add_power_network(network);
+
+        let factory = Factory::with_power(
+            FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![BufferedInputConnection::new(10, None)],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 1,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 50,
+                energy_buffer_capacity: 200,
+                network_id,
+            },
+        );
+
+        let segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+        world.add_segment(segment);
+
+        // Pre-fill segment power buffers with a single tick of world execution.
+        world.run(1);
+
+        // Remove remaining fuel so only the buffered energy is available.
+        {
+            let network = world.power_network_mut(network_id).unwrap();
+            let generator = network.fuel_generator_mut(generator_id).unwrap();
+            let remaining = generator.fuel_input().buffered_item_count();
+            generator.fuel_input_mut().dec_item_count(remaining);
+        }
+
+        world
+    }
+
+    assert_batch_equivalence(
+        create_world,
+        5,
+        &[OutputToCheck::new(0, 0)],
+        "powered factory with buffered power batch equivalence",
+    );
+}
+
+#[test]
+fn test_powered_factory_batch_equivalence_with_insufficient_buffer() {
+    fn create_world() -> World {
+        let mut world = World::new();
+
+        let mut generator = FuelGenerator::new(1, 10, 50, 50, 100, 10);
+        generator.fuel_input_mut().inc_item_count(1, 1);
+
+        let mut network = PowerNetwork::new();
+        let network_id = {
+            network.add_fuel_generator(generator);
+            world.add_power_network(network)
+        };
+
+        let factory = Factory::with_power(
+            FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![BufferedInputConnection::new(10, None)],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 1,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 100,
+                energy_buffer_capacity: 200,
+                network_id,
+            },
+        );
+
+        let segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+        world.add_segment(segment);
+
+        // Pre-fill buffers with a single tick, then drop fuel.
+        world.run(1);
+        let network = world.power_network_mut(network_id).unwrap();
+        let generator = network.fuel_generator_mut(GeneratorId(0)).unwrap();
+        let remaining = generator.fuel_input().buffered_item_count();
+        generator.fuel_input_mut().dec_item_count(remaining);
+
+        world
+    }
+
+    assert_batch_equivalence(
+        create_world,
+        3,
+        &[OutputToCheck::new(0, 0)],
+        "powered factory with insufficient buffered power batch equivalence",
+    );
+}
+
+#[test]
 fn test_load_balancer_1_to_3_batch_equivalence() {
     const TYPE_RAW: u16 = 1;
     const TYPE_PRODUCT: u16 = 2;
@@ -1782,5 +2052,319 @@ fn test_load_balancer_1_to_3_batch_equivalence() {
             OutputToCheck::new(3, 0),
         ],
         "1:3 Load Balancer",
+    );
+}
+
+// ============================================================================
+// Splitter Batching Tests: Validating horizon computation
+// ============================================================================
+//
+// These tests validate that splitters can be correctly batched when:
+// 1. Input buffers have sufficient items (won't underflow)
+// 2. Output buffers have sufficient headroom (won't overflow)
+//
+// Key insight: The splitter is purely redistributive - it doesn't create or
+// destroy items. As long as no buffer hits a boundary (empty or full), the
+// order of operations within a batch doesn't affect the final state.
+
+/// Verifies splitter batch equivalence by comparing factory outputs.
+/// Also verifies that the initial horizon > 1 to ensure we're actually testing batching.
+fn assert_splitter_batch_equivalence<F>(
+    create_world: F,
+    ticks: Ticks,
+    factory_outputs: &[OutputToCheck],
+    test_name: &str,
+) where
+    F: Fn() -> World,
+{
+    use factory_lib::logistics::buffered_connection::Connection;
+
+    let mut world_batched = create_world();
+    let mut world_sequential = create_world();
+
+    // Verify we're actually testing batching (horizon > 1)
+    let initial_horizon = world_batched.compute_safe_horizon();
+    assert!(
+        initial_horizon > 1,
+        "{}: Test requires initial horizon > 1 for meaningful batching test, got {}",
+        test_name,
+        initial_horizon
+    );
+
+    // Run batched using the actual run_batched method
+    world_batched.run_batched(ticks);
+
+    // Run sequential
+    for _ in 0..ticks {
+        world_sequential.run(1);
+    }
+
+    // Compare factory outputs
+    for output in factory_outputs {
+        let batched_count = world_batched
+            .segment_mut(SegmentId(0))
+            .unwrap()
+            .factories_mut()[output.factory_idx]
+            .output_connection_mut(output.output_idx)
+            .unwrap()
+            .buffered_item_count();
+
+        let sequential_count = world_sequential
+            .segment_mut(SegmentId(0))
+            .unwrap()
+            .factories_mut()[output.factory_idx]
+            .output_connection_mut(output.output_idx)
+            .unwrap()
+            .buffered_item_count();
+
+        assert_eq!(
+            batched_count, sequential_count,
+            "{}: factory[{}].output[{}] - batched ({}) != sequential ({})",
+            test_name, output.factory_idx, output.output_idx, batched_count, sequential_count
+        );
+    }
+}
+
+#[test]
+#[ignore] // Ignore for now
+fn test_splitter_with_prefilled_buffers_batch_equivalence() {
+    // Configuration:
+    //   [Producer] → belt → [Splitter] → belt → [Consumer A]
+    //                                  → belt → [Consumer B]
+    //
+    // All buffers are pre-filled to ensure horizon > 1:
+    // - Producer output: has items to feed belt
+    // - Splitter input: has items to process
+    // - Splitter outputs: have items to send downstream
+    // - Consumer inputs: have items to consume
+    //
+    // This validates that with sufficient buffer headroom, batching produces
+    // the same results as sequential execution.
+
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    fn create_prefilled_splitter() -> World {
+        // Producer with pre-filled output buffer
+        let mut producer_output = output_conn(100, 2);
+        producer_output.inc_item_count(TYPE_RAW, 50);
+
+        let producer = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 2,
+            }],
+            output_connections: vec![producer_output],
+            ticks_per_cycle: 2,
+        });
+
+        // Splitter with pre-filled input and SMALL output buffers
+        // Input has 50 items, total output capacity = 5 + 5 = 10
+        // Since 50 > 10, splitter horizon = MAX
+        let mut splitter_input = input_conn(100, 2);
+        splitter_input.inc_item_count(TYPE_RAW, 50);
+
+        let mut splitter_output_a = output_conn(5, 1);
+        splitter_output_a.inc_item_count(TYPE_RAW, 2);
+
+        let mut splitter_output_b = output_conn(5, 1);
+        splitter_output_b.inc_item_count(TYPE_RAW, 2);
+
+        let splitter = BufferedSplitter::new(
+            vec![splitter_input],
+            vec![],
+            vec![],
+            vec![splitter_output_a, splitter_output_b],
+        );
+
+        // Consumer A with pre-filled input (enough to not starve)
+        let mut consumer_a_input = input_conn(50, 1);
+        consumer_a_input.inc_item_count(TYPE_RAW, 30);
+
+        let consumer_a = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_a_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(100, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        // Consumer B with pre-filled input (enough to not starve)
+        let mut consumer_b_input = input_conn(50, 1);
+        consumer_b_input.inc_item_count(TYPE_RAW, 30);
+
+        let consumer_b = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            input_connections: vec![consumer_b_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(100, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        // Fast belts to minimize traversal time
+        let belts = vec![
+            test_belt(64, 64), // Producer → Splitter
+            test_belt(64, 64), // Splitter → Consumer A
+            test_belt(64, 64), // Splitter → Consumer B
+        ];
+
+        let edges = vec![
+            factory_to_splitter_edge(0, 0, 0, 0, 0),
+            splitter_to_factory_edge(1, 0, 0, 1, 0),
+            splitter_to_factory_edge(2, 0, 1, 2, 0),
+        ];
+
+        let segment = Segment::new(
+            belts,
+            vec![producer, consumer_a, consumer_b],
+            vec![splitter],
+            vec![],
+            edges,
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(1)), NodeId::Factory(FactoryId(2))],
+            },
+        );
+
+        let mut world = World::new();
+        world.add_segment(segment);
+        world
+    }
+
+    assert_splitter_batch_equivalence(
+        create_prefilled_splitter,
+        100,
+        &[OutputToCheck::new(1, 0), OutputToCheck::new(2, 0)],
+        "Prefilled splitter buffers",
+    );
+}
+
+#[test]
+#[ignore] // Ignore for now
+fn test_merge_splitter_with_prefilled_buffers_batch_equivalence() {
+    // Configuration:
+    //   [Producer A] → belt → [Splitter] → belt → [Consumer]
+    //   [Producer B] → belt ↗
+    //
+    // All buffers are pre-filled to ensure horizon > 1.
+
+    const TYPE_RAW: u16 = 1;
+    const TYPE_PRODUCT: u16 = 2;
+
+    fn create_prefilled_merge() -> World {
+        // Producer A with pre-filled output
+        let mut producer_a_output = output_conn(80, 1);
+        producer_a_output.inc_item_count(TYPE_RAW, 40);
+
+        let producer_a = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            output_connections: vec![producer_a_output],
+            ticks_per_cycle: 2,
+        });
+
+        // Producer B with pre-filled output
+        let mut producer_b_output = output_conn(80, 1);
+        producer_b_output.inc_item_count(TYPE_RAW, 40);
+
+        let producer_b = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 1,
+            }],
+            output_connections: vec![producer_b_output],
+            ticks_per_cycle: 2,
+        });
+
+        // Splitter (merger) with pre-filled inputs and SMALL output
+        // Each input has 50 items, total output capacity = 10
+        // Since min(50, 50) = 50 > 10, splitter horizon = MAX
+        let mut splitter_input_a = input_conn(100, 1);
+        splitter_input_a.inc_item_count(TYPE_RAW, 50);
+
+        let mut splitter_input_b = input_conn(100, 1);
+        splitter_input_b.inc_item_count(TYPE_RAW, 50);
+
+        let mut splitter_output = output_conn(10, 2);
+        splitter_output.inc_item_count(TYPE_RAW, 5);
+
+        let splitter = BufferedSplitter::new(
+            vec![],
+            vec![splitter_input_a, splitter_input_b],
+            vec![splitter_output],
+            vec![],
+        );
+
+        // Consumer with pre-filled input (enough to not starve)
+        let mut consumer_input = input_conn(100, 2);
+        consumer_input.inc_item_count(TYPE_RAW, 50);
+
+        let consumer = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: TYPE_RAW,
+                quantity: 2,
+            }],
+            input_connections: vec![consumer_input],
+            output_products: vec![ItemBatch {
+                item_type: TYPE_PRODUCT,
+                quantity: 1,
+            }],
+            output_connections: vec![output_conn(100, 1)],
+            ticks_per_cycle: 1,
+        });
+
+        // Fast belts
+        let belts = vec![
+            test_belt(64, 64), // Producer A → Splitter
+            test_belt(64, 64), // Producer B → Splitter
+            test_belt(64, 64), // Splitter → Consumer
+        ];
+
+        let edges = vec![
+            factory_to_splitter_edge(0, 0, 0, 0, 0),
+            factory_to_splitter_edge(1, 1, 0, 0, 1),
+            splitter_to_factory_edge(2, 0, 0, 2, 0),
+        ];
+
+        let segment = Segment::new(
+            belts,
+            vec![producer_a, producer_b, consumer],
+            vec![splitter],
+            vec![],
+            edges,
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(2))],
+            },
+        );
+
+        let mut world = World::new();
+        world.add_segment(segment);
+        world
+    }
+
+    assert_splitter_batch_equivalence(
+        create_prefilled_merge,
+        80,
+        &[OutputToCheck::new(2, 0)],
+        "Prefilled merge splitter",
     );
 }

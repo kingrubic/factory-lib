@@ -300,37 +300,39 @@ impl BufferedSplitter {
     /// Compute the maximum number of ticks that can be safely batched
     /// while maintaining determinism.
     ///
-    /// The horizon is bounded by when any buffer (input or output) hits empty:
-    /// - Input buffer empty: Needs to wait for belt to catch up.
+    /// The horizon is bounded by when any buffer hits a boundary:
+    /// - Input buffer empty: Splitter stalls waiting for belt to refill
     ///
-    /// We conservatively assume belts run at max rate (worst case for emptying).
+    /// Running the splitter would be "too much work", so we estimate:
+    /// - The maximum each input buffer could empty in the worst case is the current
+    ///   empty space in all outputs, plus the number of items that could be drained.
+    ///
     pub fn safe_horizon(&self) -> Ticks {
-        // Check input buffers: they could empty if outputs have enough headroom
-        // to accept all input items after belts drain some output items.
-        //
-        // Conservative estimate: assume the splitter can drain inputs at the
-        // combined rate of all output belt rates (worst case throughput).
-        // Input empties in: input_count / total_output_rate ticks
-        let total_output_rate: u32 = self
+        // Total empty space in all outputs
+        let total_output_capacity: u16 = self
             .priority_outputs
             .iter()
             .chain(self.rr_outputs.iter())
-            .map(|o| o.max_rate() as u32)
+            .map(|c| c.item_limit())
             .sum();
 
-        let mut horizon: Ticks = Ticks::MAX;
-        if total_output_rate > 0 {
-            for input in self.priority_inputs.iter().chain(self.rr_inputs.iter()) {
-                let input_count = input.buffered_item_count() as u32;
-                if input_count > 0 {
-                    // Ticks until this input could be fully drained
-                    let ticks = input_count / total_output_rate;
-                    horizon = horizon.min(ticks as Ticks);
-                }
-            }
+        if total_output_capacity == 0 {
+            return Ticks::MAX;
         }
 
-        horizon.max(1)
+        // worst case scenario is any input emties, but the maximal empty is bounded by total output space
+        self.priority_inputs
+            .iter()
+            .chain(self.rr_inputs.iter())
+            .map(|c| {
+                if total_output_capacity > c.buffered_item_count() {
+                    1
+                } else {
+                    Ticks::MAX
+                }
+            })
+            .min()
+            .unwrap_or(1)
     }
 
     /// Runs a single "tick" of the buffered splitter, processing inputs and distributing items to outputs.
@@ -424,10 +426,9 @@ impl BufferedSplitter {
 }
 
 impl Runnable for BufferedSplitter {
-    fn run(&mut self, ticks: Ticks) {
-        for _ in 0..ticks {
-            self.run_once();
-        }
+    /// The buffered splitter processes all its logic in a single tick.
+    fn run(&mut self, _: Ticks) {
+        self.run_once();
     }
 }
 
@@ -1084,5 +1085,260 @@ mod tests {
         assert_eq!(actual_priority_outputs, expected_priority_outputs);
         assert_eq!(actual_rr_outputs, expected_rr_outputs);
         assert_eq!(rr_inputs_after, reference_rr_inputs);
+    }
+
+    #[test]
+    fn safe_horizon_unbounded_without_outputs() {
+        let mut priority_inputs = vec![BufferedInputConnection::new(10, None)];
+        priority_inputs[0].inc_item_count(1, 5);
+
+        let splitter = BufferedSplitter::new(priority_inputs, vec![], vec![], vec![]);
+        assert_eq!(splitter.safe_horizon(), Ticks::MAX);
+    }
+
+    /// Helper to create a splitter with the given configuration and return two clones.
+    fn create_splitter_pair(
+        rr_input_counts: &[u16],
+        rr_output_capacities: &[u16],
+        item_type: u16,
+        input_capacity: u16,
+    ) -> (BufferedSplitter, BufferedSplitter) {
+        let create = || {
+            let rr_inputs: Vec<_> = rr_input_counts
+                .iter()
+                .map(|&count| {
+                    let mut conn = BufferedInputConnection::new(input_capacity, None);
+                    if count > 0 {
+                        conn.inc_item_count(item_type, count);
+                    }
+                    conn
+                })
+                .collect();
+
+            let rr_outputs: Vec<_> = rr_output_capacities
+                .iter()
+                .map(|&cap| BufferedOutputConnection::new(cap, 1, None))
+                .collect();
+
+            BufferedSplitter::new(vec![], rr_inputs, vec![], rr_outputs)
+        };
+
+        (create(), create())
+    }
+
+    /// Asserts that two splitters have the same buffer states.
+    fn assert_splitter_state_eq(
+        batched: &BufferedSplitter,
+        sequential: &BufferedSplitter,
+        context: &str,
+    ) {
+        // Check RR inputs
+        for i in 0..batched.rr_input_len() {
+            let b_count = batched.rr_inputs[i].buffered_item_count();
+            let s_count = sequential.rr_inputs[i].buffered_item_count();
+            assert_eq!(
+                b_count, s_count,
+                "{}: rr_input[{}] batched={} sequential={}",
+                context, i, b_count, s_count
+            );
+        }
+
+        // Check RR outputs
+        for i in 0..batched.rr_output_len() {
+            let b_count = batched.rr_outputs[i].buffered_item_count();
+            let s_count = sequential.rr_outputs[i].buffered_item_count();
+            assert_eq!(
+                b_count, s_count,
+                "{}: rr_output[{}] batched={} sequential={}",
+                context, i, b_count, s_count
+            );
+        }
+
+        // Check RR indices
+        assert_eq!(
+            batched.input_rr_index, sequential.input_rr_index,
+            "{}: input_rr_index mismatch",
+            context
+        );
+        assert_eq!(
+            batched.output_rr_index, sequential.output_rr_index,
+            "{}: output_rr_index mismatch",
+            context
+        );
+    }
+
+    #[test]
+    fn batch_equivalence_sufficient_buffers() {
+        // Setup: 2 RR inputs with 100 items each, 2 RR outputs with small capacity (10 each)
+        // Total output capacity = 20, each input has 100 items > 20
+        // This ensures safe_horizon returns MAX, allowing true batching
+        const ITEM_TYPE: u16 = 1;
+        const INPUT_COUNT: u16 = 100;
+        const OUTPUT_CAPACITY: u16 = 10; // Small outputs so input_count > total_output_capacity
+        const BATCH_SIZE: Ticks = 10;
+
+        let (mut batched, mut sequential) = create_splitter_pair(
+            &[INPUT_COUNT, INPUT_COUNT],
+            &[OUTPUT_CAPACITY, OUTPUT_CAPACITY],
+            ITEM_TYPE,
+            200,
+        );
+
+        // Verify we're actually testing batching (horizon > 1)
+        let horizon = batched.safe_horizon();
+        assert!(
+            horizon > 1,
+            "Test requires horizon > 1 for meaningful batching test, got {}",
+            horizon
+        );
+
+        // Run batched
+        batched.run(BATCH_SIZE);
+
+        // Run sequential
+        for _ in 0..BATCH_SIZE {
+            sequential.run(1);
+        }
+
+        assert_splitter_state_eq(&batched, &sequential, "sufficient_buffers");
+    }
+
+    #[test]
+    fn batch_equivalence_asymmetric_inputs() {
+        // Setup: 2 RR inputs with different counts (50 vs 150)
+        // Total output capacity = 20, min input = 50 > 20, so horizon = MAX
+        const ITEM_TYPE: u16 = 1;
+        const OUTPUT_CAPACITY: u16 = 10; // Small outputs so min_input > total_output_capacity
+        const BATCH_SIZE: Ticks = 20;
+
+        let (mut batched, mut sequential) = create_splitter_pair(
+            &[50, 150],
+            &[OUTPUT_CAPACITY, OUTPUT_CAPACITY],
+            ITEM_TYPE,
+            200,
+        );
+
+        // Verify we're actually testing batching (horizon > 1)
+        let horizon = batched.safe_horizon();
+        assert!(
+            horizon > 1,
+            "Test requires horizon > 1 for meaningful batching test, got {}",
+            horizon
+        );
+
+        batched.run(BATCH_SIZE);
+
+        for _ in 0..BATCH_SIZE {
+            sequential.run(1);
+        }
+
+        assert_splitter_state_eq(&batched, &sequential, "asymmetric_inputs");
+    }
+
+    #[test]
+    fn batch_equivalence_three_way_merge() {
+        // Setup: 3 inputs feeding 1 output (3:1 merger pattern)
+        // Total output capacity = 10, each input has 30 > 10, so horizon = MAX
+        const ITEM_TYPE: u16 = 1;
+        const INPUT_COUNT: u16 = 30;
+        const OUTPUT_CAPACITY: u16 = 10; // Small output so input_count > total_output_capacity
+        const BATCH_SIZE: Ticks = 15;
+
+        let (mut batched, mut sequential) = create_splitter_pair(
+            &[INPUT_COUNT, INPUT_COUNT, INPUT_COUNT],
+            &[OUTPUT_CAPACITY],
+            ITEM_TYPE,
+            100,
+        );
+
+        // Verify we're actually testing batching (horizon > 1)
+        let horizon = batched.safe_horizon();
+        assert!(
+            horizon > 1,
+            "Test requires horizon > 1 for meaningful batching test, got {}",
+            horizon
+        );
+
+        batched.run(BATCH_SIZE);
+
+        for _ in 0..BATCH_SIZE {
+            sequential.run(1);
+        }
+
+        assert_splitter_state_eq(&batched, &sequential, "three_way_merge");
+    }
+
+    #[test]
+    fn batch_equivalence_balanced_split() {
+        // Setup: 3 inputs feeding 3 outputs (balanced 3:3 pattern)
+        // Total output capacity = 15, each input has 30 > 15, so horizon = MAX
+        const ITEM_TYPE: u16 = 1;
+        const INPUT_COUNT: u16 = 30;
+        const OUTPUT_CAPACITY: u16 = 5; // Small outputs so input_count > total_output_capacity
+        const BATCH_SIZE: Ticks = 15;
+
+        let (mut batched, mut sequential) = create_splitter_pair(
+            &[INPUT_COUNT, INPUT_COUNT, INPUT_COUNT],
+            &[OUTPUT_CAPACITY, OUTPUT_CAPACITY, OUTPUT_CAPACITY],
+            ITEM_TYPE,
+            100,
+        );
+
+        // Verify we're actually testing batching (horizon > 1)
+        let horizon = batched.safe_horizon();
+        assert!(
+            horizon > 1,
+            "Test requires horizon > 1 for meaningful batching test, got {}",
+            horizon
+        );
+
+        batched.run(BATCH_SIZE);
+
+        for _ in 0..BATCH_SIZE {
+            sequential.run(1);
+        }
+
+        assert_splitter_state_eq(&batched, &sequential, "balanced_split");
+    }
+
+    #[test]
+    fn batch_equivalence_within_safe_horizon() {
+        // Setup: inputs with plenty of items, small outputs
+        // Total output capacity = 10, each input has 100 > 10, so horizon = MAX
+        // This validates that running a large batch produces equivalent results
+        const ITEM_TYPE: u16 = 1;
+        const INPUT_COUNT: u16 = 100;
+        const OUTPUT_CAPACITY: u16 = 5; // Small outputs so input_count > total_output_capacity
+
+        let (mut batched, mut sequential) = create_splitter_pair(
+            &[INPUT_COUNT, INPUT_COUNT],
+            &[OUTPUT_CAPACITY, OUTPUT_CAPACITY],
+            ITEM_TYPE,
+            200,
+        );
+
+        let horizon = batched.safe_horizon();
+        assert!(
+            horizon > 1,
+            "Test requires horizon > 1 for meaningful batching test, got {}",
+            horizon
+        );
+
+        // Run a meaningful batch size
+        let batch_size = 50.min(horizon);
+        batched.run(batch_size);
+
+        for _ in 0..batch_size {
+            sequential.run(1);
+        }
+
+        assert_splitter_state_eq(
+            &batched,
+            &sequential,
+            &format!(
+                "within_safe_horizon (horizon={}, batch={})",
+                horizon, batch_size
+            ),
+        );
     }
 }

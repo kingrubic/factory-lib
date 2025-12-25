@@ -104,6 +104,10 @@ impl World {
     pub fn compute_safe_horizon(&self) -> Ticks {
         let mut horizon = Ticks::MAX;
 
+        for network in &self.power_networks {
+            horizon = horizon.min(network.safe_horizon());
+        }
+
         for segment in &self.segments {
             horizon = horizon.min(segment.compute_safe_horizon());
         }
@@ -123,27 +127,37 @@ impl World {
     /// 4. Run all segments for the batch
     pub fn run_batched(&mut self, mut remaining: Ticks) {
         while remaining > 0 {
-            // Phase 1: Compute global safe horizon
-            let batch = self.compute_safe_horizon().min(remaining);
-
-            // Phase 2: Generate power for this batch
-            for network in &mut self.power_networks {
-                network.generate(batch);
-            }
-
-            // Phase 3: Distribute power to segment-local buffers
-            for (network_idx, network) in self.power_networks.iter_mut().enumerate() {
-                let network_id = PowerNetworkId(network_idx);
-                network.distribute_to_segments(&mut self.segments, network_id);
-            }
-
-            // Phase 4: Run all segments for this batch
-            for segment in &mut self.segments {
-                segment.run(batch);
-            }
-
+            let batch = self.run_batched_once(remaining);
             remaining -= batch;
         }
+    }
+
+    /// Execute a single batch up to the safe horizon.
+    ///
+    /// Returns the actual number of ticks that were batched.
+    /// This computes the safe horizon, generates and distributes power,
+    /// and runs all segments for the batch.
+    pub fn run_batched_once(&mut self, max_ticks: Ticks) -> Ticks {
+        // Phase 1: Compute global safe horizon
+        let batch = self.compute_safe_horizon().min(max_ticks);
+
+        // Phase 2: Generate power for this batch
+        for network in &mut self.power_networks {
+            network.generate(batch);
+        }
+
+        // Phase 3: Distribute power to segment-local buffers
+        for (network_idx, network) in self.power_networks.iter_mut().enumerate() {
+            let network_id = PowerNetworkId(network_idx);
+            network.distribute_to_segments(&mut self.segments, network_id);
+        }
+
+        // Phase 4: Run all segments for this batch
+        for segment in &mut self.segments {
+            segment.run(batch);
+        }
+
+        batch
     }
 }
 

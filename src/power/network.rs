@@ -94,6 +94,26 @@ impl PowerNetwork {
         }
     }
 
+    /// Compute the maximum number of ticks that can be safely batched
+    /// without any generator output changing.
+    pub fn safe_horizon(&self) -> Ticks {
+        let mut horizon = Ticks::MAX;
+
+        for (generator, buffer) in self
+            .constant_generators
+            .iter()
+            .zip(self.constant_buffers.iter())
+        {
+            horizon = horizon.min(generator.safe_horizon(*buffer));
+        }
+
+        for (generator, buffer) in self.fuel_generators.iter().zip(self.fuel_buffers.iter()) {
+            horizon = horizon.min(generator.safe_horizon(*buffer));
+        }
+
+        horizon
+    }
+
     /// Phase 2: Distribute power to segment-local consumer buffers.
     ///
     /// Distribution strategy:
