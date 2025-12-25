@@ -11,8 +11,8 @@ use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams};
 use crate::types::{Energy, ItemBatch};
 
 use super::segment::{
-    BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, Segment, SegmentSinks,
-    SplitterConfig, StorageId,
+    BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, RouterConfig, Segment,
+    SegmentSinks, StorageId,
 };
 
 use serde::{Deserialize, Serialize};
@@ -341,10 +341,10 @@ impl StorageSchema {
     }
 }
 
-/// Serializable representation of a splitter configuration.
-/// Splitters operate directly on belts, so we store belt names instead of connections.
+/// Serializable representation of a router configuration.
+/// Routers operate directly on belts, so we store belt names instead of connections.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SplitterConfigSchema {
+pub struct RouterConfigSchema {
     pub name: String,
     /// Belt names for priority inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -360,8 +360,8 @@ pub struct SplitterConfigSchema {
     pub rr_output_belts: Vec<String>,
 }
 
-impl SplitterConfigSchema {
-    pub fn from_config(config: &SplitterConfig, name: String, belt_names: &[String]) -> Self {
+impl RouterConfigSchema {
+    pub fn from_config(config: &RouterConfig, name: String, belt_names: &[String]) -> Self {
         Self {
             name,
             priority_input_belts: config
@@ -390,7 +390,7 @@ impl SplitterConfigSchema {
     pub fn to_config(
         &self,
         belt_indices: &HashMap<&str, usize>,
-    ) -> Result<SplitterConfig, SegmentSerdeError> {
+    ) -> Result<RouterConfig, SegmentSerdeError> {
         let resolve_belts = |names: &[String]| -> Result<Vec<BeltId>, SegmentSerdeError> {
             names
                 .iter()
@@ -403,7 +403,7 @@ impl SplitterConfigSchema {
                 .collect()
         };
 
-        Ok(SplitterConfig::new(
+        Ok(RouterConfig::new(
             resolve_belts(&self.priority_input_belts)?,
             resolve_belts(&self.rr_input_belts)?,
             resolve_belts(&self.priority_output_belts)?,
@@ -462,7 +462,7 @@ pub struct SegmentSchema {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub factories: Vec<FactorySchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub splitters: Vec<SplitterConfigSchema>,
+    pub routers: Vec<RouterConfigSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storages: Vec<StorageSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -484,12 +484,12 @@ impl SegmentSchema {
 
     /// Converts a Segment into a SegmentSchema.
     ///
-    /// Node names are generated as `factory_0`, `splitter_0`, `storage_0`, etc.
+    /// Node names are generated as `factory_0`, `router_0`, `storage_0`, etc.
     /// Belt names are generated as `belt_0`, `belt_1`, etc.
     pub fn from_segment(segment: &Segment) -> Self {
         let mut belt_names: Vec<String> = Vec::new();
         let mut factory_names: Vec<String> = Vec::new();
-        let mut splitter_names: Vec<String> = Vec::new();
+        let mut router_names: Vec<String> = Vec::new();
         let mut storage_names: Vec<String> = Vec::new();
 
         // Create belt schemas
@@ -516,15 +516,15 @@ impl SegmentSchema {
             })
             .collect();
 
-        // Create splitter schemas
-        let splitters: Vec<SplitterConfigSchema> = segment
-            .splitter_configs()
+        // Create router schemas
+        let routers: Vec<RouterConfigSchema> = segment
+            .router_configs()
             .iter()
             .enumerate()
             .map(|(i, config)| {
-                let name = format!("splitter_{}", i);
-                splitter_names.push(name.clone());
-                SplitterConfigSchema::from_config(config, name, &belt_names)
+                let name = format!("router_{}", i);
+                router_names.push(name.clone());
+                RouterConfigSchema::from_config(config, name, &belt_names)
             })
             .collect();
 
@@ -573,7 +573,7 @@ impl SegmentSchema {
         Self {
             belts,
             factories,
-            splitters,
+            routers,
             storages,
             edges,
             sinks,
@@ -618,8 +618,8 @@ impl SegmentSchema {
         // Build components
         let belts: Vec<Belt> = self.belts.iter().map(|b| b.to_belt()).collect();
         let factories: Vec<Factory> = self.factories.iter().map(|f| f.to_factory()).collect();
-        let splitter_configs: Vec<SplitterConfig> = self
-            .splitters
+        let router_configs: Vec<RouterConfig> = self
+            .routers
             .iter()
             .map(|s| s.to_config(&belt_indices))
             .collect::<Result<_, _>>()?;
@@ -698,7 +698,7 @@ impl SegmentSchema {
         Ok(Segment::new(
             belts,
             factories,
-            splitter_configs,
+            router_configs,
             storages,
             edges,
             SegmentSinks { sinks: sink_nodes },
@@ -939,16 +939,16 @@ mod tests {
     }
 
     #[test]
-    fn test_splitter_config_roundtrip() {
-        // Test that splitter configs (which reference belts) serialize/deserialize correctly
+    fn test_router_config_roundtrip() {
+        // Test that router configs (which reference belts) serialize/deserialize correctly
         let belts = vec![
             Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input belt
             Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt 1
             Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt 2
         ];
 
-        // Splitter with 1 input belt and 2 output belts
-        let splitter_config = SplitterConfig::new(
+        // Router with 1 input belt and 2 output belts
+        let router_config = RouterConfig::new(
             vec![BeltId(0)],            // priority input: belt 0
             vec![],                     // no rr inputs
             vec![],                     // no priority outputs
@@ -958,7 +958,7 @@ mod tests {
         let segment = Segment::new(
             belts,
             vec![],
-            vec![splitter_config],
+            vec![router_config],
             vec![],
             vec![],
             SegmentSinks { sinks: vec![] },
@@ -966,7 +966,7 @@ mod tests {
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Splitter config YAML:\n{}", yaml);
+        println!("Router config YAML:\n{}", yaml);
 
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");

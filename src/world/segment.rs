@@ -1,5 +1,5 @@
 use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
-use crate::logistics::{Belt, BeltEndpoints, Splitter, Storage};
+use crate::logistics::{Belt, BeltEndpoints, Router, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::Factory;
 use crate::types::{Energy, Runnable};
@@ -16,13 +16,13 @@ pub struct FactoryId(pub usize);
 pub struct StorageId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SplitterId(pub usize);
+pub struct RouterId(pub usize);
 
-/// Configuration for a splitter that operates directly on belts.
+/// Configuration for a router that operates directly on belts.
 /// Stores belt indices and round-robin state. During execution, a temporary
-/// `Splitter` is constructed with borrowed belt references.
+/// `Router` is constructed with borrowed belt references.
 #[derive(Debug, Clone)]
-pub struct SplitterConfig {
+pub struct RouterConfig {
     /// Belt indices for priority inputs (processed first, in order).
     pub priority_input_belts: Vec<BeltId>,
     /// Belt indices for round-robin inputs.
@@ -37,7 +37,7 @@ pub struct SplitterConfig {
     output_rr_index: usize,
 }
 
-impl SplitterConfig {
+impl RouterConfig {
     pub fn new(
         priority_input_belts: Vec<BeltId>,
         rr_input_belts: Vec<BeltId>,
@@ -180,7 +180,7 @@ impl SegmentPowerBuffers {
 }
 
 /// Nodes that can participate in a segment execution graph.
-/// Note: Splitters are not nodes - they operate directly on belts.
+/// Note: Routers are not nodes - they operate directly on belts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeId {
     Factory(FactoryId),
@@ -263,8 +263,8 @@ pub struct Segment {
     belts: Vec<Belt>,
     /// Node arrays ordered by type index: [Factories, Storages]
     node_arrays: Vec<NodeArray>,
-    /// Splitter configurations - splitters operate directly on belts, not via edges.
-    splitter_configs: Vec<SplitterConfig>,
+    /// Router configurations - routers operate directly on belts, not via edges.
+    router_configs: Vec<RouterConfig>,
     edges: Vec<Edge>,
     incoming_edges_by_node: HashMap<NodeId, Vec<usize>>,
     sinks: SegmentSinks,
@@ -276,7 +276,7 @@ impl Segment {
     pub fn new(
         belts: Vec<Belt>,
         mut factories: Vec<Factory>,
-        splitter_configs: Vec<SplitterConfig>,
+        router_configs: Vec<RouterConfig>,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
         sinks: SegmentSinks,
@@ -311,7 +311,7 @@ impl Segment {
         Self {
             belts,
             node_arrays,
-            splitter_configs,
+            router_configs,
             edges,
             incoming_edges_by_node,
             sinks,
@@ -333,9 +333,9 @@ impl Segment {
         }
     }
 
-    /// Returns a reference to the splitter configs in this segment.
-    pub fn splitter_configs(&self) -> &[SplitterConfig] {
-        &self.splitter_configs
+    /// Returns a reference to the router configs in this segment.
+    pub fn router_configs(&self) -> &[RouterConfig] {
+        &self.router_configs
     }
 
     #[cfg(test)]
@@ -366,11 +366,11 @@ impl Segment {
     /// Runs this segment for a single tick.
     ///
     /// Execution order:
-    /// 1. Run splitters (they operate directly on belt heads/tails)
+    /// 1. Run routers (they operate directly on belt heads/tails)
     /// 2. Run the node graph (belts with endpoints, factories)
     pub fn run(&mut self) {
-        // Phase 1: Run all splitters
-        self.run_splitters();
+        // Phase 1: Run all routers
+        self.run_routers();
 
         // Phase 2: Run node graph
         let mut visited = HashSet::new();
@@ -379,16 +379,16 @@ impl Segment {
         }
     }
 
-    /// Runs all splitters, constructing temporary Splitter instances with borrowed belt refs.
-    fn run_splitters(&mut self) {
-        for config in &mut self.splitter_configs {
-            // We need to borrow belts for the splitter. Since splitters operate on
+    /// Runs all routers, constructing temporary Router instances with borrowed belt refs.
+    fn run_routers(&mut self) {
+        for config in &mut self.router_configs {
+            // We need to borrow belts for the router. Since routers operate on
             // belt heads (for input) and tails (for output), we need to be careful
             // about which belts are used.
             //
-            // For now, we run splitters one at a time. Each splitter gets exclusive
+            // For now, we run routers one at a time. Each router gets exclusive
             // access to its referenced belts during its run.
-            run_splitter_with_belts(config, &mut self.belts);
+            run_router_with_belts(config, &mut self.belts);
         }
     }
 
@@ -457,10 +457,10 @@ impl Segment {
     }
 }
 
-/// Runs a splitter by borrowing belt references from the belts vec.
+/// Runs a router by borrowing belt references from the belts vec.
 /// Updates the round-robin indices in the config after execution.
-fn run_splitter_with_belts(config: &mut SplitterConfig, belts: &mut [Belt]) {
-    // Create the splitter with borrowed belt references
+fn run_router_with_belts(config: &mut RouterConfig, belts: &mut [Belt]) {
+    // Create the router with borrowed belt references
     // We use unsafe here to work around the borrow checker since we know the indices are valid
     // and we're careful about aliasing (inputs and outputs should be disjoint sets)
     let mut priority_inputs: Vec<&mut Belt> = Vec::new();
@@ -495,8 +495,8 @@ fn run_splitter_with_belts(config: &mut SplitterConfig, belts: &mut [Belt]) {
         }
     }
 
-    // Create and run the splitter
-    let mut splitter = Splitter::new_with_indices(
+    // Create and run the router
+    let mut router = Router::new_with_indices(
         priority_inputs,
         rr_inputs,
         priority_outputs,
@@ -504,10 +504,10 @@ fn run_splitter_with_belts(config: &mut SplitterConfig, belts: &mut [Belt]) {
         config.input_rr_index,
         config.output_rr_index,
     );
-    splitter.run();
+    router.run();
 
     // Update the round-robin indices in the config
-    let (input_idx, output_idx) = splitter.rr_indices();
+    let (input_idx, output_idx) = router.rr_indices();
     config.input_rr_index = input_idx;
     config.output_rr_index = output_idx;
 }

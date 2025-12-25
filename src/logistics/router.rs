@@ -1,14 +1,14 @@
 use crate::logistics::{Belt, Stack};
 use crate::types::Runnable;
 
-/// A splitter that interacts directly with belts instead of intermediate buffers.
+/// A router that merges and splits items between belts.
 /// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
 /// Priority groups are processed greedily in order, while RR groups advance internal indices
 /// to maintain round-robin fairness between ticks.
 ///
-/// The splitter holds mutable references to belts and is tied to their lifetime.
+/// The router holds mutable references to belts and is tied to their lifetime.
 #[derive(Debug)]
-pub struct Splitter<'a> {
+pub struct Router<'a> {
     priority_inputs: Vec<&'a mut Belt>,
     rr_inputs: Vec<&'a mut Belt>,
     priority_outputs: Vec<&'a mut Belt>,
@@ -17,8 +17,8 @@ pub struct Splitter<'a> {
     output_rr_index: usize,
 }
 
-impl<'a> Splitter<'a> {
-    /// Creates a new splitter with the given belt references.
+impl<'a> Router<'a> {
+    /// Creates a new router with the given belt references.
     pub fn new(
         priority_inputs: Vec<&'a mut Belt>,
         rr_inputs: Vec<&'a mut Belt>,
@@ -35,8 +35,8 @@ impl<'a> Splitter<'a> {
         }
     }
 
-    /// Creates a new splitter with the given belt references and initial round-robin indices.
-    /// This is used when restoring a splitter's state from a previous run.
+    /// Creates a new router with the given belt references and initial round-robin indices.
+    /// This is used when restoring a router's state from a previous run.
     pub fn new_with_indices(
         priority_inputs: Vec<&'a mut Belt>,
         rr_inputs: Vec<&'a mut Belt>,
@@ -60,7 +60,7 @@ impl<'a> Splitter<'a> {
         (self.input_rr_index, self.output_rr_index)
     }
 
-    /// Runs a single tick of the splitter. Only the belt ends are touched: items are read from
+    /// Runs a single tick of the router. Only the belt ends are touched: items are read from
     /// the head of input belts and appended to the tail of output belts.
     /// Priority inputs feed priority outputs first, then RR outputs. Round-robin inputs fill
     /// any remaining priority outputs before participating in RR distribution.
@@ -206,11 +206,11 @@ impl<'a> Splitter<'a> {
     }
 }
 
-impl Runnable for Splitter<'_> {
-    /// Advances the splitter by a single tick.
+impl Runnable for Router<'_> {
+    /// Advances the router by a single tick.
     /// Belts need to be run separately - without running the belts, no new items
-    /// will arrive at the splitter inputs, and no items will be moved along the
-    /// belts after being output by the splitter.
+    /// will arrive at the router inputs, and no items will be moved along the
+    /// belts after being output by the router.
     fn run(&mut self) {
         self.run_once();
     }
@@ -232,11 +232,11 @@ mod tests {
 
         assert!(input.add_item(stack(10, 3)));
 
-        let mut splitter = Splitter::new(vec![&mut input], vec![], vec![&mut output], vec![]);
+        let mut router = Router::new(vec![&mut input], vec![], vec![&mut output], vec![]);
 
-        splitter.run();
+        router.run();
 
-        drop(splitter);
+        drop(router);
 
         assert!(input.is_empty());
         assert_eq!(output.item_count(), 1);
@@ -254,14 +254,14 @@ mod tests {
         assert!(input_b.add_item(stack(1, 1)));
 
         {
-            let mut splitter = Splitter::new(
+            let mut router = Router::new(
                 vec![&mut input_a, &mut input_b],
                 vec![],
                 vec![],
                 vec![&mut output_a, &mut output_b],
             );
 
-            splitter.run();
+            router.run();
         }
 
         assert!(input_a.is_empty());
@@ -281,14 +281,14 @@ mod tests {
         assert!(input_b.add_item(stack(5, 1)));
 
         {
-            let mut splitter = Splitter::new(
+            let mut router = Router::new(
                 vec![],
                 vec![&mut input_a, &mut input_b],
                 vec![&mut priority_output_a, &mut priority_output_b],
                 vec![],
             );
 
-            splitter.run();
+            router.run();
         }
 
         assert!(input_a.is_empty());
@@ -308,14 +308,14 @@ mod tests {
         assert!(input_b.add_item(stack(7, 2)));
 
         {
-            let mut splitter = Splitter::new(
+            let mut router = Router::new(
                 vec![],
                 vec![&mut input_a, &mut input_b],
                 vec![],
                 vec![&mut rr_output_a, &mut rr_output_b],
             );
 
-            splitter.run();
+            router.run();
         }
 
         assert!(input_a.is_empty());
@@ -333,9 +333,9 @@ mod tests {
         assert!(output.add_item(stack(3, 2)));
 
         {
-            let mut splitter = Splitter::new(vec![&mut input], vec![], vec![&mut output], vec![]);
+            let mut router = Router::new(vec![&mut input], vec![], vec![&mut output], vec![]);
 
-            splitter.run();
+            router.run();
         }
 
         assert_eq!(input.item_count(), 1);

@@ -12,7 +12,7 @@ pub type Power = u64;
 /// A factory component that can be advanced by a single tick.
 ///
 /// This trait is implemented by components that perform work over time,
-/// such as belts (moving items), factories (producing items), and splitters
+/// such as belts (moving items), factories (producing items), and routers
 /// (distributing items). Each tick represents a discrete time step in the
 /// simulation.
 pub trait Runnable {
