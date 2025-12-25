@@ -219,6 +219,26 @@ impl BufferedSplitter {
         }
     }
 
+    /// Returns the priority inputs for this splitter.
+    pub fn priority_inputs(&self) -> &[BufferedInputConnection] {
+        &self.priority_inputs
+    }
+
+    /// Returns the round-robin inputs for this splitter.
+    pub fn rr_inputs(&self) -> &[BufferedInputConnection] {
+        &self.rr_inputs
+    }
+
+    /// Returns the priority outputs for this splitter.
+    pub fn priority_outputs(&self) -> &[BufferedOutputConnection] {
+        &self.priority_outputs
+    }
+
+    /// Returns the round-robin outputs for this splitter.
+    pub fn rr_outputs(&self) -> &[BufferedOutputConnection] {
+        &self.rr_outputs
+    }
+
     /// Borrows a priority input connection, if present.
     pub fn priority_input_mut(&mut self, index: usize) -> Option<&mut BufferedInputConnection> {
         self.priority_inputs.get_mut(index)

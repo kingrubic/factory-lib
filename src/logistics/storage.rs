@@ -65,6 +65,16 @@ impl Storage {
         self.mode
     }
 
+    /// Returns the default stack limit.
+    pub fn default_stack_limit(&self) -> u16 {
+        self.default_stack_limit
+    }
+
+    /// Returns the custom item stack limits.
+    pub fn item_stack_limits(&self) -> &HashMap<ItemType, u16> {
+        &self.item_stack_limits
+    }
+
     /// Sets a custom stack limit for a specific item type.
     pub fn set_item_stack_limit(&mut self, item_type: ItemType, limit: u16) {
         self.item_stack_limits.insert(item_type, limit);

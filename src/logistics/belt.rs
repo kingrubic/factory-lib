@@ -110,6 +110,16 @@ impl Belt {
         }
     }
 
+    /// Returns the belt's length.
+    pub fn length(&self) -> u32 {
+        self.length
+    }
+
+    /// Returns the belt's speed.
+    pub fn speed(&self) -> u32 {
+        self.speed
+    }
+
     /// Adds an item to the back of the belt without advancing the belt.
     /// Returns `false` if there is no trailing space left for another stack.
     pub fn add_item(&mut self, stack: Stack) -> bool {

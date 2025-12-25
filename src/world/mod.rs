@@ -1,4 +1,5 @@
 pub mod segment;
+pub mod serde;
 
 use crate::power::{PowerNetwork, PowerNetworkId};
 use crate::types::Ticks;

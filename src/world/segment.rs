@@ -298,10 +298,26 @@ impl Segment {
             .unwrap()
     }
 
+    /// Returns a reference to the factories in this segment.
+    pub fn factories(&self) -> &[Factory] {
+        match &self.node_arrays[NODE_TYPE_FACTORY] {
+            NodeArray::Factories(v) => v.as_slice(),
+            _ => unreachable!(),
+        }
+    }
+
     fn splitters_mut(&mut self) -> &mut [BufferedSplitter] {
         self.node_arrays[NODE_TYPE_SPLITTER]
             .as_splitters_mut()
             .unwrap()
+    }
+
+    /// Returns a reference to the splitters in this segment.
+    pub fn splitters(&self) -> &[BufferedSplitter] {
+        match &self.node_arrays[NODE_TYPE_SPLITTER] {
+            NodeArray::Splitters(v) => v.as_slice(),
+            _ => unreachable!(),
+        }
     }
 
     #[cfg(test)]
@@ -309,6 +325,24 @@ impl Segment {
         self.node_arrays[NODE_TYPE_STORAGE]
             .as_storages_mut()
             .unwrap()
+    }
+
+    /// Returns a reference to the storages in this segment.
+    pub fn storages(&self) -> &[Storage] {
+        match &self.node_arrays[NODE_TYPE_STORAGE] {
+            NodeArray::Storages(v) => v.as_slice(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Returns a reference to the belts in this segment.
+    pub fn belts(&self) -> &[Belt] {
+        &self.belts
+    }
+
+    /// Returns a reference to the edges in this segment.
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
     }
 
     /// Runs this segment for `ticks`, borrowing belt endpoints from connected nodes.

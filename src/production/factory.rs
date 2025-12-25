@@ -104,6 +104,31 @@ impl Factory {
         self.network_id
     }
 
+    /// Returns the input requirements for this factory.
+    pub fn input_requirements(&self) -> &[ItemBatch] {
+        &self.input_requirements
+    }
+
+    /// Returns the output products for this factory.
+    pub fn output_products(&self) -> &[ItemBatch] {
+        &self.output_products
+    }
+
+    /// Returns the input connections for this factory.
+    pub fn input_connections(&self) -> &[BufferedInputConnection] {
+        &self.input_connections
+    }
+
+    /// Returns the output connections for this factory.
+    pub fn output_connections(&self) -> &[BufferedOutputConnection] {
+        &self.output_connections
+    }
+
+    /// Returns the number of ticks per production cycle.
+    pub fn ticks_per_cycle(&self) -> Ticks {
+        self.ticks_per_cycle
+    }
+
     /// Borrows a specific input connection if it exists.
     pub fn input_connection_mut(&mut self, index: usize) -> Option<&mut BufferedInputConnection> {
         self.input_connections.get_mut(index)
