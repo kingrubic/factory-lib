@@ -53,6 +53,30 @@ impl RouterConfig {
             output_rr_index: 0,
         }
     }
+
+    /// Creates a router config with specified round-robin indices. Used for deserialization.
+    pub fn with_rr_indices(
+        priority_input_belts: Vec<BeltId>,
+        rr_input_belts: Vec<BeltId>,
+        priority_output_belts: Vec<BeltId>,
+        rr_output_belts: Vec<BeltId>,
+        input_rr_index: usize,
+        output_rr_index: usize,
+    ) -> Self {
+        Self {
+            priority_input_belts,
+            rr_input_belts,
+            priority_output_belts,
+            rr_output_belts,
+            input_rr_index,
+            output_rr_index,
+        }
+    }
+
+    /// Returns the current round-robin indices (input, output).
+    pub fn rr_indices(&self) -> (usize, usize) {
+        (self.input_rr_index, self.output_rr_index)
+    }
 }
 
 /// Identifier for a power consumer within a segment.

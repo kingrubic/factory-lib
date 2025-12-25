@@ -132,6 +132,16 @@ impl Factory {
         self.ticks_per_cycle
     }
 
+    /// Returns the number of ticks remaining in the current production cycle.
+    pub fn remaining_ticks_in_cycle(&self) -> Ticks {
+        self.remaining_ticks_in_cycle
+    }
+
+    /// Sets the remaining ticks in the current production cycle. Used for deserialization.
+    pub fn set_remaining_ticks_in_cycle(&mut self, ticks: Ticks) {
+        self.remaining_ticks_in_cycle = ticks;
+    }
+
     /// Borrows a specific input connection if it exists.
     pub fn input_connection_mut(&mut self, index: usize) -> Option<&mut BufferedInputConnection> {
         self.input_connections.get_mut(index)

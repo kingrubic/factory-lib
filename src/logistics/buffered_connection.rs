@@ -229,6 +229,27 @@ impl BufferedInputConnection {
             state: ConnectionState::new(item_limit, item_filter),
         }
     }
+
+    /// Returns the buffered stack if any. Used for serialization.
+    pub fn buffer(&self) -> Option<&Stack> {
+        self.state.buffer.as_ref()
+    }
+
+    /// Sets the buffer to a specific stack. Used for deserialization.
+    pub fn set_buffer(&mut self, buffer: Option<Stack>) {
+        self.state.buffer = buffer;
+    }
+
+    /// Creates a connection with a pre-populated buffer. Used for deserialization.
+    pub fn with_buffer(
+        item_limit: u16,
+        item_filter: Option<Vec<ItemType>>,
+        buffer: Option<Stack>,
+    ) -> Self {
+        let mut conn = Self::new(item_limit, item_filter);
+        conn.state.buffer = buffer;
+        conn
+    }
 }
 
 impl Connection for BufferedInputConnection {
@@ -355,6 +376,28 @@ impl BufferedOutputConnection {
 
     pub fn output_stack_size(&self) -> u16 {
         self.output_stack_size
+    }
+
+    /// Returns the buffered stack if any. Used for serialization.
+    pub fn buffer(&self) -> Option<&Stack> {
+        self.state.buffer.as_ref()
+    }
+
+    /// Sets the buffer to a specific stack. Used for deserialization.
+    pub fn set_buffer(&mut self, buffer: Option<Stack>) {
+        self.state.buffer = buffer;
+    }
+
+    /// Creates a connection with a pre-populated buffer. Used for deserialization.
+    pub fn with_buffer(
+        item_limit: u16,
+        output_stack_size: u16,
+        item_filter: Option<Vec<ItemType>>,
+        buffer: Option<Stack>,
+    ) -> Self {
+        let mut conn = Self::new(item_limit, output_stack_size, item_filter);
+        conn.state.buffer = buffer;
+        conn
     }
 
     pub fn take_output_batch(&mut self, max_stacks: u32) -> Option<OutputBatch> {

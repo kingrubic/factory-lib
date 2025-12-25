@@ -719,6 +719,51 @@ impl Belt {
             .sum()
     }
 
+    /// Returns the empty space at the front of the belt.
+    pub fn empty_space_front(&self) -> u32 {
+        self.empty_space_front
+    }
+
+    /// Returns the empty space at the back of the belt.
+    pub fn empty_space_back(&self) -> u32 {
+        self.empty_space_back
+    }
+
+    /// Returns an iterator over the belt items as (stack, next_item_dist, group_size) tuples.
+    /// Used for serialization.
+    pub fn items_iter(&self) -> impl Iterator<Item = (&Stack, Option<u32>, u32)> {
+        self.items
+            .iter()
+            .map(|item| (&item.stack, item.next_item_dist, item.group_size))
+    }
+
+    /// Creates a belt with pre-populated state. Used for deserialization.
+    /// Each item is a tuple of (stack, next_item_dist, group_size).
+    pub fn with_state(
+        length: u32,
+        speed: u32,
+        empty_space_front: u32,
+        empty_space_back: u32,
+        items: Vec<(Stack, Option<u32>, u32)>,
+    ) -> Self {
+        let belt_items: VecDeque<BeltItem> = items
+            .into_iter()
+            .map(|(stack, next_item_dist, group_size)| BeltItem {
+                stack,
+                next_item_dist,
+                group_size,
+            })
+            .collect();
+
+        Self {
+            length,
+            speed,
+            items: belt_items,
+            empty_space_front,
+            empty_space_back,
+        }
+    }
+
     #[cfg(debug_assertions)]
     /// Verifies the internal invariants of the belt, panicking in debug builds when something is inconsistent.
     pub fn sanity_check(&self) {

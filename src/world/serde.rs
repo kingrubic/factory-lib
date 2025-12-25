@@ -8,7 +8,7 @@ use crate::logistics::{
 };
 use crate::power::PowerNetworkId;
 use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams};
-use crate::types::{Energy, ItemBatch};
+use crate::types::{Energy, ITEM_WIDTH, ItemBatch};
 
 use super::segment::{
     BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, RouterConfig, Segment,
@@ -38,6 +38,39 @@ pub enum SegmentSerdeError {
         index: usize,
         max: usize,
     },
+    /// Connection buffer exceeds item_limit.
+    BufferExceedsLimit {
+        context: String,
+        buffer_count: u32,
+        item_limit: u16,
+    },
+    /// Connection buffer item type violates item_filter.
+    BufferViolatesFilter {
+        context: String,
+        item_type: u16,
+        allowed_types: Vec<u16>,
+    },
+    /// Factory remaining_ticks_in_cycle exceeds ticks_per_cycle.
+    InvalidRemainingTicks {
+        factory: String,
+        remaining: u16,
+        ticks_per_cycle: u16,
+    },
+    /// Belt state is invalid (e.g., empty_space values inconsistent with items).
+    InvalidBeltState { belt: String, reason: String },
+    /// Router round-robin index exceeds belt count.
+    InvalidRouterRrIndex {
+        router: String,
+        index_type: String,
+        index: usize,
+        belt_count: usize,
+    },
+    /// Storage slots exceed capacity.
+    StorageExceedsCapacity {
+        storage: String,
+        slot_count: usize,
+        capacity: u32,
+    },
 }
 
 impl std::fmt::Display for SegmentSerdeError {
@@ -62,6 +95,65 @@ impl std::fmt::Display for SegmentSerdeError {
                     kind, index, node, max
                 )
             }
+            SegmentSerdeError::BufferExceedsLimit {
+                context,
+                buffer_count,
+                item_limit,
+            } => {
+                write!(
+                    f,
+                    "Buffer in {} has {} items but item_limit is {}",
+                    context, buffer_count, item_limit
+                )
+            }
+            SegmentSerdeError::BufferViolatesFilter {
+                context,
+                item_type,
+                allowed_types,
+            } => {
+                write!(
+                    f,
+                    "Buffer in {} has item_type {} which is not in filter {:?}",
+                    context, item_type, allowed_types
+                )
+            }
+            SegmentSerdeError::InvalidRemainingTicks {
+                factory,
+                remaining,
+                ticks_per_cycle,
+            } => {
+                write!(
+                    f,
+                    "Factory '{}' has remaining_ticks_in_cycle {} but ticks_per_cycle is {}",
+                    factory, remaining, ticks_per_cycle
+                )
+            }
+            SegmentSerdeError::InvalidBeltState { belt, reason } => {
+                write!(f, "Belt '{}' has invalid state: {}", belt, reason)
+            }
+            SegmentSerdeError::InvalidRouterRrIndex {
+                router,
+                index_type,
+                index,
+                belt_count,
+            } => {
+                write!(
+                    f,
+                    "Router '{}' has {} index {} but only {} belts in that group",
+                    router, index_type, index, belt_count
+                )
+            }
+            SegmentSerdeError::StorageExceedsCapacity {
+                storage,
+                slot_count,
+                capacity,
+            } => {
+                write!(
+                    f,
+                    "Storage '{}' has {} slots but capacity is {}",
+                    storage, slot_count, capacity
+                )
+            }
         }
     }
 }
@@ -83,6 +175,43 @@ impl From<serde_yaml::Error> for SegmentSerdeError {
 pub struct ItemBatchSchema {
     pub item_type: u16,
     pub quantity: u32,
+}
+
+/// Serializable representation of a stack (used in belts and connection buffers).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StackSchema {
+    pub item_type: u16,
+    pub item_count: u16,
+    #[serde(default = "default_multiplicity", skip_serializing_if = "is_one")]
+    pub multiplicity: u32,
+}
+
+fn default_multiplicity() -> u32 {
+    1
+}
+
+fn is_one(v: &u32) -> bool {
+    *v == 1
+}
+
+impl From<&crate::logistics::Stack> for StackSchema {
+    fn from(stack: &crate::logistics::Stack) -> Self {
+        Self {
+            item_type: stack.item_type,
+            item_count: stack.item_count,
+            multiplicity: stack.multiplicity,
+        }
+    }
+}
+
+impl From<StackSchema> for crate::logistics::Stack {
+    fn from(schema: StackSchema) -> Self {
+        Self {
+            item_type: schema.item_type,
+            item_count: schema.item_count,
+            multiplicity: schema.multiplicity,
+        }
+    }
 }
 
 impl From<&ItemBatch> for ItemBatchSchema {
@@ -109,6 +238,36 @@ pub struct BufferedInputConnectionSchema {
     pub item_limit: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_filter: Option<Vec<u16>>,
+    /// Current buffer contents (runtime state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<StackSchema>,
+}
+
+impl BufferedInputConnectionSchema {
+    /// Validates this connection schema, returning an error if invariants are violated.
+    pub fn validate(&self, context: &str) -> Result<(), SegmentSerdeError> {
+        if let Some(buffer) = &self.buffer {
+            let buffer_count = buffer.item_count as u32 * buffer.multiplicity;
+            if buffer_count > self.item_limit as u32 {
+                return Err(SegmentSerdeError::BufferExceedsLimit {
+                    context: context.to_string(),
+                    buffer_count,
+                    item_limit: self.item_limit,
+                });
+            }
+
+            if let Some(filter) = &self.item_filter
+                && !filter.contains(&buffer.item_type)
+            {
+                return Err(SegmentSerdeError::BufferViolatesFilter {
+                    context: context.to_string(),
+                    item_type: buffer.item_type,
+                    allowed_types: filter.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl From<&BufferedInputConnection> for BufferedInputConnectionSchema {
@@ -117,13 +276,18 @@ impl From<&BufferedInputConnection> for BufferedInputConnectionSchema {
         Self {
             item_limit: conn.item_limit(),
             item_filter: conn.item_filter().map(|f| f.to_vec()),
+            buffer: conn.buffer().map(StackSchema::from),
         }
     }
 }
 
 impl From<BufferedInputConnectionSchema> for BufferedInputConnection {
     fn from(schema: BufferedInputConnectionSchema) -> Self {
-        BufferedInputConnection::new(schema.item_limit, schema.item_filter)
+        BufferedInputConnection::with_buffer(
+            schema.item_limit,
+            schema.item_filter,
+            schema.buffer.map(crate::logistics::Stack::from),
+        )
     }
 }
 
@@ -134,6 +298,36 @@ pub struct BufferedOutputConnectionSchema {
     pub output_stack_size: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_filter: Option<Vec<u16>>,
+    /// Current buffer contents (runtime state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<StackSchema>,
+}
+
+impl BufferedOutputConnectionSchema {
+    /// Validates this connection schema, returning an error if invariants are violated.
+    pub fn validate(&self, context: &str) -> Result<(), SegmentSerdeError> {
+        if let Some(buffer) = &self.buffer {
+            let buffer_count = buffer.item_count as u32 * buffer.multiplicity;
+            if buffer_count > self.item_limit as u32 {
+                return Err(SegmentSerdeError::BufferExceedsLimit {
+                    context: context.to_string(),
+                    buffer_count,
+                    item_limit: self.item_limit,
+                });
+            }
+
+            if let Some(filter) = &self.item_filter
+                && !filter.contains(&buffer.item_type)
+            {
+                return Err(SegmentSerdeError::BufferViolatesFilter {
+                    context: context.to_string(),
+                    item_type: buffer.item_type,
+                    allowed_types: filter.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl From<&BufferedOutputConnection> for BufferedOutputConnectionSchema {
@@ -143,16 +337,18 @@ impl From<&BufferedOutputConnection> for BufferedOutputConnectionSchema {
             item_limit: conn.item_limit(),
             output_stack_size: conn.output_stack_size(),
             item_filter: conn.item_filter().map(|f| f.to_vec()),
+            buffer: conn.buffer().map(StackSchema::from),
         }
     }
 }
 
 impl From<BufferedOutputConnectionSchema> for BufferedOutputConnection {
     fn from(schema: BufferedOutputConnectionSchema) -> Self {
-        BufferedOutputConnection::new(
+        BufferedOutputConnection::with_buffer(
             schema.item_limit,
             schema.output_stack_size,
             schema.item_filter,
+            schema.buffer.map(crate::logistics::Stack::from),
         )
     }
 }
@@ -177,9 +373,41 @@ pub struct FactorySchema {
     /// Power settings for this factory. If None, the factory has no power requirements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<FactoryPowerSchema>,
+    /// Remaining ticks in the current production cycle (runtime state).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub remaining_ticks_in_cycle: u16,
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }
 
 impl FactorySchema {
+    /// Validates this factory schema, returning an error if invariants are violated.
+    pub fn validate(&self) -> Result<(), SegmentSerdeError> {
+        // Validate remaining_ticks_in_cycle bounds
+        // remaining_ticks can be 0 to ticks_per_cycle - 1 (or 0 if ticks_per_cycle is 0)
+        if self.ticks_per_cycle > 0 && self.remaining_ticks_in_cycle >= self.ticks_per_cycle {
+            return Err(SegmentSerdeError::InvalidRemainingTicks {
+                factory: self.name.clone(),
+                remaining: self.remaining_ticks_in_cycle,
+                ticks_per_cycle: self.ticks_per_cycle,
+            });
+        }
+
+        // Validate all input connections
+        for (i, conn) in self.input_connections.iter().enumerate() {
+            conn.validate(&format!("{} input connection {}", self.name, i))?;
+        }
+
+        // Validate all output connections
+        for (i, conn) in self.output_connections.iter().enumerate() {
+            conn.validate(&format!("{} output connection {}", self.name, i))?;
+        }
+
+        Ok(())
+    }
+
     /// Creates a FactorySchema from a Factory with a given name.
     pub fn from_factory(factory: &Factory, name: String) -> Self {
         let power = factory.network_id().map(|network_id| FactoryPowerSchema {
@@ -212,6 +440,7 @@ impl FactorySchema {
                 .collect(),
             ticks_per_cycle: factory.ticks_per_cycle(),
             power,
+            remaining_ticks_in_cycle: factory.remaining_ticks_in_cycle(),
         }
     }
 
@@ -245,7 +474,7 @@ impl FactorySchema {
             ticks_per_cycle: self.ticks_per_cycle,
         };
 
-        match &self.power {
+        let mut factory = match &self.power {
             Some(power) => Factory::with_power(
                 core,
                 FactoryPowerParams {
@@ -255,8 +484,30 @@ impl FactorySchema {
                 },
             ),
             None => Factory::new(core),
-        }
+        };
+
+        // Restore runtime state
+        factory.set_remaining_ticks_in_cycle(self.remaining_ticks_in_cycle);
+        factory
     }
+}
+
+/// Serializable representation of a belt item (stack with metadata).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BeltItemSchema {
+    pub stack: StackSchema,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_item_dist: Option<u32>,
+    #[serde(default = "default_group_size", skip_serializing_if = "is_one_u32")]
+    pub group_size: u32,
+}
+
+fn default_group_size() -> u32 {
+    1
+}
+
+fn is_one_u32(v: &u32) -> bool {
+    *v == 1
 }
 
 /// Serializable representation of a belt.
@@ -265,19 +516,110 @@ pub struct BeltSchema {
     pub name: String,
     pub length: u32,
     pub speed: u32,
+    /// Empty space at the front of the belt (runtime state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_space_front: Option<u32>,
+    /// Empty space at the back of the belt (runtime state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_space_back: Option<u32>,
+    /// Items currently on the belt (runtime state).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<BeltItemSchema>,
 }
 
 impl BeltSchema {
+    /// Validates this belt schema, returning an error if invariants are violated.
+    ///
+    /// Note: Belt state validation is intentionally lenient because during simulation,
+    /// belts can have transient states where the empty_space values represent distances
+    /// to the next receiving endpoint rather than strictly within the belt bounds.
+    /// We validate basic structural invariants only.
+    pub fn validate(&self) -> Result<(), SegmentSerdeError> {
+        // Validate that items have proper structure:
+        // - Only the last item can have no next_item_dist
+        for (i, item) in self.items.iter().enumerate() {
+            if item.next_item_dist.is_none() && i < self.items.len() - 1 {
+                return Err(SegmentSerdeError::InvalidBeltState {
+                    belt: self.name.clone(),
+                    reason: format!("item {} has no next_item_dist but is not the last item", i),
+                });
+            }
+        }
+
+        // Validate that items don't occupy more space than the belt length
+        let total_item_space: u32 = self
+            .items
+            .iter()
+            .map(|item| item.stack.multiplicity * ITEM_WIDTH)
+            .sum();
+
+        if total_item_space > self.length {
+            return Err(SegmentSerdeError::InvalidBeltState {
+                belt: self.name.clone(),
+                reason: format!(
+                    "items occupy {} units but belt length is only {}",
+                    total_item_space, self.length
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
     pub fn from_belt(belt: &Belt, name: String) -> Self {
+        let items: Vec<BeltItemSchema> = belt
+            .items_iter()
+            .map(|(stack, next_item_dist, group_size)| BeltItemSchema {
+                stack: StackSchema::from(stack),
+                next_item_dist,
+                group_size,
+            })
+            .collect();
+
+        // Only include state fields if the belt has items
+        let (empty_space_front, empty_space_back) = if items.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(belt.empty_space_front()),
+                Some(belt.empty_space_back()),
+            )
+        };
+
         Self {
             name,
             length: belt.length(),
             speed: belt.speed(),
+            empty_space_front,
+            empty_space_back,
+            items,
         }
     }
 
     pub fn to_belt(&self) -> Belt {
-        Belt::new(self.length, self.speed)
+        if self.items.is_empty() {
+            Belt::new(self.length, self.speed)
+        } else {
+            let items: Vec<(crate::logistics::Stack, Option<u32>, u32)> = self
+                .items
+                .iter()
+                .map(|item| {
+                    (
+                        crate::logistics::Stack::from(item.stack.clone()),
+                        item.next_item_dist,
+                        item.group_size,
+                    )
+                })
+                .collect();
+
+            Belt::with_state(
+                self.length,
+                self.speed,
+                self.empty_space_front.unwrap_or(self.length),
+                self.empty_space_back.unwrap_or(self.length),
+                items,
+            )
+        }
     }
 }
 
@@ -291,6 +633,9 @@ pub struct StorageSchema {
     pub mode: StorageModeSchema,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub item_stack_limits: HashMap<u16, u16>,
+    /// Current contents of the storage (runtime state).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<StackSchema>,
 }
 
 /// Serializable representation of storage mode.
@@ -321,6 +666,19 @@ impl From<StorageModeSchema> for StorageMode {
 }
 
 impl StorageSchema {
+    /// Validates this storage schema, returning an error if invariants are violated.
+    pub fn validate(&self) -> Result<(), SegmentSerdeError> {
+        // Validate that slot count doesn't exceed capacity
+        if self.slots.len() > self.capacity as usize {
+            return Err(SegmentSerdeError::StorageExceedsCapacity {
+                storage: self.name.clone(),
+                slot_count: self.slots.len(),
+                capacity: self.capacity,
+            });
+        }
+        Ok(())
+    }
+
     pub fn from_storage(storage: &Storage, name: String) -> Self {
         Self {
             name,
@@ -328,11 +686,20 @@ impl StorageSchema {
             default_stack_limit: storage.default_stack_limit(),
             mode: storage.mode().into(),
             item_stack_limits: storage.item_stack_limits().clone(),
+            slots: storage.slots().iter().map(StackSchema::from).collect(),
         }
     }
 
     pub fn to_storage(&self) -> Storage {
-        let mut storage = Storage::new(self.capacity, self.default_stack_limit);
+        let initial_contents: Vec<crate::logistics::Stack> = self
+            .slots
+            .iter()
+            .cloned()
+            .map(crate::logistics::Stack::from)
+            .collect();
+
+        let mut storage =
+            Storage::with_contents(self.capacity, self.default_stack_limit, initial_contents);
         storage.set_mode(self.mode.into());
         for (&item_type, &limit) in &self.item_stack_limits {
             storage.set_item_stack_limit(item_type, limit);
@@ -358,10 +725,48 @@ pub struct RouterConfigSchema {
     /// Belt names for round-robin outputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rr_output_belts: Vec<String>,
+    /// Current round-robin index for inputs (runtime state).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub input_rr_index: usize,
+    /// Current round-robin index for outputs (runtime state).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub output_rr_index: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 impl RouterConfigSchema {
+    /// Validates this router config schema, returning an error if invariants are violated.
+    pub fn validate(&self) -> Result<(), SegmentSerdeError> {
+        // Validate input_rr_index is within bounds of rr_input_belts
+        // Note: if rr_input_belts is empty, any index is technically valid (will be reset to 0 at runtime)
+        // But we should validate that if there are belts, the index makes sense
+        if !self.rr_input_belts.is_empty() && self.input_rr_index >= self.rr_input_belts.len() {
+            return Err(SegmentSerdeError::InvalidRouterRrIndex {
+                router: self.name.clone(),
+                index_type: "input_rr_index".to_string(),
+                index: self.input_rr_index,
+                belt_count: self.rr_input_belts.len(),
+            });
+        }
+
+        // Validate output_rr_index is within bounds of rr_output_belts
+        if !self.rr_output_belts.is_empty() && self.output_rr_index >= self.rr_output_belts.len() {
+            return Err(SegmentSerdeError::InvalidRouterRrIndex {
+                router: self.name.clone(),
+                index_type: "output_rr_index".to_string(),
+                index: self.output_rr_index,
+                belt_count: self.rr_output_belts.len(),
+            });
+        }
+
+        Ok(())
+    }
+
     pub fn from_config(config: &RouterConfig, name: String, belt_names: &[String]) -> Self {
+        let (input_rr_index, output_rr_index) = config.rr_indices();
         Self {
             name,
             priority_input_belts: config
@@ -384,6 +789,8 @@ impl RouterConfigSchema {
                 .iter()
                 .filter_map(|id| belt_names.get(id.0).cloned())
                 .collect(),
+            input_rr_index,
+            output_rr_index,
         }
     }
 
@@ -403,11 +810,13 @@ impl RouterConfigSchema {
                 .collect()
         };
 
-        Ok(RouterConfig::new(
+        Ok(RouterConfig::with_rr_indices(
             resolve_belts(&self.priority_input_belts)?,
             resolve_belts(&self.rr_input_belts)?,
             resolve_belts(&self.priority_output_belts)?,
             resolve_belts(&self.rr_output_belts)?,
+            self.input_rr_index,
+            self.output_rr_index,
         ))
     }
 }
@@ -614,6 +1023,20 @@ impl SegmentSchema {
             }
             Err(SegmentSerdeError::NodeNotFound(name.to_string()))
         };
+
+        // Validate all schemas before building components
+        for belt in &self.belts {
+            belt.validate()?;
+        }
+        for factory in &self.factories {
+            factory.validate()?;
+        }
+        for router in &self.routers {
+            router.validate()?;
+        }
+        for storage in &self.storages {
+            storage.validate()?;
+        }
 
         // Build components
         let belts: Vec<Belt> = self.belts.iter().map(|b| b.to_belt()).collect();
@@ -1180,5 +1603,679 @@ sinks:
             "Should accept valid boundary index: {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn test_full_state_serialization_roundtrip() {
+        use crate::logistics::buffered_connection::Connection;
+
+        // Create a small factory setup:
+        // - A source factory (produces items with no inputs)
+        // - A belt from source to processing factory
+        // - A processing factory
+        // - A belt from processing factory to storage
+        // - A storage container
+
+        let source_factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 2,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(20, 2, None)],
+            ticks_per_cycle: 3,
+        });
+
+        let processing_factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 2,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 2,
+        });
+
+        let belts = vec![
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // source -> processing
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // processing -> storage
+        ];
+
+        let storage = Storage::new(10, 64);
+
+        let edges = vec![
+            // Source factory output -> belt 0 -> processing factory input
+            Edge {
+                belt: BeltId(0),
+                from: ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(0)),
+                    kind: ConnectionKind::Output,
+                    index: 0,
+                },
+                to: ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(1)),
+                    kind: ConnectionKind::Input,
+                    index: 0,
+                },
+            },
+            // Processing factory output -> belt 1 -> storage input
+            Edge {
+                belt: BeltId(1),
+                from: ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(1)),
+                    kind: ConnectionKind::Output,
+                    index: 0,
+                },
+                to: ConnectionHandle {
+                    node: NodeId::Storage(StorageId(0)),
+                    kind: ConnectionKind::Input,
+                    index: 0,
+                },
+            },
+        ];
+
+        let mut segment = Segment::new(
+            belts,
+            vec![source_factory, processing_factory],
+            vec![], // no routers
+            vec![storage],
+            edges,
+            SegmentSinks {
+                sinks: vec![NodeId::Storage(StorageId(0))],
+            },
+        );
+
+        // Run the segment for several ticks to build up state
+        for _ in 0..15 {
+            segment.run();
+        }
+
+        // Verify some state was accumulated
+        let factories = segment.factories();
+        let source_output_count = factories[0].output_connections()[0].buffered_item_count();
+        let processing_input_count = factories[1].input_connections()[0].buffered_item_count();
+        let remaining_ticks_0 = factories[0].remaining_ticks_in_cycle();
+        let remaining_ticks_1 = factories[1].remaining_ticks_in_cycle();
+
+        // Serialize to YAML
+        let yaml = segment.to_yaml().expect("should serialize");
+        println!("Full state YAML:\n{}", yaml);
+
+        // Deserialize back
+        let restored = Segment::from_yaml(&yaml).expect("should deserialize");
+
+        // Verify state is preserved
+        let restored_factories = restored.factories();
+
+        assert_eq!(
+            restored_factories[0].output_connections()[0].buffered_item_count(),
+            source_output_count,
+            "Source factory output buffer should match"
+        );
+        assert_eq!(
+            restored_factories[1].input_connections()[0].buffered_item_count(),
+            processing_input_count,
+            "Processing factory input buffer should match"
+        );
+        assert_eq!(
+            restored_factories[0].remaining_ticks_in_cycle(),
+            remaining_ticks_0,
+            "Source factory remaining ticks should match"
+        );
+        assert_eq!(
+            restored_factories[1].remaining_ticks_in_cycle(),
+            remaining_ticks_1,
+            "Processing factory remaining ticks should match"
+        );
+
+        // Verify belt state is preserved by checking item counts
+        assert_eq!(
+            segment.belts()[0].item_count(),
+            restored.belts()[0].item_count(),
+            "Belt 0 item count should match"
+        );
+        assert_eq!(
+            segment.belts()[1].item_count(),
+            restored.belts()[1].item_count(),
+            "Belt 1 item count should match"
+        );
+
+        // Verify storage state is preserved
+        assert_eq!(
+            segment.storages()[0].total_item_count(),
+            restored.storages()[0].total_item_count(),
+            "Storage item count should match"
+        );
+
+        // Now run both segments for a few more ticks and verify they stay in sync
+        let mut segment_copy = segment;
+        let mut restored_copy = restored;
+
+        for _ in 0..10 {
+            segment_copy.run();
+            restored_copy.run();
+        }
+
+        // After running more ticks, both should be in the same state
+        assert_eq!(
+            segment_copy.factories()[0].output_connections()[0].buffered_item_count(),
+            restored_copy.factories()[0].output_connections()[0].buffered_item_count(),
+            "After additional ticks, source output buffers should match"
+        );
+        assert_eq!(
+            segment_copy.factories()[1].input_connections()[0].buffered_item_count(),
+            restored_copy.factories()[1].input_connections()[0].buffered_item_count(),
+            "After additional ticks, processing input buffers should match"
+        );
+        assert_eq!(
+            segment_copy.storages()[0].total_item_count(),
+            restored_copy.storages()[0].total_item_count(),
+            "After additional ticks, storage should match"
+        );
+
+        // Serialize both and compare schemas to ensure full equality
+        let schema_orig = SegmentSchema::from_segment(&segment_copy);
+        let schema_restored = SegmentSchema::from_segment(&restored_copy);
+        assert_eq!(
+            schema_orig, schema_restored,
+            "Full schemas should match after running additional ticks"
+        );
+    }
+
+    #[test]
+    fn test_router_state_serialization_roundtrip() {
+        // Test that router round-robin indices are preserved
+        let belts = vec![
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input 1
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input 2
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output 1
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output 2
+        ];
+
+        // Router with round-robin inputs and outputs
+        let router_config = RouterConfig::with_rr_indices(
+            vec![],                     // no priority inputs
+            vec![BeltId(0), BeltId(1)], // rr inputs
+            vec![],                     // no priority outputs
+            vec![BeltId(2), BeltId(3)], // rr outputs
+            1,                          // input_rr_index = 1 (simulating some previous execution)
+            1,                          // output_rr_index = 1
+        );
+
+        let segment = Segment::new(
+            belts,
+            vec![],
+            vec![router_config],
+            vec![],
+            vec![],
+            SegmentSinks { sinks: vec![] },
+        );
+
+        // Serialize
+        let yaml = segment.to_yaml().expect("should serialize");
+        println!("Router state YAML:\n{}", yaml);
+
+        // Deserialize
+        let restored = Segment::from_yaml(&yaml).expect("should deserialize");
+
+        // Verify router indices are preserved
+        let orig_indices = segment.router_configs()[0].rr_indices();
+        let restored_indices = restored.router_configs()[0].rr_indices();
+
+        assert_eq!(
+            orig_indices, restored_indices,
+            "Router RR indices should be preserved"
+        );
+    }
+
+    #[test]
+    fn test_belt_items_serialization_roundtrip() {
+        use crate::logistics::Stack;
+
+        // Create a belt with items on it
+        let mut belt = Belt::new(ITEM_WIDTH * 10, ITEM_WIDTH);
+
+        // Add some items
+        belt.add_item(Stack::new(1, 5));
+        belt.run_with_endpoints(2, crate::logistics::BeltEndpoints::disconnected());
+        belt.add_item(Stack::new(2, 3));
+        belt.run_with_endpoints(1, crate::logistics::BeltEndpoints::disconnected());
+        belt.add_item(Stack::new(1, 5)); // Same type as first, may merge
+
+        let segment = Segment::new(
+            vec![belt],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks { sinks: vec![] },
+        );
+
+        // Verify belt has items
+        assert!(
+            segment.belts()[0].item_count() > 0,
+            "Belt should have items"
+        );
+
+        // Serialize
+        let yaml = segment.to_yaml().expect("should serialize");
+        println!("Belt items YAML:\n{}", yaml);
+
+        // Deserialize
+        let restored = Segment::from_yaml(&yaml).expect("should deserialize");
+
+        // Verify belt state is preserved
+        assert_eq!(
+            segment.belts()[0].item_count(),
+            restored.belts()[0].item_count(),
+            "Belt item count should match"
+        );
+        assert_eq!(
+            segment.belts()[0].empty_space_front(),
+            restored.belts()[0].empty_space_front(),
+            "Belt empty_space_front should match"
+        );
+        assert_eq!(
+            segment.belts()[0].empty_space_back(),
+            restored.belts()[0].empty_space_back(),
+            "Belt empty_space_back should match"
+        );
+
+        // Compare full schemas
+        let schema1 = SegmentSchema::from_segment(&segment);
+        let schema2 = SegmentSchema::from_segment(&restored);
+        assert_eq!(schema1, schema2, "Full schemas should match");
+    }
+
+    #[test]
+    fn test_storage_contents_serialization_roundtrip() {
+        use crate::logistics::Stack;
+
+        // Create a storage with items
+        let storage = Storage::with_contents(
+            10,
+            64,
+            vec![
+                Stack {
+                    item_type: 1,
+                    item_count: 32,
+                    multiplicity: 1,
+                },
+                Stack {
+                    item_type: 2,
+                    item_count: 16,
+                    multiplicity: 1,
+                },
+                Stack {
+                    item_type: 1,
+                    item_count: 48,
+                    multiplicity: 1,
+                },
+            ],
+        );
+
+        let segment = Segment::new(
+            vec![],
+            vec![],
+            vec![],
+            vec![storage],
+            vec![],
+            SegmentSinks { sinks: vec![] },
+        );
+
+        // Verify storage has contents
+        assert_eq!(
+            segment.storages()[0].total_item_count(),
+            96,
+            "Storage should have items"
+        );
+
+        // Serialize
+        let yaml = segment.to_yaml().expect("should serialize");
+        println!("Storage contents YAML:\n{}", yaml);
+
+        // Deserialize
+        let restored = Segment::from_yaml(&yaml).expect("should deserialize");
+
+        // Verify storage state is preserved
+        assert_eq!(
+            segment.storages()[0].total_item_count(),
+            restored.storages()[0].total_item_count(),
+            "Storage item count should match"
+        );
+        assert_eq!(
+            segment.storages()[0].used_slots(),
+            restored.storages()[0].used_slots(),
+            "Storage used slots should match"
+        );
+
+        // Compare full schemas
+        let schema1 = SegmentSchema::from_segment(&segment);
+        let schema2 = SegmentSchema::from_segment(&restored);
+        assert_eq!(schema1, schema2, "Full schemas should match");
+    }
+
+    // =========================================================================
+    // Validation tests
+    // =========================================================================
+
+    #[test]
+    fn test_reject_buffer_exceeds_limit() {
+        let yaml = r#"
+factories:
+- name: factory_0
+  input_requirements: []
+  input_connections:
+  - item_limit: 10
+    buffer:
+      item_type: 1
+      item_count: 20
+  output_products:
+  - item_type: 2
+    quantity: 1
+  output_connections:
+  - item_limit: 10
+    output_stack_size: 1
+  ticks_per_cycle: 5
+sinks:
+- factory_0
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject buffer exceeding item_limit"),
+            Err(SegmentSerdeError::BufferExceedsLimit {
+                buffer_count,
+                item_limit,
+                ..
+            }) => {
+                assert_eq!(buffer_count, 20);
+                assert_eq!(item_limit, 10);
+            }
+            Err(e) => panic!("Expected BufferExceedsLimit error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_reject_buffer_violates_filter() {
+        let yaml = r#"
+factories:
+- name: factory_0
+  input_requirements: []
+  input_connections:
+  - item_limit: 10
+    item_filter: [1, 2, 3]
+    buffer:
+      item_type: 99
+      item_count: 5
+  output_products:
+  - item_type: 2
+    quantity: 1
+  output_connections:
+  - item_limit: 10
+    output_stack_size: 1
+  ticks_per_cycle: 5
+sinks:
+- factory_0
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject buffer with item_type not in filter"),
+            Err(SegmentSerdeError::BufferViolatesFilter {
+                item_type,
+                allowed_types,
+                ..
+            }) => {
+                assert_eq!(item_type, 99);
+                assert_eq!(allowed_types, vec![1, 2, 3]);
+            }
+            Err(e) => panic!("Expected BufferViolatesFilter error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_reject_invalid_remaining_ticks() {
+        let yaml = r#"
+factories:
+- name: factory_0
+  input_requirements: []
+  input_connections: []
+  output_products:
+  - item_type: 2
+    quantity: 1
+  output_connections:
+  - item_limit: 10
+    output_stack_size: 1
+  ticks_per_cycle: 5
+  remaining_ticks_in_cycle: 10
+sinks:
+- factory_0
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject remaining_ticks_in_cycle >= ticks_per_cycle"),
+            Err(SegmentSerdeError::InvalidRemainingTicks {
+                remaining,
+                ticks_per_cycle,
+                ..
+            }) => {
+                assert_eq!(remaining, 10);
+                assert_eq!(ticks_per_cycle, 5);
+            }
+            Err(e) => panic!("Expected InvalidRemainingTicks error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_accept_valid_remaining_ticks() {
+        // remaining_ticks_in_cycle can be 0 to ticks_per_cycle - 1
+        let yaml = r#"
+factories:
+- name: factory_0
+  input_requirements: []
+  input_connections: []
+  output_products:
+  - item_type: 2
+    quantity: 1
+  output_connections:
+  - item_limit: 10
+    output_stack_size: 1
+  ticks_per_cycle: 5
+  remaining_ticks_in_cycle: 4
+sinks:
+- factory_0
+"#;
+
+        let result = Segment::from_yaml(yaml);
+        assert!(
+            result.is_ok(),
+            "Should accept remaining_ticks_in_cycle < ticks_per_cycle: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn test_reject_invalid_belt_state_items_exceed_length() {
+        let yaml = r#"
+belts:
+- name: belt_0
+  length: 128
+  speed: 128
+  items:
+  - stack:
+      item_type: 1
+      item_count: 1
+      multiplicity: 2
+    # 2 items * 128 = 256 units, but belt length is only 128
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject items that exceed belt length"),
+            Err(SegmentSerdeError::InvalidBeltState { belt, .. }) => {
+                assert_eq!(belt, "belt_0");
+            }
+            Err(e) => panic!("Expected InvalidBeltState error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_reject_invalid_belt_state_missing_next_item_dist() {
+        let yaml = r#"
+belts:
+- name: belt_0
+  length: 512
+  speed: 128
+  items:
+  - stack:
+      item_type: 1
+      item_count: 1
+    # Missing next_item_dist but not the last item
+  - stack:
+      item_type: 2
+      item_count: 1
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject item without next_item_dist when not last"),
+            Err(SegmentSerdeError::InvalidBeltState { belt, .. }) => {
+                assert_eq!(belt, "belt_0");
+            }
+            Err(e) => panic!("Expected InvalidBeltState error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_reject_invalid_router_rr_index() {
+        let yaml = r#"
+belts:
+- name: belt_0
+  length: 512
+  speed: 128
+- name: belt_1
+  length: 512
+  speed: 128
+routers:
+- name: router_0
+  rr_input_belts:
+  - belt_0
+  - belt_1
+  input_rr_index: 5
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject input_rr_index >= rr_input_belts.len()"),
+            Err(SegmentSerdeError::InvalidRouterRrIndex {
+                index, belt_count, ..
+            }) => {
+                assert_eq!(index, 5);
+                assert_eq!(belt_count, 2);
+            }
+            Err(e) => panic!("Expected InvalidRouterRrIndex error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_reject_storage_exceeds_capacity() {
+        let yaml = r#"
+storages:
+- name: storage_0
+  capacity: 2
+  default_stack_limit: 64
+  slots:
+  - item_type: 1
+    item_count: 10
+  - item_type: 2
+    item_count: 10
+  - item_type: 3
+    item_count: 10
+"#;
+
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject slots.len() > capacity"),
+            Err(SegmentSerdeError::StorageExceedsCapacity {
+                slot_count,
+                capacity,
+                ..
+            }) => {
+                assert_eq!(slot_count, 3);
+                assert_eq!(capacity, 2);
+            }
+            Err(e) => panic!("Expected StorageExceedsCapacity error, got: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_accept_valid_buffer_with_multiplicity() {
+        // Buffer with multiplicity should be validated against total items
+        let yaml = r#"
+factories:
+- name: factory_0
+  input_requirements: []
+  input_connections:
+  - item_limit: 20
+    buffer:
+      item_type: 1
+      item_count: 5
+      multiplicity: 3
+  output_products:
+  - item_type: 2
+    quantity: 1
+  output_connections:
+  - item_limit: 10
+    output_stack_size: 1
+  ticks_per_cycle: 5
+sinks:
+- factory_0
+"#;
+
+        // 5 * 3 = 15, which is <= 20, so this should succeed
+        let result = Segment::from_yaml(yaml);
+        assert!(
+            result.is_ok(),
+            "Should accept buffer where item_count * multiplicity <= item_limit: {:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn test_reject_buffer_with_multiplicity_exceeds_limit() {
+        let yaml = r#"
+factories:
+- name: factory_0
+  input_requirements: []
+  input_connections:
+  - item_limit: 10
+    buffer:
+      item_type: 1
+      item_count: 5
+      multiplicity: 3
+  output_products:
+  - item_type: 2
+    quantity: 1
+  output_connections:
+  - item_limit: 10
+    output_stack_size: 1
+  ticks_per_cycle: 5
+sinks:
+- factory_0
+"#;
+
+        // 5 * 3 = 15, which is > 10, so this should fail
+        match Segment::from_yaml(yaml) {
+            Ok(_) => panic!("Should reject buffer where item_count * multiplicity > item_limit"),
+            Err(SegmentSerdeError::BufferExceedsLimit {
+                buffer_count,
+                item_limit,
+                ..
+            }) => {
+                assert_eq!(buffer_count, 15);
+                assert_eq!(item_limit, 10);
+            }
+            Err(e) => panic!("Expected BufferExceedsLimit error, got: {:?}", e),
+        }
     }
 }
