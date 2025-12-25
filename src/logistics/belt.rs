@@ -3,7 +3,9 @@ use crate::logistics::buffered_connection::{
 };
 use crate::logistics::{Stack, Storage};
 use crate::production::Ticks;
+use crate::scheduling::{SleepState, WakeEvent, WakeQueue};
 use crate::types::{ITEM_WIDTH, ItemType};
+use crate::world::segment::BeltId;
 use std::collections::VecDeque;
 
 // Physical width of a single stack on the belt measured in belt distance units.
@@ -39,6 +41,8 @@ pub struct Belt {
     empty_space_front: u32,
     // how many trailing empty spaces in the belt
     empty_space_back: u32,
+    // Lazy evaluation state.
+    sleep_state: SleepState,
 }
 
 /// Optional endpoints used when running a belt. Endpoints are borrowed from upstream/downstream
@@ -108,6 +112,7 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
+            sleep_state: SleepState::new(),
         }
     }
 
@@ -729,6 +734,112 @@ impl Belt {
         self.empty_space_back
     }
 
+    /// Returns the sleep state for this belt.
+    pub fn sleep_state(&self) -> &SleepState {
+        &self.sleep_state
+    }
+
+    /// Returns mutable access to the sleep state.
+    pub fn sleep_state_mut(&mut self) -> &mut SleepState {
+        &mut self.sleep_state
+    }
+
+    /// Sets the sleep state. Used for deserialization.
+    pub fn set_sleep_state(&mut self, state: SleepState) {
+        self.sleep_state = state;
+    }
+
+    /// Calculates how many ticks until an item reaches the front of the belt.
+    /// Returns None if the belt is empty (can't predict when items will arrive).
+    pub fn ticks_until_front_accessible(&self) -> Option<Ticks> {
+        if self.items.is_empty() {
+            return None; // No items, can't predict
+        }
+
+        if self.empty_space_front == 0 {
+            return Some(0); // Already accessible
+        }
+
+        // ticks = ceil(empty_space_front / speed)
+        let ticks = self.empty_space_front.div_ceil(self.speed);
+        Some(ticks as Ticks)
+    }
+
+    /// Lazy execution: runs the belt only if it has work to do.
+    /// Returns true if the belt did meaningful work this tick.
+    ///
+    /// Emits wake events when:
+    /// - An item newly reaches the front (ItemAtFront)
+    /// - Space newly opens at the back (SpaceAtBack)
+    pub fn run_lazy(
+        &mut self,
+        ticks: Ticks,
+        endpoints: BeltEndpoints<'_>,
+        current_tick: Ticks,
+        wake_queue: &mut WakeQueue,
+        self_id: BeltId,
+    ) -> bool {
+        // Fast path checks
+        if !self.sleep_state.is_awake {
+            if let Some(wake_tick) = self.sleep_state.wake_at_tick {
+                if current_tick < wake_tick {
+                    return false; // Still sleeping
+                }
+            } else if self.items.is_empty() {
+                // Empty belt with no scheduled wake - check if input has items
+                let input_has_items = match &endpoints.input {
+                    Some(BeltInputEndpoint::Buffered(conn)) => !conn.is_empty(),
+                    Some(BeltInputEndpoint::Storage(storage)) => !storage.is_empty(),
+                    None => false,
+                };
+                if !input_has_items {
+                    return false; // Empty belt with no input, stay asleep
+                }
+            }
+        }
+
+        // Clear awake flag (we're processing now)
+        self.sleep_state.clear_awake();
+        self.sleep_state.mark_computed(current_tick);
+
+        // Track state before running
+        let had_front_item = self.peek_front_stack().is_some();
+        let had_back_space = self.empty_space_back >= ITEM_WIDTH;
+
+        // Run normal belt logic
+        self.run_with_endpoints(ticks, endpoints);
+
+        // Detect state changes and emit wake events
+        let has_front_item = self.peek_front_stack().is_some();
+        let has_back_space = self.empty_space_back >= ITEM_WIDTH;
+
+        // Item newly arrived at front → wake downstream (router or output endpoint)
+        if !had_front_item && has_front_item {
+            wake_queue.push(WakeEvent::ItemAtFront { belt: self_id });
+        }
+
+        // Space newly available at back → wake upstream (router or input endpoint)
+        if !had_back_space && has_back_space {
+            wake_queue.push(WakeEvent::SpaceAtBack { belt: self_id });
+        }
+
+        // Calculate next meaningful tick (when front gap closes or items reach front)
+        if let Some(ticks_until_work) = self.ticks_until_front_accessible() {
+            if ticks_until_work > 0 {
+                self.sleep_state
+                    .schedule_wake(current_tick.saturating_add(ticks_until_work));
+            }
+        } else {
+            // Belt is empty, wait for event
+            self.sleep_state.clear_scheduled_wake();
+        }
+
+        // Return true if any work was done (state changed)
+        had_front_item != has_front_item
+            || had_back_space != has_back_space
+            || !self.items.is_empty()
+    }
+
     /// Returns an iterator over the belt items as (stack, next_item_dist, group_size) tuples.
     /// Used for serialization.
     pub fn items_iter(&self) -> impl Iterator<Item = (&Stack, Option<u32>, u32)> {
@@ -761,6 +872,7 @@ impl Belt {
             items: belt_items,
             empty_space_front,
             empty_space_back,
+            sleep_state: SleepState::new(),
         }
     }
 

@@ -4,6 +4,8 @@ pub mod logistics;
 pub mod power;
 /// Production systems such as factories.
 pub mod production;
+/// Lazy evaluation scheduling for factory components.
+pub mod scheduling;
 /// Shared primitive types.
 pub mod types;
 /// World simulation primitives (segments, world state).

@@ -1,5 +1,6 @@
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::PowerNetworkId;
+use crate::scheduling::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::types::{Energy, ItemBatch, ItemType, Runnable};
 use crate::world::segment::SegmentConsumerId;
 
@@ -32,6 +33,9 @@ pub struct Factory {
     energy_buffer_capacity: Energy,
     // Which power network this factory belongs to (for segment registration).
     network_id: Option<PowerNetworkId>,
+
+    // Lazy evaluation state.
+    sleep_state: SleepState,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +67,7 @@ impl Factory {
             energy_per_tick: 0,
             energy_buffer_capacity: 0,
             network_id: None,
+            sleep_state: SleepState::new(),
         }
     }
 
@@ -79,6 +84,7 @@ impl Factory {
             energy_per_tick: power.energy_per_tick,
             energy_buffer_capacity: power.energy_buffer_capacity,
             network_id: Some(power.network_id),
+            sleep_state: SleepState::new(),
         }
     }
 
@@ -140,6 +146,137 @@ impl Factory {
     /// Sets the remaining ticks in the current production cycle. Used for deserialization.
     pub fn set_remaining_ticks_in_cycle(&mut self, ticks: Ticks) {
         self.remaining_ticks_in_cycle = ticks;
+    }
+
+    /// Returns the sleep state for this factory.
+    pub fn sleep_state(&self) -> &SleepState {
+        &self.sleep_state
+    }
+
+    /// Returns mutable access to the sleep state.
+    pub fn sleep_state_mut(&mut self) -> &mut SleepState {
+        &mut self.sleep_state
+    }
+
+    /// Sets the sleep state. Used for deserialization.
+    pub fn set_sleep_state(&mut self, state: SleepState) {
+        self.sleep_state = state;
+    }
+
+    /// Gets remaining ticks with lazy computation for accurate state observation.
+    /// If the factory has been sleeping, this fast-forwards the tick counter.
+    pub fn remaining_ticks_in_cycle_accurate(&mut self, current_tick: Ticks) -> Ticks {
+        let elapsed = current_tick.saturating_sub(self.sleep_state.last_computed_tick);
+
+        if elapsed > 0 && self.remaining_ticks_in_cycle > 0 {
+            self.remaining_ticks_in_cycle = self.remaining_ticks_in_cycle.saturating_sub(elapsed);
+            self.sleep_state.mark_computed(current_tick);
+        }
+
+        self.remaining_ticks_in_cycle
+    }
+
+    /// Lazy execution: runs the factory only if it has work to do.
+    /// Returns true if the factory did meaningful work this tick.
+    ///
+    /// Wake targets are provided so the factory can emit wake events for
+    /// upstream (when consuming inputs) and downstream (when emitting outputs).
+    pub fn run_lazy(
+        &mut self,
+        current_tick: Ticks,
+        wake_queue: &mut WakeQueue,
+        upstream_targets: &[ComponentId],
+        downstream_targets: &[ComponentId],
+    ) -> bool {
+        // Fast path 1: mid-cycle sleeping until a specific tick
+        if !self.sleep_state.is_awake
+            && self.remaining_ticks_in_cycle > 0
+            && let Some(wake_tick) = self.sleep_state.wake_at_tick
+            && current_tick < wake_tick
+        {
+            return false; // Mid-cycle, skip execution until wake tick
+        }
+
+        // Fast path 2: idle, waiting for event (inputs/outputs)
+        // Factory is not mid-cycle and has no scheduled wake - it's waiting for an event
+        if !self.sleep_state.is_awake
+            && self.remaining_ticks_in_cycle == 0
+            && self.sleep_state.wake_at_tick.is_none()
+        {
+            return false; // Idle, waiting for wake event
+        }
+
+        // Fast-forward remaining_ticks_in_cycle if we've been sleeping
+        let elapsed = current_tick.saturating_sub(self.sleep_state.last_computed_tick);
+        let was_mid_cycle = self.remaining_ticks_in_cycle > 0;
+        if elapsed > 0 && self.remaining_ticks_in_cycle > 0 {
+            self.remaining_ticks_in_cycle = self.remaining_ticks_in_cycle.saturating_sub(elapsed);
+        }
+
+        // Clear awake flag (we're processing now)
+        self.sleep_state.clear_awake();
+        self.sleep_state.mark_computed(current_tick);
+
+        if self.ticks_per_cycle == 0 {
+            return false;
+        }
+
+        // If we fast-forwarded to completion, emit outputs
+        if was_mid_cycle && self.remaining_ticks_in_cycle == 0 {
+            self.emit_outputs();
+            for &target in downstream_targets {
+                wake_queue.push(WakeEvent::ItemsArrived { target });
+            }
+            return true;
+        }
+
+        if self.remaining_ticks_in_cycle > 0 {
+            self.remaining_ticks_in_cycle -= 1;
+
+            if self.remaining_ticks_in_cycle == 0 {
+                // Cycle completes; push products to outputs
+                self.emit_outputs();
+                // Wake downstream: output connections now have items
+                for &target in downstream_targets {
+                    wake_queue.push(WakeEvent::ItemsArrived { target });
+                }
+                return true;
+            }
+
+            // Still mid-cycle: sleep until cycle completes
+            self.sleep_state
+                .schedule_wake(current_tick + self.remaining_ticks_in_cycle);
+            return false; // No real work done this tick
+        }
+
+        // Try to start a new cycle
+        if !self.can_start_cycle() {
+            // Sleep until woken by input arrival or output drain
+            self.sleep_state.clear_scheduled_wake();
+            return false;
+        }
+
+        self.consume_inputs();
+        // Wake upstream: input connections have space now
+        for &target in upstream_targets {
+            wake_queue.push(WakeEvent::SpaceAvailable { target });
+        }
+
+        self.remaining_ticks_in_cycle = self.ticks_per_cycle - 1;
+
+        if self.remaining_ticks_in_cycle == 0 {
+            // 1-tick cycle: emit immediately
+            self.emit_outputs();
+            for &target in downstream_targets {
+                wake_queue.push(WakeEvent::ItemsArrived { target });
+            }
+        } else {
+            // Multi-tick cycle: sleep until near completion
+            self.sleep_state
+                .schedule_wake(current_tick + self.remaining_ticks_in_cycle);
+        }
+
+        true
     }
 
     /// Borrows a specific input connection if it exists.

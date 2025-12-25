@@ -2,6 +2,7 @@
 
 use crate::power::generator::{ConstantGenerator, FuelGenerator};
 use crate::production::Ticks;
+use crate::scheduling::WakeEvent;
 use crate::types::Energy;
 use crate::world::segment::Segment;
 
@@ -101,6 +102,8 @@ impl PowerNetwork {
     /// - Calculate total demand across all segments for this network
     /// - If supply >= demand: fill all buffers completely
     /// - If supply < demand: distribute proportionally
+    ///
+    /// Also emits wake events for factories that were waiting for power and now have enough.
     pub fn distribute_to_segments(&mut self, segments: &mut [Segment], network_id: PowerNetworkId) {
         if self.available_energy == 0 {
             return;
@@ -116,13 +119,20 @@ impl PowerNetwork {
             return;
         }
 
-        // Fill segment buffers
+        // Fill segment buffers and collect factories to wake
         for segment in segments.iter_mut() {
-            segment.power_buffers_mut().fill_from_network(
+            let woken_factories = segment.power_buffers_mut().fill_from_network(
                 network_id,
                 self.available_energy,
                 total_demand,
             );
+
+            // Queue wake events for factories that now have power
+            for factory_id in woken_factories {
+                segment.wake_queue_mut().push(WakeEvent::PowerAvailable {
+                    factory: factory_id,
+                });
+            }
         }
 
         // Update remaining energy

@@ -264,4 +264,110 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn factory_wakes_when_power_becomes_available() {
+        let mut world = World::new();
+
+        // Create power network with NO generators initially
+        let network = PowerNetwork::new();
+        let power_network_id = world.add_power_network(network);
+
+        // Create a factory that requires power
+        let factory = Factory::with_power(
+            FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![BufferedInputConnection::new(10, None)],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 1,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 100,
+                energy_buffer_capacity: 1000,
+                network_id: power_network_id,
+            },
+        );
+
+        let segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+
+        let segment_id = world.add_segment(segment);
+
+        // Run for 1 tick - no power, factory should stall and sleep
+        world.run();
+
+        // Factory should NOT have produced (no power)
+        assert_eq!(
+            world.segment_mut(segment_id).unwrap().factories_mut()[0]
+                .output_connection_mut(0)
+                .unwrap()
+                .buffered_item_count(),
+            0
+        );
+
+        // Factory should be sleeping (not awake, waiting for power)
+        assert!(
+            !world.segment(segment_id).unwrap().factories()[0]
+                .sleep_state()
+                .is_awake,
+            "Factory should be sleeping when starved of power"
+        );
+
+        // Verify factory is marked as waiting for power
+        let consumer_id = world.segment(segment_id).unwrap().factories()[0]
+            .power_consumer_id()
+            .unwrap();
+        assert!(
+            world
+                .segment(segment_id)
+                .unwrap()
+                .power_buffers()
+                .is_waiting_for_power(consumer_id),
+            "Factory should be waiting for power"
+        );
+
+        // Now add a generator to the power network
+        world
+            .power_network_mut(power_network_id)
+            .unwrap()
+            .add_constant_generator(ConstantGenerator::new(200, 2000, 400));
+
+        // Run another tick - power should be distributed, factory should wake and produce
+        world.run();
+
+        // Factory should have produced output (power arrived, factory woke)
+        assert_eq!(
+            world.segment_mut(segment_id).unwrap().factories_mut()[0]
+                .output_connection_mut(0)
+                .unwrap()
+                .buffered_item_count(),
+            2,
+            "Factory should produce after power becomes available"
+        );
+
+        // Factory should no longer be waiting for power
+        let consumer_id = world.segment(segment_id).unwrap().factories()[0]
+            .power_consumer_id()
+            .unwrap();
+        assert!(
+            !world
+                .segment(segment_id)
+                .unwrap()
+                .power_buffers()
+                .is_waiting_for_power(consumer_id),
+            "Factory should no longer be waiting for power"
+        );
+    }
 }

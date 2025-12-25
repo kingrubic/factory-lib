@@ -7,7 +7,8 @@ use crate::logistics::{
     Belt, BufferedInputConnection, BufferedOutputConnection, Storage, StorageMode,
 };
 use crate::power::PowerNetworkId;
-use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams};
+use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams, Ticks};
+use crate::scheduling::SleepState;
 use crate::types::{Energy, ITEM_WIDTH, ItemBatch};
 
 use super::segment::{
@@ -361,6 +362,42 @@ pub struct FactoryPowerSchema {
     pub network_id: usize,
 }
 
+/// Serializable representation of sleep state for lazy evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SleepStateSchema {
+    /// If Some, component is sleeping until this tick (or wake event).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at_tick: Option<Ticks>,
+    /// If true, component needs to run this tick (woken by event).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_awake: bool,
+    /// The tick when state was last computed (for lazy observation).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub last_computed_tick: Ticks,
+}
+
+impl SleepStateSchema {
+    fn is_default(&self) -> bool {
+        self.wake_at_tick.is_none() && !self.is_awake && self.last_computed_tick == 0
+    }
+
+    fn from_sleep_state(state: &SleepState) -> Self {
+        Self {
+            wake_at_tick: state.wake_at_tick,
+            is_awake: state.is_awake,
+            last_computed_tick: state.last_computed_tick,
+        }
+    }
+
+    fn to_sleep_state(&self) -> SleepState {
+        let mut state = SleepState::new();
+        state.wake_at_tick = self.wake_at_tick;
+        state.is_awake = self.is_awake;
+        state.last_computed_tick = self.last_computed_tick;
+        state
+    }
+}
+
 /// Serializable representation of a factory.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FactorySchema {
@@ -376,6 +413,9 @@ pub struct FactorySchema {
     /// Remaining ticks in the current production cycle (runtime state).
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub remaining_ticks_in_cycle: u16,
+    /// Sleep state for lazy evaluation (runtime state).
+    #[serde(default, skip_serializing_if = "SleepStateSchema::is_default")]
+    pub sleep_state: SleepStateSchema,
 }
 
 fn is_zero_u16(v: &u16) -> bool {
@@ -441,6 +481,7 @@ impl FactorySchema {
             ticks_per_cycle: factory.ticks_per_cycle(),
             power,
             remaining_ticks_in_cycle: factory.remaining_ticks_in_cycle(),
+            sleep_state: SleepStateSchema::from_sleep_state(factory.sleep_state()),
         }
     }
 
@@ -488,6 +529,7 @@ impl FactorySchema {
 
         // Restore runtime state
         factory.set_remaining_ticks_in_cycle(self.remaining_ticks_in_cycle);
+        factory.set_sleep_state(self.sleep_state.to_sleep_state());
         factory
     }
 }
@@ -525,6 +567,9 @@ pub struct BeltSchema {
     /// Items currently on the belt (runtime state).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<BeltItemSchema>,
+    /// Sleep state for lazy evaluation (runtime state).
+    #[serde(default, skip_serializing_if = "SleepStateSchema::is_default")]
+    pub sleep_state: SleepStateSchema,
 }
 
 impl BeltSchema {
@@ -593,12 +638,15 @@ impl BeltSchema {
             empty_space_front,
             empty_space_back,
             items,
+            sleep_state: SleepStateSchema::from_sleep_state(belt.sleep_state()),
         }
     }
 
     pub fn to_belt(&self) -> Belt {
         if self.items.is_empty() {
-            Belt::new(self.length, self.speed)
+            let mut belt = Belt::new(self.length, self.speed);
+            belt.set_sleep_state(self.sleep_state.to_sleep_state());
+            belt
         } else {
             let items: Vec<(crate::logistics::Stack, Option<u32>, u32)> = self
                 .items
@@ -612,13 +660,15 @@ impl BeltSchema {
                 })
                 .collect();
 
-            Belt::with_state(
+            let mut belt = Belt::with_state(
                 self.length,
                 self.speed,
                 self.empty_space_front.unwrap_or(self.length),
                 self.empty_space_back.unwrap_or(self.length),
                 items,
-            )
+            );
+            belt.set_sleep_state(self.sleep_state.to_sleep_state());
+            belt
         }
     }
 }
@@ -878,6 +928,13 @@ pub struct SegmentSchema {
     pub edges: Vec<EdgeSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sinks: Vec<String>,
+    /// Current simulation tick (for lazy evaluation scheduling).
+    #[serde(default, skip_serializing_if = "is_zero_tick")]
+    pub current_tick: u16,
+}
+
+fn is_zero_tick(tick: &u16) -> bool {
+    *tick == 0
 }
 
 impl SegmentSchema {
@@ -986,6 +1043,7 @@ impl SegmentSchema {
             storages,
             edges,
             sinks,
+            current_tick: segment.current_tick(),
         }
     }
 
@@ -1097,19 +1155,19 @@ impl SegmentSchema {
             let from_node = resolve_node(&edge_schema.from.node)?;
             let to_node = resolve_node(&edge_schema.to.node)?;
 
-            edges.push(Edge {
-                belt: BeltId(*belt_idx),
-                from: ConnectionHandle {
+            edges.push(Edge::new(
+                BeltId(*belt_idx),
+                ConnectionHandle {
                     node: from_node,
                     kind: edge_schema.from.kind.into(),
                     index: edge_schema.from.index,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: to_node,
                     kind: edge_schema.to.kind.into(),
                     index: edge_schema.to.index,
                 },
-            });
+            ));
         }
 
         // Build sinks
@@ -1118,14 +1176,16 @@ impl SegmentSchema {
             sink_nodes.push(resolve_node(sink_name)?);
         }
 
-        Ok(Segment::new(
+        let mut segment = Segment::new(
             belts,
             factories,
             router_configs,
             storages,
             edges,
             SegmentSinks { sinks: sink_nodes },
-        ))
+        );
+        segment.set_current_tick(self.current_tick);
+        Ok(segment)
     }
 }
 
@@ -1171,32 +1231,32 @@ mod tests {
         ];
 
         let edges = vec![
-            Edge {
-                belt: BeltId(0),
-                from: ConnectionHandle {
+            Edge::new(
+                BeltId(0),
+                ConnectionHandle {
                     node: NodeId::Storage(StorageId(0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(0)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
-            },
-            Edge {
-                belt: BeltId(1),
-                from: ConnectionHandle {
+            ),
+            Edge::new(
+                BeltId(1),
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: NodeId::Storage(StorageId(1)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
-            },
+            ),
         ];
 
         Segment::new(
@@ -1650,33 +1710,33 @@ sinks:
 
         let edges = vec![
             // Source factory output -> belt 0 -> processing factory input
-            Edge {
-                belt: BeltId(0),
-                from: ConnectionHandle {
+            Edge::new(
+                BeltId(0),
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(1)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
-            },
+            ),
             // Processing factory output -> belt 1 -> storage input
-            Edge {
-                belt: BeltId(1),
-                from: ConnectionHandle {
+            Edge::new(
+                BeltId(1),
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(1)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: NodeId::Storage(StorageId(0)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
-            },
+            ),
         ];
 
         let mut segment = Segment::new(

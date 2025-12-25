@@ -1,7 +1,8 @@
 use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
 use crate::logistics::{Belt, BeltEndpoints, Router, Storage};
 use crate::power::PowerNetworkId;
-use crate::production::Factory;
+use crate::production::{Factory, Ticks};
+use crate::scheduling::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::types::{Energy, Runnable};
 use std::collections::{HashMap, HashSet};
 
@@ -35,6 +36,8 @@ pub struct RouterConfig {
     input_rr_index: usize,
     /// Current round-robin index for outputs (persistent across ticks).
     output_rr_index: usize,
+    /// Lazy evaluation state.
+    sleep_state: SleepState,
 }
 
 impl RouterConfig {
@@ -51,6 +54,7 @@ impl RouterConfig {
             rr_output_belts,
             input_rr_index: 0,
             output_rr_index: 0,
+            sleep_state: SleepState::new(),
         }
     }
 
@@ -70,12 +74,54 @@ impl RouterConfig {
             rr_output_belts,
             input_rr_index,
             output_rr_index,
+            sleep_state: SleepState::new(),
         }
     }
 
     /// Returns the current round-robin indices (input, output).
     pub fn rr_indices(&self) -> (usize, usize) {
         (self.input_rr_index, self.output_rr_index)
+    }
+
+    /// Returns the sleep state for this router.
+    pub fn sleep_state(&self) -> &SleepState {
+        &self.sleep_state
+    }
+
+    /// Returns mutable access to the sleep state.
+    pub fn sleep_state_mut(&mut self) -> &mut SleepState {
+        &mut self.sleep_state
+    }
+
+    /// Sets the sleep state. Used for deserialization.
+    pub fn set_sleep_state(&mut self, state: SleepState) {
+        self.sleep_state = state;
+    }
+
+    /// Returns true if any input belt has an item at its front.
+    pub fn any_input_has_front_item(&self, belts: &[Belt]) -> bool {
+        let check_belt = |id: &BeltId| -> bool {
+            belts
+                .get(id.0)
+                .is_some_and(|b| b.peek_front_stack().is_some())
+        };
+
+        self.priority_input_belts.iter().any(check_belt)
+            || self.rr_input_belts.iter().any(check_belt)
+    }
+
+    /// Returns true if any output belt has space at its back.
+    pub fn any_output_has_back_space(&self, belts: &[Belt]) -> bool {
+        use crate::types::ITEM_WIDTH;
+
+        let check_belt = |id: &BeltId| -> bool {
+            belts
+                .get(id.0)
+                .is_some_and(|b| b.empty_space_back() >= ITEM_WIDTH)
+        };
+
+        self.priority_output_belts.iter().any(check_belt)
+            || self.rr_output_belts.iter().any(check_belt)
     }
 }
 
@@ -95,6 +141,10 @@ pub struct SegmentPowerBuffers {
     energy_per_tick: Vec<Energy>,
     /// Which power network each consumer belongs to (None = no power).
     network_ids: Vec<Option<PowerNetworkId>>,
+    /// Mapping from consumer ID to factory ID (for wake events).
+    consumer_to_factory: Vec<FactoryId>,
+    /// Tracks which consumers are waiting for power (couldn't consume last tick).
+    waiting_for_power: Vec<bool>,
 }
 
 impl SegmentPowerBuffers {
@@ -104,6 +154,8 @@ impl SegmentPowerBuffers {
             energy_capacities: Vec::new(),
             energy_per_tick: Vec::new(),
             network_ids: Vec::new(),
+            consumer_to_factory: Vec::new(),
+            waiting_for_power: Vec::new(),
         }
     }
 
@@ -113,12 +165,15 @@ impl SegmentPowerBuffers {
         network_id: Option<PowerNetworkId>,
         buffer_capacity: Energy,
         energy_per_tick: Energy,
+        factory_id: FactoryId,
     ) -> SegmentConsumerId {
         let id = SegmentConsumerId(self.energy_buffers.len());
         self.energy_buffers.push(0);
         self.energy_capacities.push(buffer_capacity);
         self.energy_per_tick.push(energy_per_tick);
         self.network_ids.push(network_id);
+        self.consumer_to_factory.push(factory_id);
+        self.waiting_for_power.push(false);
         id
     }
 
@@ -148,11 +203,30 @@ impl SegmentPowerBuffers {
 
         if available >= per_tick {
             self.energy_buffers[idx] -= per_tick;
+            // Consumer is no longer waiting for power
+            self.waiting_for_power[idx] = false;
             true
         } else {
             // Not enough energy - stall completely
             false
         }
+    }
+
+    /// Marks a consumer as waiting for power (will be woken when power arrives).
+    pub fn mark_waiting_for_power(&mut self, id: SegmentConsumerId) {
+        if let Some(waiting) = self.waiting_for_power.get_mut(id.0) {
+            *waiting = true;
+        }
+    }
+
+    /// Returns true if a consumer is waiting for power.
+    pub fn is_waiting_for_power(&self, id: SegmentConsumerId) -> bool {
+        self.waiting_for_power.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Returns the factory ID for a consumer.
+    pub fn factory_for_consumer(&self, id: SegmentConsumerId) -> Option<FactoryId> {
+        self.consumer_to_factory.get(id.0).copied()
     }
 
     /// Calculate total demand for a specific network.
@@ -168,18 +242,24 @@ impl SegmentPowerBuffers {
     }
 
     /// Fill buffers for a specific network with proportional share.
+    /// Returns factory IDs that were waiting for power and now have enough to run.
     pub fn fill_from_network(
         &mut self,
         network_id: PowerNetworkId,
         available_energy: Energy,
         total_demand: Energy,
-    ) {
+    ) -> Vec<FactoryId> {
+        let mut woken_factories = Vec::new();
+
         if total_demand == 0 || available_energy == 0 {
-            return;
+            return woken_factories;
         }
 
         for i in 0..self.network_ids.len() {
             if self.network_ids[i] == Some(network_id) {
+                let was_waiting = self.waiting_for_power[i];
+                let could_consume_before = self.energy_buffers[i] >= self.energy_per_tick[i];
+
                 let space = self.energy_capacities[i].saturating_sub(self.energy_buffers[i]);
                 if space == 0 {
                     continue;
@@ -193,8 +273,16 @@ impl SegmentPowerBuffers {
                     let share = (available_energy * space) / total_demand;
                     self.energy_buffers[i] += share;
                 }
+
+                // Check if this consumer was waiting and now has enough power
+                let can_consume_now = self.energy_buffers[i] >= self.energy_per_tick[i];
+                if was_waiting && !could_consume_before && can_consume_now {
+                    woken_factories.push(self.consumer_to_factory[i]);
+                }
             }
         }
+
+        woken_factories
     }
 
     /// Returns the current buffer level for a consumer.
@@ -274,6 +362,23 @@ pub struct Edge {
     pub belt: BeltId,
     pub from: ConnectionHandle,
     pub to: ConnectionHandle,
+    /// Component to wake when items arrive at belt front (downstream consumer).
+    pub wake_on_front_item: ComponentId,
+    /// Component to wake when space opens at belt back (upstream producer).
+    pub wake_on_back_space: ComponentId,
+}
+
+impl Edge {
+    /// Creates a new edge with wake targets derived from connection handles.
+    pub fn new(belt: BeltId, from: ConnectionHandle, to: ConnectionHandle) -> Self {
+        Self {
+            belt,
+            from,
+            to,
+            wake_on_front_item: to.node.into(),
+            wake_on_back_space: from.node.into(),
+        }
+    }
 }
 
 /// Tracks sinks (boundary nodes) that terminate this segment DAG.
@@ -291,9 +396,15 @@ pub struct Segment {
     router_configs: Vec<RouterConfig>,
     edges: Vec<Edge>,
     incoming_edges_by_node: HashMap<NodeId, Vec<usize>>,
+    /// Maps belt IDs to edge indices for O(1) wake event routing.
+    belt_to_edge: HashMap<BeltId, usize>,
     sinks: SegmentSinks,
     /// Segment-local power buffers for all power consumers.
     power_buffers: SegmentPowerBuffers,
+    /// Current simulation tick (for lazy evaluation scheduling).
+    current_tick: Ticks,
+    /// Wake event queue for lazy evaluation.
+    wake_queue: WakeQueue,
 }
 
 impl Segment {
@@ -306,21 +417,24 @@ impl Segment {
         sinks: SegmentSinks,
     ) -> Self {
         let mut incoming_edges_by_node: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        let mut belt_to_edge: HashMap<BeltId, usize> = HashMap::new();
         for (idx, edge) in edges.iter().enumerate() {
             incoming_edges_by_node
                 .entry(edge.to.node)
                 .or_default()
                 .push(idx);
+            belt_to_edge.insert(edge.belt, idx);
         }
 
         // Auto-register powered factories with segment-local power buffers
         let mut power_buffers = SegmentPowerBuffers::new();
-        for factory in &mut factories {
+        for (factory_idx, factory) in factories.iter_mut().enumerate() {
             if factory.energy_per_tick() > 0 {
                 let consumer_id = power_buffers.add_consumer(
                     factory.network_id(),
                     factory.energy_buffer_capacity(),
                     factory.energy_per_tick(),
+                    FactoryId(factory_idx),
                 );
                 factory.set_power_consumer(consumer_id);
             }
@@ -338,8 +452,11 @@ impl Segment {
             router_configs,
             edges,
             incoming_edges_by_node,
+            belt_to_edge,
             sinks,
             power_buffers,
+            current_tick: 0,
+            wake_queue: WakeQueue::new(),
         }
     }
 
@@ -387,16 +504,35 @@ impl Segment {
         &self.edges
     }
 
-    /// Runs this segment for a single tick.
+    /// Runs this segment for a single tick using lazy evaluation.
     ///
     /// Execution order:
-    /// 1. Run routers (they operate directly on belt heads/tails)
-    /// 2. Run the node graph (belts with endpoints, factories)
+    /// 1. Advance global tick counter
+    /// 2. Process deferred wake events for this tick
+    /// 3. Process pending wake events → mark components awake
+    /// 4. Auto-wake components whose wake_at_tick == current_tick
+    /// 5. Run routers (only awake ones)
+    /// 6. Run node graph (belts and factories, respecting sleep state)
     pub fn run(&mut self) {
-        // Phase 1: Run all routers
+        // 1. Advance global tick counter
+        self.current_tick = self.current_tick.wrapping_add(1);
+
+        // 2. Process deferred wake events for this tick
+        self.wake_queue.process_deferred(self.current_tick);
+
+        // 3. Process pending wake events → mark components awake
+        let pending_events = self.wake_queue.drain_pending();
+        for event in pending_events {
+            self.handle_wake_event(event);
+        }
+
+        // 4. Auto-wake components whose wake_at_tick <= current_tick
+        self.wake_timed_components();
+
+        // 5. Run all routers (with lazy check)
         self.run_routers();
 
-        // Phase 2: Run node graph
+        // 6. Run node graph
         let mut visited = HashSet::new();
         for sink in self.sinks.sinks.clone() {
             self.run_node(sink, &mut visited);
@@ -404,14 +540,24 @@ impl Segment {
     }
 
     /// Runs all routers, constructing temporary Router instances with borrowed belt refs.
+    /// Only runs routers that are awake and have work to do.
     fn run_routers(&mut self) {
         for config in &mut self.router_configs {
-            // We need to borrow belts for the router. Since routers operate on
-            // belt heads (for input) and tails (for output), we need to be careful
-            // about which belts are used.
-            //
-            // For now, we run routers one at a time. Each router gets exclusive
-            // access to its referenced belts during its run.
+            // Quick sleep check - only run if awake
+            if !config.sleep_state.is_awake {
+                continue;
+            }
+
+            // Clear awake flag before running
+            config.sleep_state.clear_awake();
+
+            // Check if there's any work to do
+            if !config.any_input_has_front_item(&self.belts)
+                || !config.any_output_has_back_space(&self.belts)
+            {
+                continue;
+            }
+
             run_router_with_belts(config, &mut self.belts);
         }
     }
@@ -428,41 +574,103 @@ impl Segment {
             .cloned()
             .unwrap_or_default();
 
+        let current_tick = self.current_tick;
+
         for edge_idx in edge_indices {
             let edge = self.edges[edge_idx].clone();
             self.run_node(edge.from.node, visited);
+
+            // Run the belt with lazy execution
+            let belt_id = edge.belt;
             let endpoints = endpoints_for_edge(&edge, &mut self.node_arrays);
-            if let Some(belt) = self.belts.get_mut(edge.belt.0) {
-                belt.run_with_endpoints(1, endpoints);
+            if let Some(belt) = self.belts.get_mut(belt_id.0) {
+                belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
             }
         }
 
         match node {
             NodeId::Factory(factory_id) => {
-                // Get consumer ID first to avoid borrow conflicts
-                let consumer_id = self
-                    .factories_mut()
-                    .get(factory_id.0)
-                    .and_then(|f| f.power_consumer_id());
-
-                if let Some(cid) = consumer_id {
-                    // Check power first
-                    if self.power_buffers.consume(cid) {
-                        // Then run factory
-                        if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
-                            factory.run();
-                        }
-                    }
-                    // Factory stalls (does not run) if not powered
-                } else {
-                    // No power requirement - run normally
-                    if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
-                        factory.run();
-                    }
-                }
+                self.run_factory_lazy(factory_id);
             }
             NodeId::Storage(_) => {}
         }
+    }
+
+    /// Runs a factory with lazy execution, respecting power requirements and sleep state.
+    fn run_factory_lazy(&mut self, factory_id: FactoryId) {
+        let current_tick = self.current_tick;
+
+        // Get consumer ID first (using immutable borrow)
+        let consumer_id = {
+            let factories = self.factories();
+            match factories.get(factory_id.0) {
+                Some(f) => f.power_consumer_id(),
+                None => return,
+            }
+        };
+
+        // Note: We don't skip factories based on sleep state here because items might
+        // have been delivered to their input buffers during this same tick by upstream
+        // belts. Wake events are only processed at the start of the NEXT tick, so we
+        // can't rely on them for same-tick coordination. Instead, the factory's
+        // run_lazy method will check if it has work to do internally.
+
+        // Check power requirement
+        if let Some(cid) = consumer_id
+            && !self.power_buffers.consume(cid)
+        {
+            // No power - mark factory as waiting for power and sleep
+            self.power_buffers.mark_waiting_for_power(cid);
+
+            // Clear the factory's wake state so it sleeps until power arrives
+            if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
+                factory.sleep_state_mut().clear_awake();
+                factory.sleep_state_mut().clear_scheduled_wake();
+            }
+            return;
+        }
+
+        // Collect wake targets from edges
+        let (upstream_targets, downstream_targets) = self.collect_factory_wake_targets(factory_id);
+
+        // Run the factory with lazy execution
+        // We need to use raw pointer access to avoid borrow conflicts
+        let factories_ptr = self.node_arrays[NODE_TYPE_FACTORY]
+            .as_factories_mut()
+            .unwrap()
+            .as_mut_ptr();
+
+        // SAFETY: We've verified the factory exists above, and we're not aliasing
+        let factory = unsafe { &mut *factories_ptr.add(factory_id.0) };
+        factory.run_lazy(
+            current_tick,
+            &mut self.wake_queue,
+            &upstream_targets,
+            &downstream_targets,
+        );
+    }
+
+    /// Collects wake targets for a factory based on its connected edges.
+    fn collect_factory_wake_targets(
+        &self,
+        factory_id: FactoryId,
+    ) -> (Vec<ComponentId>, Vec<ComponentId>) {
+        let node = NodeId::Factory(factory_id);
+        let mut upstream_targets = Vec::new();
+        let mut downstream_targets = Vec::new();
+
+        for edge in &self.edges {
+            // If this factory is the "to" node (downstream consumer), the belt is upstream
+            if edge.to.node == node {
+                upstream_targets.push(ComponentId::Belt(edge.belt));
+            }
+            // If this factory is the "from" node (upstream producer), the belt is downstream
+            if edge.from.node == node {
+                downstream_targets.push(ComponentId::Belt(edge.belt));
+            }
+        }
+
+        (upstream_targets, downstream_targets)
     }
 
     /// Returns the nodes designated as sinks for this segment.
@@ -478,6 +686,113 @@ impl Segment {
     /// Returns a mutable reference to the segment's power buffers.
     pub fn power_buffers_mut(&mut self) -> &mut SegmentPowerBuffers {
         &mut self.power_buffers
+    }
+
+    /// Returns the current simulation tick.
+    pub fn current_tick(&self) -> Ticks {
+        self.current_tick
+    }
+
+    /// Sets the current tick. Used for deserialization.
+    pub fn set_current_tick(&mut self, tick: Ticks) {
+        self.current_tick = tick;
+        // Sleep states are now serialized/deserialized, so components preserve their
+        // exact state from serialization and will behave identically.
+    }
+
+    /// Returns a reference to the wake queue.
+    pub fn wake_queue(&self) -> &WakeQueue {
+        &self.wake_queue
+    }
+
+    /// Returns a mutable reference to the wake queue.
+    pub fn wake_queue_mut(&mut self) -> &mut WakeQueue {
+        &mut self.wake_queue
+    }
+
+    /// Handles a wake event by marking the target component as awake.
+    fn handle_wake_event(&mut self, event: WakeEvent) {
+        match event {
+            WakeEvent::ItemsArrived { target } | WakeEvent::SpaceAvailable { target } => {
+                self.wake_component(target);
+            }
+            WakeEvent::ItemAtFront { belt } => {
+                // O(1) lookup via belt_to_edge index
+                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
+                    let target = self.edges[edge_idx].wake_on_front_item;
+                    self.wake_component(target);
+                }
+            }
+            WakeEvent::SpaceAtBack { belt } => {
+                // O(1) lookup via belt_to_edge index
+                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
+                    let target = self.edges[edge_idx].wake_on_back_space;
+                    self.wake_component(target);
+                }
+            }
+            WakeEvent::PowerAvailable { factory } => {
+                // Wake the factory that now has power
+                self.wake_component(ComponentId::Factory(factory));
+            }
+        }
+    }
+
+    /// Wakes a specific component by its ID.
+    fn wake_component(&mut self, component: ComponentId) {
+        match component {
+            ComponentId::Factory(id) => {
+                if let Some(factory) = self.factories_mut().get_mut(id.0) {
+                    factory.sleep_state_mut().wake();
+                }
+            }
+            ComponentId::Belt(id) => {
+                if let Some(belt) = self.belts.get_mut(id.0) {
+                    belt.sleep_state_mut().wake();
+                }
+            }
+            ComponentId::Router(id) => {
+                if let Some(router) = self.router_configs.get_mut(id.0) {
+                    router.sleep_state_mut().wake();
+                }
+            }
+            ComponentId::Storage(_) => {
+                // Storages don't have sleep state (passive containers)
+            }
+        }
+    }
+
+    /// Wakes components that have scheduled wake times matching the current tick.
+    /// Timed wakes are one-shot: the wake_at_tick is cleared after firing.
+    fn wake_timed_components(&mut self) {
+        let current = self.current_tick;
+
+        // Wake factories
+        for factory in self.factories_mut() {
+            if factory
+                .sleep_state()
+                .wake_at_tick
+                .is_some_and(|t| t <= current)
+            {
+                let state = factory.sleep_state_mut();
+                state.wake();
+                state.clear_scheduled_wake(); // One-shot: clear after firing
+            }
+        }
+
+        // Wake belts
+        for belt in &mut self.belts {
+            if belt
+                .sleep_state()
+                .wake_at_tick
+                .is_some_and(|t| t <= current)
+            {
+                let state = belt.sleep_state_mut();
+                state.wake();
+                state.clear_scheduled_wake(); // One-shot: clear after firing
+            }
+        }
+
+        // Routers don't have timed wakes (they only wake on events)
     }
 }
 
@@ -738,19 +1053,19 @@ mod tests {
 
         let storage = Storage::new(10, u16::MAX);
 
-        let edges = vec![Edge {
-            belt: BeltId(0),
-            from: ConnectionHandle {
+        let edges = vec![Edge::new(
+            BeltId(0),
+            ConnectionHandle {
                 node: NodeId::Factory(FactoryId(0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
-            to: ConnectionHandle {
+            ConnectionHandle {
                 node: NodeId::Storage(StorageId(0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
-        }];
+        )];
 
         let segment = Segment::new(
             belts,
@@ -890,38 +1205,38 @@ mod tests {
             let from_factory = FactoryId(i);
             let to_factory = FactoryId(4 + (i / 2));
             let to_input_index = i % 2;
-            edges.push(Edge {
-                belt: belt_id,
-                from: ConnectionHandle {
+            edges.push(Edge::new(
+                belt_id,
+                ConnectionHandle {
                     node: NodeId::Factory(from_factory),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: NodeId::Factory(to_factory),
                     kind: ConnectionKind::Input,
                     index: to_input_index,
                 },
-            });
+            ));
         }
 
         // Belts from mid outputs to top inputs.
         for i in 0..2 {
             let belt_id = BeltId(belts.len());
             belts.push(Belt::new(ITEM_WIDTH, ITEM_WIDTH));
-            edges.push(Edge {
-                belt: belt_id,
-                from: ConnectionHandle {
+            edges.push(Edge::new(
+                belt_id,
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(4 + i)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
-                to: ConnectionHandle {
+                ConnectionHandle {
                     node: NodeId::Factory(FactoryId(6)),
                     kind: ConnectionKind::Input,
                     index: i,
                 },
-            });
+            ));
         }
 
         let mut segment = Segment::new(
@@ -945,6 +1260,264 @@ mod tests {
                 .unwrap()
                 .buffered_item_count(),
             1
+        );
+    }
+
+    #[test]
+    fn factory_mid_cycle_sleeps_until_completion() {
+        // Factory with 5-tick cycle should sleep during mid-cycle
+        let mut factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 5,
+        });
+        // Force factory to start awake
+        factory.sleep_state_mut().wake();
+
+        let mut segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+
+        // Tick 1: Factory starts cycle
+        segment.run();
+        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 4);
+        // Factory should have scheduled wake at tick 5
+        assert_eq!(
+            segment.factories()[0].sleep_state().wake_at_tick,
+            Some(5),
+            "Factory should schedule wake at tick 5"
+        );
+
+        // Tick 2-4: Factory sleeps (remaining_ticks_in_cycle stays at 4 while sleeping)
+        for i in 2..=4 {
+            segment.run();
+            // With lazy evaluation, remaining_ticks_in_cycle is NOT decremented while sleeping
+            // It only updates when the factory actually runs
+            assert_eq!(
+                segment.factories()[0].remaining_ticks_in_cycle(),
+                4,
+                "tick {}: remaining should stay at 4 while sleeping",
+                i
+            );
+            // Factory is still sleeping
+            assert!(
+                !segment.factories()[0].sleep_state().is_awake,
+                "tick {}: factory should not be awake",
+                i
+            );
+        }
+
+        // Tick 5: Factory wakes, completes cycle, emits output
+        segment.run();
+        assert_eq!(
+            segment.factories()[0].remaining_ticks_in_cycle(),
+            0,
+            "After wake, remaining should be 0"
+        );
+        assert_eq!(
+            segment.factories()[0].output_connections()[0].buffered_item_count(),
+            1,
+            "Factory should have produced output"
+        );
+    }
+
+    #[test]
+    fn belt_idle_sleeps_and_wakes_on_input() {
+        use crate::logistics::Belt;
+
+        // Create an empty belt
+        let belt = Belt::new(ITEM_WIDTH, 1);
+
+        // Factory produces items onto the belt
+        let factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        let storage = Storage::new(10, u16::MAX);
+
+        let edges = vec![Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::Storage(StorageId(0)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        )];
+
+        let mut segment = Segment::new(
+            vec![belt],
+            vec![factory],
+            vec![],
+            vec![storage],
+            edges,
+            SegmentSinks {
+                sinks: vec![NodeId::Storage(StorageId(0))],
+            },
+        );
+
+        // Initially belt is empty, should be sleeping after first tick (no work)
+        segment.run();
+        // Belt received items from factory output, should now be awake
+        assert!(
+            !segment.belts()[0].is_empty(),
+            "Belt should have items after factory produced"
+        );
+
+        // Run more ticks to let items traverse
+        for _ in 0..ITEM_WIDTH {
+            segment.run();
+        }
+
+        // Storage should have received the item
+        assert!(segment.storages()[0].total_item_count() >= 1);
+    }
+
+    #[test]
+    fn timed_wake_is_one_shot() {
+        // Factory with 3-tick cycle to test one-shot timed wake
+        let factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 3,
+        });
+
+        let mut segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+
+        // Tick 1: Factory starts cycle, schedules wake at tick 3
+        segment.run();
+        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 2);
+        assert_eq!(segment.factories()[0].sleep_state().wake_at_tick, Some(3));
+
+        // Tick 2: Factory sleeping
+        segment.run();
+
+        // Tick 3: Factory wakes (timed wake fires)
+        segment.run();
+        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 0);
+        // wake_at_tick should be cleared (one-shot)
+        assert_eq!(
+            segment.factories()[0].sleep_state().wake_at_tick,
+            None,
+            "wake_at_tick should be cleared after firing (one-shot)"
+        );
+        // is_awake should also be false after processing
+        assert!(
+            !segment.factories()[0].sleep_state().is_awake,
+            "is_awake should be cleared after processing"
+        );
+
+        // Output should be produced
+        assert_eq!(
+            segment.factories()[0].output_connections()[0].buffered_item_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn deferred_wake_delivers_at_correct_tick() {
+        use crate::scheduling::WakeEvent;
+
+        let factory = Factory::new(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        let mut segment = Segment::new(
+            vec![],
+            vec![factory],
+            vec![],
+            vec![],
+            vec![],
+            SegmentSinks {
+                sinks: vec![NodeId::Factory(FactoryId(0))],
+            },
+        );
+
+        // Factory can't start (no inputs), put it to sleep
+        segment.run();
+        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 0);
+        assert!(
+            segment.factories()[0].output_connections()[0].is_empty(),
+            "No output without inputs"
+        );
+
+        // Schedule a deferred wake for tick 5
+        segment.wake_queue_mut().push_deferred(
+            5,
+            WakeEvent::ItemsArrived {
+                target: ComponentId::Factory(FactoryId(0)),
+            },
+        );
+
+        // Also add items so factory can run when woken
+        segment.factories_mut()[0]
+            .input_connection_mut(0)
+            .unwrap()
+            .inc_item_count(1, 1);
+
+        // Run ticks 2-4: deferred wake not yet delivered
+        for tick in 2..=4 {
+            segment.run();
+            assert!(
+                segment.factories()[0].output_connections()[0].is_empty(),
+                "tick {}: factory should not have run yet",
+                tick
+            );
+        }
+
+        // Tick 5: deferred wake delivered, factory runs
+        segment.run();
+        assert_eq!(
+            segment.factories()[0].output_connections()[0].buffered_item_count(),
+            1,
+            "Factory should have produced after deferred wake"
         );
     }
 }
