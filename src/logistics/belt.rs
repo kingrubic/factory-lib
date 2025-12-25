@@ -2,7 +2,8 @@ use crate::logistics::buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
 use crate::logistics::{Stack, Storage};
-use crate::types::{ITEM_WIDTH, ItemType, Ticks};
+use crate::production::Ticks;
+use crate::types::{ITEM_WIDTH, ItemType};
 use std::collections::VecDeque;
 
 // Physical width of a single stack on the belt measured in belt distance units.

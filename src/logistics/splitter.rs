@@ -1,5 +1,5 @@
 use crate::logistics::{Belt, Stack};
-use crate::types::{Runnable, Ticks};
+use crate::types::Runnable;
 
 /// A splitter that interacts directly with belts instead of intermediate buffers.
 /// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
@@ -33,6 +33,31 @@ impl<'a> Splitter<'a> {
             input_rr_index: 0,
             output_rr_index: 0,
         }
+    }
+
+    /// Creates a new splitter with the given belt references and initial round-robin indices.
+    /// This is used when restoring a splitter's state from a previous run.
+    pub fn new_with_indices(
+        priority_inputs: Vec<&'a mut Belt>,
+        rr_inputs: Vec<&'a mut Belt>,
+        priority_outputs: Vec<&'a mut Belt>,
+        rr_outputs: Vec<&'a mut Belt>,
+        input_rr_index: usize,
+        output_rr_index: usize,
+    ) -> Self {
+        Self {
+            priority_inputs,
+            rr_inputs,
+            priority_outputs,
+            rr_outputs,
+            input_rr_index,
+            output_rr_index,
+        }
+    }
+
+    /// Returns the current round-robin indices (input, output).
+    pub fn rr_indices(&self) -> (usize, usize) {
+        (self.input_rr_index, self.output_rr_index)
     }
 
     /// Runs a single tick of the splitter. Only the belt ends are touched: items are read from
@@ -182,11 +207,11 @@ impl<'a> Splitter<'a> {
 }
 
 impl Runnable for Splitter<'_> {
-    /// Advances the splitter by just one tick since the belts need to be run separately.
-    /// Without running the belts, no new items will arrive at the splitter inputs,
-    /// and no items will be moved along the belts after being output by the splitter.
-    /// This means there is no benefit to running multiple ticks at once.
-    fn run(&mut self, _ticks: Ticks) {
+    /// Advances the splitter by a single tick.
+    /// Belts need to be run separately - without running the belts, no new items
+    /// will arrive at the splitter inputs, and no items will be moved along the
+    /// belts after being output by the splitter.
+    fn run(&mut self) {
         self.run_once();
     }
 }
@@ -209,7 +234,7 @@ mod tests {
 
         let mut splitter = Splitter::new(vec![&mut input], vec![], vec![&mut output], vec![]);
 
-        splitter.run(1);
+        splitter.run();
 
         drop(splitter);
 
@@ -236,7 +261,7 @@ mod tests {
                 vec![&mut output_a, &mut output_b],
             );
 
-            splitter.run(1);
+            splitter.run();
         }
 
         assert!(input_a.is_empty());
@@ -263,7 +288,7 @@ mod tests {
                 vec![],
             );
 
-            splitter.run(1);
+            splitter.run();
         }
 
         assert!(input_a.is_empty());
@@ -290,7 +315,7 @@ mod tests {
                 vec![&mut rr_output_a, &mut rr_output_b],
             );
 
-            splitter.run(1);
+            splitter.run();
         }
 
         assert!(input_a.is_empty());
@@ -310,7 +335,7 @@ mod tests {
         {
             let mut splitter = Splitter::new(vec![&mut input], vec![], vec![&mut output], vec![]);
 
-            splitter.run(1);
+            splitter.run();
         }
 
         assert_eq!(input.item_count(), 1);

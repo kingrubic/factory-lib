@@ -4,7 +4,7 @@
 //! factory configurations to be saved to files and loaded back.
 
 use crate::logistics::{
-    Belt, BufferedInputConnection, BufferedOutputConnection, BufferedSplitter, Storage, StorageMode,
+    Belt, BufferedInputConnection, BufferedOutputConnection, Storage, StorageMode,
 };
 use crate::power::PowerNetworkId;
 use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams};
@@ -12,7 +12,7 @@ use crate::types::{Energy, ItemBatch};
 
 use super::segment::{
     BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, Segment, SegmentSinks,
-    SplitterId, StorageId,
+    SplitterConfig, StorageId,
 };
 
 use serde::{Deserialize, Serialize};
@@ -341,66 +341,74 @@ impl StorageSchema {
     }
 }
 
-/// Serializable representation of a buffered splitter.
+/// Serializable representation of a splitter configuration.
+/// Splitters operate directly on belts, so we store belt names instead of connections.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BufferedSplitterSchema {
+pub struct SplitterConfigSchema {
     pub name: String,
-    pub priority_inputs: Vec<BufferedInputConnectionSchema>,
-    pub rr_inputs: Vec<BufferedInputConnectionSchema>,
-    pub priority_outputs: Vec<BufferedOutputConnectionSchema>,
-    pub rr_outputs: Vec<BufferedOutputConnectionSchema>,
+    /// Belt names for priority inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_input_belts: Vec<String>,
+    /// Belt names for round-robin inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rr_input_belts: Vec<String>,
+    /// Belt names for priority outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub priority_output_belts: Vec<String>,
+    /// Belt names for round-robin outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rr_output_belts: Vec<String>,
 }
 
-impl BufferedSplitterSchema {
-    pub fn from_splitter(splitter: &BufferedSplitter, name: String) -> Self {
+impl SplitterConfigSchema {
+    pub fn from_config(config: &SplitterConfig, name: String, belt_names: &[String]) -> Self {
         Self {
             name,
-            priority_inputs: splitter
-                .priority_inputs()
+            priority_input_belts: config
+                .priority_input_belts
                 .iter()
-                .map(BufferedInputConnectionSchema::from)
+                .filter_map(|id| belt_names.get(id.0).cloned())
                 .collect(),
-            rr_inputs: splitter
-                .rr_inputs()
+            rr_input_belts: config
+                .rr_input_belts
                 .iter()
-                .map(BufferedInputConnectionSchema::from)
+                .filter_map(|id| belt_names.get(id.0).cloned())
                 .collect(),
-            priority_outputs: splitter
-                .priority_outputs()
+            priority_output_belts: config
+                .priority_output_belts
                 .iter()
-                .map(BufferedOutputConnectionSchema::from)
+                .filter_map(|id| belt_names.get(id.0).cloned())
                 .collect(),
-            rr_outputs: splitter
-                .rr_outputs()
+            rr_output_belts: config
+                .rr_output_belts
                 .iter()
-                .map(BufferedOutputConnectionSchema::from)
+                .filter_map(|id| belt_names.get(id.0).cloned())
                 .collect(),
         }
     }
 
-    pub fn to_splitter(&self) -> BufferedSplitter {
-        BufferedSplitter::new(
-            self.priority_inputs
+    pub fn to_config(
+        &self,
+        belt_indices: &HashMap<&str, usize>,
+    ) -> Result<SplitterConfig, SegmentSerdeError> {
+        let resolve_belts = |names: &[String]| -> Result<Vec<BeltId>, SegmentSerdeError> {
+            names
                 .iter()
-                .cloned()
-                .map(BufferedInputConnection::from)
-                .collect(),
-            self.rr_inputs
-                .iter()
-                .cloned()
-                .map(BufferedInputConnection::from)
-                .collect(),
-            self.priority_outputs
-                .iter()
-                .cloned()
-                .map(BufferedOutputConnection::from)
-                .collect(),
-            self.rr_outputs
-                .iter()
-                .cloned()
-                .map(BufferedOutputConnection::from)
-                .collect(),
-        )
+                .map(|name| {
+                    belt_indices
+                        .get(name.as_str())
+                        .map(|&i| BeltId(i))
+                        .ok_or_else(|| SegmentSerdeError::BeltNotFound(name.clone()))
+                })
+                .collect()
+        };
+
+        Ok(SplitterConfig::new(
+            resolve_belts(&self.priority_input_belts)?,
+            resolve_belts(&self.rr_input_belts)?,
+            resolve_belts(&self.priority_output_belts)?,
+            resolve_belts(&self.rr_output_belts)?,
+        ))
     }
 }
 
@@ -454,7 +462,7 @@ pub struct SegmentSchema {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub factories: Vec<FactorySchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub splitters: Vec<BufferedSplitterSchema>,
+    pub splitters: Vec<SplitterConfigSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storages: Vec<StorageSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -509,14 +517,14 @@ impl SegmentSchema {
             .collect();
 
         // Create splitter schemas
-        let splitters: Vec<BufferedSplitterSchema> = segment
-            .splitters()
+        let splitters: Vec<SplitterConfigSchema> = segment
+            .splitter_configs()
             .iter()
             .enumerate()
-            .map(|(i, splitter)| {
+            .map(|(i, config)| {
                 let name = format!("splitter_{}", i);
                 splitter_names.push(name.clone());
-                BufferedSplitterSchema::from_splitter(splitter, name)
+                SplitterConfigSchema::from_config(config, name, &belt_names)
             })
             .collect();
 
@@ -536,9 +544,6 @@ impl SegmentSchema {
         let node_to_name = |node: &NodeId| -> String {
             match node {
                 NodeId::Factory(FactoryId(i)) => factory_names.get(*i).cloned().unwrap_or_default(),
-                NodeId::Splitter(SplitterId(i)) => {
-                    splitter_names.get(*i).cloned().unwrap_or_default()
-                }
                 NodeId::Storage(StorageId(i)) => storage_names.get(*i).cloned().unwrap_or_default(),
             }
         };
@@ -592,13 +597,6 @@ impl SegmentSchema {
             .map(|(i, f)| (f.name.as_str(), i))
             .collect();
 
-        let splitter_indices: HashMap<&str, usize> = self
-            .splitters
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.name.as_str(), i))
-            .collect();
-
         let storage_indices: HashMap<&str, usize> = self
             .storages
             .iter()
@@ -611,9 +609,6 @@ impl SegmentSchema {
             if let Some(&i) = factory_indices.get(name) {
                 return Ok(NodeId::Factory(FactoryId(i)));
             }
-            if let Some(&i) = splitter_indices.get(name) {
-                return Ok(NodeId::Splitter(SplitterId(i)));
-            }
             if let Some(&i) = storage_indices.get(name) {
                 return Ok(NodeId::Storage(StorageId(i)));
             }
@@ -623,8 +618,11 @@ impl SegmentSchema {
         // Build components
         let belts: Vec<Belt> = self.belts.iter().map(|b| b.to_belt()).collect();
         let factories: Vec<Factory> = self.factories.iter().map(|f| f.to_factory()).collect();
-        let splitters: Vec<BufferedSplitter> =
-            self.splitters.iter().map(|s| s.to_splitter()).collect();
+        let splitter_configs: Vec<SplitterConfig> = self
+            .splitters
+            .iter()
+            .map(|s| s.to_config(&belt_indices))
+            .collect::<Result<_, _>>()?;
         let storages: Vec<Storage> = self.storages.iter().map(|s| s.to_storage()).collect();
 
         // Helper to validate connection index for a node
@@ -636,14 +634,6 @@ impl SegmentSchema {
                         (
                             schema.input_connections.len(),
                             schema.output_connections.len(),
-                        )
-                    } else if let Some(&i) = splitter_indices.get(handle.node.as_str()) {
-                        let schema = &self.splitters[i];
-                        // Splitter inputs: priority_inputs + rr_inputs
-                        // Splitter outputs: priority_outputs + rr_outputs
-                        (
-                            schema.priority_inputs.len() + schema.rr_inputs.len(),
-                            schema.priority_outputs.len() + schema.rr_outputs.len(),
                         )
                     } else if storage_indices.contains_key(handle.node.as_str()) {
                         // Storage has a single virtual input/output at index 0
@@ -708,7 +698,7 @@ impl SegmentSchema {
         Ok(Segment::new(
             belts,
             factories,
-            splitters,
+            splitter_configs,
             storages,
             edges,
             SegmentSinks { sinks: sink_nodes },
@@ -949,224 +939,34 @@ mod tests {
     }
 
     #[test]
-    fn test_complex_factory_layout() {
-        // storage -> splitter manifold into 4 factories -> merger manifold into storage
-        // This is the layout requested in the test specification
-
-        // Input storage that supplies raw materials
-        let input_storage = Storage::new(1000, 64);
-
-        // Output storage that collects products
-        let output_storage = Storage::new(1000, 64);
-
-        // Input splitter: 1 input, 4 round-robin outputs to feed 4 factories
-        let input_splitter = BufferedSplitter::new(
-            vec![],                                       // no priority inputs
-            vec![BufferedInputConnection::new(20, None)], // 1 rr input from storage
-            vec![],                                       // no priority outputs
-            vec![
-                // 4 rr outputs to factories
-                BufferedOutputConnection::new(10, 1, None),
-                BufferedOutputConnection::new(10, 1, None),
-                BufferedOutputConnection::new(10, 1, None),
-                BufferedOutputConnection::new(10, 1, None),
-            ],
-        );
-
-        // Output merger: 4 round-robin inputs from factories, 1 output to storage
-        let output_merger = BufferedSplitter::new(
-            vec![], // no priority inputs
-            vec![
-                // 4 rr inputs from factories
-                BufferedInputConnection::new(10, None),
-                BufferedInputConnection::new(10, None),
-                BufferedInputConnection::new(10, None),
-                BufferedInputConnection::new(10, None),
-            ],
-            vec![],                                           // no priority outputs
-            vec![BufferedOutputConnection::new(20, 1, None)], // 1 rr output to storage
-        );
-
-        // 4 factories that process items
-        let factories: Vec<Factory> = (0..4)
-            .map(|_| {
-                Factory::new(FactoryCoreParams {
-                    input_requirements: vec![ItemBatch {
-                        item_type: 1,
-                        quantity: 1,
-                    }],
-                    input_connections: vec![BufferedInputConnection::new(10, None)],
-                    output_products: vec![ItemBatch {
-                        item_type: 2,
-                        quantity: 1,
-                    }],
-                    output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                    ticks_per_cycle: 10,
-                })
-            })
-            .collect();
-
-        // Belts:
-        // - 1 belt from input storage to input splitter
-        // - 4 belts from input splitter to 4 factories
-        // - 4 belts from 4 factories to output merger
-        // - 1 belt from output merger to output storage
-        // Total: 10 belts
-        let belts: Vec<Belt> = (0..10)
-            .map(|_| Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH))
-            .collect();
-
-        let edges = vec![
-            // Storage to input splitter
-            Edge {
-                belt: BeltId(0),
-                from: ConnectionHandle {
-                    node: NodeId::Storage(StorageId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(0)),
-                    kind: ConnectionKind::Input,
-                    index: 0, // rr_input[0]
-                },
-            },
-            // Input splitter to factories (outputs 0-3 are rr outputs)
-            Edge {
-                belt: BeltId(1),
-                from: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            },
-            Edge {
-                belt: BeltId(2),
-                from: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 1,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            },
-            Edge {
-                belt: BeltId(3),
-                from: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 2,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(2)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            },
-            Edge {
-                belt: BeltId(4),
-                from: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 3,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(3)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            },
-            // Factories to output merger
-            Edge {
-                belt: BeltId(5),
-                from: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            },
-            Edge {
-                belt: BeltId(6),
-                from: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 1,
-                },
-            },
-            Edge {
-                belt: BeltId(7),
-                from: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(2)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 2,
-                },
-            },
-            Edge {
-                belt: BeltId(8),
-                from: ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(3)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 3,
-                },
-            },
-            // Output merger to output storage
-            Edge {
-                belt: BeltId(9),
-                from: ConnectionHandle {
-                    node: NodeId::Splitter(SplitterId(1)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                to: ConnectionHandle {
-                    node: NodeId::Storage(StorageId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            },
+    fn test_splitter_config_roundtrip() {
+        // Test that splitter configs (which reference belts) serialize/deserialize correctly
+        let belts = vec![
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input belt
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt 1
+            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt 2
         ];
+
+        // Splitter with 1 input belt and 2 output belts
+        let splitter_config = SplitterConfig::new(
+            vec![BeltId(0)],            // priority input: belt 0
+            vec![],                     // no rr inputs
+            vec![],                     // no priority outputs
+            vec![BeltId(1), BeltId(2)], // rr outputs: belts 1 and 2
+        );
 
         let segment = Segment::new(
             belts,
-            factories,
-            vec![input_splitter, output_merger],
-            vec![input_storage, output_storage],
-            edges,
-            SegmentSinks {
-                sinks: vec![NodeId::Storage(StorageId(1))],
-            },
+            vec![],
+            vec![splitter_config],
+            vec![],
+            vec![],
+            SegmentSinks { sinks: vec![] },
         );
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Complex factory layout YAML:\n{}", yaml);
+        println!("Splitter config YAML:\n{}", yaml);
 
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -1282,117 +1082,6 @@ sinks:
                 assert_eq!(kind, "output");
                 assert_eq!(index, 3);
                 assert_eq!(max, 1);
-            }
-            Err(e) => panic!("Expected InvalidConnectionIndex error, got: {:?}", e),
-        }
-    }
-
-    #[test]
-    fn test_invalid_splitter_input_connection_index() {
-        let yaml = r#"
-splitters:
-- name: splitter_0
-  priority_inputs: []
-  rr_inputs:
-  - item_limit: 10
-  - item_limit: 10
-  priority_outputs: []
-  rr_outputs:
-  - item_limit: 10
-    output_stack_size: 1
-storages:
-- name: storage_0
-  capacity: 100
-  default_stack_limit: 64
-belts:
-- name: belt_0
-  length: 512
-  speed: 128
-edges:
-- belt: belt_0
-  from:
-    node: storage_0
-    kind: output
-    index: 0
-  to:
-    node: splitter_0
-    kind: input
-    index: 10  # Invalid: splitter only has 2 rr_inputs (indices 0-1)
-sinks:
-- splitter_0
-"#;
-
-        match Segment::from_yaml(yaml) {
-            Ok(_) => panic!("Should reject invalid splitter input index"),
-            Err(SegmentSerdeError::InvalidConnectionIndex {
-                node,
-                kind,
-                index,
-                max,
-            }) => {
-                assert_eq!(node, "splitter_0");
-                assert_eq!(kind, "input");
-                assert_eq!(index, 10);
-                assert_eq!(max, 2); // 0 priority + 2 rr = 2 total
-            }
-            Err(e) => panic!("Expected InvalidConnectionIndex error, got: {:?}", e),
-        }
-    }
-
-    #[test]
-    fn test_invalid_splitter_output_connection_index() {
-        let yaml = r#"
-splitters:
-- name: splitter_0
-  priority_inputs: []
-  rr_inputs:
-  - item_limit: 10
-  priority_outputs:
-  - item_limit: 10
-    output_stack_size: 1
-  rr_outputs:
-  - item_limit: 10
-    output_stack_size: 1
-  - item_limit: 10
-    output_stack_size: 1
-factories:
-- name: factory_0
-  input_requirements: []
-  input_connections:
-  - item_limit: 10
-  output_products: []
-  output_connections: []
-  ticks_per_cycle: 5
-belts:
-- name: belt_0
-  length: 512
-  speed: 128
-edges:
-- belt: belt_0
-  from:
-    node: splitter_0
-    kind: output
-    index: 5  # Invalid: splitter has 1 priority + 2 rr = 3 outputs (indices 0-2)
-  to:
-    node: factory_0
-    kind: input
-    index: 0
-sinks:
-- factory_0
-"#;
-
-        match Segment::from_yaml(yaml) {
-            Ok(_) => panic!("Should reject invalid splitter output index"),
-            Err(SegmentSerdeError::InvalidConnectionIndex {
-                node,
-                kind,
-                index,
-                max,
-            }) => {
-                assert_eq!(node, "splitter_0");
-                assert_eq!(kind, "output");
-                assert_eq!(index, 5);
-                assert_eq!(max, 3); // 1 priority + 2 rr = 3 total
             }
             Err(e) => panic!("Expected InvalidConnectionIndex error, got: {:?}", e),
         }

@@ -2,7 +2,8 @@
 
 use crate::logistics::BufferedInputConnection;
 use crate::logistics::buffered_connection::Connection;
-use crate::types::{Energy, ItemType, Ticks};
+use crate::production::Ticks;
+use crate::types::{Energy, ItemType};
 
 /// A generator that produces constant power regardless of demand.
 #[derive(Debug, Clone)]

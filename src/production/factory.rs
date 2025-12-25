@@ -1,7 +1,10 @@
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::PowerNetworkId;
-use crate::types::{Energy, ItemBatch, ItemType, Runnable, Ticks};
+use crate::types::{Energy, ItemBatch, ItemType, Runnable};
 use crate::world::segment::SegmentConsumerId;
+
+/// Number of simulation ticks.
+pub type Ticks = u16;
 
 #[derive(Debug, Clone)]
 pub struct Factory {
@@ -139,39 +142,37 @@ impl Factory {
         self.output_connections.get_mut(index)
     }
 
-    /// Advances the factory by the given number of `ticks`, consuming inputs and producing outputs
+    /// Advances the factory by a single tick, consuming inputs and producing outputs
     /// whenever a full production cycle can be completed. The factory stalls if it lacks inputs
     /// or output capacity.
-    fn run_internal(&mut self, mut ticks: Ticks) {
+    fn run_once(&mut self) {
         if self.ticks_per_cycle == 0 {
             return;
         }
 
-        // TODO: batch processing for efficiency if ticks is large compared to ticks_per_cycle
-        while ticks > 0 {
-            if self.remaining_ticks_in_cycle > 0 {
-                let spent = self.remaining_ticks_in_cycle.min(ticks);
-                self.remaining_ticks_in_cycle -= spent;
-                ticks -= spent;
+        // If we're in the middle of a cycle, decrement the counter
+        if self.remaining_ticks_in_cycle > 0 {
+            self.remaining_ticks_in_cycle -= 1;
 
-                if self.remaining_ticks_in_cycle > 0 {
-                    break;
-                }
-
-                // Cycle completes; push products to outputs before potentially starting the next cycle.
+            if self.remaining_ticks_in_cycle == 0 {
+                // Cycle completes; push products to outputs
                 self.emit_outputs();
             }
+            return;
+        }
 
-            if ticks == 0 {
-                break;
-            }
+        // Not in a cycle - try to start one
+        if !self.can_start_cycle() {
+            return;
+        }
 
-            if !self.can_start_cycle() {
-                break;
-            }
+        self.consume_inputs();
+        // Start the cycle - subtract 1 because this tick counts as the first tick of the cycle
+        self.remaining_ticks_in_cycle = self.ticks_per_cycle - 1;
 
-            self.consume_inputs();
-            self.remaining_ticks_in_cycle = self.ticks_per_cycle;
+        // If cycle completes immediately (1-tick cycle), emit outputs
+        if self.remaining_ticks_in_cycle == 0 {
+            self.emit_outputs();
         }
     }
 
@@ -285,8 +286,8 @@ impl Factory {
 }
 
 impl Runnable for Factory {
-    fn run(&mut self, ticks: Ticks) {
-        self.run_internal(ticks);
+    fn run(&mut self) {
+        self.run_once();
     }
 }
 
@@ -318,14 +319,18 @@ mod tests {
         let mut factory = sample_factory(3);
 
         // No inputs buffered yet.
-        factory.run(5);
+        for _ in 0..5 {
+            factory.run();
+        }
         assert_eq!(factory.remaining_ticks_in_cycle, 0);
         assert!(factory.output_connections[0].is_empty());
 
         // Add inputs but limit output capacity so we cannot start.
         factory.input_connections[0].inc_item_count(INPUT_TYPE, 2);
         factory.output_connections[0].set_item_filter(Some(vec![99])); // disallow output type
-        factory.run(5);
+        for _ in 0..5 {
+            factory.run();
+        }
         assert_eq!(factory.remaining_ticks_in_cycle, 0);
         assert_eq!(factory.input_connections[0].buffered_item_count(), 2);
         assert!(factory.output_connections[0].is_empty());
@@ -336,12 +341,14 @@ mod tests {
         let mut factory = sample_factory(3);
         factory.input_connections[0].inc_item_count(INPUT_TYPE, 2);
 
-        factory.run(2);
+        for _ in 0..2 {
+            factory.run();
+        }
         assert_eq!(factory.remaining_ticks_in_cycle, 1);
         assert!(factory.output_connections[0].is_empty());
         assert_eq!(factory.input_connections[0].buffered_item_count(), 0);
 
-        factory.run(1);
+        factory.run();
         assert_eq!(factory.remaining_ticks_in_cycle, 0);
         assert_eq!(factory.output_connections[0].buffered_item_count(), 3);
     }
@@ -351,7 +358,9 @@ mod tests {
         let mut factory = sample_factory(2);
         // Enough inputs for two cycles.
         factory.input_connections[0].inc_item_count(INPUT_TYPE, 4);
-        factory.run(4);
+        for _ in 0..4 {
+            factory.run();
+        }
 
         assert_eq!(factory.remaining_ticks_in_cycle, 0);
         assert_eq!(factory.output_connections[0].buffered_item_count(), 6);

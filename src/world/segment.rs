@@ -1,8 +1,8 @@
 use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
-use crate::logistics::{Belt, BeltEndpoints, BufferedSplitter, Storage};
+use crate::logistics::{Belt, BeltEndpoints, Splitter, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::Factory;
-use crate::types::{Energy, Runnable, Ticks};
+use crate::types::{Energy, Runnable};
 use std::collections::{HashMap, HashSet};
 
 /// Identifiers used by a segment to address its internal components.
@@ -17,6 +17,43 @@ pub struct StorageId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SplitterId(pub usize);
+
+/// Configuration for a splitter that operates directly on belts.
+/// Stores belt indices and round-robin state. During execution, a temporary
+/// `Splitter` is constructed with borrowed belt references.
+#[derive(Debug, Clone)]
+pub struct SplitterConfig {
+    /// Belt indices for priority inputs (processed first, in order).
+    pub priority_input_belts: Vec<BeltId>,
+    /// Belt indices for round-robin inputs.
+    pub rr_input_belts: Vec<BeltId>,
+    /// Belt indices for priority outputs (filled first, in order).
+    pub priority_output_belts: Vec<BeltId>,
+    /// Belt indices for round-robin outputs.
+    pub rr_output_belts: Vec<BeltId>,
+    /// Current round-robin index for inputs (persistent across ticks).
+    input_rr_index: usize,
+    /// Current round-robin index for outputs (persistent across ticks).
+    output_rr_index: usize,
+}
+
+impl SplitterConfig {
+    pub fn new(
+        priority_input_belts: Vec<BeltId>,
+        rr_input_belts: Vec<BeltId>,
+        priority_output_belts: Vec<BeltId>,
+        rr_output_belts: Vec<BeltId>,
+    ) -> Self {
+        Self {
+            priority_input_belts,
+            rr_input_belts,
+            priority_output_belts,
+            rr_output_belts,
+            input_rr_index: 0,
+            output_rr_index: 0,
+        }
+    }
+}
 
 /// Identifier for a power consumer within a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,37 +98,36 @@ impl SegmentPowerBuffers {
         id
     }
 
-    /// Check if consumer has enough energy for the given ticks.
-    pub fn can_consume(&self, id: SegmentConsumerId, ticks: Ticks) -> bool {
+    /// Check if consumer has enough energy for a single tick.
+    pub fn can_consume(&self, id: SegmentConsumerId) -> bool {
         let idx = id.0;
         if idx >= self.energy_buffers.len() {
             return false;
         }
-        let required = self.energy_per_tick[idx] * ticks as u64;
+        let required = self.energy_per_tick[idx];
         self.energy_buffers[idx] >= required
     }
 
-    /// Consume energy from a consumer's buffer. Returns actual ticks powered.
-    pub fn consume(&mut self, id: SegmentConsumerId, ticks: Ticks) -> Ticks {
+    /// Consume energy from a consumer's buffer for a single tick. Returns true if powered.
+    pub fn consume(&mut self, id: SegmentConsumerId) -> bool {
         let idx = id.0;
         if idx >= self.energy_buffers.len() {
-            return 0;
+            return false;
         }
 
         let per_tick = self.energy_per_tick[idx];
         if per_tick == 0 {
-            return ticks; // No power requirement
+            return true; // No power requirement
         }
 
-        let required = per_tick * ticks as u64;
         let available = self.energy_buffers[idx];
 
-        if available >= required {
-            self.energy_buffers[idx] -= required;
-            ticks
+        if available >= per_tick {
+            self.energy_buffers[idx] -= per_tick;
+            true
         } else {
             // Not enough energy - stall completely
-            0
+            false
         }
     }
 
@@ -144,23 +180,21 @@ impl SegmentPowerBuffers {
 }
 
 /// Nodes that can participate in a segment execution graph.
+/// Note: Splitters are not nodes - they operate directly on belts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeId {
     Factory(FactoryId),
-    Splitter(SplitterId),
     Storage(StorageId),
 }
 
 /// Index into the NodeArrays vec for each node type.
 const NODE_TYPE_FACTORY: usize = 0;
-const NODE_TYPE_SPLITTER: usize = 1;
-const NODE_TYPE_STORAGE: usize = 2;
+const NODE_TYPE_STORAGE: usize = 1;
 
 impl NodeId {
     fn type_index(&self) -> usize {
         match self {
             NodeId::Factory(_) => NODE_TYPE_FACTORY,
-            NodeId::Splitter(_) => NODE_TYPE_SPLITTER,
             NodeId::Storage(_) => NODE_TYPE_STORAGE,
         }
     }
@@ -168,7 +202,6 @@ impl NodeId {
     fn inner_index(&self) -> usize {
         match self {
             NodeId::Factory(id) => id.0,
-            NodeId::Splitter(id) => id.0,
             NodeId::Storage(id) => id.0,
         }
     }
@@ -177,7 +210,6 @@ impl NodeId {
 /// Heterogeneous node storage that allows safe mutable access to two different node types.
 enum NodeArray {
     Factories(Vec<Factory>),
-    Splitters(Vec<BufferedSplitter>),
     Storages(Vec<Storage>),
 }
 
@@ -185,13 +217,6 @@ impl NodeArray {
     fn as_factories_mut(&mut self) -> Option<&mut [Factory]> {
         match self {
             NodeArray::Factories(v) => Some(v.as_mut_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_splitters_mut(&mut self) -> Option<&mut [BufferedSplitter]> {
-        match self {
-            NodeArray::Splitters(v) => Some(v.as_mut_slice()),
             _ => None,
         }
     }
@@ -236,8 +261,10 @@ pub struct SegmentSinks {
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     belts: Vec<Belt>,
-    /// Node arrays ordered by type index: [Factories, Splitters, Storages]
+    /// Node arrays ordered by type index: [Factories, Storages]
     node_arrays: Vec<NodeArray>,
+    /// Splitter configurations - splitters operate directly on belts, not via edges.
+    splitter_configs: Vec<SplitterConfig>,
     edges: Vec<Edge>,
     incoming_edges_by_node: HashMap<NodeId, Vec<usize>>,
     sinks: SegmentSinks,
@@ -249,7 +276,7 @@ impl Segment {
     pub fn new(
         belts: Vec<Belt>,
         mut factories: Vec<Factory>,
-        splitters: Vec<BufferedSplitter>,
+        splitter_configs: Vec<SplitterConfig>,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
         sinks: SegmentSinks,
@@ -278,13 +305,13 @@ impl Segment {
         // Order must match NODE_TYPE_* constants
         let node_arrays = vec![
             NodeArray::Factories(factories),
-            NodeArray::Splitters(splitters),
             NodeArray::Storages(storages),
         ];
 
         Self {
             belts,
             node_arrays,
+            splitter_configs,
             edges,
             incoming_edges_by_node,
             sinks,
@@ -306,18 +333,9 @@ impl Segment {
         }
     }
 
-    fn splitters_mut(&mut self) -> &mut [BufferedSplitter] {
-        self.node_arrays[NODE_TYPE_SPLITTER]
-            .as_splitters_mut()
-            .unwrap()
-    }
-
-    /// Returns a reference to the splitters in this segment.
-    pub fn splitters(&self) -> &[BufferedSplitter] {
-        match &self.node_arrays[NODE_TYPE_SPLITTER] {
-            NodeArray::Splitters(v) => v.as_slice(),
-            _ => unreachable!(),
-        }
+    /// Returns a reference to the splitter configs in this segment.
+    pub fn splitter_configs(&self) -> &[SplitterConfig] {
+        &self.splitter_configs
     }
 
     #[cfg(test)]
@@ -345,19 +363,36 @@ impl Segment {
         &self.edges
     }
 
-    /// Runs this segment for `ticks`, borrowing belt endpoints from connected nodes.
+    /// Runs this segment for a single tick.
     ///
-    /// This currently executes each belt with the endpoints wired via the segment graph,
-    /// then advances factories that own buffered connections.
-    pub fn run(&mut self, ticks: Ticks) {
-        // TODO: consider a data-oriented layout (SoA) and batched phases for SIMD-friendly runs.
+    /// Execution order:
+    /// 1. Run splitters (they operate directly on belt heads/tails)
+    /// 2. Run the node graph (belts with endpoints, factories)
+    pub fn run(&mut self) {
+        // Phase 1: Run all splitters
+        self.run_splitters();
+
+        // Phase 2: Run node graph
         let mut visited = HashSet::new();
         for sink in self.sinks.sinks.clone() {
-            self.run_node(sink, ticks, &mut visited);
+            self.run_node(sink, &mut visited);
         }
     }
 
-    fn run_node(&mut self, node: NodeId, ticks: Ticks, visited: &mut HashSet<NodeId>) {
+    /// Runs all splitters, constructing temporary Splitter instances with borrowed belt refs.
+    fn run_splitters(&mut self) {
+        for config in &mut self.splitter_configs {
+            // We need to borrow belts for the splitter. Since splitters operate on
+            // belt heads (for input) and tails (for output), we need to be careful
+            // about which belts are used.
+            //
+            // For now, we run splitters one at a time. Each splitter gets exclusive
+            // access to its referenced belts during its run.
+            run_splitter_with_belts(config, &mut self.belts);
+        }
+    }
+
+    fn run_node(&mut self, node: NodeId, visited: &mut HashSet<NodeId>) {
         if visited.contains(&node) {
             return;
         }
@@ -371,10 +406,10 @@ impl Segment {
 
         for edge_idx in edge_indices {
             let edge = self.edges[edge_idx].clone();
-            self.run_node(edge.from.node, ticks, visited);
+            self.run_node(edge.from.node, visited);
             let endpoints = endpoints_for_edge(&edge, &mut self.node_arrays);
             if let Some(belt) = self.belts.get_mut(edge.belt.0) {
-                belt.run_with_endpoints(ticks, endpoints);
+                belt.run_with_endpoints(1, endpoints);
             }
         }
 
@@ -388,24 +423,18 @@ impl Segment {
 
                 if let Some(cid) = consumer_id {
                     // Check power first
-                    let powered_ticks = self.power_buffers.consume(cid, ticks);
-                    if powered_ticks > 0 {
+                    if self.power_buffers.consume(cid) {
                         // Then run factory
                         if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
-                            factory.run(powered_ticks);
+                            factory.run();
                         }
                     }
-                    // Factory stalls (does not run) if powered_ticks == 0
+                    // Factory stalls (does not run) if not powered
                 } else {
                     // No power requirement - run normally
                     if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
-                        factory.run(ticks);
+                        factory.run();
                     }
-                }
-            }
-            NodeId::Splitter(splitter_id) => {
-                if let Some(splitter) = self.splitters_mut().get_mut(splitter_id.0) {
-                    splitter.run(ticks);
                 }
             }
             NodeId::Storage(_) => {}
@@ -428,6 +457,61 @@ impl Segment {
     }
 }
 
+/// Runs a splitter by borrowing belt references from the belts vec.
+/// Updates the round-robin indices in the config after execution.
+fn run_splitter_with_belts(config: &mut SplitterConfig, belts: &mut [Belt]) {
+    // Create the splitter with borrowed belt references
+    // We use unsafe here to work around the borrow checker since we know the indices are valid
+    // and we're careful about aliasing (inputs and outputs should be disjoint sets)
+    let mut priority_inputs: Vec<&mut Belt> = Vec::new();
+    let mut rr_inputs: Vec<&mut Belt> = Vec::new();
+    let mut priority_outputs: Vec<&mut Belt> = Vec::new();
+    let mut rr_outputs: Vec<&mut Belt> = Vec::new();
+
+    // We need to use raw pointers to work around Rust's borrow rules
+    // This is safe as long as no belt is referenced more than once
+    let belts_ptr = belts.as_mut_ptr();
+    let belts_len = belts.len();
+
+    for id in &config.priority_input_belts {
+        if id.0 < belts_len {
+            // SAFETY: We assume belt indices are unique across all input/output lists
+            priority_inputs.push(unsafe { &mut *belts_ptr.add(id.0) });
+        }
+    }
+    for id in &config.rr_input_belts {
+        if id.0 < belts_len {
+            rr_inputs.push(unsafe { &mut *belts_ptr.add(id.0) });
+        }
+    }
+    for id in &config.priority_output_belts {
+        if id.0 < belts_len {
+            priority_outputs.push(unsafe { &mut *belts_ptr.add(id.0) });
+        }
+    }
+    for id in &config.rr_output_belts {
+        if id.0 < belts_len {
+            rr_outputs.push(unsafe { &mut *belts_ptr.add(id.0) });
+        }
+    }
+
+    // Create and run the splitter
+    let mut splitter = Splitter::new_with_indices(
+        priority_inputs,
+        rr_inputs,
+        priority_outputs,
+        rr_outputs,
+        config.input_rr_index,
+        config.output_rr_index,
+    );
+    splitter.run();
+
+    // Update the round-robin indices in the config
+    let (input_idx, output_idx) = splitter.rr_indices();
+    config.input_rr_index = input_idx;
+    config.output_rr_index = output_idx;
+}
+
 /// Helper to build endpoints for a belt based on connected nodes inside this segment.
 fn endpoints_for_edge<'a>(edge: &Edge, node_arrays: &'a mut [NodeArray]) -> BeltEndpoints<'a> {
     let from_type = edge.from.node.type_index();
@@ -444,13 +528,6 @@ fn endpoints_for_edge<'a>(edge: &Edge, node_arrays: &'a mut [NodeArray]) -> Belt
                 BeltEndpoints {
                     input: get_factory_output(from_f, &edge.from),
                     output: get_factory_input(to_f, &edge.to),
-                }
-            }
-            NodeArray::Splitters(splitters) => {
-                let (from_s, to_s) = borrow_two_mut(splitters, from_idx, to_idx).unwrap();
-                BeltEndpoints {
-                    input: get_splitter_output(from_s, &edge.from),
-                    output: get_splitter_input(to_s, &edge.to),
                 }
             }
             NodeArray::Storages(storages) => {
@@ -493,7 +570,6 @@ fn get_input_endpoint<'a>(
 ) -> Option<BeltInputEndpoint<'a>> {
     match array {
         NodeArray::Factories(f) => f.get_mut(idx).and_then(|f| get_factory_output(f, handle)),
-        NodeArray::Splitters(s) => s.get_mut(idx).and_then(|s| get_splitter_output(s, handle)),
         NodeArray::Storages(s) => s.get_mut(idx).and_then(|s| get_storage_output(s, handle)),
     }
 }
@@ -505,7 +581,6 @@ fn get_output_endpoint<'a>(
 ) -> Option<BeltOutputEndpoint<'a>> {
     match array {
         NodeArray::Factories(f) => f.get_mut(idx).and_then(|f| get_factory_input(f, handle)),
-        NodeArray::Splitters(s) => s.get_mut(idx).and_then(|s| get_splitter_input(s, handle)),
         NodeArray::Storages(s) => s.get_mut(idx).and_then(|s| get_storage_input(s, handle)),
     }
 }
@@ -532,28 +607,6 @@ fn get_factory_input<'a>(
     }
 }
 
-fn get_splitter_output<'a>(
-    splitter: &'a mut BufferedSplitter,
-    handle: &ConnectionHandle,
-) -> Option<BeltInputEndpoint<'a>> {
-    if handle.kind == ConnectionKind::Output {
-        splitter_output_endpoint_by_index(splitter, handle.index)
-    } else {
-        None
-    }
-}
-
-fn get_splitter_input<'a>(
-    splitter: &'a mut BufferedSplitter,
-    handle: &ConnectionHandle,
-) -> Option<BeltOutputEndpoint<'a>> {
-    if handle.kind == ConnectionKind::Input {
-        splitter_input_endpoint_by_index(splitter, handle.index)
-    } else {
-        None
-    }
-}
-
 fn get_storage_output<'a>(
     storage: &'a mut Storage,
     handle: &ConnectionHandle,
@@ -574,40 +627,6 @@ fn get_storage_input<'a>(
     } else {
         None
     }
-}
-
-fn splitter_output_endpoint_by_index<'a>(
-    splitter: &'a mut BufferedSplitter,
-    index: usize,
-) -> Option<crate::logistics::belt::BeltInputEndpoint<'a>> {
-    let priority_len = splitter.priority_output_len();
-    if index < priority_len {
-        return splitter.priority_output_mut(index).map(Into::into);
-    }
-
-    let rr_index = index - priority_len;
-    if rr_index < splitter.rr_output_len() {
-        return splitter.rr_output_mut(rr_index).map(Into::into);
-    }
-
-    None
-}
-
-fn splitter_input_endpoint_by_index<'a>(
-    splitter: &'a mut BufferedSplitter,
-    index: usize,
-) -> Option<crate::logistics::belt::BeltOutputEndpoint<'a>> {
-    let priority_len = splitter.priority_input_len();
-    if index < priority_len {
-        return splitter.priority_input_mut(index).map(Into::into);
-    }
-
-    let rr_index = index - priority_len;
-    if rr_index < splitter.rr_input_len() {
-        return splitter.rr_input_mut(rr_index).map(Into::into);
-    }
-
-    None
 }
 
 fn borrow_two_mut<T>(slice: &mut [T], a: usize, b: usize) -> Option<(&mut T, &mut T)> {
@@ -660,7 +679,7 @@ mod tests {
             },
         );
 
-        segment.run(1);
+        segment.run();
 
         assert_eq!(
             segment.factories_mut()[0]
@@ -726,8 +745,10 @@ mod tests {
         // Run once to produce into factory output buffer, then advance the belt far enough
         // for the stack to reach the storage.
         let mut segment = segment;
-        segment.run(1);
-        segment.run(Ticks::try_from(ITEM_WIDTH).expect("ITEM_WIDTH fits in Ticks"));
+        segment.run();
+        for _ in 0..ITEM_WIDTH {
+            segment.run();
+        }
 
         assert_eq!(segment.storages_mut()[0].total_item_count(), 1);
         assert_eq!(
@@ -891,7 +912,7 @@ mod tests {
         );
 
         for _ in 0..4 {
-            segment.run(1);
+            segment.run();
         }
 
         assert_eq!(

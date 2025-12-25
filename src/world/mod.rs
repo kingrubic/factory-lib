@@ -2,7 +2,6 @@ pub mod segment;
 pub mod serde;
 
 use crate::power::{PowerNetwork, PowerNetworkId};
-use crate::types::Ticks;
 use segment::Segment;
 
 /// Identifier for a segment within the world.
@@ -73,16 +72,16 @@ impl World {
         self.power_networks.len()
     }
 
-    /// Run the world for the given number of ticks.
+    /// Run the world for a single tick.
     ///
     /// Execution order:
     /// 1. Generate power from all networks
     /// 2. Distribute power to segment-local buffers
     /// 3. Run all segments independently
-    pub fn run(&mut self, ticks: Ticks) {
+    pub fn run(&mut self) {
         // Phase 1: Generate power from all networks
         for network in &mut self.power_networks {
-            network.generate(ticks);
+            network.generate(1);
         }
 
         // Phase 2: Distribute power to segment-local buffers
@@ -93,7 +92,7 @@ impl World {
 
         // Phase 3: Run all segments independently (can be parallelized later)
         for segment in &mut self.segments {
-            segment.run(ticks);
+            segment.run();
         }
     }
 }
@@ -141,7 +140,7 @@ mod tests {
         );
 
         let segment_id = world.add_segment(segment);
-        world.run(1);
+        world.run();
 
         assert_eq!(
             world.segment_mut(segment_id).unwrap().factories_mut()[0]
@@ -195,7 +194,7 @@ mod tests {
         let segment_id = world.add_segment(segment);
 
         // Run for 1 tick - should generate and distribute power, then run factory
-        world.run(1);
+        world.run();
 
         // Factory should have produced output
         assert_eq!(
@@ -254,7 +253,7 @@ mod tests {
         let segment_id = world.add_segment(segment);
 
         // Run for 1 tick - no power, factory should stall
-        world.run(1);
+        world.run();
 
         // Factory should NOT have produced output (stalled due to no power)
         assert_eq!(

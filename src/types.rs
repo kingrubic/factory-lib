@@ -9,22 +9,19 @@ pub type Energy = u64;
 /// Power measured in Watts (W) = Joules per tick in simulation terms.
 pub type Power = u64;
 
-/// Number of simulation ticks.
-pub type Ticks = u16;
-
-/// A factory component that can be advanced by ticks.
+/// A factory component that can be advanced by a single tick.
 ///
 /// This trait is implemented by components that perform work over time,
 /// such as belts (moving items), factories (producing items), and splitters
 /// (distributing items). Each tick represents a discrete time step in the
 /// simulation.
 pub trait Runnable {
-    /// Advances the component by the given number of ticks.
+    /// Advances the component by a single tick.
     ///
-    /// The component should process as much work as possible within the
-    /// given tick budget. Components may stall early if they lack inputs,
-    /// outputs, or other resources needed to continue.
-    fn run(&mut self, ticks: Ticks);
+    /// The component should process as much work as possible within a
+    /// single tick. Components may stall if they lack inputs, outputs,
+    /// or other resources needed to continue.
+    fn run(&mut self);
 }
 
 /*

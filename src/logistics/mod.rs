@@ -3,7 +3,6 @@
 pub mod belt;
 pub mod buffer;
 pub mod buffered_connection;
-pub mod buffered_splitter;
 pub mod splitter;
 pub mod stack;
 pub mod storage;
@@ -14,7 +13,6 @@ pub use buffer::Buffer;
 pub use buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
-pub use buffered_splitter::BufferedSplitter;
 pub use splitter::Splitter;
 pub use stack::Stack;
 pub use storage::{Storage, StorageMode};
