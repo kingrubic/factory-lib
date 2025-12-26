@@ -38,10 +38,11 @@ This is a Rust library for modeling factory game logistics, inspired by Satisfac
 
 ### Core Modules
 
-- **`types`**: Primitive types (`ItemType`, `ItemBatch`, `ITEM_WIDTH` constant)
-- **`logistics`**: Item transport primitives
-- **`production`**: Factory/production systems
+- **`types`**: Primitive types (`ItemType`, `Energy`, `Ticks`, `ItemBatch`, `ITEM_SIZE` constant)
+- **`logistics`**: Item transport primitives (belts, connections, routers, storage)
+- **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
+- **`scheduling`**: Lazy evaluation with sleep/wake state tracking
 - **`world`**: Segment orchestration and high-level simulation scheduling
 
 ### Logistics System
@@ -49,34 +50,79 @@ This is a Rust library for modeling factory game logistics, inspired by Satisfac
 The logistics module models conveyor belt systems:
 
 - **`Stack`**: A batch of homogeneous items with a `multiplicity` field for representing repeated identical stacks efficiently
-- **`Belt`**: FIFO conveyor belt that tracks items with gaps between them. Items can merge when adjacent identical stacks collide. Uses `BeltItem` internally to track `next_item_dist` and `group_size` for efficient batch operations
-- **`BeltInputConnection` / `BeltOutputConnection`**: Buffered connection points between belts and other components. Output connections emit `Stack`s at a configured `output_stack_size`
-- **`Splitter`**: Directly operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution
-- **`BufferedSplitter`**: Owns connection buffers instead of belt references; uses a "fast-forward" round-robin algorithm for bulk distribution
+- **`Belt`**: FIFO conveyor belt that tracks items with gaps between them. Items can merge when adjacent identical stacks collide. Uses `BeltItem` internally to track `next_item_dist` and `group_size` for efficient batch operations. Belts stall items at the front when there's no output endpoint.
+- **`BufferedInputConnection` / `BufferedOutputConnection`**: Buffered connection points between belts and other components. Output connections emit `Stack`s at a configured `output_stack_size`
+- **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
+- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Routers only wake on events (no timed wakes).
+- **`Storage`**: Item storage containers with configurable capacity and stack limits
 
 ### Production System
 
-- **`Factory`**: Consumes input items per cycle via `BeltInputConnection`s, produces outputs after `ticks_per_cycle`, and emits to `BeltOutputConnection`s. Stalls when inputs are insufficient or outputs are full.
-- **Powered factories**: `Factory::with_power` declares energy requirements and buffer capacity, while segment creation auto-registers power consumers so factories remain data-driven and don't need direct network wiring.
+- **`FactoryArrays`**: SoA (Structure-of-Arrays) storage for all factory data:
+  - Hot path: `is_awake`, `wake_at_tick`, `remaining_ticks_in_cycle`, `last_computed_tick`
+  - Warm path: `ticks_per_cycle`, input/output connections
+  - Cold path: `FactoryConfig` (input requirements, output products, power config)
+- **Factory execution**: Consumes input items per cycle, produces outputs after `ticks_per_cycle`, emits to output connections. Stalls when inputs are insufficient, outputs are full, or power is unavailable.
+- **Powered factories**: Declared via `FactoryPowerParams` with energy requirements and buffer capacity. Segment creation auto-registers power consumers.
+
+### Scheduling System (Lazy Evaluation)
+
+Components skip execution when idle using a sleep/wake system:
+
+- **`SleepState`**: Tracks `is_awake` (event-woken), `wake_at_tick` (timed wake), `last_computed_tick` (for lazy observation)
+- **`WakeEvent`**: Events that wake sleeping components (`ItemsArrived`, `SpaceAvailable`, `ItemAtFront`, `SpaceAtBack`, `PowerAvailable`)
+- **`WakeQueue`**: Segment-local queue for pending and deferred wake events
+
+Sleep conditions:
+- **Factories**: Sleep mid-cycle until completion tick; sleep when waiting for inputs/outputs/power
+- **Belts**: Sleep when empty with no input; sleep when items blocked at front with no output
+- **Routers**: Sleep when inputs empty or outputs full
 
 ### Power System
 
 - **Power networks** generate energy and distribute it to segments, but do not own per-factory buffers.
-- **Segment-local power buffers** store per-factory energy buffers, capacities, per-tick demand, and network bindings. This keeps the data layout SIMD-friendly (parallel arrays) and avoids cross-system borrowing during execution.
+- **`SegmentPowerBuffers`**: Segment-local SoA storage for per-factory energy buffers, capacities, per-tick demand, and network bindings. Tracks which factories are waiting for power.
 - **Execution model** is explicitly three-phase in `World::run`:
   1. Generate energy on each network.
   2. Distribute energy from networks into segment-local buffers.
-  3. Run segments independently using only their local power buffers and factories.
-- **Parallelism preservation**: keeping power capacity buffers local to segments (instead of coalescing all systems into `World`) preserves future opportunities to run segments in parallel without shared mutable state.
+  3. Run segments independently using only their local power buffers.
+- **Parallelism preservation**: Keeping power buffers local to segments preserves future opportunities to run segments in parallel without shared mutable state.
+
+### World and Segment Structure
+
+- **`World`**: Contains segments and power networks. Orchestrates three-phase execution.
+- **`Segment`**: Self-contained execution unit with:
+  - `belts: Vec<Belt>`
+  - `factory_arrays: FactoryArrays` (SoA factory state)
+  - `router_arrays: RouterArrays` (SoA router state)
+  - `storages: Vec<Storage>`
+  - `edges: Vec<Edge>` (belt connections between nodes)
+  - `power_buffers: SegmentPowerBuffers`
+  - `wake_queue: WakeQueue`
+  - `current_tick: Ticks`
+
+- **`NodeId`**: Either `Factory(FactoryId)` or `Storage(StorageId)`
+- **`Edge`**: Connects a belt between two node connections, with pre-computed wake targets
+- **`SegmentSinks`**: Nodes designated as DAG sinks (execution starts from sinks, runs upstream first)
+
+## Key Type Aliases
+
+```rust
+pub type ItemType = u16;   // Item identifier
+pub type Energy = u64;     // Joules
+pub type Power = u64;      // Watts (Joules per tick)
+pub type Ticks = u64;      // Simulation time
+pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
+```
 
 ## Design Philosophy
 
-- Prefer compile-time checking over runtime checks (avoid `RefCell`, `RefMut` unless necessary)
-- Structure code so the compiler can optimize (e.g., keep `ITEM_WIDTH` as power of two for bit masking)
-- Batch processing is preferred where buffers exist
-- Satisfactory-style splitters/mergers instead of inserters
-- Keep systems data-oriented and modular; `World` orchestrates phases but does not absorb all storage, so segments retain local, cache-friendly buffers and parallelism remains viable.
-- Where possible, try to structure the data so that multiple ticks can be batched in one update. This allows efficient scaling in the update dimension. (We can have 1 update = 4 ticks, for example)
+- **SoA over AoS**: Hot execution data uses Structure-of-Arrays for cache efficiency (e.g., `FactoryArrays`, `RouterArrays`, `SegmentPowerBuffers`)
+- **Lazy evaluation**: Components sleep when idle and wake on events or scheduled ticks
+- **Segment-local data**: All mutable state lives in segments for future parallelism
+- **Compile-time checking**: Prefer compile-time over runtime checks (avoid `RefCell`)
+- **Safe borrowing**: Use `split_at_mut` for multiple mutable references, never `unsafe`
+- **Data-oriented design**: Keep systems modular; `World` orchestrates phases but doesn't absorb all storage
 
 ## Rust Edition
 
@@ -84,12 +130,11 @@ Uses Rust edition 2024.
 
 ## Safe Borrowing Patterns
 
-**Never use `unsafe` for multiple mutable borrows from the same collection.** Use these safe patterns instead:
+**Never use `unsafe` for multiple mutable borrows.** Use these safe patterns:
 
 ### Multiple indices from a Vec/slice
 Use `split_at_mut` iteratively:
 ```rust
-// To get &mut references to indices [2, 5, 7] from a slice:
 let mut indices = [(2, Tag::A), (5, Tag::B), (7, Tag::C)];
 indices.sort_by_key(|(idx, _)| *idx);
 
@@ -99,19 +144,17 @@ for (idx, tag) in indices {
     let local_idx = idx - offset;
     let (left, right) = remaining.split_at_mut(local_idx + 1);
     let item_ref = &mut left[local_idx];
-    // use item_ref based on tag...
+    // use item_ref...
     remaining = right;
     offset = idx + 1;
 }
 ```
 
-### Multiple fields from a struct
-Destructure the struct to borrow fields independently:
+### Connection pairs from FactoryArrays
+Use the dedicated `connection_pair_mut` method:
 ```rust
-impl MyStruct {
-    fn borrow_two_fields(&mut self) -> (&mut FieldA, &mut FieldB) {
-        let Self { field_a, field_b, .. } = self;
-        (field_a, field_b)
-    }
-}
+let (output_conn, input_conn) = factory_arrays.connection_pair_mut(
+    from_id, from_index,
+    to_id, to_index,
+);
 ```
