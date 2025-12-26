@@ -106,7 +106,7 @@ mod tests {
     use crate::power::{ConstantGenerator, PowerNetwork};
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::types::ItemBatch;
-    use segment::{NodeId, SegmentSinks};
+    use segment::{NodeId, SegmentSinks, SinkId};
 
     #[test]
     fn world_runs_segment_without_power() {
@@ -131,7 +131,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -186,7 +186,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -251,7 +251,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -307,7 +307,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 

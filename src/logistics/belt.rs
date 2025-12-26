@@ -1512,4 +1512,65 @@ mod tests {
         }
         assert_eq!(belt.item_count(), 6);
     }
+
+    #[test]
+    fn belt_with_no_output_stalls_items_at_front() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+
+        // Add item at back
+        assert!(belt.add_item(sample_stack(42)));
+        assert_eq!(belt.empty_space_front, slot_distance(3));
+        assert_eq!(belt.empty_space_back, 0);
+
+        // Run with disconnected endpoints to let item reach front
+        for _ in 0..4 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        // Item should be at front (empty_space_front == 0)
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.item_count(), 1);
+
+        // Run many more ticks - item should stay at front, not "run off"
+        for _ in 0..20 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        // Item should still be there
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.item_count(), 1);
+        assert_eq!(belt.peek_front_stack(), Some((sample_stack(42), 1)));
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    #[test]
+    fn multiple_items_stall_and_compress_at_front() {
+        let mut belt = belt_with_slots(6, ITEM_SIZE);
+
+        // Add two items with a gap
+        assert!(belt.add_item(sample_stack(1)));
+        run_distance(&mut belt, slot_distance(2));
+        assert!(belt.add_item(sample_stack(2)));
+
+        // Run with no output - items should reach front and stall
+        belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
+
+        // Both items should be at front, compressed together
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.item_count(), 2);
+
+        // Run many more ticks - items should stay
+        for _ in 0..20 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        // Items should still be there
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.item_count(), 2);
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
 }

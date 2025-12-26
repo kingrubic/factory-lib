@@ -13,7 +13,7 @@ use crate::scheduling::SleepState;
 use crate::types::{Energy, ITEM_SIZE, ItemBatch, Ticks};
 
 use super::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, SegmentSinks, StorageId,
+    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, SegmentSinks, SinkId, StorageId,
 };
 
 use serde::{Deserialize, Serialize};
@@ -1050,8 +1050,22 @@ impl SegmentSchema {
             })
             .collect();
 
-        // Create sink list
-        let sinks: Vec<String> = segment.sink_nodes().iter().map(node_to_name).collect();
+        // Create sink list (supporting both node and edge sinks)
+        let sinks: Vec<String> = segment
+            .sinks()
+            .iter()
+            .map(|sink| match sink {
+                SinkId::Node(node) => node_to_name(node),
+                SinkId::Edge(edge_idx) => {
+                    // Find the belt name for this edge
+                    let belt_id = segment.edges()[*edge_idx].belt;
+                    format!(
+                        "edge:{}",
+                        belt_names.get(belt_id.0).cloned().unwrap_or_default()
+                    )
+                }
+            })
+            .collect();
 
         Self {
             belts,
@@ -1189,10 +1203,31 @@ impl SegmentSchema {
             ));
         }
 
+        // Build edge name to index mapping (edges are named by their belt)
+        let edge_indices_by_belt: HashMap<&str, usize> = self
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.belt.as_str(), i))
+            .collect();
+
+        // Helper to resolve sink name to SinkId
+        let resolve_sink = |name: &str| -> Result<SinkId, SegmentSerdeError> {
+            // Check if this is an edge sink (format: "edge:belt_name")
+            if let Some(belt_name) = name.strip_prefix("edge:") {
+                if let Some(&edge_idx) = edge_indices_by_belt.get(belt_name) {
+                    return Ok(SinkId::Edge(edge_idx));
+                }
+                return Err(SegmentSerdeError::BeltNotFound(belt_name.to_string()));
+            }
+            // Otherwise it's a node sink
+            Ok(SinkId::Node(resolve_node(name)?))
+        };
+
         // Build sinks
-        let mut sink_nodes = Vec::new();
+        let mut sink_ids = Vec::new();
         for sink_name in &self.sinks {
-            sink_nodes.push(resolve_node(sink_name)?);
+            sink_ids.push(resolve_sink(sink_name)?);
         }
 
         let mut segment = Segment::new(
@@ -1201,7 +1236,7 @@ impl SegmentSchema {
             router_arrays,
             storages,
             edges,
-            SegmentSinks { sinks: sink_nodes },
+            SegmentSinks { sinks: sink_ids },
         );
         segment.set_current_tick(self.current_tick);
         Ok(segment)
@@ -1287,7 +1322,7 @@ mod tests {
             vec![input_storage, output_storage],
             edges,
             SegmentSinks {
-                sinks: vec![NodeId::Storage(StorageId(1))],
+                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(1)))],
             },
         )
     }
@@ -1351,7 +1386,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -1415,7 +1450,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -1771,7 +1806,7 @@ sinks:
             vec![storage],
             edges,
             SegmentSinks {
-                sinks: vec![NodeId::Storage(StorageId(0))],
+                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(0)))],
             },
         );
 

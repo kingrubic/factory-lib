@@ -183,6 +183,23 @@ pub enum NodeId {
     Storage(StorageId),
 }
 
+/// A sink can be either a node (factory/storage) or an edge (belt).
+/// Edge sinks are useful for belts that lead to external systems or represent
+/// terminal points where items leave the segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SinkId {
+    /// A node sink (factory or storage).
+    Node(NodeId),
+    /// An edge sink (belt). The usize is the index into the edges vector.
+    Edge(usize),
+}
+
+impl From<NodeId> for SinkId {
+    fn from(node: NodeId) -> Self {
+        SinkId::Node(node)
+    }
+}
+
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionKind {
@@ -222,10 +239,11 @@ impl Edge {
     }
 }
 
-/// Tracks sinks (boundary nodes) that terminate this segment DAG.
+/// Tracks sinks (boundary elements) that terminate this segment DAG.
+/// Sinks can be either nodes (factories/storages) or edges (belts).
 #[derive(Debug, Default, Clone)]
 pub struct SegmentSinks {
-    pub sinks: Vec<NodeId>,
+    pub sinks: Vec<SinkId>,
 }
 
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
@@ -360,10 +378,16 @@ impl Segment {
         // 5. Run all routers (with lazy check)
         self.run_routers();
 
-        // 6. Run node graph
-        let mut visited = HashSet::new();
+        // 6. Run node/edge graph from sinks
+        let mut visited_nodes = HashSet::new();
+        let mut visited_edges = HashSet::new();
         for sink in self.sinks.sinks.clone() {
-            self.run_node(sink, &mut visited);
+            match sink {
+                SinkId::Node(node) => self.run_node(node, &mut visited_nodes, &mut visited_edges),
+                SinkId::Edge(edge_idx) => {
+                    self.run_edge_sink(edge_idx, &mut visited_nodes, &mut visited_edges)
+                }
+            }
         }
     }
 
@@ -394,11 +418,16 @@ impl Segment {
         }
     }
 
-    fn run_node(&mut self, node: NodeId, visited: &mut HashSet<NodeId>) {
-        if visited.contains(&node) {
+    fn run_node(
+        &mut self,
+        node: NodeId,
+        visited_nodes: &mut HashSet<NodeId>,
+        visited_edges: &mut HashSet<usize>,
+    ) {
+        if visited_nodes.contains(&node) {
             return;
         }
-        visited.insert(node);
+        visited_nodes.insert(node);
 
         let edge_indices = self
             .incoming_edges_by_node
@@ -409,8 +438,13 @@ impl Segment {
         let current_tick = self.current_tick;
 
         for edge_idx in edge_indices {
+            if visited_edges.contains(&edge_idx) {
+                continue;
+            }
+            visited_edges.insert(edge_idx);
+
             let edge = self.edges[edge_idx].clone();
-            self.run_node(edge.from.node, visited);
+            self.run_node(edge.from.node, visited_nodes, visited_edges);
 
             // Run the belt with lazy execution
             let belt_id = edge.belt;
@@ -425,6 +459,54 @@ impl Segment {
                 self.run_factory_lazy(factory_id);
             }
             NodeId::Storage(_) => {}
+        }
+    }
+
+    /// Runs an edge sink (a belt that terminates the segment).
+    /// This runs the upstream node first, then runs the belt with a disconnected output.
+    fn run_edge_sink(
+        &mut self,
+        edge_idx: usize,
+        visited_nodes: &mut HashSet<NodeId>,
+        visited_edges: &mut HashSet<usize>,
+    ) {
+        if visited_edges.contains(&edge_idx) {
+            return;
+        }
+        visited_edges.insert(edge_idx);
+
+        let edge = match self.edges.get(edge_idx) {
+            Some(e) => e.clone(),
+            None => return,
+        };
+
+        // Run the upstream node first
+        self.run_node(edge.from.node, visited_nodes, visited_edges);
+
+        // Run the belt with a disconnected output (items stall at the front)
+        let current_tick = self.current_tick;
+        let belt_id = edge.belt;
+
+        // Get input endpoint from upstream node, but use disconnected output
+        let input = if edge.from.kind == ConnectionKind::Output {
+            match edge.from.node {
+                NodeId::Factory(fid) => self
+                    .factory_arrays
+                    .output_connection_mut(fid, edge.from.index)
+                    .map(Into::into),
+                NodeId::Storage(sid) => self.storages.get_mut(sid.0).map(Into::into),
+            }
+        } else {
+            None
+        };
+
+        let endpoints = BeltEndpoints {
+            input,
+            output: None, // Disconnected - items leave the segment
+        };
+
+        if let Some(belt) = self.belts.get_mut(belt_id.0) {
+            belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
         }
     }
 
@@ -490,9 +572,21 @@ impl Segment {
         (upstream_targets, downstream_targets)
     }
 
-    /// Returns the nodes designated as sinks for this segment.
+    /// Returns the sinks (nodes or edges) designated as terminal points for this segment.
+    pub fn sinks(&self) -> &[SinkId] {
+        &self.sinks.sinks
+    }
+
+    /// Returns only the node sinks for this segment (for backward compatibility).
     pub fn sink_nodes(&self) -> Vec<NodeId> {
-        self.sinks.sinks.clone()
+        self.sinks
+            .sinks
+            .iter()
+            .filter_map(|s| match s {
+                SinkId::Node(node) => Some(*node),
+                SinkId::Edge(_) => None,
+            })
+            .collect()
     }
 
     /// Returns a reference to the segment's power buffers.
@@ -836,7 +930,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -894,7 +988,7 @@ mod tests {
             vec![storage],
             edges,
             SegmentSinks {
-                sinks: vec![NodeId::Storage(StorageId(0))],
+                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(0)))],
             },
         );
 
@@ -1064,7 +1158,7 @@ mod tests {
             vec![],
             edges,
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(6))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(6)))],
             },
         );
 
@@ -1102,7 +1196,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -1192,7 +1286,7 @@ mod tests {
             vec![storage],
             edges,
             SegmentSinks {
-                sinks: vec![NodeId::Storage(StorageId(0))],
+                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(0)))],
             },
         );
 
@@ -1235,7 +1329,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
@@ -1298,7 +1392,7 @@ mod tests {
             vec![],
             vec![],
             SegmentSinks {
-                sinks: vec![NodeId::Factory(FactoryId(0))],
+                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
             },
         );
 
