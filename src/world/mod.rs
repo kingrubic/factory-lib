@@ -103,7 +103,7 @@ mod tests {
     use super::*;
     use crate::logistics::buffered_connection::Connection;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, RouterArrays};
-    use crate::power::{ConstantGenerator, PowerNetwork};
+    use crate::power::{ConstantGeneratorConfig, PowerNetwork};
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::types::ItemBatch;
     use segment::{NodeId, SegmentSinks, SinkId};
@@ -155,7 +155,11 @@ mod tests {
 
         // Create power network with enough power
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(ConstantGenerator::new(200, 2000, 400)); // 200 J per tick
+        network.add_constant_generator(ConstantGeneratorConfig {
+            output_per_tick: 200, // 200 J per tick
+            buffer_capacity: 2000,
+            refill_threshold: 400,
+        });
         let power_network_id = world.add_power_network(network);
 
         // Create a factory that requires power
@@ -359,7 +363,11 @@ mod tests {
         world
             .power_network_mut(power_network_id)
             .unwrap()
-            .add_constant_generator(ConstantGenerator::new(200, 2000, 400));
+            .add_constant_generator(ConstantGeneratorConfig {
+                output_per_tick: 200,
+                buffer_capacity: 2000,
+                refill_threshold: 400,
+            });
 
         // Run another tick - power should be distributed, factory should wake and produce
         world.run();

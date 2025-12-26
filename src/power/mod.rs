@@ -3,9 +3,16 @@
 //! This module provides power networks that distribute energy from generators
 //! to consumers (factories). The system supports both constant generators
 //! (like solar panels) and fuel-based generators that consume items.
+//!
+//! Fuel generators use lazy evaluation: they sleep when their buffer is full
+//! or when no fuel is available, and wake only when BOTH conditions are met:
+//! the buffer needs refilling AND fuel is available.
 
 pub mod generator;
 pub mod network;
 
-pub use generator::{ConstantGenerator, FuelGenerator};
-pub use network::{GeneratorId, PowerNetwork, PowerNetworkId};
+pub use generator::{
+    ConstantGeneratorConfig, ConstantGeneratorId, FuelGeneratorConfig, FuelGeneratorId,
+    GeneratorArrays,
+};
+pub use network::{PowerNetwork, PowerNetworkId};
