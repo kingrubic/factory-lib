@@ -369,7 +369,10 @@ impl FactoryArrays {
             for &target in downstream_targets {
                 wake_queue.push(WakeEvent::ItemsArrived { target });
             }
+            self.clear_scheduled_wake(id); // One-shot: clear timed wake after firing
             self.set_remaining_ticks_in_cycle(id, 0);
+            // Schedule wake for next tick to try starting a new cycle
+            self.schedule_wake(id, current_tick + 1);
             return true;
         }
 
@@ -382,14 +385,17 @@ impl FactoryArrays {
                 for &target in downstream_targets {
                     wake_queue.push(WakeEvent::ItemsArrived { target });
                 }
+                self.clear_scheduled_wake(id); // One-shot: clear timed wake after firing
                 self.set_remaining_ticks_in_cycle(id, 0);
+                // Schedule wake for next tick to try starting a new cycle
+                self.schedule_wake(id, current_tick + 1);
                 return true;
+            } else {
+                // Still mid-cycle: sleep until cycle completes
+                self.schedule_wake(id, current_tick + remaining);
+                self.set_remaining_ticks_in_cycle(id, remaining);
+                return false;
             }
-
-            // Still mid-cycle: sleep until cycle completes
-            self.schedule_wake(id, current_tick + remaining);
-            self.set_remaining_ticks_in_cycle(id, remaining);
-            return false;
         }
 
         // Try to start a new cycle
@@ -414,6 +420,7 @@ impl FactoryArrays {
             for &target in downstream_targets {
                 wake_queue.push(WakeEvent::ItemsArrived { target });
             }
+            self.clear_scheduled_wake(id); // One-shot: clear any lingering timed wake
         } else {
             // Multi-tick cycle: sleep until near completion
             self.schedule_wake(id, current_tick + remaining);

@@ -6,7 +6,7 @@
 use crate::logistics::{BeltId, RouterId};
 use crate::production::FactoryId;
 use crate::types::Ticks;
-use crate::world::segment::StorageId;
+use crate::world::segment::{NodeId, StorageId};
 use std::collections::BinaryHeap;
 
 /// Identifies a component that can be woken by events.
@@ -16,6 +16,32 @@ pub enum ComponentId {
     Belt(BeltId),
     Router(RouterId),
     Storage(StorageId),
+}
+
+/// A step in the linear execution order.
+/// Components are sorted topologically (sources first, sinks last)
+/// and executed in this order for cache-efficient traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionStep {
+    /// Advance items on a belt.
+    Belt(BeltId),
+    /// Redistribute items between belt fronts/backs via a router.
+    Router(RouterId),
+    /// Execute a node (factory or storage) - produce/consume items.
+    Node(NodeId),
+}
+
+impl ExecutionStep {
+    /// Returns a unique ID for deterministic ordering within SCCs.
+    /// IDs are ordered: Belts < Routers < Factories < Storages
+    pub fn ordering_key(&self) -> (u8, usize) {
+        match self {
+            ExecutionStep::Belt(id) => (0, id.0),
+            ExecutionStep::Router(id) => (1, id.0),
+            ExecutionStep::Node(NodeId::Factory(id)) => (2, id.0),
+            ExecutionStep::Node(NodeId::Storage(id)) => (3, id.0),
+        }
+    }
 }
 
 impl From<FactoryId> for ComponentId {

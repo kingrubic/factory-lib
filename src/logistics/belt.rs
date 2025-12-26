@@ -825,6 +825,10 @@ impl Belt {
             if ticks_until_work > 0 {
                 self.sleep_state
                     .schedule_wake(current_tick.saturating_add(ticks_until_work));
+            } else {
+                // Item is at front but wasn't drained (added after drain phase).
+                // Stay awake to transfer next tick.
+                self.sleep_state.wake();
             }
         } else {
             // Belt is empty, wait for event

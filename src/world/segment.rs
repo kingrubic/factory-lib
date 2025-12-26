@@ -1,9 +1,9 @@
 use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, RouterId, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryId};
-use crate::scheduling::{ComponentId, WakeEvent, WakeQueue};
+use crate::scheduling::{ComponentId, ExecutionStep, WakeEvent, WakeQueue};
 use crate::types::{Energy, Runnable, Ticks};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Identifier for storage within a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -254,7 +254,6 @@ pub struct Segment {
     /// SoA router execution state (parallel arrays for hot-path performance).
     router_arrays: RouterArrays,
     edges: Vec<Edge>,
-    incoming_edges_by_node: HashMap<NodeId, Vec<usize>>,
     /// Maps belt IDs to edge indices for O(1) wake event routing.
     belt_to_edge: HashMap<BeltId, usize>,
     sinks: SegmentSinks,
@@ -266,6 +265,23 @@ pub struct Segment {
     current_tick: Ticks,
     /// Wake event queue for lazy evaluation.
     wake_queue: WakeQueue,
+
+    // === Linear Execution Order ===
+    /// Pre-computed topological execution order (sources first, sinks last).
+    execution_order: Vec<ExecutionStep>,
+    /// Wake bitmap indexed by position in execution_order.
+    wake_bitmap: Vec<bool>,
+    /// If true, execution_order needs to be recomputed (topology changed).
+    order_dirty: bool,
+    /// Maps BeltId.0 to index in execution_order for O(1) lookup.
+    belt_to_order_index: Vec<usize>,
+    /// Maps RouterId.0 to index in execution_order for O(1) lookup.
+    router_to_order_index: Vec<usize>,
+    /// Maps flattened NodeId to index in execution_order for O(1) lookup.
+    /// Layout: [Factory(0), Factory(1), ..., Storage(0), Storage(1), ...]
+    node_to_order_index: Vec<usize>,
+    /// Sparse set of ticks with scheduled work (for O(1) segment skip check).
+    scheduled_wake_ticks: BTreeSet<Ticks>,
 }
 
 impl Segment {
@@ -281,13 +297,8 @@ impl Segment {
         edges: Vec<Edge>,
         sinks: SegmentSinks,
     ) -> Self {
-        let mut incoming_edges_by_node: HashMap<NodeId, Vec<usize>> = HashMap::new();
         let mut belt_to_edge: HashMap<BeltId, usize> = HashMap::new();
         for (idx, edge) in edges.iter().enumerate() {
-            incoming_edges_by_node
-                .entry(edge.to.node)
-                .or_default()
-                .push(idx);
             belt_to_edge.insert(edge.belt, idx);
         }
 
@@ -310,19 +321,31 @@ impl Segment {
             }
         }
 
-        Self {
+        let mut segment = Self {
             belts,
             storages,
             router_arrays,
             edges,
-            incoming_edges_by_node,
             belt_to_edge,
             sinks,
             power_buffers,
             factory_arrays,
             current_tick: 0,
             wake_queue: WakeQueue::new(),
-        }
+            // Linear execution order (will be computed below)
+            execution_order: Vec::new(),
+            wake_bitmap: Vec::new(),
+            order_dirty: true,
+            belt_to_order_index: Vec::new(),
+            router_to_order_index: Vec::new(),
+            node_to_order_index: Vec::new(),
+            scheduled_wake_ticks: BTreeSet::new(),
+        };
+
+        // Build the initial execution order
+        segment.recompute_execution_order();
+
+        segment
     }
 
     /// Returns the number of factories in this segment.
@@ -350,226 +373,307 @@ impl Segment {
         &self.edges
     }
 
-    /// Runs this segment for a single tick using lazy evaluation.
+    /// Runs this segment for a single tick using linear execution order.
     ///
     /// Execution order:
-    /// 1. Advance global tick counter
-    /// 2. Process deferred wake events for this tick
-    /// 3. Process pending wake events → mark components awake
-    /// 4. Auto-wake components whose wake_at_tick == current_tick
-    /// 5. Run routers (only awake ones)
-    /// 6. Run node graph (belts and factories, respecting sleep state)
+    /// 1. Check if segment should run (O(1) skip check)
+    /// 2. Recompute execution order if topology changed
+    /// 3. Advance global tick counter
+    /// 4. Process deferred wake events → set bits in wake_bitmap
+    /// 5. Process pending wake events → set bits in wake_bitmap
+    /// 6. Process timed wakes for current_tick → set bits
+    /// 7. Linear walk through execution_order, running awake components
+    /// 8. Clear wake_bitmap
     pub fn run(&mut self) {
-        // 1. Advance global tick counter
-        self.current_tick = self.current_tick.wrapping_add(1);
+        // 1. Check if segment should run
+        // (Skip this check for now - always run to maintain backward compatibility)
 
-        // 2. Process deferred wake events for this tick
-        self.wake_queue.process_deferred(self.current_tick);
-
-        // 3. Process pending wake events → mark components awake
-        let pending_events = self.wake_queue.drain_pending();
-        for event in pending_events {
-            self.handle_wake_event(event);
+        // 2. Recompute execution order if topology changed
+        if self.order_dirty {
+            self.recompute_execution_order();
         }
 
-        // 4. Auto-wake components whose wake_at_tick <= current_tick
-        self.wake_timed_components();
+        // 3. Advance global tick counter
+        self.current_tick = self.current_tick.wrapping_add(1);
 
-        // 5. Run all routers (with lazy check)
-        self.run_routers();
+        // 4. Process deferred wake events for this tick
+        self.wake_queue.process_deferred(self.current_tick);
 
-        // 6. Run node/edge graph from sinks
-        let mut visited_nodes = HashSet::new();
-        let mut visited_edges = HashSet::new();
-        for sink in self.sinks.sinks.clone() {
-            match sink {
-                SinkId::Node(node) => self.run_node(node, &mut visited_nodes, &mut visited_edges),
-                SinkId::Edge(edge_idx) => {
-                    self.run_edge_sink(edge_idx, &mut visited_nodes, &mut visited_edges)
+        // 5. Process pending wake events → set bits in wake_bitmap
+        let pending_events = self.wake_queue.drain_pending();
+        for event in pending_events {
+            self.handle_wake_event_to_bitmap(event);
+        }
+
+        // 6. Process timed wakes for current_tick → set bits in wake_bitmap
+        self.wake_timed_components_to_bitmap();
+
+        // Remove processed tick from scheduled wakes
+        self.scheduled_wake_ticks.remove(&self.current_tick);
+
+        // 7. Linear walk through execution_order
+        self.run_linear();
+
+        // 8. Clear wake_bitmap
+        self.wake_bitmap.fill(false);
+    }
+
+    /// Linear walk through execution_order, running each awake component.
+    /// Components wake their downstream when they produce/transfer items.
+    fn run_linear(&mut self) {
+        let current_tick = self.current_tick;
+
+        for idx in 0..self.execution_order.len() {
+            if !self.wake_bitmap[idx] {
+                continue;
+            }
+
+            match self.execution_order[idx] {
+                ExecutionStep::Node(node_id) => {
+                    self.run_node_linear(node_id, current_tick, idx);
+                }
+                ExecutionStep::Belt(belt_id) => {
+                    self.run_belt_linear(belt_id, current_tick, idx);
+                }
+                ExecutionStep::Router(router_id) => {
+                    self.run_router_linear(router_id, idx);
                 }
             }
         }
     }
 
-    /// Runs all routers, constructing temporary Router instances with borrowed belt refs.
-    /// Only runs routers that are awake and have work to do.
-    fn run_routers(&mut self) {
-        for i in 0..self.router_arrays.len() {
-            let id = RouterId(i);
-
-            // Quick sleep check - only run if awake
-            if !self.router_arrays.is_awake(id) {
-                continue;
-            }
-
-            // Clear awake flag before running
-            self.router_arrays.clear_awake(id);
-
-            // Check if there's any work to do
-            if !self.router_arrays.any_input_has_front_item(id, &self.belts)
-                || !self
-                    .router_arrays
-                    .any_output_has_back_space(id, &self.belts)
-            {
-                continue;
-            }
-
-            run_router_with_arrays(&mut self.router_arrays, id, &mut self.belts);
-        }
-    }
-
-    fn run_node(
-        &mut self,
-        node: NodeId,
-        visited_nodes: &mut HashSet<NodeId>,
-        visited_edges: &mut HashSet<usize>,
-    ) {
-        if visited_nodes.contains(&node) {
-            return;
-        }
-        visited_nodes.insert(node);
-
-        let edge_indices = self
-            .incoming_edges_by_node
-            .get(&node)
-            .cloned()
-            .unwrap_or_default();
-
-        let current_tick = self.current_tick;
-
-        for edge_idx in edge_indices {
-            if visited_edges.contains(&edge_idx) {
-                continue;
-            }
-            visited_edges.insert(edge_idx);
-
-            let edge = self.edges[edge_idx].clone();
-            self.run_node(edge.from.node, visited_nodes, visited_edges);
-
-            // Run the belt with lazy execution
-            let belt_id = edge.belt;
-            let endpoints = endpoints_for_edge(&edge, &mut self.factory_arrays, &mut self.storages);
-            if let Some(belt) = self.belts.get_mut(belt_id.0) {
-                belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
-            }
-        }
-
-        match node {
+    /// Runs a node (factory or storage) in the linear walk.
+    fn run_node_linear(&mut self, node_id: NodeId, current_tick: Ticks, _order_idx: usize) {
+        match node_id {
             NodeId::Factory(factory_id) => {
-                self.run_factory_lazy(factory_id);
+                // Check power requirement
+                let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
+                if let Some(cid) = consumer_id
+                    && !self.power_buffers.consume(cid)
+                {
+                    self.power_buffers.mark_waiting_for_power(cid);
+                    self.factory_arrays.clear_awake(factory_id);
+                    self.factory_arrays.clear_scheduled_wake(factory_id);
+                    return;
+                }
+
+                // Collect wake targets from edges
+                let (upstream_targets, downstream_belt_ids) =
+                    self.collect_factory_wake_targets_with_belt_ids(factory_id);
+
+                // Run the factory
+                let produced = self.factory_arrays.run_lazy(
+                    factory_id,
+                    current_tick,
+                    &mut self.wake_queue,
+                    &upstream_targets,
+                    &[], // We'll handle downstream wake via bitmap directly
+                );
+
+                // If produced items, wake downstream belts in bitmap (same tick)
+                if produced {
+                    for belt_id in downstream_belt_ids {
+                        if let Some(belt_idx) = self.belt_order_index(belt_id) {
+                            self.wake_in_bitmap(belt_idx);
+                        }
+                    }
+                }
             }
-            NodeId::Storage(_) => {}
+            NodeId::Storage(_) => {
+                // Storages are passive containers, no action needed
+            }
         }
     }
 
-    /// Runs an edge sink (a belt that terminates the segment).
-    /// This runs the upstream node first, then runs the belt with a disconnected output.
-    fn run_edge_sink(
-        &mut self,
-        edge_idx: usize,
-        visited_nodes: &mut HashSet<NodeId>,
-        visited_edges: &mut HashSet<usize>,
-    ) {
-        if visited_edges.contains(&edge_idx) {
-            return;
-        }
-        visited_edges.insert(edge_idx);
+    /// Runs a belt in the linear walk.
+    fn run_belt_linear(&mut self, belt_id: BeltId, current_tick: Ticks, _order_idx: usize) {
+        // Find the edge for this belt to get endpoints
+        let edge_idx = self.belt_to_edge.get(&belt_id).copied();
+        let edge = edge_idx.and_then(|idx| self.edges.get(idx).cloned());
 
-        let edge = match self.edges.get(edge_idx) {
-            Some(e) => e.clone(),
+        let endpoints = if let Some(ref edge) = edge {
+            endpoints_for_edge(edge, &mut self.factory_arrays, &mut self.storages)
+        } else {
+            BeltEndpoints {
+                input: None,
+                output: None,
+            }
+        };
+
+        // Run the belt
+        let belt = match self.belts.get_mut(belt_id.0) {
+            Some(b) => b,
             None => return,
         };
 
-        // Run the upstream node first
-        self.run_node(edge.from.node, visited_nodes, visited_edges);
+        let transferred = belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
 
-        // Run the belt with a disconnected output (items stall at the front)
-        let current_tick = self.current_tick;
-        let belt_id = edge.belt;
-
-        // Get input endpoint from upstream node, but use disconnected output
-        let input = if edge.from.kind == ConnectionKind::Output {
-            match edge.from.node {
-                NodeId::Factory(fid) => self
-                    .factory_arrays
-                    .output_connection_mut(fid, edge.from.index)
-                    .map(Into::into),
-                NodeId::Storage(sid) => self.storages.get_mut(sid.0).map(Into::into),
-            }
-        } else {
-            None
-        };
-
-        let endpoints = BeltEndpoints {
-            input,
-            output: None, // Disconnected - items leave the segment
-        };
-
-        if let Some(belt) = self.belts.get_mut(belt_id.0) {
-            belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
+        // If transferred items, wake downstream component (same tick)
+        if transferred && let Some(edge) = edge {
+            // Wake the destination node (set both is_awake flag and bitmap)
+            let component = match edge.to.node {
+                NodeId::Factory(fid) => ComponentId::Factory(fid),
+                NodeId::Storage(sid) => ComponentId::Storage(sid),
+            };
+            self.wake_component_with_flag(component);
         }
     }
 
-    /// Runs a factory with lazy execution, respecting power requirements and sleep state.
-    fn run_factory_lazy(&mut self, factory_id: FactoryId) {
-        let current_tick = self.current_tick;
+    /// Runs a router in the linear walk.
+    fn run_router_linear(&mut self, router_id: RouterId, _order_idx: usize) {
+        // Clear awake flag before running
+        self.router_arrays.clear_awake(router_id);
 
-        // Get consumer ID from factory arrays
-        let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
-
-        // Note: We don't skip factories based on sleep state here because items might
-        // have been delivered to their input buffers during this same tick by upstream
-        // belts. Wake events are only processed at the start of the NEXT tick, so we
-        // can't rely on them for same-tick coordination. Instead, the factory's
-        // run_lazy method will check if it has work to do internally.
-
-        // Check power requirement
-        if let Some(cid) = consumer_id
-            && !self.power_buffers.consume(cid)
+        // Check if there's any work to do
+        if !self
+            .router_arrays
+            .any_input_has_front_item(router_id, &self.belts)
+            || !self
+                .router_arrays
+                .any_output_has_back_space(router_id, &self.belts)
         {
-            // No power - mark factory as waiting for power and sleep
-            self.power_buffers.mark_waiting_for_power(cid);
-
-            // Clear the factory's wake state so it sleeps until power arrives
-            self.factory_arrays.clear_awake(factory_id);
-            self.factory_arrays.clear_scheduled_wake(factory_id);
             return;
         }
 
-        // Collect wake targets from edges
-        let (upstream_targets, downstream_targets) = self.collect_factory_wake_targets(factory_id);
+        // Collect output belt IDs before running (to avoid borrow issues)
+        let priority_output_belts: Vec<BeltId> =
+            self.router_arrays.priority_output_belts(router_id).to_vec();
+        let rr_output_belts: Vec<BeltId> = self.router_arrays.rr_output_belts(router_id).to_vec();
 
-        // Run the factory with lazy execution using FactoryArrays directly
-        self.factory_arrays.run_lazy(
-            factory_id,
-            current_tick,
-            &mut self.wake_queue,
-            &upstream_targets,
-            &downstream_targets,
-        );
+        // Run the router
+        run_router_with_arrays(&mut self.router_arrays, router_id, &mut self.belts);
+
+        // Wake output belts (same tick)
+        for belt_id in priority_output_belts {
+            if let Some(belt_idx) = self.belt_order_index(belt_id) {
+                self.wake_in_bitmap(belt_idx);
+            }
+        }
+        for belt_id in rr_output_belts {
+            if let Some(belt_idx) = self.belt_order_index(belt_id) {
+                self.wake_in_bitmap(belt_idx);
+            }
+        }
     }
 
-    /// Collects wake targets for a factory based on its connected edges.
-    fn collect_factory_wake_targets(
+    /// Collects wake targets and downstream belt IDs for a factory.
+    fn collect_factory_wake_targets_with_belt_ids(
         &self,
         factory_id: FactoryId,
-    ) -> (Vec<ComponentId>, Vec<ComponentId>) {
+    ) -> (Vec<ComponentId>, Vec<BeltId>) {
         let node = NodeId::Factory(factory_id);
         let mut upstream_targets = Vec::new();
-        let mut downstream_targets = Vec::new();
+        let mut downstream_belt_ids = Vec::new();
 
         for edge in &self.edges {
-            // If this factory is the "to" node (downstream consumer), the belt is upstream
             if edge.to.node == node {
                 upstream_targets.push(ComponentId::Belt(edge.belt));
             }
-            // If this factory is the "from" node (upstream producer), the belt is downstream
             if edge.from.node == node {
-                downstream_targets.push(ComponentId::Belt(edge.belt));
+                downstream_belt_ids.push(edge.belt);
             }
         }
 
-        (upstream_targets, downstream_targets)
+        (upstream_targets, downstream_belt_ids)
+    }
+
+    /// Handles a wake event by setting bits in the wake bitmap.
+    fn handle_wake_event_to_bitmap(&mut self, event: WakeEvent) {
+        match event {
+            WakeEvent::ItemsArrived { target } | WakeEvent::SpaceAvailable { target } => {
+                self.wake_component_with_flag(target);
+            }
+            WakeEvent::ItemAtFront { belt } => {
+                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
+                    let target = self.edges[edge_idx].wake_on_front_item;
+                    self.wake_component_with_flag(target);
+                }
+            }
+            WakeEvent::SpaceAtBack { belt } => {
+                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
+                    let target = self.edges[edge_idx].wake_on_back_space;
+                    self.wake_component_with_flag(target);
+                }
+            }
+            WakeEvent::PowerAvailable { factory } => {
+                self.wake_component_with_flag(ComponentId::Factory(factory));
+            }
+        }
+    }
+
+    /// Wakes a component by setting both its is_awake flag AND the wake_bitmap bit.
+    fn wake_component_with_flag(&mut self, component: ComponentId) {
+        // Set the component's is_awake flag
+        match component {
+            ComponentId::Factory(id) => self.factory_arrays.wake(id),
+            ComponentId::Belt(id) => {
+                if let Some(belt) = self.belts.get_mut(id.0) {
+                    belt.sleep_state_mut().wake();
+                }
+            }
+            ComponentId::Router(id) => self.router_arrays.wake(id),
+            ComponentId::Storage(_) => {} // Storages are passive
+        }
+        // Also set the wake_bitmap bit
+        self.wake_component_in_bitmap(component);
+    }
+
+    /// Wakes a component in the wake bitmap.
+    fn wake_component_in_bitmap(&mut self, component: ComponentId) {
+        let idx = match component {
+            ComponentId::Factory(id) => self.node_order_index(NodeId::Factory(id)),
+            ComponentId::Belt(id) => self.belt_order_index(id),
+            ComponentId::Router(id) => self.router_order_index(id),
+            ComponentId::Storage(id) => self.node_order_index(NodeId::Storage(id)),
+        };
+        if let Some(idx) = idx {
+            self.wake_in_bitmap(idx);
+        }
+    }
+
+    /// Wakes components based on lazy evaluation conditions:
+    /// - is_awake (event-woken), OR
+    /// - wake_at_tick <= current_tick (timed wake due)
+    ///
+    /// Sets bits in wake_bitmap. Component state is cleared by run_lazy/run methods.
+    fn wake_timed_components_to_bitmap(&mut self) {
+        let current_tick = self.current_tick;
+
+        // Wake factories based on lazy evaluation conditions
+        for i in 0..self.factory_arrays.len() {
+            let fid = FactoryId(i);
+            let sleep_state = self.factory_arrays.sleep_state(fid);
+
+            let should_wake =
+                sleep_state.is_awake || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick);
+
+            if should_wake && let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
+                self.wake_in_bitmap(idx);
+            }
+        }
+
+        // Wake belts based on lazy evaluation conditions
+        for i in 0..self.belts.len() {
+            let bid = BeltId(i);
+            let sleep_state = self.belts[i].sleep_state();
+
+            let should_wake =
+                sleep_state.is_awake || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick);
+
+            if should_wake && let Some(idx) = self.belt_order_index(bid) {
+                self.wake_in_bitmap(idx);
+            }
+        }
+
+        // Wake routers (only is_awake flag, no timed wakes)
+        for i in 0..self.router_arrays.len() {
+            let rid = RouterId(i);
+            if self.router_arrays.is_awake(rid)
+                && let Some(idx) = self.router_order_index(rid)
+            {
+                self.wake_in_bitmap(idx);
+            }
+        }
     }
 
     /// Returns the sinks (nodes or edges) designated as terminal points for this segment.
@@ -631,79 +735,377 @@ impl Segment {
         &mut self.wake_queue
     }
 
-    /// Handles a wake event by marking the target component as awake.
-    fn handle_wake_event(&mut self, event: WakeEvent) {
-        match event {
-            WakeEvent::ItemsArrived { target } | WakeEvent::SpaceAvailable { target } => {
-                self.wake_component(target);
+    // === Linear Execution Order Methods ===
+
+    /// Recomputes the execution order based on the current topology.
+    /// Uses Tarjan's SCC algorithm to handle cycles, then topologically sorts.
+    fn recompute_execution_order(&mut self) {
+        // Build adjacency list for the dependency graph
+        // Vertices: all components (nodes, belts, routers)
+        // Edges: dependency relationships (A -> B means A must run before B)
+        let (graph, step_to_vertex, vertex_to_step) = self.build_dependency_graph();
+
+        // Run Tarjan's SCC algorithm
+        let sccs = tarjan_scc(&graph);
+
+        // Build condensation DAG and topologically sort
+        let sorted_sccs = topological_sort_sccs(&graph, &sccs);
+
+        // Flatten SCCs, sorting by ID within each SCC for determinism
+        self.execution_order.clear();
+        for scc_idx in sorted_sccs {
+            let mut components: Vec<ExecutionStep> =
+                sccs[scc_idx].iter().map(|&v| vertex_to_step[v]).collect();
+            components.sort_by_key(|s| s.ordering_key());
+            self.execution_order.extend(components);
+        }
+
+        // Rebuild index tables for O(1) lookup
+        self.rebuild_index_tables();
+
+        // Resize wake bitmap
+        self.wake_bitmap.clear();
+        self.wake_bitmap.resize(self.execution_order.len(), false);
+
+        self.order_dirty = false;
+
+        // Suppress unused variable warnings for now
+        let _ = step_to_vertex;
+    }
+
+    /// Builds the dependency graph over all components.
+    /// Returns (adjacency list, step->vertex map, vertex->step map).
+    fn build_dependency_graph(
+        &self,
+    ) -> (
+        Vec<Vec<usize>>,
+        HashMap<ExecutionStep, usize>,
+        Vec<ExecutionStep>,
+    ) {
+        let mut step_to_vertex: HashMap<ExecutionStep, usize> = HashMap::new();
+        let mut vertex_to_step: Vec<ExecutionStep> = Vec::new();
+
+        // Add all components as vertices
+        for i in 0..self.factory_arrays.len() {
+            let step = ExecutionStep::Node(NodeId::Factory(FactoryId(i)));
+            step_to_vertex.insert(step, vertex_to_step.len());
+            vertex_to_step.push(step);
+        }
+        for i in 0..self.storages.len() {
+            let step = ExecutionStep::Node(NodeId::Storage(StorageId(i)));
+            step_to_vertex.insert(step, vertex_to_step.len());
+            vertex_to_step.push(step);
+        }
+        for i in 0..self.belts.len() {
+            let step = ExecutionStep::Belt(BeltId(i));
+            step_to_vertex.insert(step, vertex_to_step.len());
+            vertex_to_step.push(step);
+        }
+        for i in 0..self.router_arrays.len() {
+            let step = ExecutionStep::Router(RouterId(i));
+            step_to_vertex.insert(step, vertex_to_step.len());
+            vertex_to_step.push(step);
+        }
+
+        let vertex_count = vertex_to_step.len();
+        let mut graph: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
+
+        // Add dependency edges from edges (belt connections)
+        for edge in &self.edges {
+            let belt_step = ExecutionStep::Belt(edge.belt);
+            let belt_vertex = step_to_vertex[&belt_step];
+
+            // Source node → Belt (producer must run before its output belt transfers)
+            let from_node_step = ExecutionStep::Node(edge.from.node);
+            if let Some(&from_vertex) = step_to_vertex.get(&from_node_step) {
+                graph[from_vertex].push(belt_vertex);
             }
-            WakeEvent::ItemAtFront { belt } => {
-                // O(1) lookup via belt_to_edge index
-                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
-                    let target = self.edges[edge_idx].wake_on_front_item;
-                    self.wake_component(target);
+
+            // Belt → Destination node (belt must transfer before consumer runs)
+            let to_node_step = ExecutionStep::Node(edge.to.node);
+            if let Some(&to_vertex) = step_to_vertex.get(&to_node_step) {
+                graph[belt_vertex].push(to_vertex);
+            }
+        }
+
+        // Add router dependencies
+        // Router reads from input belt fronts, writes to output belt backs
+        // So: input belts → Router → output belts
+        for i in 0..self.router_arrays.len() {
+            let router_id = RouterId(i);
+            let router_step = ExecutionStep::Router(router_id);
+            let router_vertex = step_to_vertex[&router_step];
+
+            // Input belts → Router
+            for &belt_id in self.router_arrays.priority_input_belts(router_id) {
+                let belt_step = ExecutionStep::Belt(belt_id);
+                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
+                    graph[belt_vertex].push(router_vertex);
                 }
             }
-            WakeEvent::SpaceAtBack { belt } => {
-                // O(1) lookup via belt_to_edge index
-                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
-                    let target = self.edges[edge_idx].wake_on_back_space;
-                    self.wake_component(target);
+            for &belt_id in self.router_arrays.rr_input_belts(router_id) {
+                let belt_step = ExecutionStep::Belt(belt_id);
+                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
+                    graph[belt_vertex].push(router_vertex);
                 }
             }
-            WakeEvent::PowerAvailable { factory } => {
-                // Wake the factory that now has power
-                self.wake_component(ComponentId::Factory(factory));
+
+            // Router → Output belts
+            for &belt_id in self.router_arrays.priority_output_belts(router_id) {
+                let belt_step = ExecutionStep::Belt(belt_id);
+                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
+                    graph[router_vertex].push(belt_vertex);
+                }
+            }
+            for &belt_id in self.router_arrays.rr_output_belts(router_id) {
+                let belt_step = ExecutionStep::Belt(belt_id);
+                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
+                    graph[router_vertex].push(belt_vertex);
+                }
+            }
+        }
+
+        (graph, step_to_vertex, vertex_to_step)
+    }
+
+    /// Rebuilds the index tables for O(1) lookup from component ID to execution order index.
+    fn rebuild_index_tables(&mut self) {
+        // Clear and resize index tables
+        self.belt_to_order_index.clear();
+        self.belt_to_order_index
+            .resize(self.belts.len(), usize::MAX);
+
+        self.router_to_order_index.clear();
+        self.router_to_order_index
+            .resize(self.router_arrays.len(), usize::MAX);
+
+        // Node index table: factories first, then storages
+        let node_count = self.factory_arrays.len() + self.storages.len();
+        self.node_to_order_index.clear();
+        self.node_to_order_index.resize(node_count, usize::MAX);
+
+        // Build index tables
+        for (idx, step) in self.execution_order.iter().enumerate() {
+            match step {
+                ExecutionStep::Belt(belt_id) => {
+                    if belt_id.0 < self.belt_to_order_index.len() {
+                        self.belt_to_order_index[belt_id.0] = idx;
+                    }
+                }
+                ExecutionStep::Router(router_id) => {
+                    if router_id.0 < self.router_to_order_index.len() {
+                        self.router_to_order_index[router_id.0] = idx;
+                    }
+                }
+                ExecutionStep::Node(node_id) => {
+                    let flat_idx = match node_id {
+                        NodeId::Factory(fid) => fid.0,
+                        NodeId::Storage(sid) => self.factory_arrays.len() + sid.0,
+                    };
+                    if flat_idx < self.node_to_order_index.len() {
+                        self.node_to_order_index[flat_idx] = idx;
+                    }
+                }
             }
         }
     }
 
-    /// Wakes a specific component by its ID.
-    fn wake_component(&mut self, component: ComponentId) {
-        match component {
-            ComponentId::Factory(id) => {
-                // Factory sleep state is in FactoryArrays
-                self.factory_arrays.wake(id);
+    /// Returns the execution order index for a belt.
+    #[inline]
+    fn belt_order_index(&self, belt_id: BeltId) -> Option<usize> {
+        self.belt_to_order_index
+            .get(belt_id.0)
+            .copied()
+            .filter(|&idx| idx != usize::MAX)
+    }
+
+    /// Returns the execution order index for a router.
+    #[inline]
+    fn router_order_index(&self, router_id: RouterId) -> Option<usize> {
+        self.router_to_order_index
+            .get(router_id.0)
+            .copied()
+            .filter(|&idx| idx != usize::MAX)
+    }
+
+    /// Returns the execution order index for a node.
+    #[inline]
+    fn node_order_index(&self, node_id: NodeId) -> Option<usize> {
+        let flat_idx = match node_id {
+            NodeId::Factory(fid) => fid.0,
+            NodeId::Storage(sid) => self.factory_arrays.len() + sid.0,
+        };
+        self.node_to_order_index
+            .get(flat_idx)
+            .copied()
+            .filter(|&idx| idx != usize::MAX)
+    }
+
+    /// Wakes a component in the wake bitmap by its execution order index.
+    #[inline]
+    fn wake_in_bitmap(&mut self, idx: usize) {
+        if let Some(bit) = self.wake_bitmap.get_mut(idx) {
+            *bit = true;
+        }
+    }
+}
+
+/// Tarjan's strongly connected components algorithm.
+/// Returns a list of SCCs, where each SCC is a list of vertex indices.
+fn tarjan_scc(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = graph.len();
+    let mut index_counter = 0;
+    let mut stack = Vec::new();
+    let mut on_stack = vec![false; n];
+    let mut index = vec![usize::MAX; n];
+    let mut lowlink = vec![usize::MAX; n];
+    let mut sccs = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn strongconnect(
+        v: usize,
+        graph: &[Vec<usize>],
+        index_counter: &mut usize,
+        stack: &mut Vec<usize>,
+        on_stack: &mut [bool],
+        index: &mut [usize],
+        lowlink: &mut [usize],
+        sccs: &mut Vec<Vec<usize>>,
+    ) {
+        index[v] = *index_counter;
+        lowlink[v] = *index_counter;
+        *index_counter += 1;
+        stack.push(v);
+        on_stack[v] = true;
+
+        for &w in &graph[v] {
+            if index[w] == usize::MAX {
+                // Successor w has not yet been visited; recurse on it
+                strongconnect(
+                    w,
+                    graph,
+                    index_counter,
+                    stack,
+                    on_stack,
+                    index,
+                    lowlink,
+                    sccs,
+                );
+                lowlink[v] = lowlink[v].min(lowlink[w]);
+            } else if on_stack[w] {
+                // Successor w is on stack and hence in the current SCC
+                lowlink[v] = lowlink[v].min(index[w]);
             }
-            ComponentId::Belt(id) => {
-                if let Some(belt) = self.belts.get_mut(id.0) {
-                    belt.sleep_state_mut().wake();
+        }
+
+        // If v is a root node, pop the stack and generate an SCC
+        if lowlink[v] == index[v] {
+            let mut scc = Vec::new();
+            loop {
+                let w = stack.pop().unwrap();
+                on_stack[w] = false;
+                scc.push(w);
+                if w == v {
+                    break;
                 }
             }
-            ComponentId::Router(id) => {
-                self.router_arrays.wake(id);
-            }
-            ComponentId::Storage(_) => {
-                // Storages don't have sleep state (passive containers)
+            sccs.push(scc);
+        }
+    }
+
+    for v in 0..n {
+        if index[v] == usize::MAX {
+            strongconnect(
+                v,
+                graph,
+                &mut index_counter,
+                &mut stack,
+                &mut on_stack,
+                &mut index,
+                &mut lowlink,
+                &mut sccs,
+            );
+        }
+    }
+
+    sccs
+}
+
+/// Topologically sorts SCCs and returns indices in execution order.
+fn topological_sort_sccs(graph: &[Vec<usize>], sccs: &[Vec<usize>]) -> Vec<usize> {
+    if sccs.is_empty() {
+        return Vec::new();
+    }
+
+    // Build mapping from vertex to SCC index
+    let mut vertex_to_scc = vec![0usize; graph.len()];
+    for (scc_idx, scc) in sccs.iter().enumerate() {
+        for &v in scc {
+            vertex_to_scc[v] = scc_idx;
+        }
+    }
+
+    // Build condensation DAG (edges between SCCs)
+    let scc_count = sccs.len();
+    let mut condensation: Vec<HashSet<usize>> = vec![HashSet::new(); scc_count];
+    let mut in_degree = vec![0usize; scc_count];
+
+    for (v, neighbors) in graph.iter().enumerate() {
+        let v_scc = vertex_to_scc[v];
+        for &w in neighbors {
+            let w_scc = vertex_to_scc[w];
+            if v_scc != w_scc && !condensation[v_scc].contains(&w_scc) {
+                condensation[v_scc].insert(w_scc);
+                in_degree[w_scc] += 1;
             }
         }
     }
 
-    /// Wakes components that have scheduled wake times matching the current tick.
-    /// Timed wakes are one-shot: the wake_at_tick is cleared after firing.
-    fn wake_timed_components(&mut self) {
-        let current = self.current_tick;
+    // Kahn's algorithm for topological sort using VecDeque
+    use std::collections::VecDeque;
 
-        // Wake factories using SoA arrays for cache-efficient scanning
-        // This touches only wake_at_tick and is_awake arrays (~4 bytes/factory)
-        // instead of loading full Factory structs (~120+ bytes each)
-        self.factory_arrays.wake_timed(current);
+    let mut queue: VecDeque<usize> = (0..scc_count).filter(|&i| in_degree[i] == 0).collect();
+    // Sort initially by first vertex for determinism
+    let mut queue_vec: Vec<usize> = queue.drain(..).collect();
+    queue_vec.sort_by_key(|&scc_idx| sccs[scc_idx].iter().min().copied().unwrap_or(usize::MAX));
+    queue = queue_vec.into_iter().collect();
 
-        // Wake belts
-        for belt in &mut self.belts {
-            if belt
-                .sleep_state()
-                .wake_at_tick
-                .is_some_and(|t| t <= current)
-            {
-                let state = belt.sleep_state_mut();
-                state.wake();
-                state.clear_scheduled_wake(); // One-shot: clear after firing
+    let mut result = Vec::with_capacity(scc_count);
+
+    while let Some(scc_idx) = queue.pop_front() {
+        result.push(scc_idx);
+
+        // Collect neighbors and sort for determinism
+        let mut neighbors: Vec<usize> = condensation[scc_idx].iter().copied().collect();
+        neighbors.sort_by_key(|&neighbor_scc| {
+            sccs[neighbor_scc]
+                .iter()
+                .min()
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+
+        for neighbor_scc in neighbors {
+            in_degree[neighbor_scc] -= 1;
+            if in_degree[neighbor_scc] == 0 {
+                // Insert in sorted position for determinism
+                let insert_pos = queue
+                    .iter()
+                    .position(|&q_scc| {
+                        sccs[q_scc].iter().min().copied().unwrap_or(usize::MAX)
+                            > sccs[neighbor_scc]
+                                .iter()
+                                .min()
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                    })
+                    .unwrap_or(queue.len());
+                queue.insert(insert_pos, neighbor_scc);
             }
         }
-
-        // Routers don't have timed wakes (they only wake on events)
     }
+
+    result
 }
 
 /// Runs a router by borrowing belt references from the belts vec.
@@ -1230,7 +1632,22 @@ mod tests {
         }
 
         // Tick 5: Factory wakes, completes cycle, emits output
+        eprintln!("Before tick 5: exec_order={:?}", segment.execution_order);
+        eprintln!(
+            "Before tick 5: wake_bitmap len={}",
+            segment.wake_bitmap.len()
+        );
+        eprintln!("Before tick 5: current_tick={}", segment.current_tick);
+        eprintln!(
+            "Before tick 5: factory sleep_state={:?}",
+            segment.factory_arrays().sleep_state(fid)
+        );
         segment.run();
+        eprintln!(
+            "After tick 5: remaining={}, wake_at_tick={:?}",
+            segment.factory_arrays().remaining_ticks_in_cycle(fid),
+            segment.factory_arrays().sleep_state(fid).wake_at_tick
+        );
         assert_eq!(
             segment.factory_arrays().remaining_ticks_in_cycle(fid),
             0,
@@ -1347,13 +1764,19 @@ mod tests {
         // Tick 3: Factory wakes (timed wake fires)
         segment.run();
         assert_eq!(segment.factory_arrays().remaining_ticks_in_cycle(fid), 0);
-        // wake_at_tick should be cleared (one-shot)
+        // Original timed wake at tick 3 should be cleared (one-shot behavior).
+        // A NEW wake at tick 4 is scheduled so factory can try starting a new cycle.
+        assert_ne!(
+            segment.factory_arrays().sleep_state(fid).wake_at_tick,
+            Some(3),
+            "Original wake_at_tick=3 should be cleared after firing (one-shot)"
+        );
         assert_eq!(
             segment.factory_arrays().sleep_state(fid).wake_at_tick,
-            None,
-            "wake_at_tick should be cleared after firing (one-shot)"
+            Some(4),
+            "Factory should schedule wake for next tick to try new cycle"
         );
-        // is_awake should also be false after processing
+        // is_awake should be false after processing
         assert!(
             !segment.factory_arrays().sleep_state(fid).is_awake,
             "is_awake should be cleared after processing"
