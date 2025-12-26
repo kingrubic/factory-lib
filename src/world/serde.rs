@@ -627,6 +627,11 @@ impl BeltSchema {
     }
 
     pub fn from_belt(belt: &Belt, name: String) -> Self {
+        Self::from_belt_with_state(belt, name, belt.sleep_state())
+    }
+
+    /// Creates a BeltSchema from a belt with sleep state from SoA arrays.
+    pub fn from_belt_with_state(belt: &Belt, name: String, sleep_state: &SleepState) -> Self {
         let items: Vec<BeltItemSchema> = belt
             .items_iter()
             .map(|(stack, next_item_dist, group_size)| BeltItemSchema {
@@ -653,7 +658,7 @@ impl BeltSchema {
             empty_space_front,
             empty_space_back,
             items,
-            sleep_state: SleepStateSchema::from_sleep_state(belt.sleep_state()),
+            sleep_state: SleepStateSchema::from_sleep_state(sleep_state),
         }
     }
 
@@ -979,7 +984,8 @@ impl SegmentSchema {
         let mut router_names: Vec<String> = Vec::new();
         let mut storage_names: Vec<String> = Vec::new();
 
-        // Create belt schemas
+        // Create belt schemas (using sleep state from SoA arrays)
+        let belt_sleep_arrays = segment.belt_sleep_arrays();
         let belts: Vec<BeltSchema> = segment
             .belts()
             .iter()
@@ -987,7 +993,13 @@ impl SegmentSchema {
             .map(|(i, belt)| {
                 let name = format!("belt_{}", i);
                 belt_names.push(name.clone());
-                BeltSchema::from_belt(belt, name)
+                // Build sleep state from SoA arrays
+                let sleep_state = SleepState {
+                    is_awake: belt_sleep_arrays.is_awake(BeltId(i)),
+                    wake_at_tick: belt_sleep_arrays.wake_at_tick(BeltId(i)),
+                    last_computed_tick: belt_sleep_arrays.last_computed_tick(BeltId(i)),
+                };
+                BeltSchema::from_belt_with_state(belt, name, &sleep_state)
             })
             .collect();
 

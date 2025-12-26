@@ -175,6 +175,119 @@ impl SegmentPowerBuffers {
     }
 }
 
+/// SoA storage for belt sleep/wake state.
+/// Indexed by BeltId.0 (dense indices within segment).
+#[derive(Debug, Default)]
+pub struct BeltSleepArrays {
+    // === HOT PATH ===
+    /// SleepState.is_awake - checked every tick
+    is_awake: Vec<bool>,
+    /// SleepState.wake_at_tick - checked during wake_timed_components
+    wake_at_tick: Vec<Option<Ticks>>,
+
+    // === WARM PATH ===
+    /// SleepState.last_computed_tick - for lazy observation
+    last_computed_tick: Vec<Ticks>,
+}
+
+impl BeltSleepArrays {
+    /// Creates a new empty belt sleep arrays structure.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of belts tracked.
+    pub fn len(&self) -> usize {
+        self.is_awake.len()
+    }
+
+    /// Returns true if there are no belts.
+    pub fn is_empty(&self) -> bool {
+        self.is_awake.is_empty()
+    }
+
+    /// Adds a belt's sleep state (starts awake).
+    pub fn add(&mut self) {
+        self.is_awake.push(true);
+        self.wake_at_tick.push(None);
+        self.last_computed_tick.push(0);
+    }
+
+    /// Adds a belt with initial state (for deserialization).
+    pub fn add_with_state(
+        &mut self,
+        is_awake: bool,
+        wake_at_tick: Option<Ticks>,
+        last_computed_tick: Ticks,
+    ) {
+        self.is_awake.push(is_awake);
+        self.wake_at_tick.push(wake_at_tick);
+        self.last_computed_tick.push(last_computed_tick);
+    }
+
+    /// Returns whether a belt is awake.
+    #[inline]
+    pub fn is_awake(&self, id: BeltId) -> bool {
+        self.is_awake.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Sets whether a belt is awake.
+    #[inline]
+    pub fn set_awake(&mut self, id: BeltId, awake: bool) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = awake;
+        }
+    }
+
+    /// Wakes a belt.
+    #[inline]
+    pub fn wake(&mut self, id: BeltId) {
+        self.set_awake(id, true);
+    }
+
+    /// Clears the awake flag for a belt.
+    #[inline]
+    pub fn clear_awake(&mut self, id: BeltId) {
+        self.set_awake(id, false);
+    }
+
+    /// Returns the wake_at_tick for a belt.
+    #[inline]
+    pub fn wake_at_tick(&self, id: BeltId) -> Option<Ticks> {
+        self.wake_at_tick.get(id.0).copied().flatten()
+    }
+
+    /// Schedules a timed wake for a belt.
+    #[inline]
+    pub fn schedule_wake(&mut self, id: BeltId, tick: Ticks) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+            *slot = Some(tick);
+        }
+    }
+
+    /// Clears a scheduled wake for a belt.
+    #[inline]
+    pub fn clear_scheduled_wake(&mut self, id: BeltId) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+            *slot = None;
+        }
+    }
+
+    /// Returns the last computed tick for a belt.
+    #[inline]
+    pub fn last_computed_tick(&self, id: BeltId) -> Ticks {
+        self.last_computed_tick.get(id.0).copied().unwrap_or(0)
+    }
+
+    /// Marks a belt as computed at the given tick.
+    #[inline]
+    pub fn mark_computed(&mut self, id: BeltId, tick: Ticks) {
+        if let Some(slot) = self.last_computed_tick.get_mut(id.0) {
+            *slot = tick;
+        }
+    }
+}
+
 /// Nodes that can participate in a segment execution graph.
 /// Note: Routers are not nodes - they operate directly on belts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -261,6 +374,8 @@ pub struct Segment {
     power_buffers: SegmentPowerBuffers,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     factory_arrays: FactoryArrays,
+    /// SoA belt sleep/wake state (parallel arrays for hot-path performance).
+    belt_sleep_arrays: BeltSleepArrays,
     /// Current simulation tick (for lazy evaluation scheduling).
     current_tick: Ticks,
     /// Wake event queue for lazy evaluation.
@@ -321,6 +436,13 @@ impl Segment {
             }
         }
 
+        // Initialize belt sleep arrays from belt sleep states
+        let mut belt_sleep_arrays = BeltSleepArrays::new();
+        for belt in &belts {
+            let ss = belt.sleep_state();
+            belt_sleep_arrays.add_with_state(ss.is_awake, ss.wake_at_tick, ss.last_computed_tick);
+        }
+
         let mut segment = Self {
             belts,
             storages,
@@ -330,6 +452,7 @@ impl Segment {
             sinks,
             power_buffers,
             factory_arrays,
+            belt_sleep_arrays,
             current_tick: 0,
             wake_queue: WakeQueue::new(),
             // Linear execution order (will be computed below)
@@ -500,16 +623,39 @@ impl Segment {
             }
         };
 
-        // Run the belt
+        // Get current sleep state from arrays
+        let is_awake = self.belt_sleep_arrays.is_awake(belt_id);
+        let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(belt_id);
+
+        // Run the belt with SoA method
         let belt = match self.belts.get_mut(belt_id.0) {
             Some(b) => b,
             None => return,
         };
 
-        let transferred = belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
+        let result = belt.run_lazy_soa(
+            1,
+            endpoints,
+            current_tick,
+            &mut self.wake_queue,
+            belt_id,
+            is_awake,
+            wake_at_tick,
+        );
+
+        // Update sleep arrays from result
+        self.belt_sleep_arrays.set_awake(belt_id, result.is_awake);
+        if let Some(wake_tick) = result.wake_at_tick {
+            self.belt_sleep_arrays.schedule_wake(belt_id, wake_tick);
+        } else {
+            self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
+        }
+        self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
 
         // If transferred items, wake downstream component (same tick)
-        if transferred && let Some(edge) = edge {
+        if result.transferred
+            && let Some(edge) = edge
+        {
             // Wake the destination node (set both is_awake flag and bitmap)
             let component = match edge.to.node {
                 NodeId::Factory(fid) => ComponentId::Factory(fid),
@@ -606,11 +752,7 @@ impl Segment {
         // Set the component's is_awake flag
         match component {
             ComponentId::Factory(id) => self.factory_arrays.wake(id),
-            ComponentId::Belt(id) => {
-                if let Some(belt) = self.belts.get_mut(id.0) {
-                    belt.sleep_state_mut().wake();
-                }
-            }
+            ComponentId::Belt(id) => self.belt_sleep_arrays.wake(id),
             ComponentId::Router(id) => self.router_arrays.wake(id),
             ComponentId::Storage(_) => {} // Storages are passive
         }
@@ -653,12 +795,12 @@ impl Segment {
         }
 
         // Wake belts based on lazy evaluation conditions
-        for i in 0..self.belts.len() {
+        for i in 0..self.belt_sleep_arrays.len() {
             let bid = BeltId(i);
-            let sleep_state = self.belts[i].sleep_state();
+            let is_awake = self.belt_sleep_arrays.is_awake(bid);
+            let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(bid);
 
-            let should_wake =
-                sleep_state.is_awake || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick);
+            let should_wake = is_awake || wake_at_tick.is_some_and(|t| t <= current_tick);
 
             if should_wake && let Some(idx) = self.belt_order_index(bid) {
                 self.wake_in_bitmap(idx);
@@ -711,6 +853,16 @@ impl Segment {
     /// Returns a mutable reference to the segment's factory arrays.
     pub fn factory_arrays_mut(&mut self) -> &mut FactoryArrays {
         &mut self.factory_arrays
+    }
+
+    /// Returns a reference to the segment's belt sleep arrays (SoA execution state).
+    pub fn belt_sleep_arrays(&self) -> &BeltSleepArrays {
+        &self.belt_sleep_arrays
+    }
+
+    /// Returns a mutable reference to the segment's belt sleep arrays.
+    pub fn belt_sleep_arrays_mut(&mut self) -> &mut BeltSleepArrays {
+        &mut self.belt_sleep_arrays
     }
 
     /// Returns the current simulation tick.

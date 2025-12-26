@@ -10,6 +10,17 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BeltId(pub usize);
 
+/// Result from running a belt with external sleep state (SoA pattern).
+#[derive(Debug, Clone, Copy)]
+pub struct BeltRunResult {
+    /// Whether the belt transferred items or changed state meaningfully.
+    pub transferred: bool,
+    /// Updated is_awake flag.
+    pub is_awake: bool,
+    /// Updated wake_at_tick.
+    pub wake_at_tick: Option<Ticks>,
+}
+
 /**
  * Represents an item on a conveyor belt. Each item keeps track of what it is carrying, the
  * distance to the next item (if any), and the size of the contiguous group it belongs to. This
@@ -319,7 +330,9 @@ impl Belt {
 
     /// Runs the belt forward for `ticks`, compacting item groups while coordinating with
     /// the provided endpoints.
-    pub fn run_with_endpoints(&mut self, ticks: Ticks, endpoints: BeltEndpoints<'_>) {
+    ///
+    /// Returns true if items were transferred (output drained or input accepted).
+    pub fn run_with_endpoints(&mut self, ticks: Ticks, endpoints: BeltEndpoints<'_>) -> bool {
         // The main belt update loop has three phases:
         //   1. Hand the front of the belt to the output connection while distance and output connection allows.
         //   2. Advance any remaining belt distance locally, merging adjacent groups.
@@ -327,9 +340,13 @@ impl Belt {
         let total_distance = (ticks as u32) * self.speed;
 
         let mut distance_remaining = total_distance;
+        let mut transferred = false;
 
         if let Some(connection) = endpoints.output {
             let (consumed, blocked) = self.drain_to_output(distance_remaining, connection);
+            if consumed > 0 {
+                transferred = true;
+            }
             distance_remaining = distance_remaining.saturating_sub(consumed);
 
             if blocked && distance_remaining > 0 {
@@ -345,7 +362,11 @@ impl Belt {
         let total_back_space = self.empty_space_back;
         self.empty_space_back = 0;
 
-        self.apply_input_connection(total_back_space, endpoints.input);
+        if self.apply_input_connection(total_back_space, endpoints.input) {
+            transferred = true;
+        }
+
+        transferred
     }
 
     fn storage_max_acceptable_stacks(storage: &Storage, stack: &Stack) -> u32 {
@@ -619,22 +640,25 @@ impl Belt {
         }
     }
 
+    /// Returns true if items were received from the input connection.
     fn apply_input_connection(
         &mut self,
         total_space: u32,
         mut input_connection: Option<BeltInputEndpoint<'_>>,
-    ) {
+    ) -> bool {
         match input_connection.as_mut() {
             Some(BeltInputEndpoint::Buffered(connection)) => {
                 let available_slots = total_space / ITEM_SIZE;
                 let leftover_units = total_space % ITEM_SIZE;
 
                 let mut leftover_space = leftover_units;
+                let mut received = false;
                 if available_slots > 0 {
                     // Pull a batch from the connection sized to the free slots; any unused slots
                     // convert back into empty trailing space.
                     if let Some(batch) = connection.take_output_batch(available_slots) {
                         let used_slots = batch.num_stacks();
+                        received = used_slots > 0;
                         self.append_output_batch(batch);
                         let unused_slots = available_slots.saturating_sub(used_slots);
                         leftover_space += unused_slots * ITEM_SIZE;
@@ -644,10 +668,12 @@ impl Belt {
                 }
 
                 self.empty_space_back += leftover_space;
+                received
             }
             Some(BeltInputEndpoint::Storage(storage)) => {
                 let available_slots = total_space / ITEM_SIZE;
                 let stacks = storage.pull(available_slots, u16::MAX);
+                let received = !stacks.is_empty();
                 let used_slots = stacks.len() as u32;
                 for stack in stacks {
                     self.append_stack_from_connection(stack);
@@ -655,9 +681,11 @@ impl Belt {
                 let consumed_space = used_slots * ITEM_SIZE;
                 let leftover = total_space.saturating_sub(consumed_space);
                 self.empty_space_back += leftover;
+                received
             }
             None => {
                 self.empty_space_back += total_space;
+                false
             }
         }
     }
@@ -799,12 +827,12 @@ impl Belt {
         self.sleep_state.clear_awake();
         self.sleep_state.mark_computed(current_tick);
 
-        // Track state before running
+        // Track state before running for wake event detection
         let had_front_item = self.peek_front_stack().is_some();
         let had_back_space = self.empty_space_back >= ITEM_SIZE;
 
         // Run normal belt logic
-        self.run_with_endpoints(ticks, endpoints);
+        let transferred = self.run_with_endpoints(ticks, endpoints);
 
         // Detect state changes and emit wake events
         let has_front_item = self.peek_front_stack().is_some();
@@ -835,10 +863,93 @@ impl Belt {
             self.sleep_state.clear_scheduled_wake();
         }
 
-        // Return true if any work was done (state changed)
-        had_front_item != has_front_item
-            || had_back_space != has_back_space
-            || !self.items.is_empty()
+        transferred
+    }
+
+    /// Lazy execution with external sleep state (SoA pattern).
+    /// Takes sleep state as parameters and returns updated state in BeltRunResult.
+    ///
+    /// This is the SoA-friendly version of run_lazy() that doesn't use the belt's
+    /// internal sleep_state field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_lazy_soa(
+        &mut self,
+        ticks: Ticks,
+        endpoints: BeltEndpoints<'_>,
+        current_tick: Ticks,
+        wake_queue: &mut WakeQueue,
+        self_id: BeltId,
+        is_awake: bool,
+        wake_at_tick: Option<Ticks>,
+    ) -> BeltRunResult {
+        // Fast path checks (using external state)
+        if !is_awake {
+            if let Some(wake_tick) = wake_at_tick {
+                if current_tick < wake_tick {
+                    return BeltRunResult {
+                        transferred: false,
+                        is_awake: false,
+                        wake_at_tick,
+                    };
+                }
+            } else if self.items.is_empty() {
+                // Empty belt with no scheduled wake - check if input has items
+                let input_has_items = match &endpoints.input {
+                    Some(BeltInputEndpoint::Buffered(conn)) => !conn.is_empty(),
+                    Some(BeltInputEndpoint::Storage(storage)) => !storage.is_empty(),
+                    None => false,
+                };
+                if !input_has_items {
+                    return BeltRunResult {
+                        transferred: false,
+                        is_awake: false,
+                        wake_at_tick: None,
+                    };
+                }
+            }
+        }
+
+        // Track state before running for wake event detection
+        let had_front_item = self.peek_front_stack().is_some();
+        let had_back_space = self.empty_space_back >= ITEM_SIZE;
+
+        // Run normal belt logic
+        let transferred = self.run_with_endpoints(ticks, endpoints);
+
+        // Detect state changes and emit wake events
+        let has_front_item = self.peek_front_stack().is_some();
+        let has_back_space = self.empty_space_back >= ITEM_SIZE;
+
+        // Item newly arrived at front → wake downstream (router or output endpoint)
+        if !had_front_item && has_front_item {
+            wake_queue.push(WakeEvent::ItemAtFront { belt: self_id });
+        }
+
+        // Space newly available at back → wake upstream (router or input endpoint)
+        if !had_back_space && has_back_space {
+            wake_queue.push(WakeEvent::SpaceAtBack { belt: self_id });
+        }
+
+        // Calculate next meaningful tick (when front gap closes or items reach front)
+        let (new_is_awake, new_wake_at_tick) =
+            if let Some(ticks_until_work) = self.ticks_until_front_accessible() {
+                if ticks_until_work > 0 {
+                    (false, Some(current_tick.saturating_add(ticks_until_work)))
+                } else {
+                    // Item is at front but wasn't drained (added after drain phase).
+                    // Stay awake to transfer next tick.
+                    (true, None)
+                }
+            } else {
+                // Belt is empty, wait for event
+                (false, None)
+            };
+
+        BeltRunResult {
+            transferred,
+            is_awake: new_is_awake,
+            wake_at_tick: new_wake_at_tick,
+        }
     }
 
     /// Returns an iterator over the belt items as (stack, next_item_dist, group_size) tuples.
