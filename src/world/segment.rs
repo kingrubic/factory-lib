@@ -1,125 +1,13 @@
-use crate::logistics::{Belt, BeltEndpoints, Router, Storage};
+use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, RouterId, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryId};
-use crate::scheduling::{ComponentId, SleepState, WakeEvent, WakeQueue};
+use crate::scheduling::{ComponentId, WakeEvent, WakeQueue};
 use crate::types::{Energy, Runnable, Ticks};
 use std::collections::{HashMap, HashSet};
 
-/// Identifiers used by a segment to address its internal components.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BeltId(pub usize);
-
+/// Identifier for storage within a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StorageId(pub usize);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RouterId(pub usize);
-
-/// Configuration for a router that operates directly on belts.
-/// Stores belt indices and round-robin state. During execution, a temporary
-/// `Router` is constructed with borrowed belt references.
-#[derive(Debug, Clone)]
-pub struct RouterConfig {
-    /// Belt indices for priority inputs (processed first, in order).
-    pub priority_input_belts: Vec<BeltId>,
-    /// Belt indices for round-robin inputs.
-    pub rr_input_belts: Vec<BeltId>,
-    /// Belt indices for priority outputs (filled first, in order).
-    pub priority_output_belts: Vec<BeltId>,
-    /// Belt indices for round-robin outputs.
-    pub rr_output_belts: Vec<BeltId>,
-    /// Current round-robin index for inputs (persistent across ticks).
-    input_rr_index: usize,
-    /// Current round-robin index for outputs (persistent across ticks).
-    output_rr_index: usize,
-    /// Lazy evaluation state.
-    sleep_state: SleepState,
-}
-
-impl RouterConfig {
-    pub fn new(
-        priority_input_belts: Vec<BeltId>,
-        rr_input_belts: Vec<BeltId>,
-        priority_output_belts: Vec<BeltId>,
-        rr_output_belts: Vec<BeltId>,
-    ) -> Self {
-        Self {
-            priority_input_belts,
-            rr_input_belts,
-            priority_output_belts,
-            rr_output_belts,
-            input_rr_index: 0,
-            output_rr_index: 0,
-            sleep_state: SleepState::new(),
-        }
-    }
-
-    /// Creates a router config with specified round-robin indices. Used for deserialization.
-    pub fn with_rr_indices(
-        priority_input_belts: Vec<BeltId>,
-        rr_input_belts: Vec<BeltId>,
-        priority_output_belts: Vec<BeltId>,
-        rr_output_belts: Vec<BeltId>,
-        input_rr_index: usize,
-        output_rr_index: usize,
-    ) -> Self {
-        Self {
-            priority_input_belts,
-            rr_input_belts,
-            priority_output_belts,
-            rr_output_belts,
-            input_rr_index,
-            output_rr_index,
-            sleep_state: SleepState::new(),
-        }
-    }
-
-    /// Returns the current round-robin indices (input, output).
-    pub fn rr_indices(&self) -> (usize, usize) {
-        (self.input_rr_index, self.output_rr_index)
-    }
-
-    /// Returns the sleep state for this router.
-    pub fn sleep_state(&self) -> &SleepState {
-        &self.sleep_state
-    }
-
-    /// Returns mutable access to the sleep state.
-    pub fn sleep_state_mut(&mut self) -> &mut SleepState {
-        &mut self.sleep_state
-    }
-
-    /// Sets the sleep state. Used for deserialization.
-    pub fn set_sleep_state(&mut self, state: SleepState) {
-        self.sleep_state = state;
-    }
-
-    /// Returns true if any input belt has an item at its front.
-    pub fn any_input_has_front_item(&self, belts: &[Belt]) -> bool {
-        let check_belt = |id: &BeltId| -> bool {
-            belts
-                .get(id.0)
-                .is_some_and(|b| b.peek_front_stack().is_some())
-        };
-
-        self.priority_input_belts.iter().any(check_belt)
-            || self.rr_input_belts.iter().any(check_belt)
-    }
-
-    /// Returns true if any output belt has space at its back.
-    pub fn any_output_has_back_space(&self, belts: &[Belt]) -> bool {
-        use crate::types::ITEM_SIZE;
-
-        let check_belt = |id: &BeltId| -> bool {
-            belts
-                .get(id.0)
-                .is_some_and(|b| b.empty_space_back() >= ITEM_SIZE)
-        };
-
-        self.priority_output_belts.iter().any(check_belt)
-            || self.rr_output_belts.iter().any(check_belt)
-    }
-}
 
 /// Identifier for a power consumer within a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,8 +233,8 @@ pub struct Segment {
     belts: Vec<Belt>,
     /// Storages in this segment.
     storages: Vec<Storage>,
-    /// Router configurations - routers operate directly on belts, not via edges.
-    router_configs: Vec<RouterConfig>,
+    /// SoA router execution state (parallel arrays for hot-path performance).
+    router_arrays: RouterArrays,
     edges: Vec<Edge>,
     incoming_edges_by_node: HashMap<NodeId, Vec<usize>>,
     /// Maps belt IDs to edge indices for O(1) wake event routing.
@@ -365,12 +253,12 @@ pub struct Segment {
 impl Segment {
     /// Creates a new segment.
     ///
-    /// Factories must be created with their FactoryArrays before calling this.
-    /// The factory_arrays parameter should contain the execution state for all factories.
+    /// Factories and routers must be created with their respective arrays before calling this.
+    /// The factory_arrays and router_arrays parameters should contain the execution state.
     pub fn new(
         belts: Vec<Belt>,
         mut factory_arrays: FactoryArrays,
-        router_configs: Vec<RouterConfig>,
+        router_arrays: RouterArrays,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
         sinks: SegmentSinks,
@@ -407,7 +295,7 @@ impl Segment {
         Self {
             belts,
             storages,
-            router_configs,
+            router_arrays,
             edges,
             incoming_edges_by_node,
             belt_to_edge,
@@ -424,9 +312,14 @@ impl Segment {
         self.factory_arrays.len()
     }
 
-    /// Returns a reference to the router configs in this segment.
-    pub fn router_configs(&self) -> &[RouterConfig] {
-        &self.router_configs
+    /// Returns a reference to the router arrays in this segment.
+    pub fn router_arrays(&self) -> &RouterArrays {
+        &self.router_arrays
+    }
+
+    /// Returns a mutable reference to the router arrays in this segment.
+    pub fn router_arrays_mut(&mut self) -> &mut RouterArrays {
+        &mut self.router_arrays
     }
 
     #[cfg(test)]
@@ -487,23 +380,27 @@ impl Segment {
     /// Runs all routers, constructing temporary Router instances with borrowed belt refs.
     /// Only runs routers that are awake and have work to do.
     fn run_routers(&mut self) {
-        for config in &mut self.router_configs {
+        for i in 0..self.router_arrays.len() {
+            let id = RouterId(i);
+
             // Quick sleep check - only run if awake
-            if !config.sleep_state.is_awake {
+            if !self.router_arrays.is_awake(id) {
                 continue;
             }
 
             // Clear awake flag before running
-            config.sleep_state.clear_awake();
+            self.router_arrays.clear_awake(id);
 
             // Check if there's any work to do
-            if !config.any_input_has_front_item(&self.belts)
-                || !config.any_output_has_back_space(&self.belts)
+            if !self.router_arrays.any_input_has_front_item(id, &self.belts)
+                || !self
+                    .router_arrays
+                    .any_output_has_back_space(id, &self.belts)
             {
                 continue;
             }
 
-            run_router_with_belts(config, &mut self.belts);
+            run_router_with_arrays(&mut self.router_arrays, id, &mut self.belts);
         }
     }
 
@@ -690,9 +587,7 @@ impl Segment {
                 }
             }
             ComponentId::Router(id) => {
-                if let Some(router) = self.router_configs.get_mut(id.0) {
-                    router.sleep_state_mut().wake();
-                }
+                self.router_arrays.wake(id);
             }
             ComponentId::Storage(_) => {
                 // Storages don't have sleep state (passive containers)
@@ -728,8 +623,8 @@ impl Segment {
 }
 
 /// Runs a router by borrowing belt references from the belts vec.
-/// Updates the round-robin indices in the config after execution.
-fn run_router_with_belts(config: &mut RouterConfig, belts: &mut [Belt]) {
+/// Updates the round-robin indices in the router arrays after execution.
+fn run_router_with_arrays(router_arrays: &mut RouterArrays, id: RouterId, belts: &mut [Belt]) {
     // Tag each belt index with its destination category
     #[derive(Clone, Copy)]
     enum Category {
@@ -743,22 +638,22 @@ fn run_router_with_belts(config: &mut RouterConfig, belts: &mut [Belt]) {
     let belts_len = belts.len();
     let mut indexed: Vec<(usize, Category)> = Vec::new();
 
-    for &BeltId(idx) in &config.priority_input_belts {
+    for &BeltId(idx) in router_arrays.priority_input_belts(id) {
         if idx < belts_len {
             indexed.push((idx, Category::PriorityInput));
         }
     }
-    for &BeltId(idx) in &config.rr_input_belts {
+    for &BeltId(idx) in router_arrays.rr_input_belts(id) {
         if idx < belts_len {
             indexed.push((idx, Category::RrInput));
         }
     }
-    for &BeltId(idx) in &config.priority_output_belts {
+    for &BeltId(idx) in router_arrays.priority_output_belts(id) {
         if idx < belts_len {
             indexed.push((idx, Category::PriorityOutput));
         }
     }
-    for &BeltId(idx) in &config.rr_output_belts {
+    for &BeltId(idx) in router_arrays.rr_output_belts(id) {
         if idx < belts_len {
             indexed.push((idx, Category::RrOutput));
         }
@@ -798,21 +693,23 @@ fn run_router_with_belts(config: &mut RouterConfig, belts: &mut [Belt]) {
         offset = idx + 1;
     }
 
+    // Get current RR indices
+    let (input_rr_idx, output_rr_idx) = router_arrays.rr_indices(id);
+
     // Create and run the router
     let mut router = Router::new_with_indices(
         priority_inputs,
         rr_inputs,
         priority_outputs,
         rr_outputs,
-        config.input_rr_index,
-        config.output_rr_index,
+        input_rr_idx,
+        output_rr_idx,
     );
     router.run();
 
-    // Update the round-robin indices in the config
+    // Update the round-robin indices in the router arrays
     let (input_idx, output_idx) = router.rr_indices();
-    config.input_rr_index = input_idx;
-    config.output_rr_index = output_idx;
+    router_arrays.set_rr_indices(id, input_idx, output_idx);
 }
 
 /// Helper to build endpoints for a belt based on connected nodes inside this segment.
@@ -945,7 +842,7 @@ mod tests {
         let mut segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -1003,7 +900,7 @@ mod tests {
         let segment = Segment::new(
             belts,
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![storage],
             edges,
             SegmentSinks {
@@ -1173,7 +1070,7 @@ mod tests {
         let mut segment = Segment::new(
             belts,
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             edges,
             SegmentSinks {
@@ -1211,7 +1108,7 @@ mod tests {
         let mut segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -1301,7 +1198,7 @@ mod tests {
         let mut segment = Segment::new(
             vec![belt],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![storage],
             edges,
             SegmentSinks {
@@ -1344,7 +1241,7 @@ mod tests {
         let mut segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -1407,7 +1304,7 @@ mod tests {
         let mut segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {

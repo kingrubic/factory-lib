@@ -81,3 +81,37 @@ The logistics module models conveyor belt systems:
 ## Rust Edition
 
 Uses Rust edition 2024.
+
+## Safe Borrowing Patterns
+
+**Never use `unsafe` for multiple mutable borrows from the same collection.** Use these safe patterns instead:
+
+### Multiple indices from a Vec/slice
+Use `split_at_mut` iteratively:
+```rust
+// To get &mut references to indices [2, 5, 7] from a slice:
+let mut indices = [(2, Tag::A), (5, Tag::B), (7, Tag::C)];
+indices.sort_by_key(|(idx, _)| *idx);
+
+let mut remaining = slice;
+let mut offset = 0;
+for (idx, tag) in indices {
+    let local_idx = idx - offset;
+    let (left, right) = remaining.split_at_mut(local_idx + 1);
+    let item_ref = &mut left[local_idx];
+    // use item_ref based on tag...
+    remaining = right;
+    offset = idx + 1;
+}
+```
+
+### Multiple fields from a struct
+Destructure the struct to borrow fields independently:
+```rust
+impl MyStruct {
+    fn borrow_two_fields(&mut self) -> (&mut FieldA, &mut FieldB) {
+        let Self { field_a, field_b, .. } = self;
+        (field_a, field_b)
+    }
+}
+```

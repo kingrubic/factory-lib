@@ -1,5 +1,207 @@
-use crate::logistics::{Belt, Stack};
-use crate::types::Runnable;
+use crate::logistics::{Belt, BeltId, Stack};
+use crate::scheduling::SleepState;
+use crate::types::{ITEM_SIZE, Runnable};
+
+/// Identifier for a router within a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouterId(pub usize);
+
+/// SoA layout for router execution data.
+/// Indexed by RouterId (dense indices within segment).
+///
+/// Routers only wake on events (no timed wakes), so we don't need
+/// `wake_at_tick` or `last_computed_tick` like factories.
+#[derive(Debug, Default, Clone)]
+pub struct RouterArrays {
+    // === HOT PATH (every tick) ===
+    /// Wake state - checked every tick to skip sleeping routers
+    is_awake: Vec<bool>,
+
+    // === WARM PATH (execution) ===
+    /// Belt indices for priority inputs (processed first, in order).
+    priority_input_belts: Vec<Vec<BeltId>>,
+    /// Belt indices for round-robin inputs.
+    rr_input_belts: Vec<Vec<BeltId>>,
+    /// Belt indices for priority outputs (filled first, in order).
+    priority_output_belts: Vec<Vec<BeltId>>,
+    /// Belt indices for round-robin outputs.
+    rr_output_belts: Vec<Vec<BeltId>>,
+    /// Current round-robin index for inputs (persistent across ticks).
+    input_rr_indices: Vec<usize>,
+    /// Current round-robin index for outputs (persistent across ticks).
+    output_rr_indices: Vec<usize>,
+}
+
+impl RouterArrays {
+    /// Creates a new empty router arrays structure.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of routers tracked.
+    pub fn len(&self) -> usize {
+        self.is_awake.len()
+    }
+
+    /// Returns true if there are no routers.
+    pub fn is_empty(&self) -> bool {
+        self.is_awake.is_empty()
+    }
+
+    /// Adds a router's execution state to the arrays.
+    /// Returns the RouterId for the new entry.
+    pub fn add(
+        &mut self,
+        priority_input_belts: Vec<BeltId>,
+        rr_input_belts: Vec<BeltId>,
+        priority_output_belts: Vec<BeltId>,
+        rr_output_belts: Vec<BeltId>,
+    ) -> RouterId {
+        let id = RouterId(self.is_awake.len());
+        self.is_awake.push(true); // Start awake
+        self.priority_input_belts.push(priority_input_belts);
+        self.rr_input_belts.push(rr_input_belts);
+        self.priority_output_belts.push(priority_output_belts);
+        self.rr_output_belts.push(rr_output_belts);
+        self.input_rr_indices.push(0);
+        self.output_rr_indices.push(0);
+        id
+    }
+
+    /// Adds a router with specified round-robin indices. Used for deserialization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_with_state(
+        &mut self,
+        priority_input_belts: Vec<BeltId>,
+        rr_input_belts: Vec<BeltId>,
+        priority_output_belts: Vec<BeltId>,
+        rr_output_belts: Vec<BeltId>,
+        input_rr_index: usize,
+        output_rr_index: usize,
+        is_awake: bool,
+    ) -> RouterId {
+        let id = RouterId(self.is_awake.len());
+        self.is_awake.push(is_awake);
+        self.priority_input_belts.push(priority_input_belts);
+        self.rr_input_belts.push(rr_input_belts);
+        self.priority_output_belts.push(priority_output_belts);
+        self.rr_output_belts.push(rr_output_belts);
+        self.input_rr_indices.push(input_rr_index);
+        self.output_rr_indices.push(output_rr_index);
+        id
+    }
+
+    // === Sleep State Methods ===
+
+    /// Returns whether a router is awake.
+    #[inline]
+    pub fn is_awake(&self, id: RouterId) -> bool {
+        self.is_awake.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Wakes a router.
+    #[inline]
+    pub fn wake(&mut self, id: RouterId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = true;
+        }
+    }
+
+    /// Clears the awake flag for a router.
+    #[inline]
+    pub fn clear_awake(&mut self, id: RouterId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = false;
+        }
+    }
+
+    /// Returns a SleepState struct for the given router (for API compatibility).
+    /// Routers don't have timed wakes, so wake_at_tick is always None.
+    pub fn sleep_state(&self, id: RouterId) -> SleepState {
+        SleepState {
+            is_awake: self.is_awake.get(id.0).copied().unwrap_or(true),
+            wake_at_tick: None,
+            last_computed_tick: 0,
+        }
+    }
+
+    // === Configuration Accessors ===
+
+    /// Returns the priority input belts for a router.
+    pub fn priority_input_belts(&self, id: RouterId) -> &[BeltId] {
+        self.priority_input_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the round-robin input belts for a router.
+    pub fn rr_input_belts(&self, id: RouterId) -> &[BeltId] {
+        self.rr_input_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the priority output belts for a router.
+    pub fn priority_output_belts(&self, id: RouterId) -> &[BeltId] {
+        self.priority_output_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the round-robin output belts for a router.
+    pub fn rr_output_belts(&self, id: RouterId) -> &[BeltId] {
+        self.rr_output_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the current round-robin indices (input, output).
+    pub fn rr_indices(&self, id: RouterId) -> (usize, usize) {
+        let input = self.input_rr_indices.get(id.0).copied().unwrap_or(0);
+        let output = self.output_rr_indices.get(id.0).copied().unwrap_or(0);
+        (input, output)
+    }
+
+    /// Sets the round-robin indices for a router.
+    pub fn set_rr_indices(&mut self, id: RouterId, input: usize, output: usize) {
+        if let Some(slot) = self.input_rr_indices.get_mut(id.0) {
+            *slot = input;
+        }
+        if let Some(slot) = self.output_rr_indices.get_mut(id.0) {
+            *slot = output;
+        }
+    }
+
+    // === Execution Helpers ===
+
+    /// Returns true if any input belt has an item at its front.
+    pub fn any_input_has_front_item(&self, id: RouterId, belts: &[Belt]) -> bool {
+        let check_belt = |belt_id: &BeltId| -> bool {
+            belts
+                .get(belt_id.0)
+                .is_some_and(|b| b.peek_front_stack().is_some())
+        };
+
+        self.priority_input_belts(id).iter().any(check_belt)
+            || self.rr_input_belts(id).iter().any(check_belt)
+    }
+
+    /// Returns true if any output belt has space at its back.
+    pub fn any_output_has_back_space(&self, id: RouterId, belts: &[Belt]) -> bool {
+        let check_belt = |belt_id: &BeltId| -> bool {
+            belts
+                .get(belt_id.0)
+                .is_some_and(|b| b.empty_space_back() >= ITEM_SIZE)
+        };
+
+        self.priority_output_belts(id).iter().any(check_belt)
+            || self.rr_output_belts(id).iter().any(check_belt)
+    }
+}
 
 /// A router that merges and splits items between belts.
 /// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.

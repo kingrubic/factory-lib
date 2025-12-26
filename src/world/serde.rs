@@ -4,7 +4,8 @@
 //! factory configurations to be saved to files and loaded back.
 
 use crate::logistics::{
-    Belt, BufferedInputConnection, BufferedOutputConnection, Storage, StorageMode,
+    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, RouterId,
+    Storage, StorageMode,
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
@@ -12,8 +13,7 @@ use crate::scheduling::SleepState;
 use crate::types::{Energy, ITEM_SIZE, ItemBatch, Ticks};
 
 use super::segment::{
-    BeltId, ConnectionHandle, ConnectionKind, Edge, NodeId, RouterConfig, Segment, SegmentSinks,
-    StorageId,
+    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, SegmentSinks, StorageId,
 };
 
 use serde::{Deserialize, Serialize};
@@ -830,39 +830,47 @@ impl RouterConfigSchema {
         Ok(())
     }
 
-    pub fn from_config(config: &RouterConfig, name: String, belt_names: &[String]) -> Self {
-        let (input_rr_index, output_rr_index) = config.rr_indices();
+    /// Creates a schema from RouterArrays for a given router ID.
+    pub fn from_router(
+        router_arrays: &RouterArrays,
+        id: RouterId,
+        name: String,
+        belt_names: &[String],
+    ) -> Self {
+        let (input_rr_index, output_rr_index) = router_arrays.rr_indices(id);
         Self {
             name,
-            priority_input_belts: config
-                .priority_input_belts
+            priority_input_belts: router_arrays
+                .priority_input_belts(id)
                 .iter()
-                .filter_map(|id| belt_names.get(id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
                 .collect(),
-            rr_input_belts: config
-                .rr_input_belts
+            rr_input_belts: router_arrays
+                .rr_input_belts(id)
                 .iter()
-                .filter_map(|id| belt_names.get(id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
                 .collect(),
-            priority_output_belts: config
-                .priority_output_belts
+            priority_output_belts: router_arrays
+                .priority_output_belts(id)
                 .iter()
-                .filter_map(|id| belt_names.get(id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
                 .collect(),
-            rr_output_belts: config
-                .rr_output_belts
+            rr_output_belts: router_arrays
+                .rr_output_belts(id)
                 .iter()
-                .filter_map(|id| belt_names.get(id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
                 .collect(),
             input_rr_index,
             output_rr_index,
         }
     }
 
-    pub fn to_config(
+    /// Adds this router to RouterArrays.
+    pub fn add_to_arrays(
         &self,
+        router_arrays: &mut RouterArrays,
         belt_indices: &HashMap<&str, usize>,
-    ) -> Result<RouterConfig, SegmentSerdeError> {
+    ) -> Result<RouterId, SegmentSerdeError> {
         let resolve_belts = |names: &[String]| -> Result<Vec<BeltId>, SegmentSerdeError> {
             names
                 .iter()
@@ -875,14 +883,16 @@ impl RouterConfigSchema {
                 .collect()
         };
 
-        Ok(RouterConfig::with_rr_indices(
+        let id = router_arrays.add_with_state(
             resolve_belts(&self.priority_input_belts)?,
             resolve_belts(&self.rr_input_belts)?,
             resolve_belts(&self.priority_output_belts)?,
             resolve_belts(&self.rr_output_belts)?,
             self.input_rr_index,
             self.output_rr_index,
-        ))
+            true, // Start awake
+        );
+        Ok(id)
     }
 }
 
@@ -996,14 +1006,12 @@ impl SegmentSchema {
             .collect();
 
         // Create router schemas
-        let routers: Vec<RouterConfigSchema> = segment
-            .router_configs()
-            .iter()
-            .enumerate()
-            .map(|(i, config)| {
+        let router_arrays = segment.router_arrays();
+        let routers: Vec<RouterConfigSchema> = (0..router_arrays.len())
+            .map(|i| {
                 let name = format!("router_{}", i);
                 router_names.push(name.clone());
-                RouterConfigSchema::from_config(config, name, &belt_names)
+                RouterConfigSchema::from_router(router_arrays, RouterId(i), name, &belt_names)
             })
             .collect();
 
@@ -1115,11 +1123,10 @@ impl SegmentSchema {
         for f in &self.factories {
             f.to_factory(&mut factory_arrays);
         }
-        let router_configs: Vec<RouterConfig> = self
-            .routers
-            .iter()
-            .map(|s| s.to_config(&belt_indices))
-            .collect::<Result<_, _>>()?;
+        let mut router_arrays = RouterArrays::new();
+        for r in &self.routers {
+            r.add_to_arrays(&mut router_arrays, &belt_indices)?;
+        }
         let storages: Vec<Storage> = self.storages.iter().map(|s| s.to_storage()).collect();
 
         // Helper to validate connection index for a node
@@ -1195,7 +1202,7 @@ impl SegmentSchema {
         let mut segment = Segment::new(
             belts,
             factory_arrays,
-            router_configs,
+            router_arrays,
             storages,
             edges,
             SegmentSinks { sinks: sink_nodes },
@@ -1280,7 +1287,7 @@ mod tests {
         Segment::new(
             belts,
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![input_storage, output_storage],
             edges,
             SegmentSinks {
@@ -1344,7 +1351,7 @@ mod tests {
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -1408,7 +1415,7 @@ mod tests {
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -1452,7 +1459,8 @@ mod tests {
         ];
 
         // Router with 1 input belt and 2 output belts
-        let router_config = RouterConfig::new(
+        let mut router_arrays = RouterArrays::new();
+        router_arrays.add(
             vec![BeltId(0)],            // priority input: belt 0
             vec![],                     // no rr inputs
             vec![],                     // no priority outputs
@@ -1463,7 +1471,7 @@ mod tests {
         let segment = Segment::new(
             belts,
             factory_arrays,
-            vec![router_config],
+            router_arrays,
             vec![],
             vec![],
             SegmentSinks { sinks: vec![] },
@@ -1763,7 +1771,7 @@ sinks:
         let mut segment = Segment::new(
             belts,
             factory_arrays,
-            vec![], // no routers
+            RouterArrays::new(), // no routers
             vec![storage],
             edges,
             SegmentSinks {
@@ -1885,20 +1893,22 @@ sinks:
         ];
 
         // Router with round-robin inputs and outputs
-        let router_config = RouterConfig::with_rr_indices(
+        let mut router_arrays = RouterArrays::new();
+        router_arrays.add_with_state(
             vec![],                     // no priority inputs
             vec![BeltId(0), BeltId(1)], // rr inputs
             vec![],                     // no priority outputs
             vec![BeltId(2), BeltId(3)], // rr outputs
             1,                          // input_rr_index = 1 (simulating some previous execution)
             1,                          // output_rr_index = 1
+            true,                       // is_awake
         );
 
         let factory_arrays = FactoryArrays::new();
         let segment = Segment::new(
             belts,
             factory_arrays,
-            vec![router_config],
+            router_arrays,
             vec![],
             vec![],
             SegmentSinks { sinks: vec![] },
@@ -1912,8 +1922,8 @@ sinks:
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
 
         // Verify router indices are preserved
-        let orig_indices = segment.router_configs()[0].rr_indices();
-        let restored_indices = restored.router_configs()[0].rr_indices();
+        let orig_indices = segment.router_arrays().rr_indices(RouterId(0));
+        let restored_indices = restored.router_arrays().rr_indices(RouterId(0));
 
         assert_eq!(
             orig_indices, restored_indices,
@@ -1939,7 +1949,7 @@ sinks:
         let segment = Segment::new(
             vec![belt],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks { sinks: vec![] },
@@ -2012,7 +2022,7 @@ sinks:
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![storage],
             vec![],
             SegmentSinks { sinks: vec![] },

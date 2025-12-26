@@ -107,7 +107,7 @@ impl Default for World {
 mod tests {
     use super::*;
     use crate::logistics::buffered_connection::Connection;
-    use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+    use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, RouterArrays};
     use crate::power::{ConstantGenerator, PowerNetwork};
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::types::ItemBatch;
@@ -132,7 +132,7 @@ mod tests {
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -187,7 +187,7 @@ mod tests {
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -252,7 +252,7 @@ mod tests {
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {
@@ -308,7 +308,7 @@ mod tests {
         let segment = Segment::new(
             vec![],
             factory_arrays,
-            vec![],
+            RouterArrays::new(),
             vec![],
             vec![],
             SegmentSinks {

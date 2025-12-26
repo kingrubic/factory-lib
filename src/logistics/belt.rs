@@ -4,8 +4,11 @@ use crate::logistics::buffered_connection::{
 use crate::logistics::{Stack, Storage};
 use crate::scheduling::{SleepState, WakeEvent, WakeQueue};
 use crate::types::{ITEM_SIZE, ItemType, Ticks};
-use crate::world::segment::BeltId;
 use std::collections::VecDeque;
+
+/// Identifier for a belt within a segment (mainly used by RouterArrays).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BeltId(pub usize);
 
 /**
  * Represents an item on a conveyor belt. Each item keeps track of what it is carrying, the
