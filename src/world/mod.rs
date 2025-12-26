@@ -42,11 +42,6 @@ impl World {
         id
     }
 
-    /// Returns a mutable reference to a segment.
-    pub fn segment_mut(&mut self, id: SegmentId) -> Option<&mut Segment> {
-        self.segments.get_mut(id.0)
-    }
-
     /// Returns a reference to a segment.
     pub fn segment(&self, id: SegmentId) -> Option<&Segment> {
         self.segments.get(id.0)

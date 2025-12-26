@@ -212,14 +212,6 @@ impl FactoryArrays {
             .unwrap_or(&[])
     }
 
-    /// Returns mutable input connections for a factory.
-    pub fn input_connections_mut(&mut self, id: FactoryId) -> &mut [BufferedInputConnection] {
-        self.input_connections
-            .get_mut(id.0)
-            .map(|v| v.as_mut_slice())
-            .unwrap_or(&mut [])
-    }
-
     /// Returns a specific input connection if it exists.
     pub fn input_connection_mut(
         &mut self,
@@ -235,14 +227,6 @@ impl FactoryArrays {
             .get(id.0)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
-    }
-
-    /// Returns mutable output connections for a factory.
-    pub fn output_connections_mut(&mut self, id: FactoryId) -> &mut [BufferedOutputConnection] {
-        self.output_connections
-            .get_mut(id.0)
-            .map(|v| v.as_mut_slice())
-            .unwrap_or(&mut [])
     }
 
     /// Returns a specific output connection if it exists.

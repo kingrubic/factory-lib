@@ -10,7 +10,7 @@ pub type Energy = u64;
 pub type Power = u64;
 
 /// Number of simulation ticks.
-pub type Ticks = u16;
+pub type Ticks = u64;
 
 /// A factory component that can be advanced by a single tick.
 ///

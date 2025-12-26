@@ -235,11 +235,6 @@ impl BufferedInputConnection {
         self.state.buffer.as_ref()
     }
 
-    /// Sets the buffer to a specific stack. Used for deserialization.
-    pub fn set_buffer(&mut self, buffer: Option<Stack>) {
-        self.state.buffer = buffer;
-    }
-
     /// Creates a connection with a pre-populated buffer. Used for deserialization.
     pub fn with_buffer(
         item_limit: u16,
@@ -381,11 +376,6 @@ impl BufferedOutputConnection {
     /// Returns the buffered stack if any. Used for serialization.
     pub fn buffer(&self) -> Option<&Stack> {
         self.state.buffer.as_ref()
-    }
-
-    /// Sets the buffer to a specific stack. Used for deserialization.
-    pub fn set_buffer(&mut self, buffer: Option<Stack>) {
-        self.state.buffer = buffer;
     }
 
     /// Creates a connection with a pre-populated buffer. Used for deserialization.

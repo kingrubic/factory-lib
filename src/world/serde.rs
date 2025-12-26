@@ -54,8 +54,8 @@ pub enum SegmentSerdeError {
     /// Factory remaining_ticks_in_cycle exceeds ticks_per_cycle.
     InvalidRemainingTicks {
         factory: String,
-        remaining: u16,
-        ticks_per_cycle: u16,
+        remaining: Ticks,
+        ticks_per_cycle: Ticks,
     },
     /// Belt state is invalid (e.g., empty_space values inconsistent with items).
     InvalidBeltState { belt: String, reason: String },
@@ -372,7 +372,7 @@ pub struct SleepStateSchema {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_awake: bool,
     /// The tick when state was last computed (for lazy observation).
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    #[serde(default, skip_serializing_if = "is_zero_ticks")]
     pub last_computed_tick: Ticks,
 }
 
@@ -406,19 +406,19 @@ pub struct FactorySchema {
     pub input_connections: Vec<BufferedInputConnectionSchema>,
     pub output_products: Vec<ItemBatchSchema>,
     pub output_connections: Vec<BufferedOutputConnectionSchema>,
-    pub ticks_per_cycle: u16,
+    pub ticks_per_cycle: Ticks,
     /// Power settings for this factory. If None, the factory has no power requirements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<FactoryPowerSchema>,
     /// Remaining ticks in the current production cycle (runtime state).
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub remaining_ticks_in_cycle: u16,
+    #[serde(default, skip_serializing_if = "is_zero_ticks")]
+    pub remaining_ticks_in_cycle: Ticks,
     /// Sleep state for lazy evaluation (runtime state).
     #[serde(default, skip_serializing_if = "SleepStateSchema::is_default")]
     pub sleep_state: SleepStateSchema,
 }
 
-fn is_zero_u16(v: &u16) -> bool {
+fn is_zero_ticks(v: &Ticks) -> bool {
     *v == 0
 }
 
@@ -954,12 +954,8 @@ pub struct SegmentSchema {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sinks: Vec<String>,
     /// Current simulation tick (for lazy evaluation scheduling).
-    #[serde(default, skip_serializing_if = "is_zero_tick")]
-    pub current_tick: u16,
-}
-
-fn is_zero_tick(tick: &u16) -> bool {
-    *tick == 0
+    #[serde(default, skip_serializing_if = "is_zero_ticks")]
+    pub current_tick: Ticks,
 }
 
 impl SegmentSchema {

@@ -59,16 +59,6 @@ impl PowerNetwork {
         id
     }
 
-    /// Returns a mutable reference to a constant generator.
-    pub fn constant_generator_mut(&mut self, id: GeneratorId) -> Option<&mut ConstantGenerator> {
-        self.constant_generators.get_mut(id.0)
-    }
-
-    /// Returns a mutable reference to a fuel generator.
-    pub fn fuel_generator_mut(&mut self, id: GeneratorId) -> Option<&mut FuelGenerator> {
-        self.fuel_generators.get_mut(id.0)
-    }
-
     /// Phase 1: Generate power from all sources.
     ///
     /// This collects energy from all generators and stores it in `available_energy`.

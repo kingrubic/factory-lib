@@ -47,7 +47,7 @@ impl ConstantGenerator {
             *buffer = self.buffer_capacity;
         }
 
-        let desired = self.output_per_tick * ticks as u64;
+        let desired = self.output_per_tick * ticks;
         let produced = desired.min(*buffer);
         *buffer -= produced;
         produced
@@ -165,7 +165,7 @@ impl FuelGenerator {
             }
         }
 
-        let desired = self.max_output_per_tick * ticks as u64;
+        let desired = self.max_output_per_tick * ticks;
         let produced = desired.min(*buffer);
         *buffer -= produced;
         produced
@@ -264,12 +264,13 @@ mod tests {
 
     #[test]
     fn fuel_generator_large_ticks_consumes_available_fuel() {
-        let mut generator = FuelGenerator::new(1, u16::MAX, 1, 1, u16::MAX as u64, 1);
+        let ticks: u64 = 65535;
+        let mut generator = FuelGenerator::new(1, ticks as u16, 1, 1, ticks, 1);
         let mut buffer = 0;
-        generator.fuel_input_mut().inc_item_count(1, u16::MAX);
+        generator.fuel_input_mut().inc_item_count(1, ticks as u16);
 
-        let energy = generator.produce(u16::MAX, &mut buffer);
-        assert_eq!(energy, u16::MAX as u64);
+        let energy = generator.produce(ticks, &mut buffer);
+        assert_eq!(energy, ticks);
         assert_eq!(generator.fuel_input().buffered_item_count(), 0);
     }
 }

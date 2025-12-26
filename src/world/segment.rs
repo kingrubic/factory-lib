@@ -317,16 +317,6 @@ impl Segment {
         &self.router_arrays
     }
 
-    /// Returns a mutable reference to the router arrays in this segment.
-    pub fn router_arrays_mut(&mut self) -> &mut RouterArrays {
-        &mut self.router_arrays
-    }
-
-    #[cfg(test)]
-    fn storages_mut(&mut self) -> &mut [Storage] {
-        &mut self.storages
-    }
-
     /// Returns a reference to the storages in this segment.
     pub fn storages(&self) -> &[Storage] {
         &self.storages
@@ -919,7 +909,7 @@ mod tests {
             segment.run();
         }
 
-        assert_eq!(segment.storages_mut()[0].total_item_count(), 1);
+        assert_eq!(segment.storages()[0].total_item_count(), 1);
         assert_eq!(
             segment.factory_arrays().output_connections(FactoryId(0))[0].buffered_item_count(),
             0
