@@ -2,16 +2,10 @@ use crate::logistics::buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
 use crate::logistics::{Stack, Storage};
-use crate::production::Ticks;
 use crate::scheduling::{SleepState, WakeEvent, WakeQueue};
-use crate::types::{ITEM_WIDTH, ItemType};
+use crate::types::{ITEM_SIZE, ItemType, Ticks};
 use crate::world::segment::BeltId;
 use std::collections::VecDeque;
-
-// Physical width of a single stack on the belt measured in belt distance units.
-//
-// This value should remain a power of two for performance reasons when integrating with
-// simulation backends that rely on bit masking.
 
 /**
  * Represents an item on a conveyor belt. Each item keeps track of what it is carrying, the
@@ -133,7 +127,7 @@ impl Belt {
             return false;
         }
 
-        if self.empty_space_back < ITEM_WIDTH {
+        if self.empty_space_back < ITEM_SIZE {
             return false;
         }
 
@@ -141,7 +135,7 @@ impl Belt {
         match self.items.back_mut() {
             Some(item) => {
                 debug_assert_eq!(item.next_item_dist, None);
-                let spacing = self.empty_space_back - ITEM_WIDTH;
+                let spacing = self.empty_space_back - ITEM_SIZE;
                 if spacing == 0 && item.stack == stack {
                     item.stack.multiplicity += stack.multiplicity;
                     self.empty_space_back = 0;
@@ -161,8 +155,8 @@ impl Belt {
                 self.empty_space_back = 0;
             }
             None => {
-                debug_assert!(self.empty_space_front >= ITEM_WIDTH);
-                self.empty_space_front -= ITEM_WIDTH;
+                debug_assert!(self.empty_space_front >= ITEM_SIZE);
+                self.empty_space_front -= ITEM_SIZE;
                 self.empty_space_back = 0;
             }
         }
@@ -188,7 +182,7 @@ impl Belt {
         let mut stack = front_item.stack.clone();
         stack.multiplicity = 1;
         front_item.stack.multiplicity -= 1;
-        self.empty_space_front = ITEM_WIDTH;
+        self.empty_space_front = ITEM_SIZE;
         if front_item.stack.multiplicity == 0 {
             self.pop_front_entry(true).unwrap();
         }
@@ -252,7 +246,7 @@ impl Belt {
 
             let multiplicity = front_snapshot.stack.multiplicity;
             debug_assert!(multiplicity > 0);
-            let max_by_distance = distance_to_move / ITEM_WIDTH;
+            let max_by_distance = distance_to_move / ITEM_SIZE;
             if max_by_distance == 0 {
                 self.empty_space_front = distance_to_move;
                 self.empty_space_back += distance_to_move;
@@ -264,8 +258,8 @@ impl Belt {
             stack.multiplicity = removable;
 
             removed_items.push(stack);
-            distance_to_move -= removable * ITEM_WIDTH;
-            self.empty_space_back += removable * ITEM_WIDTH;
+            distance_to_move -= removable * ITEM_SIZE;
+            self.empty_space_back += removable * ITEM_SIZE;
 
             if removable < multiplicity {
                 if let Some(front_item) = self.items.front_mut() {
@@ -308,7 +302,7 @@ impl Belt {
         }
 
         self.empty_space_front = match item.next_item_dist {
-            Some(offset) => offset + ITEM_WIDTH,
+            Some(offset) => offset + ITEM_SIZE,
             None => self.length,
         };
 
@@ -428,7 +422,7 @@ impl Belt {
             let max_by_distance = if allow_immediate {
                 multiplicity
             } else {
-                distance_to_move / ITEM_WIDTH
+                distance_to_move / ITEM_SIZE
             };
 
             if max_by_distance == 0 && !allow_immediate {
@@ -475,7 +469,7 @@ impl Belt {
                 break;
             }
 
-            let moved = removable * ITEM_WIDTH;
+            let moved = removable * ITEM_SIZE;
             self.empty_space_back += moved;
             consumed += moved;
             distance_to_move = distance_to_move.saturating_sub(moved);
@@ -629,8 +623,8 @@ impl Belt {
     ) {
         match input_connection.as_mut() {
             Some(BeltInputEndpoint::Buffered(connection)) => {
-                let available_slots = total_space / ITEM_WIDTH;
-                let leftover_units = total_space % ITEM_WIDTH;
+                let available_slots = total_space / ITEM_SIZE;
+                let leftover_units = total_space % ITEM_SIZE;
 
                 let mut leftover_space = leftover_units;
                 if available_slots > 0 {
@@ -640,22 +634,22 @@ impl Belt {
                         let used_slots = batch.num_stacks();
                         self.append_output_batch(batch);
                         let unused_slots = available_slots.saturating_sub(used_slots);
-                        leftover_space += unused_slots * ITEM_WIDTH;
+                        leftover_space += unused_slots * ITEM_SIZE;
                     } else {
-                        leftover_space += available_slots * ITEM_WIDTH;
+                        leftover_space += available_slots * ITEM_SIZE;
                     }
                 }
 
                 self.empty_space_back += leftover_space;
             }
             Some(BeltInputEndpoint::Storage(storage)) => {
-                let available_slots = total_space / ITEM_WIDTH;
+                let available_slots = total_space / ITEM_SIZE;
                 let stacks = storage.pull(available_slots, u16::MAX);
                 let used_slots = stacks.len() as u32;
                 for stack in stacks {
                     self.append_stack_from_connection(stack);
                 }
-                let consumed_space = used_slots * ITEM_WIDTH;
+                let consumed_space = used_slots * ITEM_SIZE;
                 let leftover = total_space.saturating_sub(consumed_space);
                 self.empty_space_back += leftover;
             }
@@ -680,7 +674,7 @@ impl Belt {
     fn append_stack_from_connection(&mut self, stack: Stack) {
         if self.items.is_empty() {
             // Empty belt: drop the incoming stack directly at the head position.
-            let occupied = stack.multiplicity * ITEM_WIDTH;
+            let occupied = stack.multiplicity * ITEM_SIZE;
             self.empty_space_front = self.empty_space_front.saturating_sub(occupied);
             self.items.push_back(BeltItem {
                 stack,
@@ -804,14 +798,14 @@ impl Belt {
 
         // Track state before running
         let had_front_item = self.peek_front_stack().is_some();
-        let had_back_space = self.empty_space_back >= ITEM_WIDTH;
+        let had_back_space = self.empty_space_back >= ITEM_SIZE;
 
         // Run normal belt logic
         self.run_with_endpoints(ticks, endpoints);
 
         // Detect state changes and emit wake events
         let has_front_item = self.peek_front_stack().is_some();
-        let has_back_space = self.empty_space_back >= ITEM_WIDTH;
+        let has_back_space = self.empty_space_back >= ITEM_SIZE;
 
         // Item newly arrived at front → wake downstream (router or output endpoint)
         if !had_front_item && has_front_item {
@@ -884,7 +878,7 @@ impl Belt {
         let occupied_length = self
             .items
             .iter()
-            .fold(0u32, |acc, item| acc + item.stack.multiplicity * ITEM_WIDTH);
+            .fold(0u32, |acc, item| acc + item.stack.multiplicity * ITEM_SIZE);
         debug_assert!(occupied_length <= self.length);
 
         if self.items.is_empty() {
@@ -897,7 +891,7 @@ impl Belt {
 
         let mut cur_pos = self.empty_space_front;
         for item in self.items.iter() {
-            cur_pos += item.stack.multiplicity * ITEM_WIDTH;
+            cur_pos += item.stack.multiplicity * ITEM_SIZE;
             if let Some(distance) = item.next_item_dist {
                 cur_pos += distance;
             } else {
@@ -919,11 +913,11 @@ mod tests {
     }
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-        Belt::new(slots * ITEM_WIDTH, speed)
+        Belt::new(slots * ITEM_SIZE, speed)
     }
 
     fn slot_distance(slots: u32) -> u32 {
-        slots * ITEM_WIDTH
+        slots * ITEM_SIZE
     }
 
     fn ticks_for_distance(belt: &Belt, distance: u32) -> Ticks {
@@ -950,7 +944,7 @@ mod tests {
         belt.sanity_check();
 
         assert_eq!(belt.item_count(), 1);
-        assert_eq!(belt.empty_space_front, belt.length - ITEM_WIDTH);
+        assert_eq!(belt.empty_space_front, belt.length - ITEM_SIZE);
         assert_eq!(belt.empty_space_back, 0);
 
         let head = belt.items.front().expect("item present");
@@ -958,7 +952,7 @@ mod tests {
         assert_eq!(head.group_size, 1);
         assert_eq!(head.next_item_dist, None);
 
-        let steps_to_front = belt.length - ITEM_WIDTH;
+        let steps_to_front = belt.length - ITEM_SIZE;
         run_distance(&mut belt, steps_to_front);
         belt.sanity_check();
         assert_eq!(belt.empty_space_front, 0);
@@ -985,7 +979,7 @@ mod tests {
 
     #[test]
     fn input_connection_feeds_belt() {
-        let mut belt = belt_with_slots(5, ITEM_WIDTH);
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
         let mut connection = BufferedOutputConnection::new(10, 3, None);
 
         assert!(connection.accept_stack(&Stack::new(42, 6)));
@@ -1002,7 +996,7 @@ mod tests {
 
     #[test]
     fn output_connection_respects_item_limit() {
-        let mut belt = belt_with_slots(5, ITEM_WIDTH);
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
         let stack = Stack::new(7, 2);
 
         assert!(belt.add_item(stack.clone()));

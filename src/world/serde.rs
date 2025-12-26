@@ -7,13 +7,13 @@ use crate::logistics::{
     Belt, BufferedInputConnection, BufferedOutputConnection, Storage, StorageMode,
 };
 use crate::power::PowerNetworkId;
-use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams, Ticks};
+use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use crate::scheduling::SleepState;
-use crate::types::{Energy, ITEM_WIDTH, ItemBatch};
+use crate::types::{Energy, ITEM_SIZE, ItemBatch, Ticks};
 
 use super::segment::{
-    BeltId, ConnectionHandle, ConnectionKind, Edge, FactoryId, NodeId, RouterConfig, Segment,
-    SegmentSinks, StorageId,
+    BeltId, ConnectionHandle, ConnectionKind, Edge, NodeId, RouterConfig, Segment, SegmentSinks,
+    StorageId,
 };
 
 use serde::{Deserialize, Serialize};
@@ -448,45 +448,48 @@ impl FactorySchema {
         Ok(())
     }
 
-    /// Creates a FactorySchema from a Factory with a given name.
-    pub fn from_factory(factory: &Factory, name: String) -> Self {
-        let power = factory.network_id().map(|network_id| FactoryPowerSchema {
-            energy_per_tick: factory.energy_per_tick(),
-            energy_buffer_capacity: factory.energy_buffer_capacity(),
+    /// Creates a FactorySchema from a factory ID and FactoryArrays with a given name.
+    pub fn from_factory(id: FactoryId, arrays: &FactoryArrays, name: String) -> Self {
+        let config = arrays.config(id).expect("Factory ID should be valid");
+
+        let power = config.network_id.map(|network_id| FactoryPowerSchema {
+            energy_per_tick: config.energy_per_tick,
+            energy_buffer_capacity: config.energy_buffer_capacity,
             network_id: network_id.0,
         });
 
         Self {
             name,
-            input_requirements: factory
-                .input_requirements()
+            input_requirements: config
+                .input_requirements
                 .iter()
                 .map(ItemBatchSchema::from)
                 .collect(),
-            input_connections: factory
-                .input_connections()
+            input_connections: arrays
+                .input_connections(id)
                 .iter()
                 .map(BufferedInputConnectionSchema::from)
                 .collect(),
-            output_products: factory
-                .output_products()
+            output_products: config
+                .output_products
                 .iter()
                 .map(ItemBatchSchema::from)
                 .collect(),
-            output_connections: factory
-                .output_connections()
+            output_connections: arrays
+                .output_connections(id)
                 .iter()
                 .map(BufferedOutputConnectionSchema::from)
                 .collect(),
-            ticks_per_cycle: factory.ticks_per_cycle(),
+            ticks_per_cycle: arrays.ticks_per_cycle(id),
             power,
-            remaining_ticks_in_cycle: factory.remaining_ticks_in_cycle(),
-            sleep_state: SleepStateSchema::from_sleep_state(factory.sleep_state()),
+            remaining_ticks_in_cycle: arrays.remaining_ticks_in_cycle(id),
+            sleep_state: SleepStateSchema::from_sleep_state(&arrays.sleep_state(id)),
         }
     }
 
-    /// Converts this schema into a Factory.
-    pub fn to_factory(&self) -> Factory {
+    /// Converts this schema into a factory entry in FactoryArrays.
+    /// Returns the FactoryId for the new entry.
+    pub fn to_factory(&self, arrays: &mut FactoryArrays) -> FactoryId {
         let core = FactoryCoreParams {
             input_requirements: self
                 .input_requirements
@@ -515,8 +518,8 @@ impl FactorySchema {
             ticks_per_cycle: self.ticks_per_cycle,
         };
 
-        let mut factory = match &self.power {
-            Some(power) => Factory::with_power(
+        let id = match &self.power {
+            Some(power) => arrays.add_factory_with_power(
                 core,
                 FactoryPowerParams {
                     energy_per_tick: power.energy_per_tick,
@@ -524,13 +527,25 @@ impl FactorySchema {
                     network_id: PowerNetworkId(power.network_id),
                 },
             ),
-            None => Factory::new(core),
+            None => arrays.add_factory(core),
         };
 
-        // Restore runtime state
-        factory.set_remaining_ticks_in_cycle(self.remaining_ticks_in_cycle);
-        factory.set_sleep_state(self.sleep_state.to_sleep_state());
-        factory
+        // Restore runtime state into the arrays
+        arrays.set_remaining_ticks_in_cycle(id, self.remaining_ticks_in_cycle);
+        let sleep_state = self.sleep_state.to_sleep_state();
+        if sleep_state.is_awake {
+            arrays.wake(id);
+        } else {
+            arrays.clear_awake(id);
+        }
+        if let Some(wake_tick) = sleep_state.wake_at_tick {
+            arrays.schedule_wake(id, wake_tick);
+        } else {
+            arrays.clear_scheduled_wake(id);
+        }
+        arrays.mark_computed(id, sleep_state.last_computed_tick);
+
+        id
     }
 }
 
@@ -595,7 +610,7 @@ impl BeltSchema {
         let total_item_space: u32 = self
             .items
             .iter()
-            .map(|item| item.stack.multiplicity * ITEM_WIDTH)
+            .map(|item| item.stack.multiplicity * ITEM_SIZE)
             .sum();
 
         if total_item_space > self.length {
@@ -971,14 +986,12 @@ impl SegmentSchema {
             .collect();
 
         // Create factory schemas
-        let factories: Vec<FactorySchema> = segment
-            .factories()
-            .iter()
-            .enumerate()
-            .map(|(i, factory)| {
+        let factory_arrays = segment.factory_arrays();
+        let factories: Vec<FactorySchema> = (0..factory_arrays.len())
+            .map(|i| {
                 let name = format!("factory_{}", i);
                 factory_names.push(name.clone());
-                FactorySchema::from_factory(factory, name)
+                FactorySchema::from_factory(FactoryId(i), factory_arrays, name)
             })
             .collect();
 
@@ -1098,7 +1111,10 @@ impl SegmentSchema {
 
         // Build components
         let belts: Vec<Belt> = self.belts.iter().map(|b| b.to_belt()).collect();
-        let factories: Vec<Factory> = self.factories.iter().map(|f| f.to_factory()).collect();
+        let mut factory_arrays = FactoryArrays::new();
+        for f in &self.factories {
+            f.to_factory(&mut factory_arrays);
+        }
         let router_configs: Vec<RouterConfig> = self
             .routers
             .iter()
@@ -1178,7 +1194,7 @@ impl SegmentSchema {
 
         let mut segment = Segment::new(
             belts,
-            factories,
+            factory_arrays,
             router_configs,
             storages,
             edges,
@@ -1204,14 +1220,16 @@ impl Segment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ITEM_WIDTH;
+    use crate::logistics::buffered_connection::Connection;
+    use crate::types::ITEM_SIZE;
 
     fn create_simple_segment() -> Segment {
         // A simple segment: storage -> factory -> storage
         let input_storage = Storage::new(100, 64);
         let output_storage = Storage::new(100, 64);
 
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![ItemBatch {
                 item_type: 1,
                 quantity: 2,
@@ -1226,8 +1244,8 @@ mod tests {
         });
 
         let belts = vec![
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input belt
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // input belt
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output belt
         ];
 
         let edges = vec![
@@ -1261,7 +1279,7 @@ mod tests {
 
         Segment::new(
             belts,
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![input_storage, output_storage],
             edges,
@@ -1301,7 +1319,8 @@ mod tests {
     #[test]
     fn test_factory_power_settings_roundtrip() {
         // Create a factory with power settings
-        let factory = Factory::with_power(
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory_with_power(
             FactoryCoreParams {
                 input_requirements: vec![ItemBatch {
                     item_type: 1,
@@ -1324,7 +1343,7 @@ mod tests {
 
         let segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1340,23 +1359,25 @@ mod tests {
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
 
-        // Check that power settings are preserved
-        let original_factory = &segment.factories()[0];
-        let deserialized_factory = &deserialized.factories()[0];
+        // Check that power settings are preserved (via factory_arrays)
+        let original_fid = FactoryId(0);
+        let original_config = segment.factory_arrays().config(original_fid).unwrap();
+        let deserialized_fid = FactoryId(0);
+        let deserialized_config = deserialized
+            .factory_arrays()
+            .config(deserialized_fid)
+            .unwrap();
 
         assert_eq!(
-            original_factory.energy_per_tick(),
-            deserialized_factory.energy_per_tick(),
+            original_config.energy_per_tick, deserialized_config.energy_per_tick,
             "energy_per_tick should be preserved"
         );
         assert_eq!(
-            original_factory.energy_buffer_capacity(),
-            deserialized_factory.energy_buffer_capacity(),
+            original_config.energy_buffer_capacity, deserialized_config.energy_buffer_capacity,
             "energy_buffer_capacity should be preserved"
         );
         assert_eq!(
-            original_factory.network_id(),
-            deserialized_factory.network_id(),
+            original_config.network_id, deserialized_config.network_id,
             "network_id should be preserved"
         );
 
@@ -1369,7 +1390,8 @@ mod tests {
     #[test]
     fn test_factory_without_power_roundtrip() {
         // Create a factory WITHOUT power settings
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![ItemBatch {
                 item_type: 1,
                 quantity: 2,
@@ -1385,7 +1407,7 @@ mod tests {
 
         let segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1407,16 +1429,15 @@ mod tests {
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
 
-        // Check that the factory has no power settings
-        let deserialized_factory = &deserialized.factories()[0];
+        // Check that the factory has no power settings (via factory_arrays)
+        let fid = FactoryId(0);
+        let config = deserialized.factory_arrays().config(fid).unwrap();
         assert_eq!(
-            deserialized_factory.energy_per_tick(),
-            0,
+            config.energy_per_tick, 0,
             "energy_per_tick should be 0 for non-powered factory"
         );
         assert_eq!(
-            deserialized_factory.network_id(),
-            None,
+            config.network_id, None,
             "network_id should be None for non-powered factory"
         );
     }
@@ -1425,9 +1446,9 @@ mod tests {
     fn test_router_config_roundtrip() {
         // Test that router configs (which reference belts) serialize/deserialize correctly
         let belts = vec![
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input belt
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt 1
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output belt 2
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // input belt
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output belt 1
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output belt 2
         ];
 
         // Router with 1 input belt and 2 output belts
@@ -1438,9 +1459,10 @@ mod tests {
             vec![BeltId(1), BeltId(2)], // rr outputs: belts 1 and 2
         );
 
+        let factory_arrays = FactoryArrays::new();
         let segment = Segment::new(
             belts,
-            vec![],
+            factory_arrays,
             vec![router_config],
             vec![],
             vec![],
@@ -1667,8 +1689,6 @@ sinks:
 
     #[test]
     fn test_full_state_serialization_roundtrip() {
-        use crate::logistics::buffered_connection::Connection;
-
         // Create a small factory setup:
         // - A source factory (produces items with no inputs)
         // - A belt from source to processing factory
@@ -1676,7 +1696,8 @@ sinks:
         // - A belt from processing factory to storage
         // - A storage container
 
-        let source_factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        let fid0 = factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
             output_products: vec![ItemBatch {
@@ -1687,7 +1708,7 @@ sinks:
             ticks_per_cycle: 3,
         });
 
-        let processing_factory = Factory::new(FactoryCoreParams {
+        let fid1 = factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![ItemBatch {
                 item_type: 1,
                 quantity: 2,
@@ -1702,8 +1723,8 @@ sinks:
         });
 
         let belts = vec![
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // source -> processing
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // processing -> storage
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // source -> processing
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // processing -> storage
         ];
 
         let storage = Storage::new(10, 64);
@@ -1741,7 +1762,7 @@ sinks:
 
         let mut segment = Segment::new(
             belts,
-            vec![source_factory, processing_factory],
+            factory_arrays,
             vec![], // no routers
             vec![storage],
             edges,
@@ -1756,11 +1777,12 @@ sinks:
         }
 
         // Verify some state was accumulated
-        let factories = segment.factories();
-        let source_output_count = factories[0].output_connections()[0].buffered_item_count();
-        let processing_input_count = factories[1].input_connections()[0].buffered_item_count();
-        let remaining_ticks_0 = factories[0].remaining_ticks_in_cycle();
-        let remaining_ticks_1 = factories[1].remaining_ticks_in_cycle();
+        let source_output_count =
+            segment.factory_arrays().output_connections(fid0)[0].buffered_item_count();
+        let processing_input_count =
+            segment.factory_arrays().input_connections(fid1)[0].buffered_item_count();
+        let remaining_ticks_0 = segment.factory_arrays().remaining_ticks_in_cycle(fid0);
+        let remaining_ticks_1 = segment.factory_arrays().remaining_ticks_in_cycle(fid1);
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
@@ -1770,25 +1792,30 @@ sinks:
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
 
         // Verify state is preserved
-        let restored_factories = restored.factories();
+        let restored_fid0 = FactoryId(0);
+        let restored_fid1 = FactoryId(1);
 
         assert_eq!(
-            restored_factories[0].output_connections()[0].buffered_item_count(),
+            restored.factory_arrays().output_connections(restored_fid0)[0].buffered_item_count(),
             source_output_count,
             "Source factory output buffer should match"
         );
         assert_eq!(
-            restored_factories[1].input_connections()[0].buffered_item_count(),
+            restored.factory_arrays().input_connections(restored_fid1)[0].buffered_item_count(),
             processing_input_count,
             "Processing factory input buffer should match"
         );
         assert_eq!(
-            restored_factories[0].remaining_ticks_in_cycle(),
+            restored
+                .factory_arrays()
+                .remaining_ticks_in_cycle(restored_fid0),
             remaining_ticks_0,
             "Source factory remaining ticks should match"
         );
         assert_eq!(
-            restored_factories[1].remaining_ticks_in_cycle(),
+            restored
+                .factory_arrays()
+                .remaining_ticks_in_cycle(restored_fid1),
             remaining_ticks_1,
             "Processing factory remaining ticks should match"
         );
@@ -1823,13 +1850,13 @@ sinks:
 
         // After running more ticks, both should be in the same state
         assert_eq!(
-            segment_copy.factories()[0].output_connections()[0].buffered_item_count(),
-            restored_copy.factories()[0].output_connections()[0].buffered_item_count(),
+            segment_copy.factory_arrays().output_connections(fid0)[0].buffered_item_count(),
+            restored_copy.factory_arrays().output_connections(fid0)[0].buffered_item_count(),
             "After additional ticks, source output buffers should match"
         );
         assert_eq!(
-            segment_copy.factories()[1].input_connections()[0].buffered_item_count(),
-            restored_copy.factories()[1].input_connections()[0].buffered_item_count(),
+            segment_copy.factory_arrays().input_connections(fid1)[0].buffered_item_count(),
+            restored_copy.factory_arrays().input_connections(fid1)[0].buffered_item_count(),
             "After additional ticks, processing input buffers should match"
         );
         assert_eq!(
@@ -1851,10 +1878,10 @@ sinks:
     fn test_router_state_serialization_roundtrip() {
         // Test that router round-robin indices are preserved
         let belts = vec![
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input 1
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // input 2
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output 1
-            Belt::new(ITEM_WIDTH * 4, ITEM_WIDTH), // output 2
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // input 1
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // input 2
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output 1
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output 2
         ];
 
         // Router with round-robin inputs and outputs
@@ -1867,9 +1894,10 @@ sinks:
             1,                          // output_rr_index = 1
         );
 
+        let factory_arrays = FactoryArrays::new();
         let segment = Segment::new(
             belts,
-            vec![],
+            factory_arrays,
             vec![router_config],
             vec![],
             vec![],
@@ -1898,7 +1926,7 @@ sinks:
         use crate::logistics::Stack;
 
         // Create a belt with items on it
-        let mut belt = Belt::new(ITEM_WIDTH * 10, ITEM_WIDTH);
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 
         // Add some items
         belt.add_item(Stack::new(1, 5));
@@ -1907,9 +1935,10 @@ sinks:
         belt.run_with_endpoints(1, crate::logistics::BeltEndpoints::disconnected());
         belt.add_item(Stack::new(1, 5)); // Same type as first, may merge
 
+        let factory_arrays = FactoryArrays::new();
         let segment = Segment::new(
             vec![belt],
-            vec![],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1979,9 +2008,10 @@ sinks:
             ],
         );
 
+        let factory_arrays = FactoryArrays::new();
         let segment = Segment::new(
             vec![],
-            vec![],
+            factory_arrays,
             vec![],
             vec![storage],
             vec![],

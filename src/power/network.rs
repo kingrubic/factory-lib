@@ -1,9 +1,8 @@
 //! Power network that distributes energy from generators to consumers.
 
 use crate::power::generator::{ConstantGenerator, FuelGenerator};
-use crate::production::Ticks;
 use crate::scheduling::WakeEvent;
-use crate::types::Energy;
+use crate::types::{Energy, Ticks};
 use crate::world::segment::Segment;
 
 /// Identifier for a power network.

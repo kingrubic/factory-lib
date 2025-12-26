@@ -219,7 +219,7 @@ impl Runnable for Router<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ITEM_WIDTH;
+    use crate::types::ITEM_SIZE;
 
     fn stack(item_type: u16, item_count: u16) -> Stack {
         Stack::new(item_type, item_count)
@@ -227,8 +227,8 @@ mod tests {
 
     #[test]
     fn priority_input_to_priority_output() {
-        let mut input = Belt::new(ITEM_WIDTH, 1);
-        let mut output = Belt::new(ITEM_WIDTH * 2, 1);
+        let mut input = Belt::new(ITEM_SIZE, 1);
+        let mut output = Belt::new(ITEM_SIZE * 2, 1);
 
         assert!(input.add_item(stack(10, 3)));
 
@@ -244,10 +244,10 @@ mod tests {
 
     #[test]
     fn priority_input_round_robins_outputs() {
-        let mut input_a = Belt::new(ITEM_WIDTH, 1);
-        let mut input_b = Belt::new(ITEM_WIDTH, 1);
-        let mut output_a = Belt::new(ITEM_WIDTH, 1);
-        let mut output_b = Belt::new(ITEM_WIDTH, 1);
+        let mut input_a = Belt::new(ITEM_SIZE, 1);
+        let mut input_b = Belt::new(ITEM_SIZE, 1);
+        let mut output_a = Belt::new(ITEM_SIZE, 1);
+        let mut output_b = Belt::new(ITEM_SIZE, 1);
 
         // Use two priority inputs, each with one item at the front
         assert!(input_a.add_item(stack(1, 1)));
@@ -272,10 +272,10 @@ mod tests {
 
     #[test]
     fn rr_inputs_fill_priority_outputs_first() {
-        let mut input_a = Belt::new(ITEM_WIDTH, 1);
-        let mut input_b = Belt::new(ITEM_WIDTH, 1);
-        let mut priority_output_a = Belt::new(ITEM_WIDTH, 1);
-        let mut priority_output_b = Belt::new(ITEM_WIDTH, 1);
+        let mut input_a = Belt::new(ITEM_SIZE, 1);
+        let mut input_b = Belt::new(ITEM_SIZE, 1);
+        let mut priority_output_a = Belt::new(ITEM_SIZE, 1);
+        let mut priority_output_b = Belt::new(ITEM_SIZE, 1);
 
         assert!(input_a.add_item(stack(5, 1)));
         assert!(input_b.add_item(stack(5, 1)));
@@ -299,10 +299,10 @@ mod tests {
 
     #[test]
     fn rr_inputs_round_robin_to_rr_outputs() {
-        let mut input_a = Belt::new(ITEM_WIDTH, 1);
-        let mut input_b = Belt::new(ITEM_WIDTH, 1);
-        let mut rr_output_a = Belt::new(ITEM_WIDTH, 1);
-        let mut rr_output_b = Belt::new(ITEM_WIDTH, 1);
+        let mut input_a = Belt::new(ITEM_SIZE, 1);
+        let mut input_b = Belt::new(ITEM_SIZE, 1);
+        let mut rr_output_a = Belt::new(ITEM_SIZE, 1);
+        let mut rr_output_b = Belt::new(ITEM_SIZE, 1);
 
         assert!(input_a.add_item(stack(7, 2)));
         assert!(input_b.add_item(stack(7, 2)));
@@ -326,8 +326,8 @@ mod tests {
 
     #[test]
     fn input_stalls_when_outputs_full() {
-        let mut input = Belt::new(ITEM_WIDTH, 1);
-        let mut output = Belt::new(ITEM_WIDTH, 1);
+        let mut input = Belt::new(ITEM_SIZE, 1);
+        let mut output = Belt::new(ITEM_SIZE, 1);
 
         assert!(input.add_item(stack(3, 2)));
         assert!(output.add_item(stack(3, 2)));

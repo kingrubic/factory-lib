@@ -109,15 +109,16 @@ mod tests {
     use crate::logistics::buffered_connection::Connection;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
     use crate::power::{ConstantGenerator, PowerNetwork};
-    use crate::production::{Factory, FactoryCoreParams, FactoryPowerParams};
+    use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::types::ItemBatch;
-    use segment::{FactoryId, NodeId, SegmentSinks};
+    use segment::{NodeId, SegmentSinks};
 
     #[test]
     fn world_runs_segment_without_power() {
         let mut world = World::new();
 
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![BufferedInputConnection::new(10, None)],
             output_products: vec![ItemBatch {
@@ -130,7 +131,7 @@ mod tests {
 
         let segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -143,9 +144,11 @@ mod tests {
         world.run();
 
         assert_eq!(
-            world.segment_mut(segment_id).unwrap().factories_mut()[0]
-                .output_connection_mut(0)
+            world
+                .segment(segment_id)
                 .unwrap()
+                .factory_arrays()
+                .output_connections(FactoryId(0))[0]
                 .buffered_item_count(),
             2
         );
@@ -162,7 +165,8 @@ mod tests {
 
         // Create a factory that requires power
         // Note: Segment::new() will auto-register this factory with the power buffers
-        let factory = Factory::with_power(
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory_with_power(
             FactoryCoreParams {
                 input_requirements: vec![],
                 input_connections: vec![BufferedInputConnection::new(10, None)],
@@ -182,7 +186,7 @@ mod tests {
 
         let segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -198,17 +202,22 @@ mod tests {
 
         // Factory should have produced output
         assert_eq!(
-            world.segment_mut(segment_id).unwrap().factories_mut()[0]
-                .output_connection_mut(0)
+            world
+                .segment(segment_id)
                 .unwrap()
+                .factory_arrays()
+                .output_connections(FactoryId(0))[0]
                 .buffered_item_count(),
             2
         );
 
         // Power buffer should have been consumed (200 generated, 100 consumed = 100 left)
         // The buffer is now segment-local
-        let segment = world.segment_mut(segment_id).unwrap();
-        let consumer_id = segment.factories_mut()[0].power_consumer_id().unwrap();
+        let segment = world.segment(segment_id).unwrap();
+        let consumer_id = segment
+            .factory_arrays()
+            .power_consumer_id(FactoryId(0))
+            .unwrap();
         assert_eq!(segment.power_buffers().buffer_level(consumer_id), 100);
     }
 
@@ -221,7 +230,8 @@ mod tests {
         let power_network_id = world.add_power_network(network);
 
         // Create a factory that requires power
-        let factory = Factory::with_power(
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory_with_power(
             FactoryCoreParams {
                 input_requirements: vec![],
                 input_connections: vec![BufferedInputConnection::new(10, None)],
@@ -241,7 +251,7 @@ mod tests {
 
         let segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -257,9 +267,11 @@ mod tests {
 
         // Factory should NOT have produced output (stalled due to no power)
         assert_eq!(
-            world.segment_mut(segment_id).unwrap().factories_mut()[0]
-                .output_connection_mut(0)
+            world
+                .segment(segment_id)
                 .unwrap()
+                .factory_arrays()
+                .output_connections(FactoryId(0))[0]
                 .buffered_item_count(),
             0
         );
@@ -274,7 +286,8 @@ mod tests {
         let power_network_id = world.add_power_network(network);
 
         // Create a factory that requires power
-        let factory = Factory::with_power(
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory_with_power(
             FactoryCoreParams {
                 input_requirements: vec![],
                 input_connections: vec![BufferedInputConnection::new(10, None)],
@@ -294,7 +307,7 @@ mod tests {
 
         let segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -309,25 +322,34 @@ mod tests {
         world.run();
 
         // Factory should NOT have produced (no power)
+        let fid = FactoryId(0);
         assert_eq!(
-            world.segment_mut(segment_id).unwrap().factories_mut()[0]
-                .output_connection_mut(0)
+            world
+                .segment(segment_id)
                 .unwrap()
+                .factory_arrays()
+                .output_connections(fid)[0]
                 .buffered_item_count(),
             0
         );
 
         // Factory should be sleeping (not awake, waiting for power)
         assert!(
-            !world.segment(segment_id).unwrap().factories()[0]
-                .sleep_state()
+            !world
+                .segment(segment_id)
+                .unwrap()
+                .factory_arrays()
+                .sleep_state(fid)
                 .is_awake,
             "Factory should be sleeping when starved of power"
         );
 
         // Verify factory is marked as waiting for power
-        let consumer_id = world.segment(segment_id).unwrap().factories()[0]
-            .power_consumer_id()
+        let consumer_id = world
+            .segment(segment_id)
+            .unwrap()
+            .factory_arrays()
+            .power_consumer_id(fid)
             .unwrap();
         assert!(
             world
@@ -349,17 +371,22 @@ mod tests {
 
         // Factory should have produced output (power arrived, factory woke)
         assert_eq!(
-            world.segment_mut(segment_id).unwrap().factories_mut()[0]
-                .output_connection_mut(0)
+            world
+                .segment(segment_id)
                 .unwrap()
+                .factory_arrays()
+                .output_connections(fid)[0]
                 .buffered_item_count(),
             2,
             "Factory should produce after power becomes available"
         );
 
         // Factory should no longer be waiting for power
-        let consumer_id = world.segment(segment_id).unwrap().factories()[0]
-            .power_consumer_id()
+        let consumer_id = world
+            .segment(segment_id)
+            .unwrap()
+            .factory_arrays()
+            .power_consumer_id(fid)
             .unwrap();
         assert!(
             !world

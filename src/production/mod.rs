@@ -1,3 +1,3 @@
 pub mod factory;
 
-pub use factory::{Factory, FactoryCoreParams, FactoryPowerParams, Ticks};
+pub use factory::{FactoryArrays, FactoryConfig, FactoryCoreParams, FactoryId, FactoryPowerParams};

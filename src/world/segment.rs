@@ -1,17 +1,13 @@
-use crate::logistics::belt::{BeltInputEndpoint, BeltOutputEndpoint};
 use crate::logistics::{Belt, BeltEndpoints, Router, Storage};
 use crate::power::PowerNetworkId;
-use crate::production::{Factory, Ticks};
+use crate::production::{FactoryArrays, FactoryId};
 use crate::scheduling::{ComponentId, SleepState, WakeEvent, WakeQueue};
-use crate::types::{Energy, Runnable};
+use crate::types::{Energy, Runnable, Ticks};
 use std::collections::{HashMap, HashSet};
 
 /// Identifiers used by a segment to address its internal components.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BeltId(pub usize);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FactoryId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StorageId(pub usize);
@@ -112,12 +108,12 @@ impl RouterConfig {
 
     /// Returns true if any output belt has space at its back.
     pub fn any_output_has_back_space(&self, belts: &[Belt]) -> bool {
-        use crate::types::ITEM_WIDTH;
+        use crate::types::ITEM_SIZE;
 
         let check_belt = |id: &BeltId| -> bool {
             belts
                 .get(id.0)
-                .is_some_and(|b| b.empty_space_back() >= ITEM_WIDTH)
+                .is_some_and(|b| b.empty_space_back() >= ITEM_SIZE)
         };
 
         self.priority_output_belts.iter().any(check_belt)
@@ -299,49 +295,6 @@ pub enum NodeId {
     Storage(StorageId),
 }
 
-/// Index into the NodeArrays vec for each node type.
-const NODE_TYPE_FACTORY: usize = 0;
-const NODE_TYPE_STORAGE: usize = 1;
-
-impl NodeId {
-    fn type_index(&self) -> usize {
-        match self {
-            NodeId::Factory(_) => NODE_TYPE_FACTORY,
-            NodeId::Storage(_) => NODE_TYPE_STORAGE,
-        }
-    }
-
-    fn inner_index(&self) -> usize {
-        match self {
-            NodeId::Factory(id) => id.0,
-            NodeId::Storage(id) => id.0,
-        }
-    }
-}
-
-/// Heterogeneous node storage that allows safe mutable access to two different node types.
-enum NodeArray {
-    Factories(Vec<Factory>),
-    Storages(Vec<Storage>),
-}
-
-impl NodeArray {
-    fn as_factories_mut(&mut self) -> Option<&mut [Factory]> {
-        match self {
-            NodeArray::Factories(v) => Some(v.as_mut_slice()),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    fn as_storages_mut(&mut self) -> Option<&mut [Storage]> {
-        match self {
-            NodeArray::Storages(v) => Some(v.as_mut_slice()),
-            _ => None,
-        }
-    }
-}
-
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionKind {
@@ -390,8 +343,8 @@ pub struct SegmentSinks {
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     belts: Vec<Belt>,
-    /// Node arrays ordered by type index: [Factories, Storages]
-    node_arrays: Vec<NodeArray>,
+    /// Storages in this segment.
+    storages: Vec<Storage>,
     /// Router configurations - routers operate directly on belts, not via edges.
     router_configs: Vec<RouterConfig>,
     edges: Vec<Edge>,
@@ -401,6 +354,8 @@ pub struct Segment {
     sinks: SegmentSinks,
     /// Segment-local power buffers for all power consumers.
     power_buffers: SegmentPowerBuffers,
+    /// SoA factory execution state (parallel arrays for hot-path performance).
+    factory_arrays: FactoryArrays,
     /// Current simulation tick (for lazy evaluation scheduling).
     current_tick: Ticks,
     /// Wake event queue for lazy evaluation.
@@ -408,9 +363,13 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// Creates a new segment.
+    ///
+    /// Factories must be created with their FactoryArrays before calling this.
+    /// The factory_arrays parameter should contain the execution state for all factories.
     pub fn new(
         belts: Vec<Belt>,
-        mut factories: Vec<Factory>,
+        mut factory_arrays: FactoryArrays,
         router_configs: Vec<RouterConfig>,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
@@ -428,50 +387,41 @@ impl Segment {
 
         // Auto-register powered factories with segment-local power buffers
         let mut power_buffers = SegmentPowerBuffers::new();
-        for (factory_idx, factory) in factories.iter_mut().enumerate() {
-            if factory.energy_per_tick() > 0 {
+
+        for i in 0..factory_arrays.len() {
+            let id = FactoryId(i);
+            // Get power config from arrays
+            if let Some(config) = factory_arrays.config(id)
+                && config.energy_per_tick > 0
+            {
                 let consumer_id = power_buffers.add_consumer(
-                    factory.network_id(),
-                    factory.energy_buffer_capacity(),
-                    factory.energy_per_tick(),
-                    FactoryId(factory_idx),
+                    config.network_id,
+                    config.energy_buffer_capacity,
+                    config.energy_per_tick,
+                    id,
                 );
-                factory.set_power_consumer(consumer_id);
+                factory_arrays.set_power_consumer(id, consumer_id);
             }
         }
 
-        // Order must match NODE_TYPE_* constants
-        let node_arrays = vec![
-            NodeArray::Factories(factories),
-            NodeArray::Storages(storages),
-        ];
-
         Self {
             belts,
-            node_arrays,
+            storages,
             router_configs,
             edges,
             incoming_edges_by_node,
             belt_to_edge,
             sinks,
             power_buffers,
+            factory_arrays,
             current_tick: 0,
             wake_queue: WakeQueue::new(),
         }
     }
 
-    pub fn factories_mut(&mut self) -> &mut [Factory] {
-        self.node_arrays[NODE_TYPE_FACTORY]
-            .as_factories_mut()
-            .unwrap()
-    }
-
-    /// Returns a reference to the factories in this segment.
-    pub fn factories(&self) -> &[Factory] {
-        match &self.node_arrays[NODE_TYPE_FACTORY] {
-            NodeArray::Factories(v) => v.as_slice(),
-            _ => unreachable!(),
-        }
+    /// Returns the number of factories in this segment.
+    pub fn factory_count(&self) -> usize {
+        self.factory_arrays.len()
     }
 
     /// Returns a reference to the router configs in this segment.
@@ -481,17 +431,12 @@ impl Segment {
 
     #[cfg(test)]
     fn storages_mut(&mut self) -> &mut [Storage] {
-        self.node_arrays[NODE_TYPE_STORAGE]
-            .as_storages_mut()
-            .unwrap()
+        &mut self.storages
     }
 
     /// Returns a reference to the storages in this segment.
     pub fn storages(&self) -> &[Storage] {
-        match &self.node_arrays[NODE_TYPE_STORAGE] {
-            NodeArray::Storages(v) => v.as_slice(),
-            _ => unreachable!(),
-        }
+        &self.storages
     }
 
     /// Returns a reference to the belts in this segment.
@@ -582,7 +527,7 @@ impl Segment {
 
             // Run the belt with lazy execution
             let belt_id = edge.belt;
-            let endpoints = endpoints_for_edge(&edge, &mut self.node_arrays);
+            let endpoints = endpoints_for_edge(&edge, &mut self.factory_arrays, &mut self.storages);
             if let Some(belt) = self.belts.get_mut(belt_id.0) {
                 belt.run_lazy(1, endpoints, current_tick, &mut self.wake_queue, belt_id);
             }
@@ -600,14 +545,8 @@ impl Segment {
     fn run_factory_lazy(&mut self, factory_id: FactoryId) {
         let current_tick = self.current_tick;
 
-        // Get consumer ID first (using immutable borrow)
-        let consumer_id = {
-            let factories = self.factories();
-            match factories.get(factory_id.0) {
-                Some(f) => f.power_consumer_id(),
-                None => return,
-            }
-        };
+        // Get consumer ID from factory arrays
+        let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
 
         // Note: We don't skip factories based on sleep state here because items might
         // have been delivered to their input buffers during this same tick by upstream
@@ -623,26 +562,17 @@ impl Segment {
             self.power_buffers.mark_waiting_for_power(cid);
 
             // Clear the factory's wake state so it sleeps until power arrives
-            if let Some(factory) = self.factories_mut().get_mut(factory_id.0) {
-                factory.sleep_state_mut().clear_awake();
-                factory.sleep_state_mut().clear_scheduled_wake();
-            }
+            self.factory_arrays.clear_awake(factory_id);
+            self.factory_arrays.clear_scheduled_wake(factory_id);
             return;
         }
 
         // Collect wake targets from edges
         let (upstream_targets, downstream_targets) = self.collect_factory_wake_targets(factory_id);
 
-        // Run the factory with lazy execution
-        // We need to use raw pointer access to avoid borrow conflicts
-        let factories_ptr = self.node_arrays[NODE_TYPE_FACTORY]
-            .as_factories_mut()
-            .unwrap()
-            .as_mut_ptr();
-
-        // SAFETY: We've verified the factory exists above, and we're not aliasing
-        let factory = unsafe { &mut *factories_ptr.add(factory_id.0) };
-        factory.run_lazy(
+        // Run the factory with lazy execution using FactoryArrays directly
+        self.factory_arrays.run_lazy(
+            factory_id,
             current_tick,
             &mut self.wake_queue,
             &upstream_targets,
@@ -686,6 +616,16 @@ impl Segment {
     /// Returns a mutable reference to the segment's power buffers.
     pub fn power_buffers_mut(&mut self) -> &mut SegmentPowerBuffers {
         &mut self.power_buffers
+    }
+
+    /// Returns a reference to the segment's factory arrays (SoA execution state).
+    pub fn factory_arrays(&self) -> &FactoryArrays {
+        &self.factory_arrays
+    }
+
+    /// Returns a mutable reference to the segment's factory arrays.
+    pub fn factory_arrays_mut(&mut self) -> &mut FactoryArrays {
+        &mut self.factory_arrays
     }
 
     /// Returns the current simulation tick.
@@ -741,9 +681,8 @@ impl Segment {
     fn wake_component(&mut self, component: ComponentId) {
         match component {
             ComponentId::Factory(id) => {
-                if let Some(factory) = self.factories_mut().get_mut(id.0) {
-                    factory.sleep_state_mut().wake();
-                }
+                // Factory sleep state is in FactoryArrays
+                self.factory_arrays.wake(id);
             }
             ComponentId::Belt(id) => {
                 if let Some(belt) = self.belts.get_mut(id.0) {
@@ -766,18 +705,10 @@ impl Segment {
     fn wake_timed_components(&mut self) {
         let current = self.current_tick;
 
-        // Wake factories
-        for factory in self.factories_mut() {
-            if factory
-                .sleep_state()
-                .wake_at_tick
-                .is_some_and(|t| t <= current)
-            {
-                let state = factory.sleep_state_mut();
-                state.wake();
-                state.clear_scheduled_wake(); // One-shot: clear after firing
-            }
-        }
+        // Wake factories using SoA arrays for cache-efficient scanning
+        // This touches only wake_at_tick and is_awake arrays (~4 bytes/factory)
+        // instead of loading full Factory structs (~120+ bytes each)
+        self.factory_arrays.wake_timed(current);
 
         // Wake belts
         for belt in &mut self.belts {
@@ -799,39 +730,72 @@ impl Segment {
 /// Runs a router by borrowing belt references from the belts vec.
 /// Updates the round-robin indices in the config after execution.
 fn run_router_with_belts(config: &mut RouterConfig, belts: &mut [Belt]) {
-    // Create the router with borrowed belt references
-    // We use unsafe here to work around the borrow checker since we know the indices are valid
-    // and we're careful about aliasing (inputs and outputs should be disjoint sets)
+    // Tag each belt index with its destination category
+    #[derive(Clone, Copy)]
+    enum Category {
+        PriorityInput,
+        RrInput,
+        PriorityOutput,
+        RrOutput,
+    }
+
+    // Collect all valid belt indices with their categories
+    let belts_len = belts.len();
+    let mut indexed: Vec<(usize, Category)> = Vec::new();
+
+    for &BeltId(idx) in &config.priority_input_belts {
+        if idx < belts_len {
+            indexed.push((idx, Category::PriorityInput));
+        }
+    }
+    for &BeltId(idx) in &config.rr_input_belts {
+        if idx < belts_len {
+            indexed.push((idx, Category::RrInput));
+        }
+    }
+    for &BeltId(idx) in &config.priority_output_belts {
+        if idx < belts_len {
+            indexed.push((idx, Category::PriorityOutput));
+        }
+    }
+    for &BeltId(idx) in &config.rr_output_belts {
+        if idx < belts_len {
+            indexed.push((idx, Category::RrOutput));
+        }
+    }
+
+    // Sort by index to enable safe split_at_mut partitioning
+    indexed.sort_by_key(|&(idx, _)| idx);
+
+    // Verify uniqueness (belt can't appear in multiple categories)
+    debug_assert!(
+        indexed.windows(2).all(|w| w[0].0 != w[1].0),
+        "belt indices must be distinct across all router input/output lists"
+    );
+
+    // Collect mutable references using split_at_mut
     let mut priority_inputs: Vec<&mut Belt> = Vec::new();
     let mut rr_inputs: Vec<&mut Belt> = Vec::new();
     let mut priority_outputs: Vec<&mut Belt> = Vec::new();
     let mut rr_outputs: Vec<&mut Belt> = Vec::new();
 
-    // We need to use raw pointers to work around Rust's borrow rules
-    // This is safe as long as no belt is referenced more than once
-    let belts_ptr = belts.as_mut_ptr();
-    let belts_len = belts.len();
+    let mut remaining = belts;
+    let mut offset = 0;
 
-    for id in &config.priority_input_belts {
-        if id.0 < belts_len {
-            // SAFETY: We assume belt indices are unique across all input/output lists
-            priority_inputs.push(unsafe { &mut *belts_ptr.add(id.0) });
+    for (idx, category) in indexed {
+        let local_idx = idx - offset;
+        let (left, right) = remaining.split_at_mut(local_idx + 1);
+        let belt_ref = &mut left[local_idx];
+
+        match category {
+            Category::PriorityInput => priority_inputs.push(belt_ref),
+            Category::RrInput => rr_inputs.push(belt_ref),
+            Category::PriorityOutput => priority_outputs.push(belt_ref),
+            Category::RrOutput => rr_outputs.push(belt_ref),
         }
-    }
-    for id in &config.rr_input_belts {
-        if id.0 < belts_len {
-            rr_inputs.push(unsafe { &mut *belts_ptr.add(id.0) });
-        }
-    }
-    for id in &config.priority_output_belts {
-        if id.0 < belts_len {
-            priority_outputs.push(unsafe { &mut *belts_ptr.add(id.0) });
-        }
-    }
-    for id in &config.rr_output_belts {
-        if id.0 < belts_len {
-            rr_outputs.push(unsafe { &mut *belts_ptr.add(id.0) });
-        }
+
+        remaining = right;
+        offset = idx + 1;
     }
 
     // Create and run the router
@@ -852,136 +816,106 @@ fn run_router_with_belts(config: &mut RouterConfig, belts: &mut [Belt]) {
 }
 
 /// Helper to build endpoints for a belt based on connected nodes inside this segment.
-fn endpoints_for_edge<'a>(edge: &Edge, node_arrays: &'a mut [NodeArray]) -> BeltEndpoints<'a> {
-    let from_type = edge.from.node.type_index();
-    let to_type = edge.to.node.type_index();
-    let from_idx = edge.from.node.inner_index();
-    let to_idx = edge.to.node.inner_index();
-
-    if from_type == to_type {
-        // Same type: use borrow_two_mut on the inner slice
-        let array = &mut node_arrays[from_type];
-        return match array {
-            NodeArray::Factories(factories) => {
-                let (from_f, to_f) = borrow_two_mut(factories, from_idx, to_idx).unwrap();
+/// Handles all combinations of factory/storage for from/to nodes.
+fn endpoints_for_edge<'a>(
+    edge: &Edge,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+) -> BeltEndpoints<'a> {
+    match (&edge.from.node, &edge.to.node) {
+        // Factory -> Factory: use connection_pair_mut to safely borrow both
+        (NodeId::Factory(from_id), NodeId::Factory(to_id)) => {
+            // Only get connections if the edge kinds match expected directions
+            if edge.from.kind == ConnectionKind::Output && edge.to.kind == ConnectionKind::Input {
+                let (output_conn, input_conn) = factory_arrays.connection_pair_mut(
+                    *from_id,
+                    edge.from.index,
+                    *to_id,
+                    edge.to.index,
+                );
                 BeltEndpoints {
-                    input: get_factory_output(from_f, &edge.from),
-                    output: get_factory_input(to_f, &edge.to),
+                    input: output_conn.map(Into::into),
+                    output: input_conn.map(Into::into),
+                }
+            } else {
+                BeltEndpoints {
+                    input: None,
+                    output: None,
                 }
             }
-            NodeArray::Storages(storages) => {
-                let (from_s, to_s) = borrow_two_mut(storages, from_idx, to_idx).unwrap();
+        }
+        // Factory -> Storage
+        (NodeId::Factory(from_id), NodeId::Storage(to_id)) => {
+            let input = if edge.from.kind == ConnectionKind::Output {
+                factory_arrays
+                    .output_connection_mut(*from_id, edge.from.index)
+                    .map(Into::into)
+            } else {
+                None
+            };
+            let output = if edge.to.kind == ConnectionKind::Input {
+                storages.get_mut(to_id.0).map(Into::into)
+            } else {
+                None
+            };
+            BeltEndpoints { input, output }
+        }
+        // Storage -> Factory
+        (NodeId::Storage(from_id), NodeId::Factory(to_id)) => {
+            let input = if edge.from.kind == ConnectionKind::Output {
+                storages.get_mut(from_id.0).map(Into::into)
+            } else {
+                None
+            };
+            let output = if edge.to.kind == ConnectionKind::Input {
+                factory_arrays
+                    .input_connection_mut(*to_id, edge.to.index)
+                    .map(Into::into)
+            } else {
+                None
+            };
+            BeltEndpoints { input, output }
+        }
+        // Storage -> Storage: need to borrow different parts of storages
+        (NodeId::Storage(from_id), NodeId::Storage(to_id)) => {
+            if from_id.0 == to_id.0 {
+                // Same storage, can't borrow twice
                 BeltEndpoints {
-                    input: get_storage_output(from_s, &edge.from),
-                    output: get_storage_input(to_s, &edge.to),
+                    input: None,
+                    output: None,
+                }
+            } else {
+                // Use split_at_mut to safely get two mutable references
+                let (from_idx, to_idx) = (from_id.0, to_id.0);
+                if from_idx < to_idx {
+                    let (left, right) = storages.split_at_mut(to_idx);
+                    let input = if edge.from.kind == ConnectionKind::Output {
+                        left.get_mut(from_idx).map(Into::into)
+                    } else {
+                        None
+                    };
+                    let output = if edge.to.kind == ConnectionKind::Input {
+                        right.first_mut().map(Into::into)
+                    } else {
+                        None
+                    };
+                    BeltEndpoints { input, output }
+                } else {
+                    let (left, right) = storages.split_at_mut(from_idx);
+                    let output = if edge.to.kind == ConnectionKind::Input {
+                        left.get_mut(to_idx).map(Into::into)
+                    } else {
+                        None
+                    };
+                    let input = if edge.from.kind == ConnectionKind::Output {
+                        right.first_mut().map(Into::into)
+                    } else {
+                        None
+                    };
+                    BeltEndpoints { input, output }
                 }
             }
-        };
-    }
-
-    // Different types: split node_arrays to get independent mutable access
-    let (first_type, second_type) = if from_type < to_type {
-        (from_type, to_type)
-    } else {
-        (to_type, from_type)
-    };
-
-    let (left, right) = node_arrays.split_at_mut(first_type + 1);
-    let first_array = &mut left[first_type];
-    let second_array = &mut right[second_type - first_type - 1];
-
-    let (from_array, to_array) = if from_type < to_type {
-        (first_array, second_array)
-    } else {
-        (second_array, first_array)
-    };
-
-    let input = get_input_endpoint(from_array, from_idx, &edge.from);
-    let output = get_output_endpoint(to_array, to_idx, &edge.to);
-
-    BeltEndpoints { input, output }
-}
-
-fn get_input_endpoint<'a>(
-    array: &'a mut NodeArray,
-    idx: usize,
-    handle: &ConnectionHandle,
-) -> Option<BeltInputEndpoint<'a>> {
-    match array {
-        NodeArray::Factories(f) => f.get_mut(idx).and_then(|f| get_factory_output(f, handle)),
-        NodeArray::Storages(s) => s.get_mut(idx).and_then(|s| get_storage_output(s, handle)),
-    }
-}
-
-fn get_output_endpoint<'a>(
-    array: &'a mut NodeArray,
-    idx: usize,
-    handle: &ConnectionHandle,
-) -> Option<BeltOutputEndpoint<'a>> {
-    match array {
-        NodeArray::Factories(f) => f.get_mut(idx).and_then(|f| get_factory_input(f, handle)),
-        NodeArray::Storages(s) => s.get_mut(idx).and_then(|s| get_storage_input(s, handle)),
-    }
-}
-
-fn get_factory_output<'a>(
-    factory: &'a mut Factory,
-    handle: &ConnectionHandle,
-) -> Option<BeltInputEndpoint<'a>> {
-    if handle.kind == ConnectionKind::Output {
-        factory.output_connection_mut(handle.index).map(Into::into)
-    } else {
-        None
-    }
-}
-
-fn get_factory_input<'a>(
-    factory: &'a mut Factory,
-    handle: &ConnectionHandle,
-) -> Option<BeltOutputEndpoint<'a>> {
-    if handle.kind == ConnectionKind::Input {
-        factory.input_connection_mut(handle.index).map(Into::into)
-    } else {
-        None
-    }
-}
-
-fn get_storage_output<'a>(
-    storage: &'a mut Storage,
-    handle: &ConnectionHandle,
-) -> Option<BeltInputEndpoint<'a>> {
-    if handle.kind == ConnectionKind::Output {
-        Some(storage.into())
-    } else {
-        None
-    }
-}
-
-fn get_storage_input<'a>(
-    storage: &'a mut Storage,
-    handle: &ConnectionHandle,
-) -> Option<BeltOutputEndpoint<'a>> {
-    if handle.kind == ConnectionKind::Input {
-        Some(storage.into())
-    } else {
-        None
-    }
-}
-
-fn borrow_two_mut<T>(slice: &mut [T], a: usize, b: usize) -> Option<(&mut T, &mut T)> {
-    if a == b || a >= slice.len() || b >= slice.len() {
-        return None;
-    }
-
-    let (first_idx, second_idx) = if a < b { (a, b) } else { (b, a) };
-    let (left, right) = slice.split_at_mut(first_idx + 1);
-    let first = &mut left[first_idx];
-    let second = &mut right[second_idx - first_idx - 1];
-
-    if a < b {
-        Some((first, second))
-    } else {
-        Some((second, first))
+        }
     }
 }
 
@@ -990,13 +924,14 @@ mod tests {
     use super::*;
     use crate::logistics::buffered_connection::Connection;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
-    use crate::production::FactoryCoreParams;
-    use crate::types::ITEM_WIDTH;
+    use crate::production::{FactoryArrays, FactoryCoreParams};
+    use crate::types::ITEM_SIZE;
     use crate::types::ItemBatch;
 
     #[test]
     fn run_single_factory_produces_outputs() {
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![], // no inputs required
             input_connections: vec![BufferedInputConnection::new(10, None)],
             output_products: vec![crate::types::ItemBatch {
@@ -1009,7 +944,7 @@ mod tests {
 
         let mut segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1021,18 +956,16 @@ mod tests {
         segment.run();
 
         assert_eq!(
-            segment.factories_mut()[0]
-                .output_connection_mut(0)
-                .unwrap()
-                .buffered_item_count(),
+            segment.factory_arrays().output_connections(FactoryId(0))[0].buffered_item_count(),
             2
         );
     }
 
     #[test]
     fn factory_to_belt_to_storage_sink_is_storage() {
-        let belts = vec![Belt::new(ITEM_WIDTH, 1)];
-        let mut factory = Factory::new(FactoryCoreParams {
+        let belts = vec![Belt::new(ITEM_SIZE, 1)];
+        let mut factory_arrays = FactoryArrays::new();
+        let fid = factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![crate::types::ItemBatch {
                 item_type: 1,
                 quantity: 1,
@@ -1046,8 +979,8 @@ mod tests {
             ticks_per_cycle: 1,
         });
         // Prefill input so one cycle can run.
-        factory
-            .input_connection_mut(0)
+        factory_arrays
+            .input_connection_mut(fid, 0)
             .unwrap()
             .inc_item_count(1, 1);
 
@@ -1069,7 +1002,7 @@ mod tests {
 
         let segment = Segment::new(
             belts,
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![storage],
             edges,
@@ -1085,23 +1018,20 @@ mod tests {
         // for the stack to reach the storage.
         let mut segment = segment;
         segment.run();
-        for _ in 0..ITEM_WIDTH {
+        for _ in 0..ITEM_SIZE {
             segment.run();
         }
 
         assert_eq!(segment.storages_mut()[0].total_item_count(), 1);
         assert_eq!(
-            segment.factories_mut()[0]
-                .output_connection_mut(0)
-                .unwrap()
-                .buffered_item_count(),
+            segment.factory_arrays().output_connections(FactoryId(0))[0].buffered_item_count(),
             0
         );
     }
 
     #[test]
     fn tree_factories_produce_after_multiple_ticks() {
-        let mut factories = Vec::new();
+        let mut factory_arrays = FactoryArrays::new();
         let mut belts = Vec::new();
         let mut edges = Vec::new();
 
@@ -1110,7 +1040,7 @@ mod tests {
             let input_a = 1 + i * 2;
             let input_b = 2 + i * 2;
             let output = 9 + i;
-            factories.push(Factory::new(FactoryCoreParams {
+            factory_arrays.add_factory(FactoryCoreParams {
                 input_requirements: vec![
                     ItemBatch {
                         item_type: input_a as u16,
@@ -1131,13 +1061,13 @@ mod tests {
                 }],
                 output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
                 ticks_per_cycle: 1,
-            }));
+            });
         }
 
         // Mid layer: two factories combining bottom outputs.
         for i in 0..2 {
             let output = 13 + i;
-            factories.push(Factory::new(FactoryCoreParams {
+            factory_arrays.add_factory(FactoryCoreParams {
                 input_requirements: vec![
                     ItemBatch {
                         item_type: (9 + i * 2) as u16,
@@ -1158,11 +1088,11 @@ mod tests {
                 }],
                 output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
                 ticks_per_cycle: 1,
-            }));
+            });
         }
 
         // Top layer: one factory combining mid outputs.
-        factories.push(Factory::new(FactoryCoreParams {
+        factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![
                 ItemBatch {
                     item_type: 13,
@@ -1183,17 +1113,18 @@ mod tests {
             }],
             output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
             ticks_per_cycle: 1,
-        }));
+        });
 
         // Prefill bottom layer inputs with one item each.
-        for (i, factory) in factories.iter_mut().take(4).enumerate() {
+        for i in 0..4 {
             let base = 1 + i * 2;
-            factory
-                .input_connection_mut(0)
+            let fid = FactoryId(i);
+            factory_arrays
+                .input_connection_mut(fid, 0)
                 .unwrap()
                 .inc_item_count(base as u16, 1);
-            factory
-                .input_connection_mut(1)
+            factory_arrays
+                .input_connection_mut(fid, 1)
                 .unwrap()
                 .inc_item_count((base + 1) as u16, 1);
         }
@@ -1201,7 +1132,7 @@ mod tests {
         // Belts from bottom outputs to mid inputs.
         for i in 0..4 {
             let belt_id = BeltId(belts.len());
-            belts.push(Belt::new(ITEM_WIDTH, ITEM_WIDTH));
+            belts.push(Belt::new(ITEM_SIZE, ITEM_SIZE));
             let from_factory = FactoryId(i);
             let to_factory = FactoryId(4 + (i / 2));
             let to_input_index = i % 2;
@@ -1223,7 +1154,7 @@ mod tests {
         // Belts from mid outputs to top inputs.
         for i in 0..2 {
             let belt_id = BeltId(belts.len());
-            belts.push(Belt::new(ITEM_WIDTH, ITEM_WIDTH));
+            belts.push(Belt::new(ITEM_SIZE, ITEM_SIZE));
             edges.push(Edge::new(
                 belt_id,
                 ConnectionHandle {
@@ -1241,7 +1172,7 @@ mod tests {
 
         let mut segment = Segment::new(
             belts,
-            factories,
+            factory_arrays,
             vec![],
             vec![],
             edges,
@@ -1255,10 +1186,7 @@ mod tests {
         }
 
         assert_eq!(
-            segment.factories_mut()[6]
-                .output_connection_mut(0)
-                .unwrap()
-                .buffered_item_count(),
+            segment.factory_arrays().output_connections(FactoryId(6))[0].buffered_item_count(),
             1
         );
     }
@@ -1266,7 +1194,8 @@ mod tests {
     #[test]
     fn factory_mid_cycle_sleeps_until_completion() {
         // Factory with 5-tick cycle should sleep during mid-cycle
-        let mut factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        let fid = factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
             output_products: vec![ItemBatch {
@@ -1277,11 +1206,11 @@ mod tests {
             ticks_per_cycle: 5,
         });
         // Force factory to start awake
-        factory.sleep_state_mut().wake();
+        factory_arrays.wake(fid);
 
         let mut segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1292,10 +1221,10 @@ mod tests {
 
         // Tick 1: Factory starts cycle
         segment.run();
-        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 4);
+        assert_eq!(segment.factory_arrays().remaining_ticks_in_cycle(fid), 4);
         // Factory should have scheduled wake at tick 5
         assert_eq!(
-            segment.factories()[0].sleep_state().wake_at_tick,
+            segment.factory_arrays().sleep_state(fid).wake_at_tick,
             Some(5),
             "Factory should schedule wake at tick 5"
         );
@@ -1306,14 +1235,14 @@ mod tests {
             // With lazy evaluation, remaining_ticks_in_cycle is NOT decremented while sleeping
             // It only updates when the factory actually runs
             assert_eq!(
-                segment.factories()[0].remaining_ticks_in_cycle(),
+                segment.factory_arrays().remaining_ticks_in_cycle(fid),
                 4,
                 "tick {}: remaining should stay at 4 while sleeping",
                 i
             );
             // Factory is still sleeping
             assert!(
-                !segment.factories()[0].sleep_state().is_awake,
+                !segment.factory_arrays().sleep_state(fid).is_awake,
                 "tick {}: factory should not be awake",
                 i
             );
@@ -1322,12 +1251,12 @@ mod tests {
         // Tick 5: Factory wakes, completes cycle, emits output
         segment.run();
         assert_eq!(
-            segment.factories()[0].remaining_ticks_in_cycle(),
+            segment.factory_arrays().remaining_ticks_in_cycle(fid),
             0,
             "After wake, remaining should be 0"
         );
         assert_eq!(
-            segment.factories()[0].output_connections()[0].buffered_item_count(),
+            segment.factory_arrays().output_connections(fid)[0].buffered_item_count(),
             1,
             "Factory should have produced output"
         );
@@ -1338,10 +1267,11 @@ mod tests {
         use crate::logistics::Belt;
 
         // Create an empty belt
-        let belt = Belt::new(ITEM_WIDTH, 1);
+        let belt = Belt::new(ITEM_SIZE, 1);
 
         // Factory produces items onto the belt
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
             output_products: vec![ItemBatch {
@@ -1370,7 +1300,7 @@ mod tests {
 
         let mut segment = Segment::new(
             vec![belt],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![storage],
             edges,
@@ -1388,7 +1318,7 @@ mod tests {
         );
 
         // Run more ticks to let items traverse
-        for _ in 0..ITEM_WIDTH {
+        for _ in 0..ITEM_SIZE {
             segment.run();
         }
 
@@ -1399,7 +1329,8 @@ mod tests {
     #[test]
     fn timed_wake_is_one_shot() {
         // Factory with 3-tick cycle to test one-shot timed wake
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        let fid = factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
             output_products: vec![ItemBatch {
@@ -1412,7 +1343,7 @@ mod tests {
 
         let mut segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1423,30 +1354,33 @@ mod tests {
 
         // Tick 1: Factory starts cycle, schedules wake at tick 3
         segment.run();
-        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 2);
-        assert_eq!(segment.factories()[0].sleep_state().wake_at_tick, Some(3));
+        assert_eq!(segment.factory_arrays().remaining_ticks_in_cycle(fid), 2);
+        assert_eq!(
+            segment.factory_arrays().sleep_state(fid).wake_at_tick,
+            Some(3)
+        );
 
         // Tick 2: Factory sleeping
         segment.run();
 
         // Tick 3: Factory wakes (timed wake fires)
         segment.run();
-        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 0);
+        assert_eq!(segment.factory_arrays().remaining_ticks_in_cycle(fid), 0);
         // wake_at_tick should be cleared (one-shot)
         assert_eq!(
-            segment.factories()[0].sleep_state().wake_at_tick,
+            segment.factory_arrays().sleep_state(fid).wake_at_tick,
             None,
             "wake_at_tick should be cleared after firing (one-shot)"
         );
         // is_awake should also be false after processing
         assert!(
-            !segment.factories()[0].sleep_state().is_awake,
+            !segment.factory_arrays().sleep_state(fid).is_awake,
             "is_awake should be cleared after processing"
         );
 
         // Output should be produced
         assert_eq!(
-            segment.factories()[0].output_connections()[0].buffered_item_count(),
+            segment.factory_arrays().output_connections(fid)[0].buffered_item_count(),
             1
         );
     }
@@ -1455,7 +1389,8 @@ mod tests {
     fn deferred_wake_delivers_at_correct_tick() {
         use crate::scheduling::WakeEvent;
 
-        let factory = Factory::new(FactoryCoreParams {
+        let mut factory_arrays = FactoryArrays::new();
+        let fid = factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![ItemBatch {
                 item_type: 1,
                 quantity: 1,
@@ -1471,7 +1406,7 @@ mod tests {
 
         let mut segment = Segment::new(
             vec![],
-            vec![factory],
+            factory_arrays,
             vec![],
             vec![],
             vec![],
@@ -1482,9 +1417,9 @@ mod tests {
 
         // Factory can't start (no inputs), put it to sleep
         segment.run();
-        assert_eq!(segment.factories()[0].remaining_ticks_in_cycle(), 0);
+        assert_eq!(segment.factory_arrays().remaining_ticks_in_cycle(fid), 0);
         assert!(
-            segment.factories()[0].output_connections()[0].is_empty(),
+            segment.factory_arrays().output_connections(fid)[0].is_empty(),
             "No output without inputs"
         );
 
@@ -1497,8 +1432,9 @@ mod tests {
         );
 
         // Also add items so factory can run when woken
-        segment.factories_mut()[0]
-            .input_connection_mut(0)
+        segment
+            .factory_arrays_mut()
+            .input_connection_mut(fid, 0)
             .unwrap()
             .inc_item_count(1, 1);
 
@@ -1506,7 +1442,7 @@ mod tests {
         for tick in 2..=4 {
             segment.run();
             assert!(
-                segment.factories()[0].output_connections()[0].is_empty(),
+                segment.factory_arrays().output_connections(fid)[0].is_empty(),
                 "tick {}: factory should not have run yet",
                 tick
             );
@@ -1515,7 +1451,7 @@ mod tests {
         // Tick 5: deferred wake delivered, factory runs
         segment.run();
         assert_eq!(
-            segment.factories()[0].output_connections()[0].buffered_item_count(),
+            segment.factory_arrays().output_connections(fid)[0].buffered_item_count(),
             1,
             "Factory should have produced after deferred wake"
         );

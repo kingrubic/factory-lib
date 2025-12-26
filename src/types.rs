@@ -9,6 +9,9 @@ pub type Energy = u64;
 /// Power measured in Watts (W) = Joules per tick in simulation terms.
 pub type Power = u64;
 
+/// Number of simulation ticks.
+pub type Ticks = u16;
+
 /// A factory component that can be advanced by a single tick.
 ///
 /// This trait is implemented by components that perform work over time,
@@ -25,9 +28,10 @@ pub trait Runnable {
 }
 
 /*
- * The width of a single item in world units.
+ * The size of a single item in world units.
+ * This value should remain a power of two for performance reasons.
  */
-pub const ITEM_WIDTH: u32 = 128;
+pub const ITEM_SIZE: u32 = 128;
 
 /**
  * A batch of items of a specific type and quantity. Not tied to a belt or storage unit.

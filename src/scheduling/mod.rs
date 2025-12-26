@@ -3,8 +3,9 @@
 //! This module provides sleep/wake state tracking and wake event queuing
 //! to skip execution of idle components, improving simulation throughput.
 
-use crate::production::Ticks;
-use crate::world::segment::{BeltId, FactoryId, RouterId, StorageId};
+use crate::production::FactoryId;
+use crate::types::Ticks;
+use crate::world::segment::{BeltId, RouterId, StorageId};
 use std::collections::BinaryHeap;
 
 /// Identifies a component that can be woken by events.
