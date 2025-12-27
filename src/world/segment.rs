@@ -364,12 +364,12 @@ impl BeltSleepArrays {
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, DroneReturn, LogisticsRequest, LogisticsResponse,
+    CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
 };
 use crate::drone::station::{StationConfig, StationSlotState};
 use crate::types::{
-    Coordinates, DroneNetworkId, GlobalStationId, RequestId, SegmentId, SegmentLocalStationId,
-    StationSlotId,
+    Coordinates, DroneNetworkId, GlobalStationId, ItemType, RequestId, SegmentId,
+    SegmentLocalStationId, StationSlotId,
 };
 
 /// SoA (Structure-of-Arrays) storage for segment-local stations.
@@ -601,6 +601,18 @@ impl SegmentStationArrays {
         }
     }
 
+    /// Removes items from a station slot (for pickup by drones).
+    pub fn remove_items(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        if let Some(state) = self.slot_state_mut(station_id, slot_id) {
+            state.remove_items(quantity);
+        }
+    }
+
     /// Calculates the distance to a target coordinate.
     pub fn distance_to(&self, station_id: SegmentLocalStationId, target: Coordinates) -> f32 {
         self.coordinates(station_id).distance_to(&target)
@@ -696,21 +708,47 @@ pub const CAPACITY_BROADCAST_INTERVAL: Ticks = 10;
 
 /// Segment-local queues for drone logistics IPC.
 ///
-/// Uses Vec-based queues for now (yep-coc MPMC queues can be added later).
-/// These queues enable parallel execution of segment processing and drone network routing.
-#[derive(Debug, Default)]
+/// Uses fully double-buffered queues for lock-free parallel execution:
+/// - Segments write to `outgoing_*` during segment phase
+/// - Networks read from `pending_*` during network phase
+/// - Networks write to `incoming_*_write`, segments read from `incoming_*_read`
+/// - At sync barrier: swap all buffers with `std::mem::swap`
+///
+/// This design enables true parallel execution with `std::thread::scope` without any locks.
+#[derive(Debug)]
 pub struct SegmentDroneQueues {
-    /// Outgoing: logistics requests to network.
+    // === OUTGOING (Segments write current tick) ===
+    /// Logistics requests to network (current tick).
     outgoing_requests: Vec<LogisticsRequest>,
-    /// Outgoing: capacity updates to network (periodic, every N ticks).
+    /// Capacity updates to network (current tick).
     outgoing_capacity: Vec<CapacityUpdate>,
 
-    /// Incoming: responses from network.
-    incoming_responses: Vec<LogisticsResponse>,
-    /// Incoming: cargo deliveries.
-    incoming_cargo: Vec<CargoDelivery>,
-    /// Incoming: drone returns.
-    incoming_drone_returns: Vec<DroneReturn>,
+    // === PENDING (Networks read from previous tick) ===
+    /// Logistics requests for network to process.
+    pending_requests: Vec<LogisticsRequest>,
+    /// Capacity updates for network to process.
+    pending_capacity: Vec<CapacityUpdate>,
+
+    // === INCOMING: Double-buffered for lock-free parallel access ===
+    /// Responses from network (write buffer - networks write here).
+    incoming_responses_write: Vec<LogisticsResponse>,
+    /// Responses from network (read buffer - segments read here).
+    incoming_responses_read: Vec<LogisticsResponse>,
+
+    /// Cargo pickups (write buffer - networks write here).
+    incoming_pickups_write: Vec<CargoPickup>,
+    /// Cargo pickups (read buffer - segments read here).
+    incoming_pickups_read: Vec<CargoPickup>,
+
+    /// Cargo deliveries (write buffer - networks write here).
+    incoming_cargo_write: Vec<CargoDelivery>,
+    /// Cargo deliveries (read buffer - segments read here).
+    incoming_cargo_read: Vec<CargoDelivery>,
+
+    /// Drone returns (write buffer - networks write here).
+    incoming_drone_returns_write: Vec<DroneReturn>,
+    /// Drone returns (read buffer - segments read here).
+    incoming_drone_returns_read: Vec<DroneReturn>,
 
     /// Local supplier cache (updated from network broadcasts).
     supplier_cache: SupplierCache,
@@ -721,14 +759,35 @@ pub struct SegmentDroneQueues {
     next_request_id: u64,
 }
 
+impl Default for SegmentDroneQueues {
+    fn default() -> Self {
+        Self {
+            outgoing_requests: Vec::new(),
+            outgoing_capacity: Vec::new(),
+            pending_requests: Vec::new(),
+            pending_capacity: Vec::new(),
+            incoming_responses_write: Vec::new(),
+            incoming_responses_read: Vec::new(),
+            incoming_pickups_write: Vec::new(),
+            incoming_pickups_read: Vec::new(),
+            incoming_cargo_write: Vec::new(),
+            incoming_cargo_read: Vec::new(),
+            incoming_drone_returns_write: Vec::new(),
+            incoming_drone_returns_read: Vec::new(),
+            supplier_cache: SupplierCache::default(),
+            capacity_broadcast_countdown: CAPACITY_BROADCAST_INTERVAL,
+            next_request_id: 0,
+        }
+    }
+}
+
 impl SegmentDroneQueues {
     /// Creates a new empty drone queues structure.
     pub fn new() -> Self {
-        Self {
-            capacity_broadcast_countdown: CAPACITY_BROADCAST_INTERVAL,
-            ..Default::default()
-        }
+        Self::default()
     }
+
+    // === Outgoing queue methods (segments write) ===
 
     /// Pushes a logistics request to the outgoing queue.
     pub fn push_request(&mut self, request: LogisticsRequest) {
@@ -740,60 +799,98 @@ impl SegmentDroneQueues {
         self.outgoing_capacity.push(update);
     }
 
-    /// Drains outgoing requests.
-    pub fn drain_outgoing_requests(&mut self) -> impl Iterator<Item = LogisticsRequest> + '_ {
-        self.outgoing_requests.drain(..)
+    // === Pending queue methods (networks read at barrier) ===
+
+    /// Drains pending requests (for network processing).
+    pub fn drain_pending_requests(&mut self) -> impl Iterator<Item = LogisticsRequest> + '_ {
+        self.pending_requests.drain(..)
     }
 
-    /// Drains outgoing capacity updates.
-    pub fn drain_outgoing_capacity(&mut self) -> impl Iterator<Item = CapacityUpdate> + '_ {
-        self.outgoing_capacity.drain(..)
+    /// Drains pending capacity updates (for network processing).
+    pub fn drain_pending_capacity(&mut self) -> impl Iterator<Item = CapacityUpdate> + '_ {
+        self.pending_capacity.drain(..)
     }
 
-    /// Pushes an incoming response.
+    // === Incoming queue methods (networks write to _write, segments read from _read) ===
+
+    /// Pushes an incoming response to the write buffer (called at barrier).
     pub fn push_response(&mut self, response: LogisticsResponse) {
-        self.incoming_responses.push(response);
+        self.incoming_responses_write.push(response);
     }
 
-    /// Pushes an incoming cargo delivery.
+    /// Pushes an incoming cargo pickup to the write buffer (called at barrier).
+    pub fn push_pickup(&mut self, pickup: CargoPickup) {
+        self.incoming_pickups_write.push(pickup);
+    }
+
+    /// Pushes an incoming cargo delivery to the write buffer (called at barrier).
     pub fn push_cargo(&mut self, cargo: CargoDelivery) {
-        self.incoming_cargo.push(cargo);
+        self.incoming_cargo_write.push(cargo);
     }
 
-    /// Pushes an incoming drone return.
+    /// Pushes an incoming drone return to the write buffer (called at barrier).
     pub fn push_drone_return(&mut self, drone_return: DroneReturn) {
-        self.incoming_drone_returns.push(drone_return);
+        self.incoming_drone_returns_write.push(drone_return);
     }
 
-    /// Pops an incoming response.
-    pub fn pop_response(&mut self) -> Option<LogisticsResponse> {
-        self.incoming_responses.pop()
+    /// Drains all incoming cargo pickups from the read buffer (called by segment).
+    pub fn drain_incoming_pickups(&mut self) -> impl Iterator<Item = CargoPickup> + '_ {
+        self.incoming_pickups_read.drain(..)
     }
 
-    /// Pops an incoming cargo delivery.
-    pub fn pop_cargo(&mut self) -> Option<CargoDelivery> {
-        self.incoming_cargo.pop()
-    }
-
-    /// Pops an incoming drone return.
-    pub fn pop_drone_return(&mut self) -> Option<DroneReturn> {
-        self.incoming_drone_returns.pop()
-    }
-
-    /// Drains all incoming cargo deliveries.
+    /// Drains all incoming cargo deliveries from the read buffer (called by segment).
     pub fn drain_incoming_cargo(&mut self) -> impl Iterator<Item = CargoDelivery> + '_ {
-        self.incoming_cargo.drain(..)
+        self.incoming_cargo_read.drain(..)
     }
 
-    /// Drains all incoming drone returns.
+    /// Drains all incoming drone returns from the read buffer (called by segment).
     pub fn drain_incoming_drone_returns(&mut self) -> impl Iterator<Item = DroneReturn> + '_ {
-        self.incoming_drone_returns.drain(..)
+        self.incoming_drone_returns_read.drain(..)
     }
 
-    /// Drains all incoming responses.
+    /// Drains all incoming responses from the read buffer (called by segment).
     pub fn drain_incoming_responses(&mut self) -> impl Iterator<Item = LogisticsResponse> + '_ {
-        self.incoming_responses.drain(..)
+        self.incoming_responses_read.drain(..)
     }
+
+    // === Sync barrier: swap all buffers ===
+
+    /// Returns a copy of outgoing capacity updates (for broadcasting to all segment caches).
+    pub fn get_outgoing_capacity(&self) -> Vec<CapacityUpdate> {
+        self.outgoing_capacity.clone()
+    }
+
+    /// Swaps all double-buffered queues for the next tick.
+    /// Called at the sync barrier between segment and network phases.
+    ///
+    /// After this call:
+    /// - Previous `outgoing_*` contents are in `pending_*` for network processing
+    /// - Previous `incoming_*_write` contents are in `incoming_*_read` for segment processing
+    pub fn swap_buffers(&mut self) {
+        // Swap outgoing → pending
+        std::mem::swap(&mut self.outgoing_requests, &mut self.pending_requests);
+        std::mem::swap(&mut self.outgoing_capacity, &mut self.pending_capacity);
+
+        // Swap incoming write → read
+        std::mem::swap(
+            &mut self.incoming_responses_write,
+            &mut self.incoming_responses_read,
+        );
+        std::mem::swap(
+            &mut self.incoming_pickups_write,
+            &mut self.incoming_pickups_read,
+        );
+        std::mem::swap(
+            &mut self.incoming_cargo_write,
+            &mut self.incoming_cargo_read,
+        );
+        std::mem::swap(
+            &mut self.incoming_drone_returns_write,
+            &mut self.incoming_drone_returns_read,
+        );
+    }
+
+    // === Supplier cache ===
 
     /// Returns a reference to the supplier cache.
     pub fn supplier_cache(&self) -> &SupplierCache {
@@ -805,12 +902,16 @@ impl SegmentDroneQueues {
         &mut self.supplier_cache
     }
 
+    // === Request ID generation ===
+
     /// Generates the next request ID.
     pub fn next_request_id(&mut self) -> RequestId {
         let id = RequestId(self.next_request_id);
         self.next_request_id += 1;
         id
     }
+
+    // === Capacity broadcast countdown ===
 
     /// Returns true if it's time to broadcast capacity updates.
     pub fn should_broadcast_capacity(&self) -> bool {
@@ -1160,6 +1261,67 @@ impl Segment {
             // Wake station when items arrive
             self.station_arrays.wake(local_id);
         }
+    }
+
+    /// Processes cargo pickup notifications from the drone network.
+    ///
+    /// Called at the start of each tick to remove items from supplier stations
+    /// when flights are scheduled. This decrements the supplier's inventory and
+    /// immediately broadcasts updated capacity to prevent stale cache issues.
+    pub fn drain_incoming_pickups(&mut self) {
+        let current_tick = self.current_tick;
+
+        // Collect pickups first to avoid borrow conflict with broadcast
+        let pickups: Vec<_> = self.drone_queues.drain_incoming_pickups().collect();
+
+        for pickup in pickups {
+            // Only process pickups for this segment
+            if pickup.supplier.segment_id != self.id {
+                continue;
+            }
+
+            let local_id = pickup.supplier.local_id;
+            self.station_arrays
+                .remove_items(local_id, pickup.slot_id, pickup.quantity);
+
+            // Immediately broadcast updated capacity for this slot to minimize cache staleness
+            self.broadcast_slot_capacity(local_id, pickup.slot_id, pickup.item_type, current_tick);
+        }
+    }
+
+    /// Broadcasts capacity for a single supply slot.
+    ///
+    /// Used for immediate capacity updates after pickups to minimize cache staleness.
+    fn broadcast_slot_capacity(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        item_type: ItemType,
+        tick: Ticks,
+    ) {
+        let coordinates = self.station_arrays.coordinates(station_id);
+        let network_id = self.station_arrays.network_id(station_id);
+
+        let available = self
+            .station_arrays
+            .slot_state(station_id, slot_id)
+            .map(|s| s.available_to_supply())
+            .unwrap_or(0);
+
+        let update = CapacityUpdate {
+            supplier: GlobalStationId {
+                segment_id: self.id,
+                local_id: station_id,
+            },
+            slot_id,
+            item_type,
+            available,
+            coordinates,
+            network_id,
+            tick,
+        };
+
+        self.drone_queues.push_capacity_update(update);
     }
 
     /// Processes drone return notifications.
@@ -2985,6 +3147,76 @@ mod tests {
             segment.factory_arrays().output_connections(fid)[0].buffered_item_count(),
             1,
             "Factory should have produced after deferred wake"
+        );
+    }
+
+    #[test]
+    fn pickup_triggers_immediate_capacity_broadcast() {
+        use crate::drone::messages::CargoPickup;
+        use crate::drone::station::{StationConfig, StationSlotConfig};
+        use crate::types::{Coordinates, DroneNetworkId, StationSlotId};
+
+        // Create segment with a supplier station
+        let mut segment = Segment::with_id(
+            SegmentId(0),
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+
+        // Add a supplier station with 100 items
+        let supplier_config =
+            StationConfig::new(vec![StationSlotConfig::supply(42, 200, false)]).with_drones(1);
+        let supplier_id = segment.add_station(
+            supplier_config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            None,
+        );
+
+        // Add items to the supplier
+        segment
+            .station_arrays_mut()
+            .add_items(supplier_id.local_id, StationSlotId(0), 100);
+
+        // Verify initial state - no outgoing capacity updates
+        assert!(
+            segment.drone_queues().get_outgoing_capacity().is_empty(),
+            "Should have no outgoing capacity updates initially"
+        );
+
+        // Push a pickup notification to the incoming queue
+        let pickup = CargoPickup {
+            supplier: supplier_id,
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            quantity: 30,
+        };
+        segment.drone_queues_mut().push_pickup(pickup);
+
+        // Swap buffers to make the pickup available for reading
+        segment.drone_queues_mut().swap_buffers();
+
+        // Process the pickup
+        segment.drain_incoming_pickups();
+
+        // Verify that an immediate capacity broadcast was pushed
+        let updates = segment.drone_queues().get_outgoing_capacity();
+        assert_eq!(
+            updates.len(),
+            1,
+            "Should have one capacity update after pickup"
+        );
+
+        let update = &updates[0];
+        assert_eq!(update.supplier, supplier_id);
+        assert_eq!(update.slot_id, StationSlotId(0));
+        assert_eq!(update.item_type, 42);
+        assert_eq!(
+            update.available, 70,
+            "Should broadcast reduced capacity (100 - 30 = 70)"
         );
     }
 }

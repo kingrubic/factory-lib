@@ -476,8 +476,7 @@ mod tests {
     use crate::drone::station::{StationConfig, StationSlotConfig};
     use crate::logistics::RouterArrays;
     use crate::production::FactoryArrays;
-    use crate::types::Coordinates;
-    use crate::world::SegmentId;
+    use crate::types::{Coordinates, SegmentId};
     use crate::world::segment::Segment;
 
     /// Creates test infrastructure: stations, flights, and segment with power buffers.

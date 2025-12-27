@@ -2,15 +2,37 @@ pub mod parallel;
 pub mod segment;
 pub mod serde;
 
+use crate::drone::messages::{
+    CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
+};
 use crate::drone::{DroneNetwork, FlightArrays, StationArrays};
 use crate::power::{PowerNetwork, PowerNetworkId};
-use crate::types::{Coordinates, DroneNetworkId, StationId, Ticks};
+use crate::types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
 use parallel::SegmentDependencyGraph;
 use segment::Segment;
 
 pub use crate::drone::station::{StationConfig, StationSlotConfig};
-pub use crate::types::SegmentId;
 pub use parallel::{CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig};
+
+/// Collected outputs from drone network processing.
+///
+/// Used to defer pushing messages to segments until the sync barrier,
+/// enabling lock-free double-buffered queue design.
+#[derive(Default)]
+struct NetworkOutputs {
+    /// Pending requests collected from segments (for network processing).
+    pending_requests: Vec<LogisticsRequest>,
+    /// Pending capacity updates collected from segments (for network processing).
+    pending_capacity: Vec<CapacityUpdate>,
+    /// Responses from networks to route back to demander segments.
+    responses: Vec<(SegmentId, LogisticsResponse)>,
+    /// Pickups from networks to route to supplier segments.
+    pickups: Vec<(SegmentId, CargoPickup)>,
+    /// Cargo deliveries from networks to route to destination segments.
+    cargo: Vec<(SegmentId, CargoDelivery)>,
+    /// Drone returns from networks to route to owner segments.
+    returns: Vec<(SegmentId, DroneReturn)>,
+}
 
 /// The world contains all segments, power networks, and drone logistics.
 ///
@@ -232,12 +254,14 @@ impl World {
 
     /// Run the world for a single tick.
     ///
-    /// Execution order:
-    /// 1. Generate power from all networks
-    /// 2. Distribute power to segment-local buffers
-    /// 3. Run all segments in wave order (with cross-segment item transfers)
+    /// Runs one tick of simulation.
     ///
-    /// Note: Drone logistics are currently disabled pending scheduler integration.
+    /// Execution order:
+    /// 1. Power: Generate and distribute power to segments
+    /// 2. Parallel phases (sequential for now, parallel-ready):
+    ///    - Segments: drain incoming, run components, generate requests
+    ///    - Drone Networks: process pending requests, advance flights
+    /// 3. Sync barrier: swap outgoing -> pending queues
     pub fn run(&mut self) {
         // =====================================================================
         // PHASE 1: Power Generation & Distribution
@@ -252,11 +276,156 @@ impl World {
         }
 
         // =====================================================================
-        // PHASE 2: Run Segments in Wave Order
+        // PHASE 2: Parallel Execution (sequential for now)
+        // These two phases can run concurrently with std::thread::scope
         // =====================================================================
-        self.run_segments_in_waves();
+        self.run_segments_phase();
+        let outputs = self.run_drone_networks_phase();
+
+        // =====================================================================
+        // PHASE 3: Sync Barrier
+        // =====================================================================
+        self.sync_drone_queues(outputs);
 
         self.current_tick = self.current_tick.wrapping_add(1);
+    }
+
+    /// Runs the segment phase of execution.
+    ///
+    /// This includes:
+    /// 1. Draining incoming drone logistics messages (from previous tick's network processing)
+    /// 2. Running all segments in wave order
+    /// 3. Generating outgoing requests and capacity broadcasts
+    fn run_segments_phase(&mut self) {
+        // 1. Drain incoming messages from drone networks (results of N-1 processing)
+        for segment in &mut self.segments {
+            segment.drain_incoming_pickups();
+            segment.drain_incoming_cargo();
+            segment.drain_drone_returns();
+            segment.drain_incoming_responses();
+        }
+
+        // 2. Run segment logic in wave order
+        self.run_segments_in_waves();
+
+        // 3. Generate outgoing messages (for N+1 processing)
+        for segment in &mut self.segments {
+            segment.generate_logistics_requests();
+            segment.maybe_broadcast_capacity_updates();
+        }
+    }
+
+    /// Runs the drone networks phase of execution.
+    ///
+    /// Processes PENDING messages (from tick N-1, not current tick's outgoing).
+    /// Returns collected outputs to be pushed at the sync barrier.
+    /// This allows parallel execution with segments.
+    fn run_drone_networks_phase(&mut self) -> NetworkOutputs {
+        let mut outputs = NetworkOutputs::default();
+
+        // Collect pending messages from all segments
+        for segment in &mut self.segments {
+            outputs
+                .pending_requests
+                .extend(segment.drone_queues_mut().drain_pending_requests());
+            outputs
+                .pending_capacity
+                .extend(segment.drone_queues_mut().drain_pending_capacity());
+        }
+
+        // Process each drone network
+        for (network_idx, network) in self.drone_networks.iter_mut().enumerate() {
+            let network_id = DroneNetworkId(network_idx);
+
+            // Filter messages for this network
+            let network_capacity: Vec<_> = outputs
+                .pending_capacity
+                .iter()
+                .filter(|u| u.network_id == network_id)
+                .cloned()
+                .collect();
+            let network_requests: Vec<_> = outputs
+                .pending_requests
+                .iter()
+                .filter(|r| r.network_id == network_id)
+                .cloned()
+                .collect();
+
+            // Ingest capacity updates
+            network.ingest_capacity_updates(&network_capacity);
+
+            // Process requests and collect responses/pickups
+            // TODO: Get energy_per_distance and drone_speed from station config
+            let energy_per_distance = 1; // Default: 1 energy per unit distance
+            let drone_speed = 10.0; // Default: 10 units per tick
+            let (responses, pickups) = network.process_requests(
+                &network_requests,
+                &mut self.flight_arrays,
+                energy_per_distance,
+                drone_speed,
+            );
+            outputs.responses.extend(responses);
+            outputs.pickups.extend(pickups);
+
+            // Advance flights and collect deliveries/returns
+            let (cargo_deliveries, drone_returns) =
+                network.advance_flights(&mut self.flight_arrays, self.current_tick);
+
+            outputs.cargo.extend(cargo_deliveries);
+            outputs.returns.extend(drone_returns);
+        }
+
+        outputs
+    }
+
+    /// Syncs drone queues at the barrier between phases.
+    ///
+    /// 1. Pushes network outputs to segment write buffers
+    /// 2. Collects all capacity broadcasts from segments
+    /// 3. Distributes capacity updates to all segment caches
+    /// 4. Swaps all buffers for next tick
+    fn sync_drone_queues(&mut self, outputs: NetworkOutputs) {
+        // Push network outputs to segment write buffers
+        for (segment_id, response) in outputs.responses {
+            if let Some(segment) = self.segments.get_mut(segment_id.0) {
+                segment.drone_queues_mut().push_response(response);
+            }
+        }
+        for (segment_id, pickup) in outputs.pickups {
+            if let Some(segment) = self.segments.get_mut(segment_id.0) {
+                segment.drone_queues_mut().push_pickup(pickup);
+            }
+        }
+        for (segment_id, cargo) in outputs.cargo {
+            if let Some(segment) = self.segments.get_mut(segment_id.0) {
+                segment.drone_queues_mut().push_cargo(cargo);
+            }
+        }
+        for (segment_id, drone_return) in outputs.returns {
+            if let Some(segment) = self.segments.get_mut(segment_id.0) {
+                segment.drone_queues_mut().push_drone_return(drone_return);
+            }
+        }
+
+        // Collect all capacity updates that were broadcast this tick
+        let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
+        for segment in &mut self.segments {
+            all_capacity_updates.extend(segment.drone_queues_mut().get_outgoing_capacity());
+        }
+
+        // Broadcast capacity to all segment caches
+        let current_tick = self.current_tick;
+        for segment in &mut self.segments {
+            segment
+                .drone_queues_mut()
+                .supplier_cache_mut()
+                .apply_updates(&all_capacity_updates, current_tick);
+        }
+
+        // Swap all buffers for next tick's processing
+        for segment in &mut self.segments {
+            segment.drone_queues_mut().swap_buffers();
+        }
     }
 
     /// Runs all segments in wave order, handling cross-segment item transfers.
@@ -623,12 +792,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Drone logistics disabled pending scheduler integration"]
     fn drone_logistics_end_to_end() {
         use crate::drone::station::StationSlotConfig;
         use crate::logistics::RouterArrays;
         use crate::production::FactoryArrays;
-        use crate::types::StationSlotId;
+        use crate::types::{DroneNetworkId, SegmentId, StationSlotId};
         use crate::world::segment::Segment;
 
         let mut world = World::new();
@@ -643,10 +811,11 @@ mod tests {
         let power_network_id = world.add_power_network(power_network);
 
         // Create drone network
-        let drone_network_id = world.add_drone_network();
+        let _drone_network_id = world.add_drone_network();
 
-        // Create an empty segment for station power buffer management
-        let segment = Segment::new(
+        // Create segment with ID 0
+        let segment = Segment::with_id(
+            SegmentId(0),
             vec![],
             FactoryArrays::new(),
             RouterArrays::new(),
@@ -655,47 +824,46 @@ mod tests {
         );
         let segment_id = world.add_segment(segment);
 
-        // Create supplier station at origin with items
+        // Create supplier station at origin with items (using segment-local API)
         let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)])
             .with_drones(1)
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
             .with_energy_buffer_capacity(1000);
-        let supplier_id = world.add_station(
+        let supplier_global_id = world.segments[segment_id.0].add_station(
             supplier_config,
             Coordinates::new(0.0, 0.0),
-            drone_network_id,
+            DroneNetworkId(0),
+            Some(power_network_id),
         );
-        world.set_station_power_network(supplier_id, power_network_id);
-        world.bind_station_to_segment(supplier_id, segment_id);
 
         // Add items to supplier
-        if let Some(state) = world
-            .station_arrays_mut()
-            .slot_state_mut(supplier_id, StationSlotId(0))
-        {
-            state.item_count = 50;
-        }
+        world.segments[segment_id.0].station_arrays_mut().add_items(
+            supplier_global_id.local_id,
+            StationSlotId(0),
+            50,
+        );
 
         // Create demander station at (30, 40) - distance 50
+        // Set max_trip_distance to 100 (covers round-trip of 100) so energy budget = 200
         let demander_config = StationConfig::new(vec![StationSlotConfig::demand(1, 100)])
             .with_drones(1)
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
-            .with_energy_buffer_capacity(1000);
-        let demander_id = world.add_station(
+            .with_energy_buffer_capacity(1000)
+            .with_max_trip_distance(100.0);
+        let demander_global_id = world.segments[segment_id.0].add_station(
             demander_config,
             Coordinates::new(30.0, 40.0),
-            drone_network_id,
+            DroneNetworkId(0),
+            Some(power_network_id),
         );
-        world.set_station_power_network(demander_id, power_network_id);
-        world.bind_station_to_segment(demander_id, segment_id);
 
         // Initial state: demander has no items
         assert_eq!(
-            world
+            world.segments[segment_id.0]
                 .station_arrays()
-                .slot_state(demander_id, StationSlotId(0))
+                .slot_state(demander_global_id.local_id, StationSlotId(0))
                 .unwrap()
                 .item_count,
             0
@@ -703,17 +871,17 @@ mod tests {
 
         // Run world for several ticks to allow:
         // - Power distribution to stations
-        // - Trip scheduling (demander pulls from supplier)
-        // - Flight arrival
-        // - Return flight
-        for _ in 0..20 {
+        // - Capacity broadcast (every 10 ticks)
+        // - Trip scheduling (demander pulls from supplier via network)
+        // - Flight there and back
+        for _ in 0..30 {
             world.run();
         }
 
         // Demander should have received items
-        let demander_items = world
+        let demander_items = world.segments[segment_id.0]
             .station_arrays()
-            .slot_state(demander_id, StationSlotId(0))
+            .slot_state(demander_global_id.local_id, StationSlotId(0))
             .unwrap()
             .item_count;
         assert!(
@@ -723,9 +891,9 @@ mod tests {
         );
 
         // Supplier should have fewer items
-        let supplier_items = world
+        let supplier_items = world.segments[segment_id.0]
             .station_arrays()
-            .slot_state(supplier_id, StationSlotId(0))
+            .slot_state(supplier_global_id.local_id, StationSlotId(0))
             .unwrap()
             .item_count;
         assert!(
@@ -736,7 +904,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Drone logistics disabled pending scheduler integration"]
     fn segment_local_capacity_broadcasting() {
         use crate::drone::station::{StationConfig, StationSlotConfig};
         use crate::logistics::RouterArrays;

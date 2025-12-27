@@ -130,6 +130,27 @@ impl SupplierCache {
         }
     }
 
+    /// Decrements cached capacity for a supplier slot.
+    ///
+    /// Called by the network after accepting a request to prevent over-commitment
+    /// when multiple requests target the same supplier in the same tick.
+    /// Removes the entry if capacity drops to zero.
+    pub fn decrement_capacity(
+        &mut self,
+        item_type: ItemType,
+        supplier: GlobalStationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        let key = (item_type, supplier, slot_id);
+        if let Some(capacity) = self.entries.get_mut(&key) {
+            capacity.available = capacity.available.saturating_sub(quantity);
+            if capacity.available == 0 {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
     /// Invalidate stale entries (TTL-based).
     ///
     /// Removes all entries older than `ttl` ticks.
@@ -358,5 +379,84 @@ mod tests {
 
         cache.apply_updates(&updates, 0);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn decrement_capacity_reduces_available() {
+        let mut cache = SupplierCache::new();
+
+        let updates = vec![CapacityUpdate {
+            supplier: make_station(0, 0),
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 100,
+            coordinates: Coordinates::new(10.0, 0.0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+        }];
+
+        cache.apply_updates(&updates, 0);
+
+        // Decrement by 30
+        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 30);
+
+        // Should now have 70 available
+        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        assert!(result.is_some());
+        let (_, _, capacity) = result.unwrap();
+        assert_eq!(capacity.available, 70);
+
+        // Should not find if we need more than 70
+        let result = cache.find_supplier(42, 71, Coordinates::new(0.0, 0.0));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn decrement_capacity_removes_when_zero() {
+        let mut cache = SupplierCache::new();
+
+        let updates = vec![CapacityUpdate {
+            supplier: make_station(0, 0),
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 50,
+            coordinates: Coordinates::new(10.0, 0.0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+        }];
+
+        cache.apply_updates(&updates, 0);
+        assert_eq!(cache.len(), 1);
+
+        // Decrement by exactly 50
+        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 50);
+
+        // Entry should be removed
+        assert_eq!(cache.len(), 0);
+        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn decrement_capacity_saturates_at_zero() {
+        let mut cache = SupplierCache::new();
+
+        let updates = vec![CapacityUpdate {
+            supplier: make_station(0, 0),
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 30,
+            coordinates: Coordinates::new(10.0, 0.0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+        }];
+
+        cache.apply_updates(&updates, 0);
+
+        // Decrement by more than available
+        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 100);
+
+        // Entry should be removed (saturated to 0)
+        assert_eq!(cache.len(), 0);
     }
 }

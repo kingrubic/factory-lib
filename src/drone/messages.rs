@@ -121,6 +121,26 @@ pub enum RejectionReason {
 }
 
 // =============================================================================
+// Cargo Pickup (Network → Supplier Segment)
+// =============================================================================
+
+/// Cargo pickup notification when a flight is scheduled.
+///
+/// This is sent immediately when the network creates a flight to reserve items
+/// from the supplier. The supplier segment should decrement its inventory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CargoPickup {
+    /// The supplier station to pick up from.
+    pub supplier: GlobalStationId,
+    /// Which slot to pick up from.
+    pub slot_id: StationSlotId,
+    /// Type of item being picked up.
+    pub item_type: ItemType,
+    /// Quantity being picked up.
+    pub quantity: u32,
+}
+
+// =============================================================================
 // Cargo Delivery (Network → Destination Segment)
 // =============================================================================
 

@@ -11,11 +11,14 @@
 use crate::drone::cache::SupplierCache;
 use crate::drone::flight::FlightArrays;
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, DroneReturn, LogisticsRequest, LogisticsResponse,
+    CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
     RejectionReason,
 };
 use crate::drone::station::StationArrays;
 use crate::types::{DroneNetworkId, Energy, ItemType, SegmentId, StationId, StationSlotId, Ticks};
+
+/// Batch of cargo pickups to route to supplier segments.
+pub type CargoPickupBatch = Vec<(SegmentId, CargoPickup)>;
 
 /// Batch of cargo deliveries to route to destination segments.
 pub type CargoDeliveryBatch = Vec<(SegmentId, CargoDelivery)>;
@@ -97,15 +100,18 @@ impl DroneNetwork {
     /// - Calculates actual energy cost based on distance
     /// - Creates a flight or rejects the request
     ///
-    /// Returns responses routed back to the demander's segment.
+    /// Returns (responses, pickups) where:
+    /// - responses are routed back to the demander's segment
+    /// - pickups are routed to the supplier's segment to decrement inventory
     pub fn process_requests(
         &mut self,
         requests: &[LogisticsRequest],
         flights: &mut FlightArrays,
         energy_per_distance: Energy,
         drone_speed: f32,
-    ) -> Vec<(SegmentId, LogisticsResponse)> {
+    ) -> (Vec<(SegmentId, LogisticsResponse)>, CargoPickupBatch) {
         let mut responses = Vec::with_capacity(requests.len());
+        let mut pickups = Vec::with_capacity(requests.len());
 
         for request in requests {
             // Skip requests for other networks
@@ -113,23 +119,27 @@ impl DroneNetwork {
                 continue;
             }
 
-            let response =
+            let (response, pickup) =
                 self.process_single_request(request, flights, energy_per_distance, drone_speed);
 
             responses.push((request.demander.segment_id, response));
+            if let Some(p) = pickup {
+                pickups.push(p);
+            }
         }
 
-        responses
+        (responses, pickups)
     }
 
     /// Processes a single logistics request.
+    /// Returns (response, optional pickup) - pickup is Some when request is fulfilled.
     fn process_single_request(
         &mut self,
         request: &LogisticsRequest,
         flights: &mut FlightArrays,
         energy_per_distance: Energy,
         drone_speed: f32,
-    ) -> LogisticsResponse {
+    ) -> (LogisticsResponse, Option<(SegmentId, CargoPickup)>) {
         // Find closest supplier with sufficient capacity
         let supplier_match = self.supplier_cache.find_supplier(
             request.item_type,
@@ -139,11 +149,14 @@ impl DroneNetwork {
 
         let Some((supplier_id, supplier_slot, capacity)) = supplier_match else {
             // No supplier found
-            return LogisticsResponse::Rejected {
-                request_id: request.request_id,
-                reason: RejectionReason::SupplierNotFound,
-                energy_refund: request.energy_budget,
-            };
+            return (
+                LogisticsResponse::Rejected {
+                    request_id: request.request_id,
+                    reason: RejectionReason::SupplierNotFound,
+                    energy_refund: request.energy_budget,
+                },
+                None,
+            );
         };
 
         // Calculate actual trip energy cost
@@ -155,11 +168,14 @@ impl DroneNetwork {
         if energy_used > request.energy_budget {
             // Insufficient energy - shouldn't happen with max budget pre-pay
             // but reject with full refund just in case
-            return LogisticsResponse::Rejected {
-                request_id: request.request_id,
-                reason: RejectionReason::SupplierNotFound, // Could add InsufficientEnergy
-                energy_refund: request.energy_budget,
-            };
+            return (
+                LogisticsResponse::Rejected {
+                    request_id: request.request_id,
+                    reason: RejectionReason::SupplierNotFound, // Could add InsufficientEnergy
+                    energy_refund: request.energy_budget,
+                },
+                None,
+            );
         }
 
         // Calculate travel time and arrival tick
@@ -183,17 +199,36 @@ impl DroneNetwork {
             self.id,
         );
 
+        // Create pickup notification for supplier segment
+        let pickup = CargoPickup {
+            supplier: supplier_id,
+            slot_id: supplier_slot,
+            item_type: request.item_type,
+            quantity: request.quantity,
+        };
+
+        // Decrement cached capacity to prevent over-commitment from other requests this tick
+        self.supplier_cache.decrement_capacity(
+            request.item_type,
+            supplier_id,
+            supplier_slot,
+            request.quantity,
+        );
+
         // Return fulfilled response with actual energy used
         // Segment will refund (budget - energy_used) to the station
-        LogisticsResponse::Fulfilled {
-            request_id: request.request_id,
-            supplier: supplier_id,
-            supplier_slot,
-            quantity: request.quantity,
-            arrival_tick,
-            flight_id,
-            energy_used,
-        }
+        (
+            LogisticsResponse::Fulfilled {
+                request_id: request.request_id,
+                supplier: supplier_id,
+                supplier_slot,
+                quantity: request.quantity,
+                arrival_tick,
+                flight_id,
+                energy_used,
+            },
+            Some((supplier_id.segment_id, pickup)),
+        )
     }
 
     /// Advances in-flight drones and processes arrivals.
@@ -601,7 +636,7 @@ mod tests {
             tick: 0,
         };
 
-        let responses = network.process_requests(&[request], &mut flights, 1, 10.0);
+        let (responses, pickups) = network.process_requests(&[request], &mut flights, 1, 10.0);
 
         assert_eq!(responses.len(), 1);
         let (segment_id, response) = &responses[0];
@@ -625,6 +660,13 @@ mod tests {
 
         // Verify a flight was created
         assert_eq!(flights.active_count(), 1);
+
+        // Verify a pickup was generated for the supplier
+        assert_eq!(pickups.len(), 1);
+        let (pickup_segment, pickup) = &pickups[0];
+        assert_eq!(pickup_segment.0, 0);
+        assert_eq!(pickup.supplier, supplier_near);
+        assert_eq!(pickup.quantity, 10);
     }
 
     #[test]
@@ -652,7 +694,7 @@ mod tests {
             tick: 0,
         };
 
-        let responses = network.process_requests(&[request], &mut flights, 1, 10.0);
+        let (responses, pickups) = network.process_requests(&[request], &mut flights, 1, 10.0);
 
         assert_eq!(responses.len(), 1);
         let (_, response) = &responses[0];
@@ -673,5 +715,98 @@ mod tests {
 
         // No flight should be created
         assert_eq!(flights.active_count(), 0);
+
+        // No pickups for rejected request
+        assert_eq!(pickups.len(), 0);
+    }
+
+    #[test]
+    fn process_requests_prevents_over_commitment() {
+        use crate::drone::messages::CapacityUpdate;
+        use crate::types::{GlobalStationId, RequestId, SegmentLocalStationId};
+
+        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let mut flights = FlightArrays::new();
+
+        // Set up a supplier with only 15 items
+        let supplier = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(1),
+        };
+
+        let updates = vec![CapacityUpdate {
+            supplier,
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 15, // Only 15 available
+            coordinates: Coordinates::new(10.0, 0.0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+        }];
+        network.ingest_capacity_updates(&updates);
+
+        // Create TWO requests for 10 items each (total 20, but only 15 available)
+        let demander1 = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(0),
+        };
+        let demander2 = GlobalStationId {
+            segment_id: crate::types::SegmentId(1),
+            local_id: SegmentLocalStationId(0),
+        };
+
+        let requests = vec![
+            LogisticsRequest {
+                request_id: RequestId(1),
+                network_id: DroneNetworkId(0),
+                demander: demander1,
+                demander_slot: StationSlotId(0),
+                demander_coords: Coordinates::new(0.0, 0.0),
+                item_type: 42,
+                quantity: 10,
+                energy_budget: 1000,
+                tick: 0,
+            },
+            LogisticsRequest {
+                request_id: RequestId(2),
+                network_id: DroneNetworkId(0),
+                demander: demander2,
+                demander_slot: StationSlotId(0),
+                demander_coords: Coordinates::new(0.0, 0.0),
+                item_type: 42,
+                quantity: 10,
+                energy_budget: 1000,
+                tick: 0,
+            },
+        ];
+
+        let (responses, pickups) = network.process_requests(&requests, &mut flights, 1, 10.0);
+
+        // Should have 2 responses
+        assert_eq!(responses.len(), 2);
+
+        // First request should be fulfilled (10 items, leaving 5)
+        let fulfilled_count = responses
+            .iter()
+            .filter(|(_, r)| matches!(r, LogisticsResponse::Fulfilled { .. }))
+            .count();
+
+        // Second request should be rejected (only 5 left, needs 10)
+        let rejected_count = responses
+            .iter()
+            .filter(|(_, r)| matches!(r, LogisticsResponse::Rejected { .. }))
+            .count();
+
+        assert_eq!(
+            fulfilled_count, 1,
+            "Exactly one request should be fulfilled"
+        );
+        assert_eq!(rejected_count, 1, "Exactly one request should be rejected");
+
+        // Only one pickup should have been generated
+        assert_eq!(pickups.len(), 1);
+
+        // Only one flight should have been created
+        assert_eq!(flights.active_count(), 1);
     }
 }
