@@ -1,22 +1,27 @@
+pub mod parallel;
 pub mod segment;
 pub mod serde;
 
 use crate::drone::{DroneNetwork, FlightArrays, StationArrays};
 use crate::power::{PowerNetwork, PowerNetworkId};
 use crate::types::{Coordinates, DroneNetworkId, StationId, Ticks};
+use parallel::SegmentDependencyGraph;
 use segment::Segment;
 
 pub use crate::drone::station::{StationConfig, StationSlotConfig};
 pub use crate::types::SegmentId;
+pub use parallel::{CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig};
 
 /// The world contains all segments, power networks, and drone logistics.
 ///
 /// Execution order per tick:
 /// 1. Generate power from all networks
 /// 2. Distribute power to segment-local buffers
-/// 3. Distribute power to station energy buffers
-/// 4. Process drone arrivals and departures
-/// 5. Run all segments independently
+/// 3. Run all segments (potentially in parallel waves)
+///
+/// Segments can be connected via cross-segment edges (belt connections).
+/// Connected segments must run in dependency order (waves), while unconnected
+/// segments can run fully in parallel.
 pub struct World {
     segments: Vec<Segment>,
     power_networks: Vec<PowerNetwork>,
@@ -26,6 +31,10 @@ pub struct World {
     station_arrays: StationArrays,
     flight_arrays: FlightArrays,
     current_tick: Ticks,
+
+    // Parallel execution
+    dependency_graph: SegmentDependencyGraph,
+    parallel_config: ParallelConfig,
 }
 
 impl World {
@@ -38,6 +47,8 @@ impl World {
             station_arrays: StationArrays::new(),
             flight_arrays: FlightArrays::new(),
             current_tick: 0,
+            dependency_graph: SegmentDependencyGraph::new(),
+            parallel_config: ParallelConfig::new(),
         }
     }
 
@@ -157,6 +168,65 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
+    // Cross-Segment Connections
+    // -------------------------------------------------------------------------
+
+    /// Connects a node output in one segment to a node input in another segment.
+    ///
+    /// This creates a belt-like dependency between segments: items produced at
+    /// the source node will be transferred to the destination node. The destination
+    /// segment must run after the source segment (wave ordering).
+    ///
+    /// Returns the edge ID for later disconnection.
+    pub fn connect_segments(
+        &mut self,
+        from_segment: SegmentId,
+        from_node: segment::NodeId,
+        from_output_idx: usize,
+        to_segment: SegmentId,
+        to_node: segment::NodeId,
+        to_input_idx: usize,
+    ) -> CrossSegmentEdgeId {
+        use parallel::CrossSegmentEdge;
+
+        let edge = CrossSegmentEdge::new(
+            from_segment,
+            to_segment,
+            from_node,
+            from_output_idx,
+            to_node,
+            to_input_idx,
+        );
+        self.dependency_graph.add_edge(edge)
+    }
+
+    /// Disconnects a cross-segment edge.
+    ///
+    /// Note: This invalidates edge IDs for edges added after the removed edge.
+    pub fn disconnect_segments(&mut self, edge_id: CrossSegmentEdgeId) {
+        self.dependency_graph.remove_edge(edge_id);
+    }
+
+    /// Sets the parallel execution configuration.
+    pub fn set_parallel_config(&mut self, config: ParallelConfig) {
+        self.parallel_config = config;
+    }
+
+    /// Returns the current parallel configuration.
+    pub fn parallel_config(&self) -> &ParallelConfig {
+        &self.parallel_config
+    }
+
+    /// Returns the number of execution waves.
+    ///
+    /// Segments in the same wave can run in parallel. Call after adding all
+    /// segments and connections to get the final wave count.
+    pub fn wave_count(&mut self) -> usize {
+        self.dependency_graph.ensure_computed(self.segments.len());
+        self.dependency_graph.wave_count()
+    }
+
+    // -------------------------------------------------------------------------
     // Execution
     // -------------------------------------------------------------------------
 
@@ -165,7 +235,7 @@ impl World {
     /// Execution order:
     /// 1. Generate power from all networks
     /// 2. Distribute power to segment-local buffers
-    /// 3. Run all segments independently
+    /// 3. Run all segments in wave order (with cross-segment item transfers)
     ///
     /// Note: Drone logistics are currently disabled pending scheduler integration.
     pub fn run(&mut self) {
@@ -182,13 +252,101 @@ impl World {
         }
 
         // =====================================================================
-        // PHASE 2: Run Segments
+        // PHASE 2: Run Segments in Wave Order
         // =====================================================================
-        for segment in &mut self.segments {
-            segment.run();
-        }
+        self.run_segments_in_waves();
 
         self.current_tick = self.current_tick.wrapping_add(1);
+    }
+
+    /// Runs all segments in wave order, handling cross-segment item transfers.
+    ///
+    /// Each wave is a set of segments that can run in parallel (no dependencies
+    /// between them). Between waves, items are transferred from source segments
+    /// to destination segments via cross-segment edges.
+    fn run_segments_in_waves(&mut self) {
+        // Ensure wave computation is up to date
+        self.dependency_graph.ensure_computed(self.segments.len());
+
+        // Get waves (cloned to avoid borrow issues)
+        let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
+
+        for wave in waves {
+            // 1. Transfer items from previous waves via cross-segment edges
+            self.transfer_cross_segment_items(&wave);
+
+            // 2. Run all segments in this wave
+            // TODO: When parallel_config.enabled, use thread::scope for parallel execution
+            for seg_id in &wave {
+                if let Some(segment) = self.segments.get_mut(seg_id.0) {
+                    segment.run();
+                }
+            }
+
+            // 3. Collect output from source segments for cross-segment edges
+            self.collect_cross_segment_outputs(&wave);
+        }
+    }
+
+    /// Transfers items from cross-segment edge buffers to destination segments.
+    fn transfer_cross_segment_items(&mut self, wave_segments: &[SegmentId]) {
+        // Find edges where the destination is in the current wave
+        let edge_count = self.dependency_graph.edges().count();
+
+        for edge_idx in 0..edge_count {
+            let edge_id = parallel::CrossSegmentEdgeId(edge_idx);
+
+            // Check if this edge's destination is in the current wave
+            let (to_segment, to_node, to_input_idx) = {
+                let Some(edge) = self.dependency_graph.edge(edge_id) else {
+                    continue;
+                };
+                if !wave_segments.contains(&edge.to_segment) {
+                    continue;
+                }
+                (edge.to_segment, edge.to_node, edge.to_input_idx)
+            };
+
+            // Drain items from edge buffer and deliver to destination segment
+            if let Some(edge) = self.dependency_graph.edge_mut(edge_id) {
+                let items: Vec<_> = edge.drain_items().collect();
+
+                if let Some(segment) = self.segments.get_mut(to_segment.0) {
+                    for stack in items {
+                        segment.accept_cross_segment_input(to_node, to_input_idx, stack);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects outputs from source segments and buffers them in cross-segment edges.
+    fn collect_cross_segment_outputs(&mut self, wave_segments: &[SegmentId]) {
+        // Find edges where the source is in the current wave
+        let edge_count = self.dependency_graph.edges().count();
+
+        for edge_idx in 0..edge_count {
+            let edge_id = parallel::CrossSegmentEdgeId(edge_idx);
+
+            // Check if this edge's source is in the current wave
+            let (from_segment, from_node, from_output_idx) = {
+                let Some(edge) = self.dependency_graph.edge(edge_id) else {
+                    continue;
+                };
+                if !wave_segments.contains(&edge.from_segment) {
+                    continue;
+                }
+                (edge.from_segment, edge.from_node, edge.from_output_idx)
+            };
+
+            // Take output from source segment and buffer in edge
+            if let Some(segment) = self.segments.get_mut(from_segment.0)
+                && let Some(stack) = segment.take_cross_segment_output(from_node, from_output_idx)
+                && let Some(edge) = self.dependency_graph.edge_mut(edge_id)
+            {
+                edge.push_items(stack);
+            }
+        }
     }
 }
 
@@ -687,6 +845,150 @@ mod tests {
         assert_eq!(
             capacity.available, 50,
             "Cached capacity should match supplier items"
+        );
+    }
+
+    #[test]
+    fn cross_segment_item_transfer() {
+        use crate::logistics::Storage;
+        use segment::{NodeId, StorageId};
+
+        let mut world = World::new();
+
+        // Segment 0: Factory that produces item type 1
+        let mut factory_arrays_0 = FactoryArrays::new();
+        factory_arrays_0.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 5,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        let segment_0 = Segment::new(
+            vec![],
+            factory_arrays_0,
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        let segment_0_id = world.add_segment(segment_0);
+
+        // Segment 1: Storage to receive items
+        let storage = Storage::new(100, u16::MAX);
+        let segment_1 = Segment::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![storage],
+            vec![],
+        );
+        let segment_1_id = world.add_segment(segment_1);
+
+        // Connect factory output (segment 0) to storage input (segment 1)
+        let _edge_id = world.connect_segments(
+            segment_0_id,
+            NodeId::Factory(FactoryId(0)),
+            0, // output index 0
+            segment_1_id,
+            NodeId::Storage(StorageId(0)),
+            0, // input index 0
+        );
+
+        // Verify wave computation: segment 1 depends on segment 0
+        assert_eq!(world.wave_count(), 2, "Should have 2 waves");
+
+        // Run first tick: factory produces 5 items, 1 is delivered same-tick to storage
+        world.run();
+
+        // Factory output should have 4 items buffered (5 produced, 1 transferred)
+        assert_eq!(
+            world
+                .segment(segment_0_id)
+                .unwrap()
+                .factory_arrays()
+                .output_connections(FactoryId(0))[0]
+                .buffered_item_count(),
+            4,
+            "Factory output should have 4 items (5 produced, 1 transferred)"
+        );
+
+        // Storage should have 1 item (same-tick delivery)
+        assert_eq!(
+            world.segment(segment_1_id).unwrap().storages()[0].total_item_count(),
+            1,
+            "Storage should have received 1 item same-tick"
+        );
+
+        // Run more ticks to transfer remaining items
+        for _ in 0..4 {
+            world.run();
+        }
+
+        // After 5 ticks total: factory produces 5 items per tick = 25 items produced
+        // Each tick transfers 1 item = 5 items transferred
+        assert_eq!(
+            world.segment(segment_1_id).unwrap().storages()[0].total_item_count(),
+            5,
+            "Storage should have received 5 items after 5 ticks"
+        );
+    }
+
+    #[test]
+    fn independent_segments_run_in_same_wave() {
+        let mut world = World::new();
+
+        // Create two independent segments with factories
+        let mut factory_arrays_0 = FactoryArrays::new();
+        factory_arrays_0.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        let mut factory_arrays_1 = FactoryArrays::new();
+        factory_arrays_1.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 2,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        let segment_0 = Segment::new(
+            vec![],
+            factory_arrays_0,
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        let segment_1 = Segment::new(
+            vec![],
+            factory_arrays_1,
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+
+        world.add_segment(segment_0);
+        world.add_segment(segment_1);
+
+        // No cross-segment connections, should be one wave
+        assert_eq!(
+            world.wave_count(),
+            1,
+            "Independent segments should be in same wave"
         );
     }
 }

@@ -2049,6 +2049,86 @@ impl Segment {
             *bit = true;
         }
     }
+
+    // === Cross-Segment Item Transfer Methods ===
+
+    /// Accepts items from a cross-segment edge into an input connection.
+    ///
+    /// Called by World when transferring items from a source segment to this
+    /// destination segment via a cross-segment edge.
+    pub fn accept_cross_segment_input(
+        &mut self,
+        to_node: NodeId,
+        to_input_idx: usize,
+        stack: crate::logistics::Stack,
+    ) {
+        use crate::logistics::buffered_connection::Connection;
+
+        match to_node {
+            NodeId::Factory(fid) => {
+                if let Some(conn) = self.factory_arrays.input_connection_mut(fid, to_input_idx) {
+                    // Try to accept the stack into the input connection
+                    if conn.accept_stack(&stack) {
+                        // Wake the factory since it received input
+                        self.factory_arrays.wake(fid);
+                    }
+                }
+            }
+            NodeId::Storage(sid) => {
+                if let Some(storage) = self.storages.get_mut(sid.0) {
+                    // Push items into storage
+                    // Note: Storage::push takes u16, so cap multiplicity and use saturating ops
+                    let multiplicity = u16::try_from(stack.multiplicity.max(1)).unwrap_or(u16::MAX);
+                    let total_items = stack.item_count.saturating_mul(multiplicity);
+                    storage.push(stack.item_type, total_items);
+                }
+            }
+            // Station slots use drone logistics, not belt cross-segment connections
+            NodeId::StationSlot(_, _) => {}
+        }
+    }
+
+    /// Takes output from a node for transfer to another segment via a cross-segment edge.
+    ///
+    /// Called by World when collecting items from this source segment for transfer
+    /// to a destination segment via a cross-segment edge.
+    ///
+    /// Returns `Some(stack)` if items were available, `None` otherwise.
+    pub fn take_cross_segment_output(
+        &mut self,
+        from_node: NodeId,
+        from_output_idx: usize,
+    ) -> Option<crate::logistics::Stack> {
+        match from_node {
+            NodeId::Factory(fid) => {
+                if let Some(conn) = self
+                    .factory_arrays
+                    .output_connection_mut(fid, from_output_idx)
+                {
+                    // Try to take a batch from the output connection
+                    if let Some(batch) = conn.take_output_batch(1) {
+                        // Prefer full_stack, fall back to partial_stack
+                        return batch.full_stack.or(batch.partial_stack);
+                    }
+                }
+                None
+            }
+            NodeId::Storage(sid) => {
+                if let Some(storage) = self.storages.get_mut(sid.0) {
+                    // Pull items from storage
+                    let stack_size = 1;
+                    let max_stacks = 1;
+                    let stacks = storage.pull(max_stacks, stack_size);
+                    if let Some(first) = stacks.into_iter().next() {
+                        return Some(first);
+                    }
+                }
+                None
+            }
+            // Station slots use drone logistics, not belt cross-segment connections
+            NodeId::StationSlot(_, _) => None,
+        }
+    }
 }
 
 /// Tarjan's strongly connected components algorithm.
