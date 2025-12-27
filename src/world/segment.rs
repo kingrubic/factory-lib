@@ -367,23 +367,6 @@ pub enum NodeId {
     StationSlot(crate::types::StationId, crate::types::StationSlotId),
 }
 
-/// A sink can be either a node (factory/storage) or an edge (belt).
-/// Edge sinks are useful for belts that lead to external systems or represent
-/// terminal points where items leave the segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SinkId {
-    /// A node sink (factory or storage).
-    Node(NodeId),
-    /// An edge sink (belt). The usize is the index into the edges vector.
-    Edge(usize),
-}
-
-impl From<NodeId> for SinkId {
-    fn from(node: NodeId) -> Self {
-        SinkId::Node(node)
-    }
-}
-
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionKind {
@@ -423,13 +406,6 @@ impl Edge {
     }
 }
 
-/// Tracks sinks (boundary elements) that terminate this segment DAG.
-/// Sinks can be either nodes (factories/storages) or edges (belts).
-#[derive(Debug, Default, Clone)]
-pub struct SegmentSinks {
-    pub sinks: Vec<SinkId>,
-}
-
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     belts: Vec<Belt>,
@@ -440,7 +416,6 @@ pub struct Segment {
     edges: Vec<Edge>,
     /// Maps belt IDs to edge indices for O(1) wake event routing.
     belt_to_edge: HashMap<BeltId, usize>,
-    sinks: SegmentSinks,
     /// Segment-local power buffers for all power consumers.
     power_buffers: SegmentPowerBuffers,
     /// SoA factory execution state (parallel arrays for hot-path performance).
@@ -481,7 +456,6 @@ impl Segment {
         router_arrays: RouterArrays,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
-        sinks: SegmentSinks,
     ) -> Self {
         let mut belt_to_edge: HashMap<BeltId, usize> = HashMap::new();
         for (idx, edge) in edges.iter().enumerate() {
@@ -520,7 +494,6 @@ impl Segment {
             router_arrays,
             edges,
             belt_to_edge,
-            sinks,
             power_buffers,
             factory_arrays,
             belt_sleep_arrays,
@@ -903,23 +876,6 @@ impl Segment {
                 self.wake_in_bitmap(idx);
             }
         }
-    }
-
-    /// Returns the sinks (nodes or edges) designated as terminal points for this segment.
-    pub fn sinks(&self) -> &[SinkId] {
-        &self.sinks.sinks
-    }
-
-    /// Returns only the node sinks for this segment (for backward compatibility).
-    pub fn sink_nodes(&self) -> Vec<NodeId> {
-        self.sinks
-            .sinks
-            .iter()
-            .filter_map(|s| match s {
-                SinkId::Node(node) => Some(*node),
-                SinkId::Edge(_) => None,
-            })
-            .collect()
     }
 
     /// Returns a reference to the segment's power buffers.
@@ -1576,16 +1532,7 @@ mod tests {
             ticks_per_cycle: 1,
         });
 
-        let mut segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         segment.run();
 
@@ -1640,13 +1587,7 @@ mod tests {
             RouterArrays::new(),
             vec![storage],
             edges,
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(0)))],
-            },
         );
-
-        let sinks = segment.sink_nodes();
-        assert_eq!(sinks, vec![NodeId::Storage(StorageId(0))]);
 
         // Run once to produce into factory output buffer, then advance the belt far enough
         // for the stack to reach the storage.
@@ -1804,16 +1745,7 @@ mod tests {
             ));
         }
 
-        let mut segment = Segment::new(
-            belts,
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            edges,
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(6)))],
-            },
-        );
+        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
 
         for _ in 0..4 {
             segment.run();
@@ -1842,16 +1774,7 @@ mod tests {
         // Force factory to start awake
         factory_arrays.wake(fid);
 
-        let mut segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         // Tick 1: Factory starts cycle
         segment.run();
@@ -1953,9 +1876,6 @@ mod tests {
             RouterArrays::new(),
             vec![storage],
             edges,
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(0)))],
-            },
         );
 
         // Initially belt is empty, should be sleeping after first tick (no work)
@@ -1990,16 +1910,7 @@ mod tests {
             ticks_per_cycle: 3,
         });
 
-        let mut segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         // Tick 1: Factory starts cycle, schedules wake at tick 3
         segment.run();
@@ -2059,16 +1970,7 @@ mod tests {
             ticks_per_cycle: 1,
         });
 
-        let mut segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         // Factory can't start (no inputs), put it to sleep
         segment.run();

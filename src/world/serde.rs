@@ -12,9 +12,7 @@ use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowe
 use crate::scheduling::SleepState;
 use crate::types::{Energy, ITEM_SIZE, ItemBatch, Ticks};
 
-use super::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, SegmentSinks, SinkId, StorageId,
-};
+use super::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -956,8 +954,6 @@ pub struct SegmentSchema {
     pub storages: Vec<StorageSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeSchema>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sinks: Vec<String>,
     /// Current simulation tick (for lazy evaluation scheduling).
     #[serde(default, skip_serializing_if = "is_zero_ticks")]
     pub current_tick: Ticks,
@@ -1065,30 +1061,12 @@ impl SegmentSchema {
             })
             .collect();
 
-        // Create sink list (supporting both node and edge sinks)
-        let sinks: Vec<String> = segment
-            .sinks()
-            .iter()
-            .map(|sink| match sink {
-                SinkId::Node(node) => node_to_name(node),
-                SinkId::Edge(edge_idx) => {
-                    // Find the belt name for this edge
-                    let belt_id = segment.edges()[*edge_idx].belt;
-                    format!(
-                        "edge:{}",
-                        belt_names.get(belt_id.0).cloned().unwrap_or_default()
-                    )
-                }
-            })
-            .collect();
-
         Self {
             belts,
             factories,
             routers,
             storages,
             edges,
-            sinks,
             current_tick: segment.current_tick(),
         }
     }
@@ -1233,41 +1211,7 @@ impl SegmentSchema {
             ));
         }
 
-        // Build edge name to index mapping (edges are named by their belt)
-        let edge_indices_by_belt: HashMap<&str, usize> = self
-            .edges
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.belt.as_str(), i))
-            .collect();
-
-        // Helper to resolve sink name to SinkId
-        let resolve_sink = |name: &str| -> Result<SinkId, SegmentSerdeError> {
-            // Check if this is an edge sink (format: "edge:belt_name")
-            if let Some(belt_name) = name.strip_prefix("edge:") {
-                if let Some(&edge_idx) = edge_indices_by_belt.get(belt_name) {
-                    return Ok(SinkId::Edge(edge_idx));
-                }
-                return Err(SegmentSerdeError::BeltNotFound(belt_name.to_string()));
-            }
-            // Otherwise it's a node sink
-            Ok(SinkId::Node(resolve_node(name)?))
-        };
-
-        // Build sinks
-        let mut sink_ids = Vec::new();
-        for sink_name in &self.sinks {
-            sink_ids.push(resolve_sink(sink_name)?);
-        }
-
-        let mut segment = Segment::new(
-            belts,
-            factory_arrays,
-            router_arrays,
-            storages,
-            edges,
-            SegmentSinks { sinks: sink_ids },
-        );
+        let mut segment = Segment::new(belts, factory_arrays, router_arrays, storages, edges);
         segment.set_current_tick(self.current_tick);
         Ok(segment)
     }
@@ -1351,9 +1295,6 @@ mod tests {
             RouterArrays::new(),
             vec![input_storage, output_storage],
             edges,
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(1)))],
-            },
         )
     }
 
@@ -1409,16 +1350,7 @@ mod tests {
             },
         );
 
-        let segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
@@ -1473,16 +1405,7 @@ mod tests {
             ticks_per_cycle: 5,
         });
 
-        let segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
@@ -1529,14 +1452,7 @@ mod tests {
         );
 
         let factory_arrays = FactoryArrays::new();
-        let segment = Segment::new(
-            belts,
-            factory_arrays,
-            router_arrays,
-            vec![],
-            vec![],
-            SegmentSinks { sinks: vec![] },
-        );
+        let segment = Segment::new(belts, factory_arrays, router_arrays, vec![], vec![]);
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
@@ -1835,9 +1751,6 @@ sinks:
             RouterArrays::new(), // no routers
             vec![storage],
             edges,
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Storage(StorageId(0)))],
-            },
         );
 
         // Run the segment for several ticks to build up state
@@ -1966,14 +1879,7 @@ sinks:
         );
 
         let factory_arrays = FactoryArrays::new();
-        let segment = Segment::new(
-            belts,
-            factory_arrays,
-            router_arrays,
-            vec![],
-            vec![],
-            SegmentSinks { sinks: vec![] },
-        );
+        let segment = Segment::new(belts, factory_arrays, router_arrays, vec![], vec![]);
 
         // Serialize
         let yaml = segment.to_yaml().expect("should serialize");
@@ -2013,7 +1919,6 @@ sinks:
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks { sinks: vec![] },
         );
 
         // Verify belt has items
@@ -2086,7 +1991,6 @@ sinks:
             RouterArrays::new(),
             vec![storage],
             vec![],
-            SegmentSinks { sinks: vec![] },
         );
 
         // Verify storage has contents

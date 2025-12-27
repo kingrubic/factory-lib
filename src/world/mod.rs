@@ -241,7 +241,6 @@ mod tests {
     use crate::power::{ConstantGeneratorConfig, PowerNetwork};
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::types::ItemBatch;
-    use segment::{NodeId, SegmentSinks, SinkId};
 
     #[test]
     fn world_runs_segment_without_power() {
@@ -259,16 +258,7 @@ mod tests {
             ticks_per_cycle: 1,
         });
 
-        let segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         let segment_id = world.add_segment(segment);
         world.run();
@@ -318,16 +308,7 @@ mod tests {
             },
         );
 
-        let segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         let segment_id = world.add_segment(segment);
 
@@ -383,16 +364,7 @@ mod tests {
             },
         );
 
-        let segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         let segment_id = world.add_segment(segment);
 
@@ -439,16 +411,7 @@ mod tests {
             },
         );
 
-        let segment = Segment::new(
-            vec![],
-            factory_arrays,
-            RouterArrays::new(),
-            vec![],
-            vec![],
-            SegmentSinks {
-                sinks: vec![SinkId::Node(NodeId::Factory(FactoryId(0)))],
-            },
-        );
+        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
 
         let segment_id = world.add_segment(segment);
 
@@ -542,7 +505,7 @@ mod tests {
         use crate::logistics::RouterArrays;
         use crate::production::FactoryArrays;
         use crate::types::StationSlotId;
-        use crate::world::segment::{Segment, SegmentSinks};
+        use crate::world::segment::Segment;
 
         let mut world = World::new();
 
@@ -565,7 +528,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let segment_id = world.add_segment(segment);
 

@@ -103,7 +103,6 @@ Sleep conditions:
 
 - **`NodeId`**: Either `Factory(FactoryId)` or `Storage(StorageId)`
 - **`Edge`**: Connects a belt between two node connections, with pre-computed wake targets
-- **`SegmentSinks`**: Nodes designated as DAG sinks (execution starts from sinks, runs upstream first)
 
 ## Key Type Aliases
 

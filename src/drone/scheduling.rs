@@ -449,7 +449,7 @@ mod tests {
     use crate::production::FactoryArrays;
     use crate::types::Coordinates;
     use crate::world::SegmentId;
-    use crate::world::segment::{Segment, SegmentSinks};
+    use crate::world::segment::Segment;
 
     /// Creates test infrastructure: stations, flights, and segment with power buffers.
     fn setup_supplier_demander() -> (StationArrays, FlightArrays, Vec<Segment>) {
@@ -462,7 +462,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let mut segments = vec![segment];
         let segment_id = SegmentId(0);
@@ -550,7 +549,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let mut segments = vec![segment];
         let segment_id = SegmentId(0);
@@ -681,7 +679,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let mut segments = vec![segment];
         let segment_id = SegmentId(0);
@@ -741,7 +738,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let mut segments = vec![segment];
         let segment_id = SegmentId(0);
@@ -808,7 +804,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let mut segments = vec![segment];
         let segment_id = SegmentId(0);
@@ -933,7 +928,6 @@ mod tests {
             RouterArrays::new(),
             vec![],
             vec![],
-            SegmentSinks::default(),
         );
         let mut segments = vec![segment];
         let segment_id = SegmentId(0);
