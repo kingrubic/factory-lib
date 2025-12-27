@@ -10,9 +10,10 @@ use crate::types::{DroneNetworkId, FlightId, GlobalStationId, ItemType, StationS
 // =============================================================================
 
 /// State of a drone in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DroneFlightState {
     /// Flying to destination with cargo.
+    #[default]
     Outbound,
     /// At destination, waiting for space to deliver.
     WaitingToDeliver,
@@ -23,12 +24,6 @@ pub enum DroneFlightState {
         /// Tick when the drone will arrive at owner station.
         return_arrival: Ticks,
     },
-}
-
-impl Default for DroneFlightState {
-    fn default() -> Self {
-        Self::Outbound
-    }
 }
 
 /// Cargo carried by a drone.
