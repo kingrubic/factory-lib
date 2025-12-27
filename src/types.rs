@@ -43,12 +43,35 @@ pub struct ItemBatch {
 }
 
 // =============================================================================
+// World and Segment Types
+// =============================================================================
+
+/// Unique identifier for a segment within the world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SegmentId(pub usize);
+
+// =============================================================================
 // Drone Logistics Types
 // =============================================================================
 
-/// Unique identifier for a logistics station.
+/// Unique identifier for a logistics station (world-level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct StationId(pub usize);
+
+/// Segment-local station identifier (compact storage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SegmentLocalStationId(pub u32);
+
+/// Globally unique station identifier combining segment and local ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlobalStationId {
+    pub segment_id: SegmentId,
+    pub local_id: SegmentLocalStationId,
+}
+
+/// Request identifier for tracking pending logistics requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RequestId(pub u64);
 
 /// Unique identifier for a drone logistics network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

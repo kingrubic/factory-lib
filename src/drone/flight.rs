@@ -3,7 +3,7 @@
 //! Tracks drones currently in transit between stations, including their cargo
 //! and optional backhaul loads.
 
-use crate::types::{DroneNetworkId, FlightId, ItemType, StationId, StationSlotId, Ticks};
+use crate::types::{DroneNetworkId, FlightId, GlobalStationId, ItemType, StationSlotId, Ticks};
 
 // =============================================================================
 // Flight State
@@ -50,11 +50,11 @@ pub struct CompletedFlight {
     /// Flight ID.
     pub flight_id: FlightId,
     /// Station that owns the drone.
-    pub owner_station: StationId,
+    pub owner_station: GlobalStationId,
     /// Source station of the trip.
-    pub from_station: StationId,
+    pub from_station: GlobalStationId,
     /// Destination station of the trip.
-    pub to_station: StationId,
+    pub to_station: GlobalStationId,
     /// Item type delivered.
     pub item_type: ItemType,
     /// Quantity delivered.
@@ -89,11 +89,11 @@ pub struct FlightArrays {
 
     // === WARM PATH (on arrival) ===
     /// Station that owns the drone (where it returns to).
-    owner_stations: Vec<StationId>,
+    owner_stations: Vec<GlobalStationId>,
     /// Source station (where cargo was picked up).
-    from_stations: Vec<StationId>,
+    from_stations: Vec<GlobalStationId>,
     /// Destination station (where cargo is being delivered).
-    to_stations: Vec<StationId>,
+    to_stations: Vec<GlobalStationId>,
     /// Item type being carried.
     item_types: Vec<ItemType>,
     /// Quantity being carried.
@@ -138,9 +138,9 @@ impl FlightArrays {
     #[allow(clippy::too_many_arguments)]
     pub fn start_flight(
         &mut self,
-        owner_station: StationId,
-        from_station: StationId,
-        to_station: StationId,
+        owner_station: GlobalStationId,
+        from_station: GlobalStationId,
+        to_station: GlobalStationId,
         item_type: ItemType,
         quantity: u32,
         source_slot: StationSlotId,
@@ -223,7 +223,7 @@ impl FlightArrays {
     }
 
     /// Returns the owner station for a flight.
-    pub fn owner_station(&self, id: FlightId) -> Option<StationId> {
+    pub fn owner_station(&self, id: FlightId) -> Option<GlobalStationId> {
         if !self.is_active(id) {
             return None;
         }
@@ -231,7 +231,7 @@ impl FlightArrays {
     }
 
     /// Returns the destination station for a flight.
-    pub fn to_station(&self, id: FlightId) -> Option<StationId> {
+    pub fn to_station(&self, id: FlightId) -> Option<GlobalStationId> {
         if !self.is_active(id) {
             return None;
         }
@@ -378,15 +378,24 @@ impl FlightArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{SegmentId, SegmentLocalStationId};
+
+    /// Helper to create a GlobalStationId for tests.
+    fn station(segment: usize, local: u32) -> GlobalStationId {
+        GlobalStationId {
+            segment_id: SegmentId(segment),
+            local_id: SegmentLocalStationId(local),
+        }
+    }
 
     #[test]
     fn start_and_complete_flight() {
         let mut flights = FlightArrays::new();
 
         let id = flights.start_flight(
-            StationId(0),      // owner
-            StationId(1),      // from
-            StationId(0),      // to
+            station(0, 0),     // owner
+            station(0, 1),     // from
+            station(0, 0),     // to
             1,                 // item_type
             100,               // quantity
             StationSlotId(0),  // source_slot
@@ -410,9 +419,9 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         let id1 = flights.start_flight(
-            StationId(0),
-            StationId(1),
-            StationId(0),
+            station(0, 0),
+            station(0, 1),
+            station(0, 0),
             1,
             100,
             StationSlotId(0),
@@ -425,9 +434,9 @@ mod tests {
 
         // Next flight should reuse the same slot
         let id2 = flights.start_flight(
-            StationId(2),
-            StationId(3),
-            StationId(2),
+            station(0, 2),
+            station(0, 3),
+            station(0, 2),
             2,
             200,
             StationSlotId(0),
@@ -445,9 +454,9 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         let id = flights.start_flight(
-            StationId(0),
-            StationId(1),
-            StationId(0),
+            station(0, 0),
+            station(0, 1),
+            station(0, 0),
             1,
             100,
             StationSlotId(0),
@@ -472,9 +481,9 @@ mod tests {
 
         // Create three flights with different arrival times
         let _id1 = flights.start_flight(
-            StationId(0),
-            StationId(1),
-            StationId(0),
+            station(0, 0),
+            station(0, 1),
+            station(0, 0),
             1,
             100,
             StationSlotId(0),
@@ -484,9 +493,9 @@ mod tests {
         );
 
         let _id2 = flights.start_flight(
-            StationId(0),
-            StationId(2),
-            StationId(0),
+            station(0, 0),
+            station(0, 2),
+            station(0, 0),
             2,
             200,
             StationSlotId(0),
@@ -496,9 +505,9 @@ mod tests {
         );
 
         let _id3 = flights.start_flight(
-            StationId(0),
-            StationId(3),
-            StationId(0),
+            station(0, 0),
+            station(0, 3),
+            station(0, 0),
             3,
             300,
             StationSlotId(0),

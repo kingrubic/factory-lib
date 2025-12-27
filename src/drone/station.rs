@@ -6,9 +6,8 @@
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
 use crate::power::PowerNetworkId;
 use crate::types::{
-    Coordinates, DroneNetworkId, Energy, ItemType, StationId, StationSlotId, Ticks,
+    Coordinates, DroneNetworkId, Energy, ItemType, SegmentId, StationId, StationSlotId, Ticks,
 };
-use crate::world::SegmentId;
 use crate::world::segment::SegmentConsumerId;
 
 // =============================================================================
@@ -174,6 +173,10 @@ pub struct StationConfig {
     pub drone_speed: f32,
     /// Energy buffer capacity.
     pub energy_buffer_capacity: Energy,
+    /// Maximum one-way trip distance (for worst-case energy budget calculation).
+    /// When a segment submits a request, it pre-pays for worst-case energy.
+    /// The network refunds the excess after matching the actual supplier.
+    pub max_trip_distance: f32,
 }
 
 impl StationConfig {
@@ -185,6 +188,7 @@ impl StationConfig {
             energy_per_distance: 1,
             drone_speed: 1.0,
             energy_buffer_capacity: 1000,
+            max_trip_distance: 1000.0, // Default max trip distance
         }
     }
 
@@ -209,6 +213,12 @@ impl StationConfig {
     /// Sets the energy buffer capacity.
     pub fn with_energy_buffer_capacity(mut self, capacity: Energy) -> Self {
         self.energy_buffer_capacity = capacity;
+        self
+    }
+
+    /// Sets the maximum one-way trip distance.
+    pub fn with_max_trip_distance(mut self, distance: f32) -> Self {
+        self.max_trip_distance = distance;
         self
     }
 }

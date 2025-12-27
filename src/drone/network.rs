@@ -2,20 +2,43 @@
 //!
 //! A drone network groups stations that can exchange items via drones.
 //! Matching is distance-based: closest supplier/demander is preferred.
+//!
+//! The network owns an authoritative SupplierCache that is updated from segment
+//! capacity broadcasts at the sync barrier. This enables parallel execution:
+//! segments can run independently while the network processes requests using
+//! its (slightly stale) cached view of capacities.
 
+use crate::drone::cache::SupplierCache;
+use crate::drone::flight::FlightArrays;
+use crate::drone::messages::{
+    CapacityUpdate, CargoDelivery, DroneReturn, LogisticsRequest, LogisticsResponse,
+    RejectionReason,
+};
 use crate::drone::station::StationArrays;
-use crate::types::{DroneNetworkId, ItemType, StationId, StationSlotId, Ticks};
+use crate::types::{DroneNetworkId, Energy, ItemType, SegmentId, StationId, StationSlotId, Ticks};
+
+/// Batch of cargo deliveries to route to destination segments.
+pub type CargoDeliveryBatch = Vec<(SegmentId, CargoDelivery)>;
+
+/// Batch of drone returns to route to owner segments.
+pub type DroneReturnBatch = Vec<(SegmentId, DroneReturn)>;
 
 /// A network of logistics stations that can exchange items via drones.
 ///
 /// Networks are independent - stations can only send drones to other stations
 /// in the same network. Each network tracks its own current tick for scheduling.
+///
+/// The network maintains an authoritative supplier cache for matching demand
+/// requests to the closest suitable suppliers.
 #[derive(Debug)]
 pub struct DroneNetwork {
     /// Network identifier.
     id: DroneNetworkId,
     /// Current simulation tick.
     current_tick: Ticks,
+    /// Authoritative supplier cache for this network.
+    /// Updated at sync barrier from segment capacity broadcasts.
+    supplier_cache: SupplierCache,
 }
 
 impl DroneNetwork {
@@ -24,6 +47,7 @@ impl DroneNetwork {
         Self {
             id,
             current_tick: 0,
+            supplier_cache: SupplierCache::new(),
         }
     }
 
@@ -45,6 +69,199 @@ impl DroneNetwork {
     /// Sets the current tick (for synchronization with World).
     pub fn set_tick(&mut self, tick: Ticks) {
         self.current_tick = tick;
+    }
+
+    /// Returns a reference to the supplier cache.
+    pub fn supplier_cache(&self) -> &SupplierCache {
+        &self.supplier_cache
+    }
+
+    /// Ingests capacity updates from segment broadcasts.
+    ///
+    /// Called at the sync barrier to update the network's authoritative cache
+    /// with the latest supplier capacities from all segments.
+    pub fn ingest_capacity_updates(&mut self, updates: &[CapacityUpdate]) {
+        self.supplier_cache
+            .apply_updates(updates, self.current_tick);
+    }
+
+    /// Invalidates stale cache entries older than the specified TTL.
+    pub fn invalidate_stale_cache(&mut self, ttl: Ticks) {
+        self.supplier_cache.invalidate_stale(self.current_tick, ttl);
+    }
+
+    /// Processes logistics requests from segments.
+    ///
+    /// For each request:
+    /// - Finds the closest supplier with sufficient capacity using the authoritative cache
+    /// - Calculates actual energy cost based on distance
+    /// - Creates a flight or rejects the request
+    ///
+    /// Returns responses routed back to the demander's segment.
+    pub fn process_requests(
+        &mut self,
+        requests: &[LogisticsRequest],
+        flights: &mut FlightArrays,
+        energy_per_distance: Energy,
+        drone_speed: f32,
+    ) -> Vec<(SegmentId, LogisticsResponse)> {
+        let mut responses = Vec::with_capacity(requests.len());
+
+        for request in requests {
+            // Skip requests for other networks
+            if request.network_id != self.id {
+                continue;
+            }
+
+            let response =
+                self.process_single_request(request, flights, energy_per_distance, drone_speed);
+
+            responses.push((request.demander.segment_id, response));
+        }
+
+        responses
+    }
+
+    /// Processes a single logistics request.
+    fn process_single_request(
+        &mut self,
+        request: &LogisticsRequest,
+        flights: &mut FlightArrays,
+        energy_per_distance: Energy,
+        drone_speed: f32,
+    ) -> LogisticsResponse {
+        // Find closest supplier with sufficient capacity
+        let supplier_match = self.supplier_cache.find_supplier(
+            request.item_type,
+            request.quantity,
+            request.demander_coords,
+        );
+
+        let Some((supplier_id, supplier_slot, capacity)) = supplier_match else {
+            // No supplier found
+            return LogisticsResponse::Rejected {
+                request_id: request.request_id,
+                reason: RejectionReason::SupplierNotFound,
+                energy_refund: request.energy_budget,
+            };
+        };
+
+        // Calculate actual trip energy cost
+        let distance = request.demander_coords.distance_to(&capacity.coordinates);
+        let round_trip_distance = distance * 2.0;
+        let energy_used = (round_trip_distance as Energy) * energy_per_distance;
+
+        // Check if the prepaid budget covers the actual cost
+        if energy_used > request.energy_budget {
+            // Insufficient energy - shouldn't happen with max budget pre-pay
+            // but reject with full refund just in case
+            return LogisticsResponse::Rejected {
+                request_id: request.request_id,
+                reason: RejectionReason::SupplierNotFound, // Could add InsufficientEnergy
+                energy_refund: request.energy_budget,
+            };
+        }
+
+        // Calculate travel time and arrival tick
+        let travel_ticks = if drone_speed > 0.0 {
+            (distance / drone_speed).ceil() as Ticks
+        } else {
+            1 // Minimum 1 tick travel time
+        };
+        let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
+
+        // Create flight record
+        let flight_id = flights.start_flight(
+            request.demander, // owner (drone returns here after delivery)
+            supplier_id,      // from (pickup location)
+            request.demander, // to (delivery destination)
+            request.item_type,
+            request.quantity,
+            supplier_slot,
+            request.demander_slot,
+            arrival_tick,
+            self.id,
+        );
+
+        // Return fulfilled response with actual energy used
+        // Segment will refund (budget - energy_used) to the station
+        LogisticsResponse::Fulfilled {
+            request_id: request.request_id,
+            supplier: supplier_id,
+            supplier_slot,
+            quantity: request.quantity,
+            arrival_tick,
+            flight_id,
+            energy_used,
+        }
+    }
+
+    /// Advances in-flight drones and processes arrivals.
+    ///
+    /// Returns cargo deliveries and drone returns to route to destination segments.
+    pub fn advance_flights(
+        &mut self,
+        flights: &mut FlightArrays,
+        current_tick: Ticks,
+    ) -> (CargoDeliveryBatch, DroneReturnBatch) {
+        use crate::drone::flight::DroneFlightState;
+
+        let mut cargo_deliveries = Vec::new();
+        let mut drone_returns = Vec::new();
+
+        // Process outbound arrivals (drones reaching destination)
+        let arrived = flights.process_outbound_arrivals(current_tick);
+        for flight_id in arrived {
+            let Some(dest_station) = flights.to_station(flight_id) else {
+                continue;
+            };
+            let Some(dest_slot) = flights.dest_slot(flight_id) else {
+                continue;
+            };
+            let Some(item_type) = flights.item_type(flight_id) else {
+                continue;
+            };
+            let Some(quantity) = flights.quantity(flight_id) else {
+                continue;
+            };
+
+            // Create cargo delivery for destination segment
+            cargo_deliveries.push((
+                dest_station.segment_id,
+                CargoDelivery {
+                    dest_station,
+                    dest_slot,
+                    item_type,
+                    quantity,
+                },
+            ));
+
+            // Calculate return journey time (same as outbound for now)
+            // TODO: Could optimize to use cached distance
+            let travel_ticks = 1; // Minimum 1 tick return time
+            let return_arrival = current_tick.wrapping_add(travel_ticks);
+
+            // Transition flight to returning state
+            flights.set_state(flight_id, DroneFlightState::Returning { return_arrival });
+            flights.set_arrival_tick(flight_id, return_arrival);
+        }
+
+        // Process return arrivals (drones returning to owner)
+        let completed = flights.process_return_arrivals(current_tick);
+        for flight in completed {
+            // Create drone return notification for owner segment
+            drone_returns.push((
+                flight.owner_station.segment_id,
+                DroneReturn {
+                    owner_station: flight.owner_station,
+                },
+            ));
+
+            // Complete the flight (free the slot)
+            flights.complete_flight(flight.flight_id);
+        }
+
+        (cargo_deliveries, drone_returns)
     }
 }
 
@@ -325,5 +542,136 @@ mod tests {
         assert!(result.is_some());
         let m = result.unwrap();
         assert_eq!(m.station_id, StationId(2)); // Closer demander
+    }
+
+    #[test]
+    fn process_requests_matches_closest_supplier() {
+        use crate::drone::messages::CapacityUpdate;
+        use crate::types::{GlobalStationId, RequestId, SegmentLocalStationId};
+
+        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let mut flights = FlightArrays::new();
+
+        // Set up supplier cache with two suppliers at different distances
+        let supplier_near = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(1),
+        };
+        let supplier_far = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(2),
+        };
+
+        let updates = vec![
+            CapacityUpdate {
+                supplier: supplier_near,
+                slot_id: StationSlotId(0),
+                item_type: 42,
+                available: 100,
+                coordinates: Coordinates::new(10.0, 0.0), // Close to demander
+                network_id: DroneNetworkId(0),
+                tick: 0,
+            },
+            CapacityUpdate {
+                supplier: supplier_far,
+                slot_id: StationSlotId(0),
+                item_type: 42,
+                available: 200,
+                coordinates: Coordinates::new(100.0, 0.0), // Far from demander
+                network_id: DroneNetworkId(0),
+                tick: 0,
+            },
+        ];
+        network.ingest_capacity_updates(&updates);
+
+        // Create a request from a demander at origin
+        let demander = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(0),
+        };
+        let request = LogisticsRequest {
+            request_id: RequestId(1),
+            network_id: DroneNetworkId(0),
+            demander,
+            demander_slot: StationSlotId(0),
+            demander_coords: Coordinates::new(0.0, 0.0),
+            item_type: 42,
+            quantity: 10,
+            energy_budget: 1000, // Plenty of energy
+            tick: 0,
+        };
+
+        let responses = network.process_requests(&[request], &mut flights, 1, 10.0);
+
+        assert_eq!(responses.len(), 1);
+        let (segment_id, response) = &responses[0];
+        assert_eq!(segment_id.0, 0);
+
+        match response {
+            LogisticsResponse::Fulfilled {
+                supplier,
+                energy_used,
+                ..
+            } => {
+                // Should match the closer supplier
+                assert_eq!(*supplier, supplier_near);
+                // Energy should be based on round-trip distance (10.0 * 2 * 1 = 20)
+                assert_eq!(*energy_used, 20);
+            }
+            LogisticsResponse::Rejected { .. } => {
+                panic!("Expected Fulfilled, got Rejected");
+            }
+        }
+
+        // Verify a flight was created
+        assert_eq!(flights.active_count(), 1);
+    }
+
+    #[test]
+    fn process_requests_rejects_when_no_supplier() {
+        use crate::types::{GlobalStationId, RequestId, SegmentLocalStationId};
+
+        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let mut flights = FlightArrays::new();
+
+        // Empty cache - no suppliers
+
+        let demander = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(0),
+        };
+        let request = LogisticsRequest {
+            request_id: RequestId(1),
+            network_id: DroneNetworkId(0),
+            demander,
+            demander_slot: StationSlotId(0),
+            demander_coords: Coordinates::new(0.0, 0.0),
+            item_type: 42,
+            quantity: 10,
+            energy_budget: 1000,
+            tick: 0,
+        };
+
+        let responses = network.process_requests(&[request], &mut flights, 1, 10.0);
+
+        assert_eq!(responses.len(), 1);
+        let (_, response) = &responses[0];
+
+        match response {
+            LogisticsResponse::Rejected {
+                reason,
+                energy_refund,
+                ..
+            } => {
+                assert_eq!(*reason, RejectionReason::SupplierNotFound);
+                assert_eq!(*energy_refund, 1000); // Full refund
+            }
+            LogisticsResponse::Fulfilled { .. } => {
+                panic!("Expected Rejected, got Fulfilled");
+            }
+        }
+
+        // No flight should be created
+        assert_eq!(flights.active_count(), 0);
     }
 }

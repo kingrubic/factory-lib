@@ -10,6 +10,8 @@
 //! - [`Flight`](flight) - In-flight drone tracking and cargo management
 //! - [`DroneNetwork`](network) - Network-scoped supply/demand matching
 //! - [`Scheduling`](scheduling) - Trip scheduling algorithms
+//! - [`Messages`](messages) - IPC message types for queue-based communication
+//! - [`Cache`](cache) - Supplier capacity cache for segment-local demand resolution
 //!
 //! # Design
 //!
@@ -18,12 +20,19 @@
 //! - Distance-based matching: closest station is preferred
 //! - Opportunistic backhaul: drones check for return cargo at destination
 
+pub mod cache;
 pub mod flight;
+pub mod messages;
 pub mod network;
 pub mod scheduling;
 pub mod station;
 
+pub use cache::{CachedCapacity, SupplierCache};
 pub use flight::{DroneFlightState, FlightArrays};
+pub use messages::{
+    CapacityUpdate, CargoDelivery, DroneReturn, LogisticsRequest, LogisticsResponse,
+    RejectionReason,
+};
 pub use network::DroneNetwork;
 pub use scheduling::{
     process_arrived_flights, process_return_arrivals, schedule_trips_for_network,

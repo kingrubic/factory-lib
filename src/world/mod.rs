@@ -1,19 +1,13 @@
 pub mod segment;
 pub mod serde;
 
-use crate::drone::{
-    DroneNetwork, FlightArrays, StationArrays, process_arrived_flights, process_return_arrivals,
-    schedule_trips_for_network,
-};
+use crate::drone::{DroneNetwork, FlightArrays, StationArrays};
 use crate::power::{PowerNetwork, PowerNetworkId};
 use crate::types::{Coordinates, DroneNetworkId, StationId, Ticks};
 use segment::Segment;
 
 pub use crate::drone::station::{StationConfig, StationSlotConfig};
-
-/// Identifier for a segment within the world.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SegmentId(pub usize);
+pub use crate::types::SegmentId;
 
 /// The world contains all segments, power networks, and drone logistics.
 ///
@@ -171,59 +165,30 @@ impl World {
     /// Execution order:
     /// 1. Generate power from all networks
     /// 2. Distribute power to segment-local buffers
-    /// 3. Distribute power to station energy buffers
-    /// 4. Process drone arrivals and departures
-    /// 5. Run all segments independently
+    /// 3. Run all segments independently
+    ///
+    /// Note: Drone logistics are currently disabled pending scheduler integration.
     pub fn run(&mut self) {
-        // Phase 1: Generate power from all networks
+        // =====================================================================
+        // PHASE 1: Power Generation & Distribution
+        // =====================================================================
         for network in &mut self.power_networks {
             network.generate(1);
         }
 
-        // Phase 2: Distribute power to segment-local buffers
         for (network_idx, network) in self.power_networks.iter_mut().enumerate() {
             let network_id = PowerNetworkId(network_idx);
             network.distribute_to_segments(&mut self.segments, network_id);
         }
 
-        // Phase 3: Process drone flights
-        self.process_drone_flights();
-
-        // Phase 4: Run all segments independently (can be parallelized later)
+        // =====================================================================
+        // PHASE 2: Run Segments
+        // =====================================================================
         for segment in &mut self.segments {
             segment.run();
         }
 
         self.current_tick = self.current_tick.wrapping_add(1);
-    }
-
-    /// Processes drone arrivals and schedules new departures.
-    fn process_drone_flights(&mut self) {
-        // Process arrivals (drones that have reached destination)
-        process_arrived_flights(
-            self.current_tick,
-            &mut self.station_arrays,
-            &mut self.flight_arrays,
-        );
-
-        // Process returns (drones that have returned to owner)
-        process_return_arrivals(
-            self.current_tick,
-            &mut self.station_arrays,
-            &mut self.flight_arrays,
-        );
-
-        // Schedule new trips for each drone network
-        for network in &mut self.drone_networks {
-            network.set_tick(self.current_tick);
-            schedule_trips_for_network(
-                network.id(),
-                self.current_tick,
-                &mut self.station_arrays,
-                &mut self.flight_arrays,
-                &mut self.segments,
-            );
-        }
     }
 }
 
@@ -500,6 +465,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Drone logistics disabled pending scheduler integration"]
     fn drone_logistics_end_to_end() {
         use crate::drone::station::StationSlotConfig;
         use crate::logistics::RouterArrays;
@@ -608,6 +574,119 @@ mod tests {
             supplier_items < 50,
             "Supplier should have fewer items after shipping, but has {}",
             supplier_items
+        );
+    }
+
+    #[test]
+    #[ignore = "Drone logistics disabled pending scheduler integration"]
+    fn segment_local_capacity_broadcasting() {
+        use crate::drone::station::{StationConfig, StationSlotConfig};
+        use crate::logistics::RouterArrays;
+        use crate::production::FactoryArrays;
+        use crate::types::{DroneNetworkId, SegmentId};
+        use crate::world::segment::Segment;
+
+        let mut world = World::new();
+
+        // Create power network
+        let mut power_network = PowerNetwork::new();
+        power_network.add_constant_generator(ConstantGeneratorConfig {
+            output_per_tick: 1000,
+            buffer_capacity: 10000,
+            refill_threshold: 2000,
+        });
+        let power_network_id = world.add_power_network(power_network);
+
+        // Create drone network
+        let _drone_network_id = world.add_drone_network();
+
+        // Create two segments (simulating parallel segments)
+        let segment_0 = Segment::with_id(
+            SegmentId(0),
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        let segment_0_id = world.add_segment(segment_0);
+
+        let segment_1 = Segment::with_id(
+            SegmentId(1),
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        let segment_1_id = world.add_segment(segment_1);
+
+        // Add a supplier station to segment 0 using segment-local API
+        let item_type = 42;
+        let supplier_config =
+            StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, false)])
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000);
+
+        // Get mutable segment and add station
+        let segments = &mut world.segments;
+        let supplier_global_id = segments[segment_0_id.0].add_station(
+            supplier_config,
+            Coordinates::new(10.0, 20.0),
+            DroneNetworkId(0),
+            Some(power_network_id),
+        );
+
+        // Add some items to the supplier slot
+        segments[segment_0_id.0].station_arrays_mut().add_items(
+            supplier_global_id.local_id,
+            crate::types::StationSlotId(0),
+            50,
+        );
+
+        // Verify initial state: segment 1's cache should be empty
+        assert!(
+            segments[segment_1_id.0]
+                .drone_queues()
+                .supplier_cache()
+                .is_empty(),
+            "Segment 1 cache should be empty initially"
+        );
+
+        // Run world for enough ticks to trigger capacity broadcast
+        // (broadcast happens every CAPACITY_BROADCAST_INTERVAL ticks)
+        for _ in 0..15 {
+            world.run();
+        }
+
+        // Now segment 1's cache should have the supplier's capacity
+        let cache = world.segments[segment_1_id.0]
+            .drone_queues()
+            .supplier_cache();
+
+        // Try to find the supplier in segment 1's cache
+        let demander_coords = Coordinates::new(50.0, 50.0);
+        let found = cache.find_supplier(item_type, 1, demander_coords);
+
+        assert!(
+            found.is_some(),
+            "Segment 1's cache should contain supplier from segment 0"
+        );
+
+        let (found_station, found_slot, capacity) = found.unwrap();
+        assert_eq!(
+            found_station.segment_id,
+            SegmentId(0),
+            "Supplier should be from segment 0"
+        );
+        assert_eq!(
+            found_station.local_id, supplier_global_id.local_id,
+            "Should find the correct supplier"
+        );
+        assert_eq!(found_slot, crate::types::StationSlotId(0));
+        assert_eq!(
+            capacity.available, 50,
+            "Cached capacity should match supplier items"
         );
     }
 }

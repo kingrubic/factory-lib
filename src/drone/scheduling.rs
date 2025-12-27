@@ -9,8 +9,30 @@ use crate::drone::network::{
     find_backhaul_opportunity, find_closest_demander, find_closest_supplier,
 };
 use crate::drone::station::StationArrays;
-use crate::types::{DroneNetworkId, Energy, StationId, Ticks};
+use crate::types::{
+    DroneNetworkId, Energy, GlobalStationId, SegmentId, SegmentLocalStationId, StationId, Ticks,
+};
 use crate::world::segment::Segment;
+
+/// Converts a world-level StationId to a GlobalStationId.
+///
+/// Uses SegmentId(0) as the default segment for backwards compatibility
+/// with the old world-level scheduling. This is a temporary shim until
+/// the new segment-local scheduling is fully implemented.
+fn to_global(station_id: StationId) -> GlobalStationId {
+    GlobalStationId {
+        segment_id: SegmentId(0),
+        local_id: SegmentLocalStationId(station_id.0 as u32),
+    }
+}
+
+/// Converts a GlobalStationId back to a world-level StationId.
+///
+/// Ignores the segment_id and uses only the local_id. This is a temporary
+/// shim for backwards compatibility with the old world-level StationArrays.
+fn from_global(global_id: GlobalStationId) -> StationId {
+    StationId(global_id.local_id.0 as usize)
+}
 
 /// Result of scheduling a single trip.
 #[derive(Debug, Clone)]
@@ -340,9 +362,9 @@ fn initiate_trip(
 
     // 7. Create flight record
     flights.start_flight(
-        initiator_id, // owner (drone returns here)
-        supplier_id,
-        demander_id,
+        to_global(initiator_id), // owner (drone returns here)
+        to_global(supplier_id),
+        to_global(demander_id),
         item_type,
         quantity,
         source_slot,
@@ -364,7 +386,7 @@ pub fn process_arrived_flights(
     let arrived = flights.process_outbound_arrivals(current_tick);
 
     for flight_id in arrived {
-        let Some(dest_station) = flights.to_station(flight_id) else {
+        let Some(dest_global) = flights.to_station(flight_id) else {
             continue;
         };
         let Some(dest_slot) = flights.dest_slot(flight_id) else {
@@ -373,9 +395,13 @@ pub fn process_arrived_flights(
         let Some(quantity) = flights.quantity(flight_id) else {
             continue;
         };
-        let Some(owner_station) = flights.owner_station(flight_id) else {
+        let Some(owner_global) = flights.owner_station(flight_id) else {
             continue;
         };
+
+        // Convert GlobalStationId to StationId for use with world-level StationArrays
+        let dest_station = from_global(dest_global);
+        let owner_station = from_global(owner_global);
 
         // Deliver cargo to destination slot
         if let Some(state) = stations.slot_state_mut(dest_station, dest_slot) {
@@ -421,20 +447,23 @@ pub fn process_return_arrivals(
     let completed = flights.process_return_arrivals(current_tick);
 
     for flight in completed {
+        // Convert GlobalStationId to StationId for use with world-level StationArrays
+        let owner_station = from_global(flight.owner_station);
+
         // Deliver backhaul cargo if any
         if let Some(bh_dest_slot) = flight.backhaul_dest_slot
             && flight.backhaul_item_type.is_some()
-            && let Some(state) = stations.slot_state_mut(flight.owner_station, bh_dest_slot)
+            && let Some(state) = stations.slot_state_mut(owner_station, bh_dest_slot)
         {
             state.add_items(flight.backhaul_quantity);
             state.clear_incoming_reservation(flight.backhaul_quantity);
         }
 
         // Return drone to owner station
-        stations.return_drone(flight.owner_station);
+        stations.return_drone(owner_station);
 
         // Wake the owner station (drone returned)
-        stations.wake(flight.owner_station);
+        stations.wake(owner_station);
 
         // Complete the flight (free the slot)
         flights.complete_flight(flight.flight_id);
