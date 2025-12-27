@@ -3,7 +3,7 @@ use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, Router
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryId};
 use crate::scheduling::{ComponentId, ExecutionStep, WakeEvent, WakeQueue};
-use crate::types::{Energy, Runnable, Ticks};
+use crate::types::{Energy, Ticks};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Identifier for storage within a segment.
@@ -1839,7 +1839,7 @@ impl Segment {
         // Build adjacency list for the dependency graph
         // Vertices: all components (nodes, belts, routers)
         // Edges: dependency relationships (A -> B means A must run before B)
-        let (graph, step_to_vertex, vertex_to_step) = self.build_dependency_graph();
+        let (graph, vertex_to_step) = self.build_dependency_graph();
 
         // Run Tarjan's SCC algorithm
         let sccs = tarjan_scc(&graph);
@@ -1864,20 +1864,11 @@ impl Segment {
         self.wake_bitmap.resize(self.execution_order.len(), false);
 
         self.order_dirty = false;
-
-        // Suppress unused variable warnings for now
-        let _ = step_to_vertex;
     }
 
     /// Builds the dependency graph over all components.
-    /// Returns (adjacency list, step->vertex map, vertex->step map).
-    fn build_dependency_graph(
-        &self,
-    ) -> (
-        Vec<Vec<usize>>,
-        HashMap<ExecutionStep, usize>,
-        Vec<ExecutionStep>,
-    ) {
+    /// Returns (adjacency list, vertex->step map).
+    fn build_dependency_graph(&self) -> (Vec<Vec<usize>>, Vec<ExecutionStep>) {
         let mut step_to_vertex: HashMap<ExecutionStep, usize> = HashMap::new();
         let mut vertex_to_step: Vec<ExecutionStep> = Vec::new();
 
@@ -1961,7 +1952,7 @@ impl Segment {
             }
         }
 
-        (graph, step_to_vertex, vertex_to_step)
+        (graph, vertex_to_step)
     }
 
     /// Rebuilds the index tables for O(1) lookup from component ID to execution order index.

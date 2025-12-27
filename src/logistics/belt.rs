@@ -1,7 +1,7 @@
 use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::scheduling::{SleepState, WakeEvent, WakeQueue};
-use crate::types::{ITEM_SIZE, ItemType, Ticks};
+use crate::types::{ITEM_SIZE, Ticks};
 use std::collections::VecDeque;
 
 /// Identifier for a belt within a segment (mainly used by RouterArrays).
@@ -47,7 +47,7 @@ pub struct Belt {
     empty_space_front: u32,
     // how many trailing empty spaces in the belt
     empty_space_back: u32,
-    // Lazy evaluation state.
+    // Sleep state for serialization/deserialization. Execution uses BeltSleepArrays instead.
     sleep_state: SleepState,
 }
 
@@ -183,92 +183,6 @@ impl Belt {
         let multiplicity = stack.multiplicity;
         stack.multiplicity = 1;
         Some((stack, multiplicity))
-    }
-
-    /// Advances the belt by `ticks` and returns every stack that would leave the belt in that time.
-    /// This consumes the simulated distance by first closing front gaps and then popping
-    /// complete items.
-    /// TODO: Is this useful? I'm not sure what the API should be for pushing / pulling bulk items. (multiple ticks)
-    pub fn remove_while_run(
-        &mut self,
-        ticks: Ticks,
-        items_filter: Option<&[ItemType]>,
-        total_items_limit: Option<u32>,
-    ) -> Vec<Stack> {
-        let mut distance_to_move = (ticks as u32) * self.speed;
-        let mut removed_items = Vec::new();
-
-        let mut total_removed: u32 = 0;
-        // Consume the run distance by first skipping empty front space, then pulling full items.
-        while distance_to_move > 0 {
-            if self.empty_space_front > 0 {
-                if distance_to_move < self.empty_space_front {
-                    self.empty_space_front -= distance_to_move;
-                    self.empty_space_back += distance_to_move;
-                    break;
-                }
-
-                distance_to_move -= self.empty_space_front;
-                self.empty_space_back += self.empty_space_front;
-                self.empty_space_front = 0;
-                continue;
-            }
-
-            let Some(front_snapshot) = self.items.front() else {
-                break;
-            };
-
-            if let Some(filter) = items_filter
-                && !filter.contains(&front_snapshot.stack.item_type)
-            {
-                break;
-            }
-
-            let multiplicity = front_snapshot.stack.multiplicity;
-            debug_assert!(multiplicity > 0);
-            let max_by_distance = distance_to_move / ITEM_SIZE;
-            if max_by_distance == 0 {
-                self.empty_space_front = distance_to_move;
-                self.empty_space_back += distance_to_move;
-                break;
-            }
-
-            let removable = max_by_distance.min(multiplicity);
-            let mut stack = front_snapshot.stack.clone();
-            stack.multiplicity = removable;
-
-            removed_items.push(stack);
-            distance_to_move -= removable * ITEM_SIZE;
-            self.empty_space_back += removable * ITEM_SIZE;
-
-            if removable < multiplicity {
-                if let Some(front_item) = self.items.front_mut() {
-                    front_item.stack.multiplicity -= removable;
-                }
-                if distance_to_move > 0 {
-                    self.empty_space_front = distance_to_move;
-                    self.empty_space_back += distance_to_move;
-                    distance_to_move = 0;
-                } else {
-                    self.empty_space_front = 0;
-                }
-            } else if let Some(removed_item) = self.pop_front_entry(true) {
-                self.empty_space_front = match removed_item.next_item_dist {
-                    Some(offset) => offset,
-                    None => self.length,
-                };
-            }
-
-            // respect the total items limit if provided
-            if let Some(limit) = total_items_limit {
-                total_removed += removable;
-                if total_removed >= limit {
-                    break;
-                }
-            }
-        }
-
-        removed_items
     }
 
     fn pop_front_entry(&mut self, update_back_space: bool) -> Option<BeltItem> {
@@ -650,17 +564,12 @@ impl Belt {
         self.empty_space_back
     }
 
-    /// Returns the sleep state for this belt.
+    /// Returns the sleep state for this belt (for serialization).
     pub fn sleep_state(&self) -> &SleepState {
         &self.sleep_state
     }
 
-    /// Returns mutable access to the sleep state.
-    pub fn sleep_state_mut(&mut self) -> &mut SleepState {
-        &mut self.sleep_state
-    }
-
-    /// Sets the sleep state. Used for deserialization.
+    /// Sets the sleep state (for deserialization).
     pub fn set_sleep_state(&mut self, state: SleepState) {
         self.sleep_state = state;
     }
@@ -681,83 +590,12 @@ impl Belt {
         Some(ticks as Ticks)
     }
 
-    /// Lazy execution: runs the belt only if it has work to do.
-    /// Returns true if the belt did meaningful work this tick.
+    /// Lazy execution with external sleep state (SoA pattern).
+    /// Takes sleep state as parameters and returns updated state in BeltRunResult.
     ///
     /// Emits wake events when:
     /// - An item newly reaches the front (ItemAtFront)
     /// - Space newly opens at the back (SpaceAtBack)
-    pub fn run_lazy(
-        &mut self,
-        ticks: Ticks,
-        endpoints: BeltEndpoints<'_>,
-        current_tick: Ticks,
-        wake_queue: &mut WakeQueue,
-        self_id: BeltId,
-    ) -> bool {
-        // Fast path checks
-        if !self.sleep_state.is_awake {
-            if let Some(wake_tick) = self.sleep_state.wake_at_tick {
-                if current_tick < wake_tick {
-                    return false; // Still sleeping
-                }
-            } else if self.items.is_empty() {
-                // Empty belt with no scheduled wake - check if input has items
-                let input_has_items = endpoints.input.as_ref().is_some_and(|s| s.has_items());
-                if !input_has_items {
-                    return false; // Empty belt with no input, stay asleep
-                }
-            }
-        }
-
-        // Clear awake flag (we're processing now)
-        self.sleep_state.clear_awake();
-        self.sleep_state.mark_computed(current_tick);
-
-        // Track state before running for wake event detection
-        let had_front_item = self.peek_front_stack().is_some();
-        let had_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        // Run normal belt logic
-        let transferred = self.run_with_endpoints(ticks, endpoints);
-
-        // Detect state changes and emit wake events
-        let has_front_item = self.peek_front_stack().is_some();
-        let has_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        // Item newly arrived at front → wake downstream (router or output endpoint)
-        if !had_front_item && has_front_item {
-            wake_queue.push(WakeEvent::ItemAtFront { belt: self_id });
-        }
-
-        // Space newly available at back → wake upstream (router or input endpoint)
-        if !had_back_space && has_back_space {
-            wake_queue.push(WakeEvent::SpaceAtBack { belt: self_id });
-        }
-
-        // Calculate next meaningful tick (when front gap closes or items reach front)
-        if let Some(ticks_until_work) = self.ticks_until_front_accessible() {
-            if ticks_until_work > 0 {
-                self.sleep_state
-                    .schedule_wake(current_tick.saturating_add(ticks_until_work));
-            } else {
-                // Item is at front but wasn't drained (added after drain phase).
-                // Stay awake to transfer next tick.
-                self.sleep_state.wake();
-            }
-        } else {
-            // Belt is empty, wait for event
-            self.sleep_state.clear_scheduled_wake();
-        }
-
-        transferred
-    }
-
-    /// Lazy execution with external sleep state (SoA pattern).
-    /// Takes sleep state as parameters and returns updated state in BeltRunResult.
-    ///
-    /// This is the SoA-friendly version of run_lazy() that doesn't use the belt's
-    /// internal sleep_state field.
     #[allow(clippy::too_many_arguments)]
     pub fn run_lazy_soa(
         &mut self,
@@ -1245,17 +1083,16 @@ mod tests {
         assert_eq!(belt.items[5].stack, sample_stack(6));
         assert_eq!(belt.items[5].group_size, 1);
 
-        // drain the first two items (two ticks should do it)
-        let drained = belt.remove_while_run(Ticks::from(slot_distance(2)), None, None);
-        assert_eq!(drained, vec![sample_stack(1), sample_stack(2)]);
-        assert_eq!(belt.empty_space_front, slot_distance(2));
+        // drain the first two items by running to front and removing
+        run_distance(&mut belt, slot_distance(2));
+        assert_eq!(belt.empty_space_front, 0);
+        let drained1 = belt.remove_item().expect("expected first item");
+        assert_eq!(drained1, sample_stack(1));
+        run_distance(&mut belt, slot_distance(1));
+        let drained2 = belt.remove_item().expect("expected second item");
+        assert_eq!(drained2, sample_stack(2));
         assert_eq!(belt.items[0].stack, sample_stack(3));
         assert_eq!(belt.items[0].group_size, 1);
-        assert_eq!(
-            belt.items[0].next_item_dist,
-            Some(slot_distance(1)),
-            "gap between first remaining item and next group should have propagated without compaction"
-        );
         assert_eq!(belt.item_count(), 4);
 
         // now squeeze the residual 4 items into one group
@@ -1302,74 +1139,6 @@ mod tests {
         assert_eq!(removed_second, stack);
         assert!(belt.is_empty());
         assert_eq!(belt.item_count(), 0);
-    }
-
-    #[test]
-    fn remove_items_partially_consumes_multiplicity() {
-        let mut belt = belt_with_slots(8, 1);
-        // Start: empty length-8 belt (speed 1) where a duplicated stack will only be partially removed.
-        let stack = sample_stack(77);
-
-        assert!(belt.add_item(stack.clone()));
-        run_distance(&mut belt, slot_distance(1));
-        assert!(belt.add_item(stack.clone()));
-
-        // Compact and bring the merged stack to the front.
-        belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
-        let to_front = belt.empty_space_front;
-        if to_front > 0 {
-            run_distance(&mut belt, to_front);
-        }
-
-        let head = belt.items.front().expect("expected merged head");
-        assert_eq!(head.stack.multiplicity, 2);
-        assert_eq!(belt.empty_space_front, 0);
-
-        let prior_back = belt.empty_space_back;
-        let removed = belt.remove_while_run(Ticks::from(slot_distance(1)), None, None);
-        assert_eq!(removed, vec![stack.clone()]);
-
-        let head = belt.items.front().expect("expected remaining stack");
-        assert_eq!(head.stack.multiplicity, 1);
-        assert_eq!(belt.empty_space_front, 0);
-        assert_eq!(belt.empty_space_back, prior_back + slot_distance(1));
-    }
-
-    #[test]
-    fn remove_items_consumes_entire_multiplicity_stack() {
-        let mut belt = belt_with_slots(10, 1);
-        // Start: empty length-10 belt (speed 1) with two identical stacks followed by a distinct one.
-        let stack_a = sample_stack(55);
-        let stack_b = sample_stack(56);
-
-        assert!(belt.add_item(stack_a.clone()));
-        run_distance(&mut belt, slot_distance(1));
-        assert!(belt.add_item(stack_a.clone()));
-        run_distance(&mut belt, slot_distance(3));
-        assert!(belt.add_item(stack_b.clone()));
-
-        // Merge identical stacks and position them at the front.
-        belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
-        let to_front = belt.empty_space_front;
-        if to_front > 0 {
-            run_distance(&mut belt, to_front);
-        }
-
-        let head = belt.items.front().expect("expected merged head");
-        assert_eq!(head.stack.multiplicity, 2);
-        assert_eq!(belt.item_count(), 3);
-
-        let prior_back = belt.empty_space_back;
-        let removed = belt.remove_while_run(Ticks::from(slot_distance(2)), None, None);
-        let mut expected_removed = stack_a.clone();
-        expected_removed.multiplicity = 2;
-        assert_eq!(removed, vec![expected_removed]);
-
-        let next = belt.items.front().expect("expected trailing stack");
-        assert_eq!(next.stack, stack_b);
-        assert_eq!(next.group_size, 1);
-        assert_eq!(belt.empty_space_back, prior_back + slot_distance(2));
-        assert_eq!(belt.item_count(), 1);
     }
 
     #[test]

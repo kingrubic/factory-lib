@@ -1,6 +1,5 @@
 use crate::logistics::{Belt, BeltId, Stack};
-use crate::scheduling::SleepState;
-use crate::types::{ITEM_SIZE, Runnable};
+use crate::types::ITEM_SIZE;
 
 /// Identifier for a router within a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,16 +111,6 @@ impl RouterArrays {
     pub fn clear_awake(&mut self, id: RouterId) {
         if let Some(slot) = self.is_awake.get_mut(id.0) {
             *slot = false;
-        }
-    }
-
-    /// Returns a SleepState struct for the given router (for API compatibility).
-    /// Routers don't have timed wakes, so wake_at_tick is always None.
-    pub fn sleep_state(&self, id: RouterId) -> SleepState {
-        SleepState {
-            is_awake: self.is_awake.get(id.0).copied().unwrap_or(true),
-            wake_at_tick: None,
-            last_computed_tick: 0,
         }
     }
 
@@ -260,6 +249,14 @@ impl<'a> Router<'a> {
     /// Returns the current round-robin indices (input, output).
     pub fn rr_indices(&self) -> (usize, usize) {
         (self.input_rr_index, self.output_rr_index)
+    }
+
+    /// Advances the router by a single tick.
+    /// Belts need to be run separately - without running the belts, no new items
+    /// will arrive at the router inputs, and no items will be moved along the
+    /// belts after being output by the router.
+    pub fn run(&mut self) {
+        self.run_once();
     }
 
     /// Runs a single tick of the router. Only the belt ends are touched: items are read from
@@ -405,16 +402,6 @@ impl<'a> Router<'a> {
         }
 
         false
-    }
-}
-
-impl Runnable for Router<'_> {
-    /// Advances the router by a single tick.
-    /// Belts need to be run separately - without running the belts, no new items
-    /// will arrive at the router inputs, and no items will be moved along the
-    /// belts after being output by the router.
-    fn run(&mut self) {
-        self.run_once();
     }
 }
 

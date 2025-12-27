@@ -12,21 +12,6 @@ pub type Power = u64;
 /// Number of simulation ticks.
 pub type Ticks = u64;
 
-/// A factory component that can be advanced by a single tick.
-///
-/// This trait is implemented by components that perform work over time,
-/// such as belts (moving items), factories (producing items), and routers
-/// (distributing items). Each tick represents a discrete time step in the
-/// simulation.
-pub trait Runnable {
-    /// Advances the component by a single tick.
-    ///
-    /// The component should process as much work as possible within a
-    /// single tick. Components may stall if they lack inputs, outputs,
-    /// or other resources needed to continue.
-    fn run(&mut self);
-}
-
 /*
  * The size of a single item in world units.
  * This value should remain a power of two for performance reasons.
