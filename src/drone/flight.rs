@@ -20,10 +20,8 @@ pub enum DroneFlightState {
     /// At destination, loading backhaul cargo.
     LoadingBackhaul,
     /// Returning to owner station (with or without backhaul).
-    Returning {
-        /// Tick when the drone will arrive at owner station.
-        return_arrival: Ticks,
-    },
+    /// Arrival tick is stored in the `arrival_ticks` array, not here.
+    Returning,
 }
 
 /// Cargo carried by a drone.
@@ -315,8 +313,8 @@ impl FlightArrays {
             if !self.is_active[i] {
                 continue;
             }
-            if let DroneFlightState::Returning { return_arrival } = self.states[i]
-                && return_arrival <= current_tick
+            if self.states[i] == DroneFlightState::Returning
+                && self.arrival_ticks[i] <= current_tick
             {
                 completed.push(CompletedFlight {
                     flight_id: FlightId(i),

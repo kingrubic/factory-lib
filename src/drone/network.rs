@@ -242,7 +242,7 @@ impl DroneNetwork {
             let return_arrival = current_tick.wrapping_add(travel_ticks);
 
             // Transition flight to returning state
-            flights.set_state(flight_id, DroneFlightState::Returning { return_arrival });
+            flights.set_state(flight_id, DroneFlightState::Returning);
             flights.set_arrival_tick(flight_id, return_arrival);
         }
 

@@ -433,7 +433,7 @@ pub fn process_arrived_flights(
         let return_arrival = current_tick.wrapping_add(travel_ticks);
 
         // Transition flight to returning state
-        flights.set_state(flight_id, DroneFlightState::Returning { return_arrival });
+        flights.set_state(flight_id, DroneFlightState::Returning);
         flights.set_arrival_tick(flight_id, return_arrival);
     }
 }
@@ -665,7 +665,7 @@ mod tests {
         let flight_id = crate::types::FlightId(0);
         assert!(matches!(
             flights.state(flight_id),
-            Some(DroneFlightState::Returning { .. })
+            Some(DroneFlightState::Returning)
         ));
     }
 
@@ -926,7 +926,7 @@ mod tests {
         let flight_id = crate::types::FlightId(0);
         assert!(matches!(
             flights.state(flight_id),
-            Some(DroneFlightState::Returning { .. })
+            Some(DroneFlightState::Returning)
         ));
 
         // Process return to station 1
