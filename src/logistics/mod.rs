@@ -9,7 +9,7 @@ pub mod storage;
 
 // Re-export the main types for easier access
 pub use belt::{Belt, BeltEndpoints, BeltId, BeltRunResult};
-pub use buffer::Buffer;
+pub use buffer::{BeltSink, BeltSource, Buffer};
 pub use buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };

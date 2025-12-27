@@ -1,5 +1,5 @@
 use crate::logistics::Stack;
-use crate::logistics::buffer::Buffer;
+use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::types::ItemType;
 use std::collections::{HashMap, VecDeque};
 
@@ -245,6 +245,55 @@ impl Buffer for Storage {
 
     fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
         Storage::pull(self, max_stacks, stack_size)
+    }
+}
+
+impl BeltSink for Storage {
+    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        if stack.item_count > self.stack_limit_for(stack.item_type) {
+            return 0;
+        }
+
+        let mut capacity = self.free_slots();
+
+        // If the tail slot matches the item type and has room, we can squeeze one extra stack in.
+        if let Some(back) = self.slots.back()
+            && back.item_type == stack.item_type
+            && back.multiplicity == 1
+        {
+            let limit = self.stack_limit_for(stack.item_type);
+            if back.item_count < limit {
+                capacity = capacity.saturating_add(1);
+            }
+        }
+
+        capacity
+    }
+
+    fn accept_stack(&mut self, stack: &Stack) -> bool {
+        if stack.item_count > self.stack_limit_for(stack.item_type) {
+            return false;
+        }
+
+        let mut remaining = stack.multiplicity;
+        while remaining > 0 {
+            let leftover = self.push(stack.item_type, stack.item_count);
+            if leftover != 0 {
+                return false;
+            }
+            remaining -= 1;
+        }
+        true
+    }
+}
+
+impl BeltSource for Storage {
+    fn has_items(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+        self.pull(max_stacks, u16::MAX)
     }
 }
 

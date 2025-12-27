@@ -1,5 +1,5 @@
 use crate::logistics::Stack;
-use crate::logistics::buffer::Buffer;
+use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::types::ItemType;
 
 #[derive(Debug, Clone)]
@@ -349,6 +349,16 @@ impl Buffer for BufferedInputConnection {
     }
 }
 
+impl BeltSink for BufferedInputConnection {
+    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        Connection::max_acceptable_stacks(self, stack)
+    }
+
+    fn accept_stack(&mut self, stack: &Stack) -> bool {
+        Connection::accept_stack(self, stack)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BufferedOutputConnection {
     state: ConnectionState,
@@ -603,6 +613,28 @@ impl Buffer for BufferedOutputConnection {
     }
 }
 
+impl BeltSource for BufferedOutputConnection {
+    fn has_items(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+        match self.take_output_batch(max_stacks) {
+            None => Vec::new(),
+            Some(batch) => {
+                let mut result = Vec::with_capacity(2);
+                if let Some(full) = batch.full_stack {
+                    result.push(full);
+                }
+                if let Some(partial) = batch.partial_stack {
+                    result.push(partial);
+                }
+                result
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OutputBatch {
     pub full_stack: Option<Stack>,
@@ -638,23 +670,32 @@ mod tests {
         let stack_a_small = sample_stack(1, 4);
         let stack_b = sample_stack(2, 1);
 
-        assert!(connection.accept_stack(&stack_a));
+        assert!(Connection::accept_stack(&mut connection, &stack_a));
         assert_eq!(connection.buffered_item_count(), 6);
 
-        assert!(connection.accept_stack(&stack_a_small));
+        assert!(Connection::accept_stack(&mut connection, &stack_a_small));
         assert_eq!(connection.buffered_item_count(), 10);
 
-        assert!(!connection.accept_stack(&sample_stack(1, 1)));
-        assert!(!connection.accept_stack(&stack_b));
+        assert!(!Connection::accept_stack(
+            &mut connection,
+            &sample_stack(1, 1)
+        ));
+        assert!(!Connection::accept_stack(&mut connection, &stack_b));
     }
 
     #[test]
     fn item_filter_blocks_disallowed_items_for_input() {
         let mut connection = BufferedOutputConnection::new(5, 3, Some(vec![1]));
 
-        assert!(connection.accept_stack(&sample_stack(1, 2)));
+        assert!(Connection::accept_stack(
+            &mut connection,
+            &sample_stack(1, 2)
+        ));
         assert_eq!(connection.buffered_item_count(), 2);
-        assert!(!connection.accept_stack(&sample_stack(2, 1)));
+        assert!(!Connection::accept_stack(
+            &mut connection,
+            &sample_stack(2, 1)
+        ));
     }
 
     #[test]
@@ -681,7 +722,7 @@ mod tests {
         let mut stack = sample_stack(1, 2);
         stack.multiplicity = 3;
 
-        assert!(connection.accept_stack(&stack));
+        assert!(Connection::accept_stack(&mut connection, &stack));
         assert_eq!(connection.buffered_item_count(), 6);
     }
 

@@ -1,3 +1,4 @@
+use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, RouterId, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryId};
@@ -2068,7 +2069,7 @@ impl Segment {
             NodeId::Factory(fid) => {
                 if let Some(conn) = self.factory_arrays.input_connection_mut(fid, to_input_idx) {
                     // Try to accept the stack into the input connection
-                    if conn.accept_stack(&stack) {
+                    if Connection::accept_stack(conn, &stack) {
                         // Wake the factory since it received input
                         self.factory_arrays.wake(fid);
                     }
@@ -2398,8 +2399,8 @@ fn endpoints_for_edge<'a>(
                     edge.to.index,
                 );
                 BeltEndpoints {
-                    input: output_conn.map(Into::into),
-                    output: input_conn.map(Into::into),
+                    input: output_conn.map(|c| c as &mut dyn BeltSource),
+                    output: input_conn.map(|c| c as &mut dyn BeltSink),
                 }
             } else {
                 BeltEndpoints {
@@ -2413,12 +2414,12 @@ fn endpoints_for_edge<'a>(
             let input = if edge.from.kind == ConnectionKind::Output {
                 factory_arrays
                     .output_connection_mut(*from_id, edge.from.index)
-                    .map(Into::into)
+                    .map(|c| c as &mut dyn BeltSource)
             } else {
                 None
             };
             let output = if edge.to.kind == ConnectionKind::Input {
-                storages.get_mut(to_id.0).map(Into::into)
+                storages.get_mut(to_id.0).map(|s| s as &mut dyn BeltSink)
             } else {
                 None
             };
@@ -2427,14 +2428,16 @@ fn endpoints_for_edge<'a>(
         // Storage -> Factory
         (NodeId::Storage(from_id), NodeId::Factory(to_id)) => {
             let input = if edge.from.kind == ConnectionKind::Output {
-                storages.get_mut(from_id.0).map(Into::into)
+                storages
+                    .get_mut(from_id.0)
+                    .map(|s| s as &mut dyn BeltSource)
             } else {
                 None
             };
             let output = if edge.to.kind == ConnectionKind::Input {
                 factory_arrays
                     .input_connection_mut(*to_id, edge.to.index)
-                    .map(Into::into)
+                    .map(|c| c as &mut dyn BeltSink)
             } else {
                 None
             };
@@ -2454,12 +2457,12 @@ fn endpoints_for_edge<'a>(
                 if from_idx < to_idx {
                     let (left, right) = storages.split_at_mut(to_idx);
                     let input = if edge.from.kind == ConnectionKind::Output {
-                        left.get_mut(from_idx).map(Into::into)
+                        left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource)
                     } else {
                         None
                     };
                     let output = if edge.to.kind == ConnectionKind::Input {
-                        right.first_mut().map(Into::into)
+                        right.first_mut().map(|s| s as &mut dyn BeltSink)
                     } else {
                         None
                     };
@@ -2467,12 +2470,12 @@ fn endpoints_for_edge<'a>(
                 } else {
                     let (left, right) = storages.split_at_mut(from_idx);
                     let output = if edge.to.kind == ConnectionKind::Input {
-                        left.get_mut(to_idx).map(Into::into)
+                        left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink)
                     } else {
                         None
                     };
                     let input = if edge.from.kind == ConnectionKind::Output {
-                        right.first_mut().map(Into::into)
+                        right.first_mut().map(|s| s as &mut dyn BeltSource)
                     } else {
                         None
                     };

@@ -26,3 +26,37 @@ pub trait Buffer {
     /// Returns a vector of stacks ready for transport.
     fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack>;
 }
+
+/// A sink that receives stacks from a belt (belt output endpoint).
+///
+/// Implementors include `BufferedInputConnection` and `Storage`. This trait
+/// provides a unified interface for belt draining operations, eliminating the
+/// need for match-based dispatch on endpoint types.
+pub trait BeltSink {
+    /// Returns how many copies of this stack can be accepted.
+    ///
+    /// The stack should have `multiplicity=1` to query single-stack acceptance.
+    /// The returned value indicates how many such stacks the sink can receive.
+    fn max_acceptable_stacks(&self, stack: &Stack) -> u32;
+
+    /// Accepts a stack (possibly with `multiplicity > 1`).
+    ///
+    /// Returns `true` if the entire stack was accepted, `false` otherwise.
+    fn accept_stack(&mut self, stack: &Stack) -> bool;
+}
+
+/// A source that provides stacks to a belt (belt input endpoint).
+///
+/// Implementors include `BufferedOutputConnection` and `Storage`. This trait
+/// provides a unified interface for belt filling operations, eliminating the
+/// need for match-based dispatch on endpoint types.
+pub trait BeltSource {
+    /// Returns `true` if there are items available to pull.
+    fn has_items(&self) -> bool;
+
+    /// Pulls up to `max_stacks` from the source for belt insertion.
+    ///
+    /// Returns stacks suitable for appending to a belt. Each stack may have
+    /// `multiplicity > 1` for efficient batch representation.
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack>;
+}
