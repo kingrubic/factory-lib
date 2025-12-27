@@ -13,6 +13,15 @@ pub struct StorageId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SegmentConsumerId(pub usize);
 
+/// Type of power consumer (for wake event routing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerConsumerType {
+    /// Factory with fixed per-tick consumption.
+    Factory(FactoryId),
+    /// Station with variable consumption (per-trip energy).
+    Station(crate::types::StationId),
+}
+
 /// Segment-local energy storage for power consumers.
 /// Data layout is SIMD-friendly with parallel arrays.
 #[derive(Default)]
@@ -21,12 +30,12 @@ pub struct SegmentPowerBuffers {
     energy_buffers: Vec<Energy>,
     /// Maximum capacity per consumer.
     energy_capacities: Vec<Energy>,
-    /// Energy consumed per tick when running.
+    /// Energy consumed per tick when running (0 for variable consumers like stations).
     energy_per_tick: Vec<Energy>,
     /// Which power network each consumer belongs to (None = no power).
     network_ids: Vec<Option<PowerNetworkId>>,
-    /// Mapping from consumer ID to factory ID (for wake events).
-    consumer_to_factory: Vec<FactoryId>,
+    /// Consumer type (factory or station) for wake event routing.
+    consumer_types: Vec<PowerConsumerType>,
     /// Tracks which consumers are waiting for power (couldn't consume last tick).
     waiting_for_power: Vec<bool>,
 }
@@ -38,12 +47,12 @@ impl SegmentPowerBuffers {
             energy_capacities: Vec::new(),
             energy_per_tick: Vec::new(),
             network_ids: Vec::new(),
-            consumer_to_factory: Vec::new(),
+            consumer_types: Vec::new(),
             waiting_for_power: Vec::new(),
         }
     }
 
-    /// Registers a consumer and returns its segment-local ID.
+    /// Registers a factory as a power consumer and returns its segment-local ID.
     pub fn add_consumer(
         &mut self,
         network_id: Option<PowerNetworkId>,
@@ -56,7 +65,27 @@ impl SegmentPowerBuffers {
         self.energy_capacities.push(buffer_capacity);
         self.energy_per_tick.push(energy_per_tick);
         self.network_ids.push(network_id);
-        self.consumer_to_factory.push(factory_id);
+        self.consumer_types
+            .push(PowerConsumerType::Factory(factory_id));
+        self.waiting_for_power.push(false);
+        id
+    }
+
+    /// Registers a station as a power consumer with variable consumption.
+    /// Stations don't have per-tick consumption; they consume energy per trip.
+    pub fn add_station_consumer(
+        &mut self,
+        network_id: Option<PowerNetworkId>,
+        buffer_capacity: Energy,
+        station_id: crate::types::StationId,
+    ) -> SegmentConsumerId {
+        let id = SegmentConsumerId(self.energy_buffers.len());
+        self.energy_buffers.push(0);
+        self.energy_capacities.push(buffer_capacity);
+        self.energy_per_tick.push(0); // Variable consumption, not per-tick
+        self.network_ids.push(network_id);
+        self.consumer_types
+            .push(PowerConsumerType::Station(station_id));
         self.waiting_for_power.push(false);
         id
     }
@@ -108,9 +137,43 @@ impl SegmentPowerBuffers {
         self.waiting_for_power.get(id.0).copied().unwrap_or(false)
     }
 
-    /// Returns the factory ID for a consumer.
+    /// Returns the factory ID for a consumer (if it's a factory).
     pub fn factory_for_consumer(&self, id: SegmentConsumerId) -> Option<FactoryId> {
-        self.consumer_to_factory.get(id.0).copied()
+        match self.consumer_types.get(id.0)? {
+            PowerConsumerType::Factory(fid) => Some(*fid),
+            PowerConsumerType::Station(_) => None,
+        }
+    }
+
+    /// Returns the consumer type for a consumer.
+    pub fn consumer_type(&self, id: SegmentConsumerId) -> Option<PowerConsumerType> {
+        self.consumer_types.get(id.0).copied()
+    }
+
+    /// Consume a variable amount of energy from a consumer's buffer.
+    /// Used for station trip costs. Returns true if successful.
+    pub fn consume_amount(&mut self, id: SegmentConsumerId, amount: Energy) -> bool {
+        let idx = id.0;
+        if idx >= self.energy_buffers.len() {
+            return false;
+        }
+        if self.energy_buffers[idx] >= amount {
+            self.energy_buffers[idx] -= amount;
+            self.waiting_for_power[idx] = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Add energy to a consumer's buffer (for direct charging).
+    pub fn add_energy(&mut self, id: SegmentConsumerId, amount: Energy) {
+        let idx = id.0;
+        if idx >= self.energy_buffers.len() {
+            return;
+        }
+        let capacity = self.energy_capacities[idx];
+        self.energy_buffers[idx] = (self.energy_buffers[idx] + amount).min(capacity);
     }
 
     /// Calculate total demand for a specific network.
@@ -126,17 +189,17 @@ impl SegmentPowerBuffers {
     }
 
     /// Fill buffers for a specific network with proportional share.
-    /// Returns factory IDs that were waiting for power and now have enough to run.
+    /// Returns consumers that were waiting for power and now have enough to run.
     pub fn fill_from_network(
         &mut self,
         network_id: PowerNetworkId,
         available_energy: Energy,
         total_demand: Energy,
-    ) -> Vec<FactoryId> {
-        let mut woken_factories = Vec::new();
+    ) -> Vec<PowerConsumerType> {
+        let mut woken_consumers = Vec::new();
 
         if total_demand == 0 || available_energy == 0 {
-            return woken_factories;
+            return woken_consumers;
         }
 
         for i in 0..self.network_ids.len() {
@@ -159,14 +222,20 @@ impl SegmentPowerBuffers {
                 }
 
                 // Check if this consumer was waiting and now has enough power
-                let can_consume_now = self.energy_buffers[i] >= self.energy_per_tick[i];
+                // For factories: check per_tick consumption
+                // For stations: any energy means they can potentially run
+                let can_consume_now = if self.energy_per_tick[i] > 0 {
+                    self.energy_buffers[i] >= self.energy_per_tick[i]
+                } else {
+                    self.energy_buffers[i] > 0
+                };
                 if was_waiting && !could_consume_before && can_consume_now {
-                    woken_factories.push(self.consumer_to_factory[i]);
+                    woken_consumers.push(self.consumer_types[i]);
                 }
             }
         }
 
-        woken_factories
+        woken_consumers
     }
 
     /// Returns the current buffer level for a consumer.
@@ -294,6 +363,8 @@ impl BeltSleepArrays {
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
+    /// Station slot for drone logistics (world-level, belt transfers handled by World).
+    StationSlot(crate::types::StationId, crate::types::StationSlotId),
 }
 
 /// A sink can be either a node (factory/storage) or an edge (belt).
@@ -605,6 +676,9 @@ impl Segment {
             NodeId::Storage(_) => {
                 // Storages are passive containers, no action needed
             }
+            NodeId::StationSlot(_, _) => {
+                // Station slots are handled at World level, not in segment execution
+            }
         }
     }
 
@@ -657,11 +731,15 @@ impl Segment {
             && let Some(edge) = edge
         {
             // Wake the destination node (set both is_awake flag and bitmap)
+            // Station slots are handled at World level, so skip waking them here
             let component = match edge.to.node {
-                NodeId::Factory(fid) => ComponentId::Factory(fid),
-                NodeId::Storage(sid) => ComponentId::Storage(sid),
+                NodeId::Factory(fid) => Some(ComponentId::Factory(fid)),
+                NodeId::Storage(sid) => Some(ComponentId::Storage(sid)),
+                NodeId::StationSlot(_, _) => None, // Handled at World level
             };
-            self.wake_component_with_flag(component);
+            if let Some(comp) = component {
+                self.wake_component_with_flag(comp);
+            }
         }
     }
 
@@ -744,6 +822,11 @@ impl Segment {
             WakeEvent::PowerAvailable { factory } => {
                 self.wake_component_with_flag(ComponentId::Factory(factory));
             }
+            // Drone logistics events are handled at World level, not in segment
+            WakeEvent::DroneArrived { .. }
+            | WakeEvent::DroneReturned { .. }
+            | WakeEvent::StationSlotSpaceAvailable { .. }
+            | WakeEvent::StationPowerAvailable { .. } => {}
         }
     }
 
@@ -754,7 +837,8 @@ impl Segment {
             ComponentId::Factory(id) => self.factory_arrays.wake(id),
             ComponentId::Belt(id) => self.belt_sleep_arrays.wake(id),
             ComponentId::Router(id) => self.router_arrays.wake(id),
-            ComponentId::Storage(_) => {} // Storages are passive
+            ComponentId::Storage(_) => {}        // Storages are passive
+            ComponentId::StationSlot(_, _) => {} // Handled at World level
         }
         // Also set the wake_bitmap bit
         self.wake_component_in_bitmap(component);
@@ -767,6 +851,9 @@ impl Segment {
             ComponentId::Belt(id) => self.belt_order_index(id),
             ComponentId::Router(id) => self.router_order_index(id),
             ComponentId::Storage(id) => self.node_order_index(NodeId::Storage(id)),
+            ComponentId::StationSlot(station_id, slot_id) => {
+                self.node_order_index(NodeId::StationSlot(station_id, slot_id))
+            }
         };
         if let Some(idx) = idx {
             self.wake_in_bitmap(idx);
@@ -1051,10 +1138,13 @@ impl Segment {
                 }
                 ExecutionStep::Node(node_id) => {
                     let flat_idx = match node_id {
-                        NodeId::Factory(fid) => fid.0,
-                        NodeId::Storage(sid) => self.factory_arrays.len() + sid.0,
+                        NodeId::Factory(fid) => Some(fid.0),
+                        NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.0),
+                        NodeId::StationSlot(_, _) => None, // Not indexed segment-locally
                     };
-                    if flat_idx < self.node_to_order_index.len() {
+                    if let Some(flat_idx) = flat_idx
+                        && flat_idx < self.node_to_order_index.len()
+                    {
                         self.node_to_order_index[flat_idx] = idx;
                     }
                 }
@@ -1084,13 +1174,16 @@ impl Segment {
     #[inline]
     fn node_order_index(&self, node_id: NodeId) -> Option<usize> {
         let flat_idx = match node_id {
-            NodeId::Factory(fid) => fid.0,
-            NodeId::Storage(sid) => self.factory_arrays.len() + sid.0,
+            NodeId::Factory(fid) => Some(fid.0),
+            NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.0),
+            NodeId::StationSlot(_, _) => None, // Not indexed segment-locally
         };
-        self.node_to_order_index
-            .get(flat_idx)
-            .copied()
-            .filter(|&idx| idx != usize::MAX)
+        flat_idx.and_then(|idx| {
+            self.node_to_order_index
+                .get(idx)
+                .copied()
+                .filter(|&i| i != usize::MAX)
+        })
     }
 
     /// Wakes a component in the wake bitmap by its execution order index.
@@ -1451,6 +1544,12 @@ fn endpoints_for_edge<'a>(
                 }
             }
         }
+        // Station slots: belt transfers handled at World level, not in segment
+        // Return None endpoints so the belt just moves items internally
+        (NodeId::StationSlot(_, _), _) | (_, NodeId::StationSlot(_, _)) => BeltEndpoints {
+            input: None,
+            output: None,
+        },
     }
 }
 

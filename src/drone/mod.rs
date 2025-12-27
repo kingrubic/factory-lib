@@ -1,0 +1,31 @@
+//! Drone logistics system for point-to-point item transport between stations.
+//!
+//! This module implements a logistics station and drone delivery system inspired
+//! by Dyson Sphere Program. Stations are world-level entities that exchange items
+//! via drones within networks.
+//!
+//! # Key Components
+//!
+//! - [`Station`](station) - Logistics stations with storage slots and drone fleets
+//! - [`Flight`](flight) - In-flight drone tracking and cargo management
+//! - [`DroneNetwork`](network) - Network-scoped supply/demand matching
+//! - [`Scheduling`](scheduling) - Trip scheduling algorithms
+//!
+//! # Design
+//!
+//! - Stations are world-level entities bound to segments for belt integration
+//! - Hybrid pull/push scheduling: demanders pull first, suppliers push as fallback
+//! - Distance-based matching: closest station is preferred
+//! - Opportunistic backhaul: drones check for return cargo at destination
+
+pub mod flight;
+pub mod network;
+pub mod scheduling;
+pub mod station;
+
+pub use flight::{DroneFlightState, FlightArrays};
+pub use network::DroneNetwork;
+pub use scheduling::{
+    process_arrived_flights, process_return_arrivals, schedule_trips_for_network,
+};
+pub use station::{SlotMode, StationArrays, StationSlotConfig, StationSlotState};

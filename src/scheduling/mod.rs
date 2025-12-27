@@ -16,6 +16,8 @@ pub enum ComponentId {
     Belt(BeltId),
     Router(RouterId),
     Storage(StorageId),
+    /// Station slot for drone logistics (handled at World level).
+    StationSlot(crate::types::StationId, crate::types::StationSlotId),
 }
 
 /// A step in the linear execution order.
@@ -33,13 +35,17 @@ pub enum ExecutionStep {
 
 impl ExecutionStep {
     /// Returns a unique ID for deterministic ordering within SCCs.
-    /// IDs are ordered: Belts < Routers < Factories < Storages
+    /// IDs are ordered: Belts < Routers < Factories < Storages < StationSlots
     pub fn ordering_key(&self) -> (u8, usize) {
         match self {
             ExecutionStep::Belt(id) => (0, id.0),
             ExecutionStep::Router(id) => (1, id.0),
             ExecutionStep::Node(NodeId::Factory(id)) => (2, id.0),
             ExecutionStep::Node(NodeId::Storage(id)) => (3, id.0),
+            ExecutionStep::Node(NodeId::StationSlot(station_id, slot_id)) => {
+                // Combine station and slot for unique ordering
+                (4, station_id.0 * 1000 + slot_id.0)
+            }
         }
     }
 }
@@ -73,6 +79,9 @@ impl From<crate::world::segment::NodeId> for ComponentId {
         match node {
             crate::world::segment::NodeId::Factory(id) => ComponentId::Factory(id),
             crate::world::segment::NodeId::Storage(id) => ComponentId::Storage(id),
+            crate::world::segment::NodeId::StationSlot(station_id, slot_id) => {
+                ComponentId::StationSlot(station_id, slot_id)
+            }
         }
     }
 }
@@ -153,6 +162,18 @@ pub enum WakeEvent {
     SpaceAtBack { belt: BeltId },
     /// Power became available for a factory that was starving.
     PowerAvailable { factory: FactoryId },
+    // --- Drone logistics events (handled at World level) ---
+    /// A drone has arrived at a station with cargo.
+    DroneArrived { station: crate::types::StationId },
+    /// A drone has returned to its owner station (drone now available).
+    DroneReturned { station: crate::types::StationId },
+    /// Space became available in a station slot (can receive more cargo).
+    StationSlotSpaceAvailable {
+        station: crate::types::StationId,
+        slot: crate::types::StationSlotId,
+    },
+    /// Power became available for a station that was starving.
+    StationPowerAvailable { station: crate::types::StationId },
 }
 
 /// Entry in the deferred wake queue, ordered by tick (min-heap).

@@ -7,7 +7,7 @@ use crate::power::generator::{
 };
 use crate::scheduling::WakeEvent;
 use crate::types::{Energy, Ticks};
-use crate::world::segment::Segment;
+use crate::world::segment::{PowerConsumerType, Segment};
 
 /// Identifier for a power network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,19 +121,30 @@ impl PowerNetwork {
             return;
         }
 
-        // Fill segment buffers and collect factories to wake
+        // Fill segment buffers and collect consumers to wake
         for segment in segments.iter_mut() {
-            let woken_factories = segment.power_buffers_mut().fill_from_network(
+            let woken_consumers = segment.power_buffers_mut().fill_from_network(
                 network_id,
                 self.available_energy,
                 total_demand,
             );
 
-            // Queue wake events for factories that now have power
-            for factory_id in woken_factories {
-                segment.wake_queue_mut().push(WakeEvent::PowerAvailable {
-                    factory: factory_id,
-                });
+            // Queue wake events for consumers that now have power
+            for consumer in woken_consumers {
+                match consumer {
+                    PowerConsumerType::Factory(factory_id) => {
+                        segment.wake_queue_mut().push(WakeEvent::PowerAvailable {
+                            factory: factory_id,
+                        });
+                    }
+                    PowerConsumerType::Station(station_id) => {
+                        segment
+                            .wake_queue_mut()
+                            .push(WakeEvent::StationPowerAvailable {
+                                station: station_id,
+                            });
+                    }
+                }
             }
         }
 

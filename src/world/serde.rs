@@ -1040,6 +1040,9 @@ impl SegmentSchema {
             match node {
                 NodeId::Factory(FactoryId(i)) => factory_names.get(*i).cloned().unwrap_or_default(),
                 NodeId::Storage(StorageId(i)) => storage_names.get(*i).cloned().unwrap_or_default(),
+                NodeId::StationSlot(station_id, slot_id) => {
+                    format!("station_{}_slot_{}", station_id.0, slot_id.0)
+                }
             }
         };
 
@@ -1121,6 +1124,21 @@ impl SegmentSchema {
             }
             if let Some(&i) = storage_indices.get(name) {
                 return Ok(NodeId::Storage(StorageId(i)));
+            }
+            // Try parsing station slot format: "station_{station_id}_slot_{slot_id}"
+            if name.starts_with("station_") {
+                let parts: Vec<&str> = name.split('_').collect();
+                if parts.len() == 4
+                    && parts[0] == "station"
+                    && parts[2] == "slot"
+                    && let (Ok(station_id), Ok(slot_id)) =
+                        (parts[1].parse::<usize>(), parts[3].parse::<usize>())
+                {
+                    return Ok(NodeId::StationSlot(
+                        crate::types::StationId(station_id),
+                        crate::types::StationSlotId(slot_id),
+                    ));
+                }
             }
             Err(SegmentSerdeError::NodeNotFound(name.to_string()))
         };
