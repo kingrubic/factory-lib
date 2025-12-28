@@ -1,5 +1,6 @@
 use crate::execution::{ComponentId, ExecutionStep, WakeEvent, WakeQueue};
 use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::buffered_connection::Connection;
 use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, RouterId, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryId};
@@ -156,6 +157,11 @@ impl SegmentPowerBuffers {
         self.consumer_types.get(id.0).copied()
     }
 
+    /// Returns the power network ID for a consumer.
+    pub fn network_id(&self, id: SegmentConsumerId) -> Option<PowerNetworkId> {
+        self.network_ids.get(id.0).copied().flatten()
+    }
+
     /// Consume a variable amount of energy from a consumer's buffer.
     /// Used for station trip costs. Returns true if successful.
     pub fn consume_amount(&mut self, id: SegmentConsumerId, amount: Energy) -> bool {
@@ -180,6 +186,16 @@ impl SegmentPowerBuffers {
         }
         let capacity = self.energy_capacities[idx];
         self.energy_buffers[idx] = (self.energy_buffers[idx] + amount).min(capacity);
+    }
+
+    /// Returns the number of consumers in this segment.
+    pub fn len(&self) -> usize {
+        self.energy_buffers.len()
+    }
+
+    /// Returns true if there are no consumers.
+    pub fn is_empty(&self) -> bool {
+        self.energy_buffers.is_empty()
     }
 
     /// Calculate total demand for a specific network.
@@ -1237,12 +1253,12 @@ impl Segment {
         // Validate not cycle-only
         if result.source_nodes.is_empty() {
             result.errors.push(ValidationError::NoSourceNodes {
-                cycle_sccs: Vec::new(), // TODO: Compute actual SCCs
+                cycle_sccs: flow_graph.compute_cycle_sccs(),
             });
         }
         if result.dest_nodes.is_empty() {
             result.errors.push(ValidationError::NoDestNodes {
-                cycle_sccs: Vec::new(), // TODO: Compute actual SCCs
+                cycle_sccs: flow_graph.compute_cycle_sccs(),
             });
         }
 
@@ -1746,8 +1762,28 @@ impl Segment {
                 // Soft mode: decompile and fall through to interpreted execution
                 self.compiled_state = None;
             } else if compiled.is_interrupted() {
-                // Hard mode: segment is sleeping, skip execution
-                // TODO: Check wake conditions and resume if satisfied
+                // Hard mode: check if resumption conditions are now satisfied
+                if self.check_resumption_conditions() {
+                    // Resume compiled execution
+                    if let Some(ref mut compiled) = self.compiled_state {
+                        compiled.resume();
+                    }
+                    self.run_compiled();
+                    return;
+                }
+                // Still interrupted, skip execution
+                return;
+            } else if compiled.is_waiting_for_power() {
+                // Hard mode: waiting for power - check if all factories now have power
+                // TODO: Replace this polling with lazy evaluation wake events
+                if self.check_compiled_power_available() {
+                    if let Some(ref mut compiled) = self.compiled_state {
+                        compiled.set_waiting_for_power(false);
+                    }
+                    self.run_compiled();
+                    return;
+                }
+                // Still waiting for power, skip execution
                 return;
             } else if compiled.is_running() {
                 // Compiled mode: run compiled execution
@@ -1758,6 +1794,123 @@ impl Segment {
 
         // Fall through to interpreted execution
         self.run_interpreted();
+    }
+
+    /// Checks if the conditions for resuming from an interrupted state are satisfied.
+    ///
+    /// Returns true if the interruption conditions have been resolved:
+    /// - MissingInput: Input connection now has enough items
+    /// - BlockedOutput: Output connection now has space
+    /// - InsufficientPower: Power buffer now has enough energy
+    fn check_resumption_conditions(&self) -> bool {
+        let Some(ref compiled) = self.compiled_state else {
+            return false;
+        };
+        let Some(reason) = compiled.interruption_reason() else {
+            return false;
+        };
+
+        match reason {
+            crate::execution::InterruptionReason::MissingInput {
+                node,
+                conn_idx,
+                needed,
+                ..
+            } => {
+                // Check if input connection now has enough items
+                match node {
+                    NodeId::Factory(factory_id) => {
+                        if let Some(conn) = self
+                            .factory_arrays
+                            .input_connections(*factory_id)
+                            .get(*conn_idx)
+                        {
+                            conn.buffered_item_count() as u32 >= *needed
+                        } else {
+                            false
+                        }
+                    }
+                    NodeId::Storage(_) => {
+                        // Storage doesn't have input connections in the same way
+                        // For now, assume it's satisfied
+                        true
+                    }
+                    NodeId::StationSlot(_, _) => true,
+                }
+            }
+            crate::execution::InterruptionReason::BlockedOutput {
+                node,
+                conn_idx,
+                blocked,
+                ..
+            } => {
+                // Check if output connection now has space
+                match node {
+                    NodeId::Factory(factory_id) => {
+                        if let Some(conn) = self
+                            .factory_arrays
+                            .output_connections(*factory_id)
+                            .get(*conn_idx)
+                        {
+                            conn.max_acceptable_item_count() as u32 >= *blocked
+                        } else {
+                            false
+                        }
+                    }
+                    NodeId::Storage(_) => {
+                        // Storage doesn't have output connections in the same way
+                        true
+                    }
+                    NodeId::StationSlot(_, _) => true,
+                }
+            }
+            crate::execution::InterruptionReason::InsufficientPower {
+                network_id,
+                required,
+                ..
+            } => {
+                // Check if any consumer on this network now has enough power
+                // We check if the total energy across all consumers on this network >= required
+                let total_energy: Energy = (0..self.power_buffers.len())
+                    .filter(|&i| {
+                        self.power_buffers
+                            .network_id(SegmentConsumerId(i))
+                            .is_some_and(|nid| nid == *network_id)
+                    })
+                    .map(|i| self.power_buffers.energy_buffer(SegmentConsumerId(i)))
+                    .sum();
+                total_energy >= *required
+            }
+        }
+    }
+
+    /// Checks if all factories in the compiled segment have enough power to run.
+    ///
+    /// Returns true if all powered factories can consume their per-tick energy.
+    /// This is used for polling power availability when the compiled segment
+    /// is waiting for power (hard mode).
+    ///
+    /// TODO: Replace this polling with lazy evaluation wake events for power
+    /// availability, similar to how individual factories use PowerAvailable events.
+    fn check_compiled_power_available(&self) -> bool {
+        if self.compiled_state.is_none() {
+            return false;
+        }
+
+        // Check all factories in the compiled segment
+        for fid in 0..self.factory_arrays.len() {
+            let factory_id = FactoryId(fid);
+
+            // Only check factories that have power requirements
+            // All factories (source, dest, or intermediate) need power to run
+            if let Some(cid) = self.factory_arrays.power_consumer_id(factory_id)
+                && !self.power_buffers.can_consume(cid)
+            {
+                return false;
+            }
+        }
+
+        true
     }
 
     /// Interpreted execution mode (per-tick component execution).
@@ -1807,6 +1960,16 @@ impl Segment {
     ///   but skip checking internal inputs (they're "provided" by the segment)
     /// - Intermediate factories: don't execute, but still consume power
     fn run_compiled(&mut self) {
+        // Check if all factories have enough power to run this tick BEFORE taking state.
+        // If not, set the waiting_for_power flag and pause the entire segment.
+        // TODO: Replace this polling with lazy evaluation wake events for power.
+        if !self.check_compiled_power_available() {
+            if let Some(ref mut compiled) = self.compiled_state {
+                compiled.set_waiting_for_power(true);
+            }
+            return;
+        }
+
         // Must have compiled state
         let Some(compiled) = self.compiled_state.take() else {
             return;
@@ -1818,6 +1981,8 @@ impl Segment {
 
         // Drain power from intermediate factories (not source or dest)
         // They don't execute but still consume power to maintain parity with interpreted mode
+        // TODO: when we migrate to wake lists, we can skip iterating over all the factories and
+        // only check those that are "awake" or active in some way.
         for fid in 0..self.factory_arrays.len() {
             let factory_id = FactoryId(fid);
             let node_id = NodeId::Factory(factory_id);
@@ -3993,6 +4158,386 @@ mod tests {
             dest_output.buffered_item_count(),
             5, // Dest produces 5 items
             "Dest should have emitted 5 items to external output"
+        );
+    }
+
+    #[test]
+    fn hard_mode_resumes_when_input_condition_met() {
+        use crate::execution::{CompilationMode, InterruptionReason};
+        use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+        use crate::production::{FactoryArrays, FactoryCoreParams};
+        use crate::types::ItemBatch;
+
+        // Create a simple segment with source factory that needs external input
+        let mut factory_arrays = FactoryArrays::new();
+
+        // Source factory: consumes 5 of item type 1, produces 5 of item type 2
+        factory_arrays.add_factory(FactoryCoreParams {
+            ticks_per_cycle: 10,
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 5,
+            }],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 5,
+            }],
+            input_connections: vec![BufferedInputConnection::new(20, None)],
+            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
+        });
+
+        let edges = vec![];
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], edges);
+
+        // Compile the segment in hard mode
+        segment.compiled_state = Some(crate::execution::CompiledSegmentState::new(
+            CompilationMode::Hard,
+            vec![NodeId::Factory(FactoryId(0))],
+            vec![NodeId::Factory(FactoryId(0))],
+        ));
+
+        // Simulate interruption due to missing input
+        if let Some(ref mut compiled) = segment.compiled_state {
+            compiled.interrupt(
+                InterruptionReason::MissingInput {
+                    node: NodeId::Factory(FactoryId(0)),
+                    conn_idx: 0,
+                    item_type: 1,
+                    needed: 5,
+                    available: 0,
+                },
+                10,
+            );
+        }
+
+        // Verify segment is interrupted
+        assert!(
+            segment.compiled_state.as_ref().unwrap().is_interrupted(),
+            "Should be interrupted"
+        );
+
+        // Run - should still be interrupted (no items)
+        segment.run();
+        assert!(
+            segment.compiled_state.as_ref().unwrap().is_interrupted(),
+            "Should still be interrupted"
+        );
+
+        // Add items to the input connection
+        segment
+            .factory_arrays
+            .input_connection_mut(FactoryId(0), 0)
+            .unwrap()
+            .inc_item_count(1, 5);
+
+        // Run - should resume
+        segment.run();
+
+        // Should no longer be interrupted (resumed to running)
+        assert!(
+            segment.compiled_state.as_ref().unwrap().is_running(),
+            "Should have resumed to running state"
+        );
+    }
+
+    #[test]
+    fn hard_mode_resumes_when_output_condition_met() {
+        use crate::execution::{CompilationMode, InterruptionReason};
+        use crate::logistics::BufferedOutputConnection;
+        use crate::production::{FactoryArrays, FactoryCoreParams};
+        use crate::types::ItemBatch;
+
+        // Create a segment with dest factory that has blocked output
+        let mut factory_arrays = FactoryArrays::new();
+
+        // Dest factory: produces 5 of item type 2
+        factory_arrays.add_factory(FactoryCoreParams {
+            ticks_per_cycle: 10,
+            input_requirements: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 5,
+            }],
+            input_connections: vec![],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+        });
+
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+
+        // Compile in hard mode
+        segment.compiled_state = Some(crate::execution::CompiledSegmentState::new(
+            CompilationMode::Hard,
+            vec![NodeId::Factory(FactoryId(0))],
+            vec![NodeId::Factory(FactoryId(0))],
+        ));
+
+        // Fill the output buffer to cause a blocked output condition
+        segment
+            .factory_arrays
+            .output_connection_mut(FactoryId(0), 0)
+            .unwrap()
+            .inc_item_count(2, 10); // Fill to capacity
+
+        // Simulate interruption due to blocked output
+        if let Some(ref mut compiled) = segment.compiled_state {
+            compiled.interrupt(
+                InterruptionReason::BlockedOutput {
+                    node: NodeId::Factory(FactoryId(0)),
+                    conn_idx: 0,
+                    item_type: 2,
+                    blocked: 5,
+                },
+                10,
+            );
+        }
+
+        // Verify segment is interrupted
+        assert!(
+            segment.compiled_state.as_ref().unwrap().is_interrupted(),
+            "Should be interrupted"
+        );
+
+        // Run - should still be interrupted (output full)
+        segment.run();
+        assert!(
+            segment.compiled_state.as_ref().unwrap().is_interrupted(),
+            "Should still be interrupted with full output"
+        );
+
+        // Clear the output buffer to make space
+        segment
+            .factory_arrays
+            .output_connection_mut(FactoryId(0), 0)
+            .unwrap()
+            .dec_item_count(10);
+
+        // Run - should resume
+        segment.run();
+
+        // Should no longer be interrupted
+        assert!(
+            segment.compiled_state.as_ref().unwrap().is_running(),
+            "Should have resumed to running state"
+        );
+    }
+
+    #[test]
+    fn soft_mode_decompiles_on_interruption() {
+        use crate::execution::{CompilationMode, InterruptionReason};
+        use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+        use crate::production::{FactoryArrays, FactoryCoreParams};
+        use crate::types::ItemBatch;
+
+        // Create a simple segment
+        let mut factory_arrays = FactoryArrays::new();
+
+        factory_arrays.add_factory(FactoryCoreParams {
+            ticks_per_cycle: 10,
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 5,
+            }],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 5,
+            }],
+            input_connections: vec![BufferedInputConnection::new(20, None)],
+            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
+        });
+
+        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+
+        // Compile in soft mode
+        segment.compiled_state = Some(crate::execution::CompiledSegmentState::new(
+            CompilationMode::Soft,
+            vec![NodeId::Factory(FactoryId(0))],
+            vec![NodeId::Factory(FactoryId(0))],
+        ));
+
+        // Simulate interruption (soft mode should mark for decompilation)
+        if let Some(ref mut compiled) = segment.compiled_state {
+            compiled.interrupt(
+                InterruptionReason::MissingInput {
+                    node: NodeId::Factory(FactoryId(0)),
+                    conn_idx: 0,
+                    item_type: 1,
+                    needed: 5,
+                    available: 0,
+                },
+                10,
+            );
+        }
+
+        // Verify it's marked for decompilation (not interrupted)
+        assert!(
+            segment
+                .compiled_state
+                .as_ref()
+                .unwrap()
+                .needs_decompilation(),
+            "Soft mode should mark for decompilation"
+        );
+        assert!(
+            !segment.compiled_state.as_ref().unwrap().is_interrupted(),
+            "Soft mode should not be interrupted"
+        );
+
+        // Run - should decompile and run interpreted
+        segment.run();
+
+        // Should no longer be compiled
+        assert!(
+            segment.compiled_state.is_none(),
+            "Should have decompiled after soft mode interruption"
+        );
+    }
+
+    #[test]
+    fn compiled_segment_pauses_when_lacking_power() {
+        use crate::execution::CompilationMode;
+        use crate::power::PowerNetworkId;
+        use crate::production::FactoryPowerParams;
+
+        // Create a simple source -> dest chain, both requiring power
+        let mut factory_arrays = FactoryArrays::new();
+        let power_network_id = PowerNetworkId(0);
+
+        // Factory 0 (source): produces item type 1, requires 100 energy/tick
+        factory_arrays.add_factory_with_power(
+            FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 5,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 100,
+                energy_buffer_capacity: 1000,
+                network_id: power_network_id,
+            },
+        );
+
+        // Factory 1 (dest): consumes type 1, requires 150 energy/tick
+        factory_arrays.add_factory_with_power(
+            FactoryCoreParams {
+                input_requirements: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
+                output_products: vec![],
+                output_connections: vec![],
+                ticks_per_cycle: 5,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 150,
+                energy_buffer_capacity: 1000,
+                network_id: power_network_id,
+            },
+        );
+
+        let belts = vec![Belt::new(1000, 128)];
+        let edges = vec![Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(1)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        )];
+
+        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
+
+        // Compile the segment in hard mode (so it pauses instead of decompiling)
+        let result = segment.compile(CompilationMode::Hard);
+        assert!(result.is_ok(), "Compilation should succeed");
+        assert!(segment.compiled_state().is_some(), "Should be compiled");
+
+        // Initial tick counter
+        let initial_tick = segment.current_tick();
+
+        // Don't fill power buffers - factories lack power
+        // Run the segment
+        segment.run();
+
+        // Segment should still be compiled but now waiting_for_power
+        assert!(
+            segment.compiled_state().is_some(),
+            "Should still be compiled"
+        );
+        assert!(
+            segment.compiled_state().unwrap().is_waiting_for_power(),
+            "Should be waiting for power"
+        );
+        // Tick should NOT have advanced (execution was paused)
+        assert_eq!(
+            segment.current_tick(),
+            initial_tick,
+            "Tick should not advance when waiting for power"
+        );
+
+        // Run again without power - should still be waiting
+        segment.run();
+        assert!(
+            segment.compiled_state().unwrap().is_waiting_for_power(),
+            "Should still be waiting for power"
+        );
+        assert_eq!(
+            segment.current_tick(),
+            initial_tick,
+            "Tick should still not advance"
+        );
+
+        // Now fill power buffers
+        let consumer0 = segment
+            .factory_arrays()
+            .power_consumer_id(FactoryId(0))
+            .unwrap();
+        let consumer1 = segment
+            .factory_arrays()
+            .power_consumer_id(FactoryId(1))
+            .unwrap();
+        segment.power_buffers_mut().add_energy(consumer0, 500);
+        segment.power_buffers_mut().add_energy(consumer1, 500);
+
+        // Run the segment - should resume compiled execution
+        segment.run();
+
+        // Segment should still be compiled and no longer waiting_for_power
+        assert!(
+            segment.compiled_state().is_some(),
+            "Should still be compiled after resuming"
+        );
+        assert!(
+            !segment.compiled_state().unwrap().is_waiting_for_power(),
+            "Should no longer be waiting for power"
+        );
+        // Tick should have advanced
+        assert_eq!(
+            segment.current_tick(),
+            initial_tick + 1,
+            "Tick should have advanced after power restored"
+        );
+
+        // Power should have been consumed
+        assert_eq!(
+            segment.power_buffers().energy_buffer(consumer0),
+            500 - 100,
+            "Source factory should have consumed power"
+        );
+        assert_eq!(
+            segment.power_buffers().energy_buffer(consumer1),
+            500 - 150,
+            "Dest factory should have consumed power"
         );
     }
 }

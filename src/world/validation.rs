@@ -404,6 +404,151 @@ impl FlowGraph {
             })
             .collect()
     }
+
+    /// Computes strongly connected components that form cycles.
+    ///
+    /// Returns SCCs that contain:
+    /// - More than one node (multi-node cycle), or
+    /// - A single node with a self-loop
+    ///
+    /// Only NodeId entries are returned; routers are excluded from the result.
+    pub fn compute_cycle_sccs(&self) -> Vec<Vec<NodeId>> {
+        if self.nodes.is_empty() {
+            return Vec::new();
+        }
+
+        // Build node index mapping
+        let mut node_to_idx: HashMap<FlowNode, usize> = HashMap::new();
+        for (idx, &node) in self.nodes.iter().enumerate() {
+            node_to_idx.insert(node, idx);
+        }
+
+        // Build adjacency list
+        let n = self.nodes.len();
+        let mut graph: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut has_self_loop: Vec<bool> = vec![false; n];
+
+        for edge in &self.edges {
+            if let (Some(&from_idx), Some(&to_idx)) =
+                (node_to_idx.get(&edge.from), node_to_idx.get(&edge.to))
+            {
+                if from_idx == to_idx {
+                    has_self_loop[from_idx] = true;
+                } else {
+                    graph[from_idx].push(to_idx);
+                }
+            }
+        }
+
+        // Run Tarjan's SCC algorithm
+        let sccs = tarjan_scc(&graph);
+
+        // Filter to cycle SCCs and convert back to NodeIds
+        sccs.into_iter()
+            .filter(|scc| {
+                // Multi-node SCC is always a cycle
+                if scc.len() > 1 {
+                    return true;
+                }
+                // Single-node SCC is a cycle only if it has a self-loop
+                scc.len() == 1 && has_self_loop[scc[0]]
+            })
+            .map(|scc| {
+                scc.into_iter()
+                    .filter_map(|idx| {
+                        if let FlowNode::Node(node_id) = self.nodes[idx] {
+                            Some(node_id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .filter(|scc: &Vec<NodeId>| !scc.is_empty())
+            .collect()
+    }
+}
+
+// =============================================================================
+// Tarjan's Strongly Connected Components Algorithm
+// =============================================================================
+
+/// Tarjan's strongly connected components algorithm.
+/// Returns a list of SCCs, where each SCC is a list of vertex indices.
+fn tarjan_scc(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = graph.len();
+    let mut index_counter = 0;
+    let mut stack = Vec::new();
+    let mut on_stack = vec![false; n];
+    let mut index = vec![usize::MAX; n];
+    let mut lowlink = vec![usize::MAX; n];
+    let mut sccs = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn strongconnect(
+        v: usize,
+        graph: &[Vec<usize>],
+        index_counter: &mut usize,
+        stack: &mut Vec<usize>,
+        on_stack: &mut [bool],
+        index: &mut [usize],
+        lowlink: &mut [usize],
+        sccs: &mut Vec<Vec<usize>>,
+    ) {
+        index[v] = *index_counter;
+        lowlink[v] = *index_counter;
+        *index_counter += 1;
+        stack.push(v);
+        on_stack[v] = true;
+
+        for &w in &graph[v] {
+            if index[w] == usize::MAX {
+                strongconnect(
+                    w,
+                    graph,
+                    index_counter,
+                    stack,
+                    on_stack,
+                    index,
+                    lowlink,
+                    sccs,
+                );
+                lowlink[v] = lowlink[v].min(lowlink[w]);
+            } else if on_stack[w] {
+                lowlink[v] = lowlink[v].min(index[w]);
+            }
+        }
+
+        if lowlink[v] == index[v] {
+            let mut scc = Vec::new();
+            loop {
+                let w = stack.pop().unwrap();
+                on_stack[w] = false;
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            sccs.push(scc);
+        }
+    }
+
+    for v in 0..n {
+        if index[v] == usize::MAX {
+            strongconnect(
+                v,
+                graph,
+                &mut index_counter,
+                &mut stack,
+                &mut on_stack,
+                &mut index,
+                &mut lowlink,
+                &mut sccs,
+            );
+        }
+    }
+
+    sccs
 }
 
 // =============================================================================
@@ -1215,5 +1360,194 @@ mod tests {
             errors.is_empty(),
             "Should have no production balance errors"
         );
+    }
+
+    #[test]
+    fn compute_cycle_sccs_detects_simple_cycle() {
+        // Create a simple 2-node cycle: F0 -> F1 -> F0
+        let mut graph = FlowGraph::new();
+
+        let factory0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        let factory1 = FlowNode::Node(NodeId::Factory(FactoryId(1)));
+
+        graph.add_node(factory0);
+        graph.add_node(factory1);
+
+        // F0 -> F1
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: factory0,
+            to: factory1,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        // F1 -> F0 (creates cycle)
+        graph.add_edge(FlowEdge {
+            belt: BeltId(1),
+            from: factory1,
+            to: factory0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        let sccs = graph.compute_cycle_sccs();
+
+        // Should detect one SCC containing both factories
+        assert_eq!(sccs.len(), 1, "Should find exactly one cycle SCC");
+        assert_eq!(sccs[0].len(), 2, "SCC should contain 2 nodes");
+        assert!(sccs[0].contains(&NodeId::Factory(FactoryId(0))));
+        assert!(sccs[0].contains(&NodeId::Factory(FactoryId(1))));
+    }
+
+    #[test]
+    fn compute_cycle_sccs_no_cycles() {
+        // Create a DAG: F0 -> F1 -> F2 (no cycles)
+        let mut graph = FlowGraph::new();
+
+        let factory0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        let factory1 = FlowNode::Node(NodeId::Factory(FactoryId(1)));
+        let factory2 = FlowNode::Node(NodeId::Factory(FactoryId(2)));
+
+        graph.add_node(factory0);
+        graph.add_node(factory1);
+        graph.add_node(factory2);
+
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: factory0,
+            to: factory1,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(1),
+            from: factory1,
+            to: factory2,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        let sccs = graph.compute_cycle_sccs();
+
+        // No cycles, so no SCCs with size > 1 or self-loops
+        assert!(sccs.is_empty(), "Should find no cycle SCCs in a DAG");
+    }
+
+    #[test]
+    fn compute_cycle_sccs_self_loop() {
+        // Create a self-loop: F0 -> F0
+        let mut graph = FlowGraph::new();
+
+        let factory0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        graph.add_node(factory0);
+
+        // Self-loop
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: factory0,
+            to: factory0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        let sccs = graph.compute_cycle_sccs();
+
+        // Should detect the self-loop as a cycle
+        assert_eq!(sccs.len(), 1, "Should find one cycle SCC (self-loop)");
+        assert_eq!(sccs[0].len(), 1, "Self-loop SCC should contain 1 node");
+        assert!(sccs[0].contains(&NodeId::Factory(FactoryId(0))));
+    }
+
+    #[test]
+    fn compute_cycle_sccs_multiple_cycles() {
+        // Create two separate cycles:
+        // Cycle 1: F0 -> F1 -> F0
+        // Cycle 2: F2 -> F3 -> F2
+        let mut graph = FlowGraph::new();
+
+        let f0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        let f1 = FlowNode::Node(NodeId::Factory(FactoryId(1)));
+        let f2 = FlowNode::Node(NodeId::Factory(FactoryId(2)));
+        let f3 = FlowNode::Node(NodeId::Factory(FactoryId(3)));
+
+        graph.add_node(f0);
+        graph.add_node(f1);
+        graph.add_node(f2);
+        graph.add_node(f3);
+
+        // Cycle 1
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: f0,
+            to: f1,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(1),
+            from: f1,
+            to: f0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        // Cycle 2
+        graph.add_edge(FlowEdge {
+            belt: BeltId(2),
+            from: f2,
+            to: f3,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(3),
+            from: f3,
+            to: f2,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        let sccs = graph.compute_cycle_sccs();
+
+        // Should find two separate cycle SCCs
+        assert_eq!(sccs.len(), 2, "Should find exactly 2 cycle SCCs");
+        for scc in &sccs {
+            assert_eq!(scc.len(), 2, "Each SCC should contain 2 nodes");
+        }
+    }
+
+    #[test]
+    fn compute_cycle_sccs_excludes_routers() {
+        // Create a cycle with a router in the middle: F0 -> Router -> F1 -> F0
+        // The SCC should only include NodeIds, not the router
+        let mut graph = FlowGraph::new();
+
+        let f0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        let f1 = FlowNode::Node(NodeId::Factory(FactoryId(1)));
+        let router = FlowNode::Router(RouterId(0));
+
+        graph.add_node(f0);
+        graph.add_node(router);
+        graph.add_node(f1);
+
+        // F0 -> Router -> F1 -> F0
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: f0,
+            to: router,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(1),
+            from: router,
+            to: f1,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(2),
+            from: f1,
+            to: f0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        let sccs = graph.compute_cycle_sccs();
+
+        // Should find one SCC but only containing the factory nodes
+        assert_eq!(sccs.len(), 1, "Should find one cycle SCC");
+        // Only 2 nodes because router is excluded
+        assert_eq!(sccs[0].len(), 2, "SCC should only contain factory nodes");
+        assert!(sccs[0].contains(&NodeId::Factory(FactoryId(0))));
+        assert!(sccs[0].contains(&NodeId::Factory(FactoryId(1))));
     }
 }

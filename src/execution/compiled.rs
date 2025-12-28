@@ -106,6 +106,14 @@ pub struct CompiledSegmentState {
     pub dest_nodes: Vec<NodeId>,
     /// Current execution state.
     pub execution_state: CompiledExecutionState,
+    /// Flag indicating the compiled segment is waiting for power.
+    /// When true, execution is paused until all factories have sufficient power.
+    /// This is checked every tick until power is restored.
+    ///
+    /// TODO: Implement lazy evaluation wake events for power availability
+    /// instead of polling every tick. Should emit PowerAvailable wake event
+    /// from PowerNetwork::distribute_to_segments when power becomes available.
+    pub waiting_for_power: bool,
 }
 
 impl CompiledSegmentState {
@@ -121,7 +129,18 @@ impl CompiledSegmentState {
             source_nodes,
             dest_nodes,
             execution_state: CompiledExecutionState::Running,
+            waiting_for_power: false,
         }
+    }
+
+    /// Returns true if the segment is waiting for power.
+    pub fn is_waiting_for_power(&self) -> bool {
+        self.waiting_for_power
+    }
+
+    /// Marks the segment as waiting for power.
+    pub fn set_waiting_for_power(&mut self, waiting: bool) {
+        self.waiting_for_power = waiting;
     }
 
     /// Marks the segment as interrupted.
@@ -165,6 +184,14 @@ impl CompiledSegmentState {
             CompiledExecutionState::Interrupted { .. }
         ) {
             self.execution_state = CompiledExecutionState::Running;
+        }
+    }
+
+    /// Returns the interruption reason if the segment is interrupted.
+    pub fn interruption_reason(&self) -> Option<&InterruptionReason> {
+        match &self.execution_state {
+            CompiledExecutionState::Interrupted { reason, .. } => Some(reason),
+            _ => None,
         }
     }
 }
