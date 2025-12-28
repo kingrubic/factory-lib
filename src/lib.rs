@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 /// Drone logistics system for point-to-point item transport between stations.
 pub mod drone;
 /// Execution scheduling and parallelism primitives.

@@ -6,7 +6,7 @@ edition = "2024"
 readme = "README.md"
 repository = "https://github.com/richkcho/factory-lib"
 categories = ["game-development"]
-license = "LGPL-3"
+license = "GPL-3.0-only"
 
 [features]
 default = []
