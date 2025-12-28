@@ -138,6 +138,11 @@ impl SegmentPowerBuffers {
         self.waiting_for_power.get(id.0).copied().unwrap_or(false)
     }
 
+    /// Returns the current energy in a consumer's buffer.
+    pub fn energy_buffer(&self, id: SegmentConsumerId) -> Energy {
+        self.energy_buffers.get(id.0).copied().unwrap_or(0)
+    }
+
     /// Returns the factory ID for a consumer (if it's a factory).
     pub fn factory_for_consumer(&self, id: SegmentConsumerId) -> Option<FactoryId> {
         match self.consumer_types.get(id.0)? {
@@ -1038,6 +1043,10 @@ pub struct Segment {
     drone_queues: SegmentDroneQueues,
     /// Pending logistics requests for rejection handling.
     pending_requests: HashMap<RequestId, PendingRequest>,
+
+    // === Compiled Execution (Mega-Factory Mode) ===
+    /// Compiled segment state (when segment is compiled into mega-factory mode).
+    compiled_state: Option<crate::execution::CompiledSegmentState>,
 }
 
 impl Segment {
@@ -1110,6 +1119,8 @@ impl Segment {
             station_arrays: SegmentStationArrays::new(),
             drone_queues: SegmentDroneQueues::new(),
             pending_requests: HashMap::new(),
+            // Compiled execution (not compiled by default)
+            compiled_state: None,
         };
 
         // Build the initial execution order
@@ -1192,6 +1203,112 @@ impl Segment {
     /// Returns a reference to pending logistics requests.
     pub fn pending_requests(&self) -> &HashMap<RequestId, PendingRequest> {
         &self.pending_requests
+    }
+
+    // =========================================================================
+    // Segment Compilation Validation
+    // =========================================================================
+
+    /// Validates this segment for compilation eligibility.
+    ///
+    /// Returns a `ValidationResult` containing:
+    /// - Whether the segment is valid for compilation
+    /// - Detected source nodes (no intra-segment inputs)
+    /// - Detected destination nodes (no intra-segment outputs)
+    /// - Any validation errors or warnings
+    ///
+    /// A segment is valid for compilation if:
+    /// 1. It has at least one source node AND at least one dest node (not cycle-only)
+    /// 2. All factories have sufficient input/output connections
+    /// 3. All belt speeds can handle required throughput
+    /// 4. Upstream production can satisfy downstream consumption
+    pub fn validate(&self) -> crate::world::validation::ValidationResult {
+        use crate::world::validation::{FlowGraph, ValidationError, ValidationResult};
+
+        let mut result = ValidationResult::new();
+
+        // Build the flow graph
+        let flow_graph = FlowGraph::build(self);
+
+        // Detect source and dest nodes
+        result.source_nodes = flow_graph.source_nodes();
+        result.dest_nodes = flow_graph.dest_nodes();
+
+        // Validate not cycle-only
+        if result.source_nodes.is_empty() {
+            result.errors.push(ValidationError::NoSourceNodes {
+                cycle_sccs: Vec::new(), // TODO: Compute actual SCCs
+            });
+        }
+        if result.dest_nodes.is_empty() {
+            result.errors.push(ValidationError::NoDestNodes {
+                cycle_sccs: Vec::new(), // TODO: Compute actual SCCs
+            });
+        }
+
+        // Throughput validation
+        result
+            .errors
+            .extend(crate::world::validation::validate_throughput(&flow_graph));
+
+        result.is_valid = result.errors.is_empty();
+        result
+    }
+
+    // =========================================================================
+    // Compiled Execution (Mega-Factory Mode)
+    // =========================================================================
+
+    /// Returns true if this segment is currently compiled (in mega-factory mode).
+    pub fn is_compiled(&self) -> bool {
+        self.compiled_state.is_some()
+    }
+
+    /// Returns the compiled state, if any.
+    pub fn compiled_state(&self) -> Option<&crate::execution::CompiledSegmentState> {
+        self.compiled_state.as_ref()
+    }
+
+    /// Compiles this segment into compiled execution mode.
+    ///
+    /// This validates the segment first and returns an error if validation fails.
+    /// When compiled, only source and destination nodes execute:
+    /// - Source nodes run normally but their internal outputs are ignored
+    /// - Dest nodes run normally but their internal input requirements are waived
+    /// - Everything in between (belts, routers, intermediate factories) is skipped
+    ///
+    /// # Arguments
+    /// - `mode`: Compilation mode (Soft or Hard) for interruption handling
+    ///
+    /// # Returns
+    /// - `Ok(())` if compilation succeeded
+    /// - `Err(ValidationResult)` if validation failed
+    pub fn compile(
+        &mut self,
+        mode: crate::execution::CompilationMode,
+    ) -> Result<(), crate::world::validation::ValidationResult> {
+        // Validate first
+        let validation = self.validate();
+        if !validation.is_valid {
+            return Err(validation);
+        }
+
+        // Create compiled state with source and dest nodes from validation
+        let compiled = crate::execution::CompiledSegmentState::new(
+            mode,
+            validation.source_nodes,
+            validation.dest_nodes,
+        );
+
+        self.compiled_state = Some(compiled);
+        Ok(())
+    }
+
+    /// Decompiles this segment back to interpreted execution mode.
+    ///
+    /// This clears the compiled state and resumes normal per-component execution.
+    pub fn decompile(&mut self) {
+        self.compiled_state = None;
     }
 
     // =========================================================================
@@ -1623,6 +1740,31 @@ impl Segment {
     /// 7. Linear walk through execution_order, running awake components
     /// 8. Clear wake_bitmap
     pub fn run(&mut self) {
+        // Check compilation state and dispatch accordingly
+        if let Some(ref compiled) = self.compiled_state {
+            if compiled.needs_decompilation() {
+                // Soft mode: decompile and fall through to interpreted execution
+                self.compiled_state = None;
+            } else if compiled.is_interrupted() {
+                // Hard mode: segment is sleeping, skip execution
+                // TODO: Check wake conditions and resume if satisfied
+                return;
+            } else if compiled.is_running() {
+                // Compiled mode: run compiled execution
+                self.run_compiled();
+                return;
+            }
+        }
+
+        // Fall through to interpreted execution
+        self.run_interpreted();
+    }
+
+    /// Interpreted execution mode (per-tick component execution).
+    ///
+    /// This is the original run() implementation, used when the segment
+    /// is not compiled or has been decompiled.
+    fn run_interpreted(&mut self) {
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
 
@@ -1654,6 +1796,178 @@ impl Segment {
 
         // 8. Clear wake_bitmap
         self.wake_bitmap.fill(false);
+    }
+
+    /// Compiled execution mode.
+    ///
+    /// In compiled mode, only source and destination nodes execute:
+    /// - Source nodes: run their production cycle, consume external inputs,
+    ///   but skip emitting to internal outputs (they're "absorbed" by the segment)
+    /// - Dest nodes: run their production cycle, emit to external outputs,
+    ///   but skip checking internal inputs (they're "provided" by the segment)
+    /// - Intermediate factories: don't execute, but still consume power
+    fn run_compiled(&mut self) {
+        // Must have compiled state
+        let Some(compiled) = self.compiled_state.take() else {
+            return;
+        };
+
+        // Advance global tick counter
+        self.current_tick = self.current_tick.wrapping_add(1);
+        let current_tick = self.current_tick;
+
+        // Drain power from intermediate factories (not source or dest)
+        // They don't execute but still consume power to maintain parity with interpreted mode
+        for fid in 0..self.factory_arrays.len() {
+            let factory_id = FactoryId(fid);
+            let node_id = NodeId::Factory(factory_id);
+
+            // Skip source and dest nodes (they handle their own power)
+            if compiled.source_nodes.contains(&node_id) || compiled.dest_nodes.contains(&node_id) {
+                continue;
+            }
+
+            // Consume power for intermediate factory
+            if let Some(cid) = self.factory_arrays.power_consumer_id(factory_id) {
+                self.power_buffers.consume(cid);
+            }
+        }
+
+        // Run source node factories (consume external inputs, skip internal outputs)
+        for source_node in &compiled.source_nodes {
+            if let NodeId::Factory(factory_id) = source_node {
+                self.run_factory_as_source(*factory_id, current_tick);
+            }
+        }
+
+        // Run dest node factories (skip internal inputs, emit external outputs)
+        for dest_node in &compiled.dest_nodes {
+            if let NodeId::Factory(factory_id) = dest_node {
+                self.run_factory_as_dest(*factory_id, current_tick);
+            }
+        }
+
+        // Restore compiled state
+        self.compiled_state = Some(compiled);
+    }
+
+    /// Runs a factory as a source node in compiled mode.
+    ///
+    /// Source nodes consume from their external input connections and run their
+    /// production cycle, but their outputs are ignored (absorbed by the compiled segment).
+    fn run_factory_as_source(&mut self, factory_id: FactoryId, current_tick: Ticks) {
+        // Check power requirement
+        let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
+        if let Some(cid) = consumer_id
+            && !self.power_buffers.consume(cid)
+        {
+            self.power_buffers.mark_waiting_for_power(cid);
+            return;
+        }
+
+        // Get factory state
+        let mut remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
+        let last_computed = self.factory_arrays.last_computed_tick(factory_id);
+        let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(factory_id);
+
+        if ticks_per_cycle == 0 {
+            return;
+        }
+
+        // Fast-forward if we've been sleeping
+        let elapsed = current_tick.saturating_sub(last_computed);
+        if elapsed > 0 && remaining > 0 {
+            remaining = remaining.saturating_sub(elapsed);
+        }
+
+        self.factory_arrays.mark_computed(factory_id, current_tick);
+
+        // Get config for input requirements
+        let config = self.factory_arrays.config(factory_id).cloned();
+
+        // If cycle completed, try to start a new one
+        if remaining == 0 {
+            // Try to consume inputs for a new cycle (ignore output space for source nodes)
+            if let Some(ref cfg) = config
+                && self
+                    .factory_arrays
+                    .can_start_cycle(factory_id, &cfg.input_requirements, &[])
+            {
+                self.factory_arrays
+                    .consume_inputs(factory_id, &cfg.input_requirements);
+                // Start new cycle
+                self.factory_arrays
+                    .set_remaining_ticks_in_cycle(factory_id, ticks_per_cycle - 1);
+            }
+            // Note: we DON'T emit outputs for source nodes
+        } else {
+            // Mid-cycle: decrement remaining
+            remaining -= 1;
+            self.factory_arrays
+                .set_remaining_ticks_in_cycle(factory_id, remaining);
+            // Note: we DON'T emit outputs even when cycle completes
+        }
+    }
+
+    /// Runs a factory as a dest node in compiled mode.
+    ///
+    /// Dest nodes run their production cycle assuming inputs are always available
+    /// (provided by the compiled segment), and emit to their external output connections.
+    fn run_factory_as_dest(&mut self, factory_id: FactoryId, current_tick: Ticks) {
+        // Check power requirement
+        let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
+        if let Some(cid) = consumer_id
+            && !self.power_buffers.consume(cid)
+        {
+            self.power_buffers.mark_waiting_for_power(cid);
+            return;
+        }
+
+        // Get factory state
+        let mut remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
+        let last_computed = self.factory_arrays.last_computed_tick(factory_id);
+        let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(factory_id);
+
+        if ticks_per_cycle == 0 {
+            return;
+        }
+
+        // Fast-forward if we've been sleeping
+        let elapsed = current_tick.saturating_sub(last_computed);
+        if elapsed > 0 && remaining > 0 {
+            remaining = remaining.saturating_sub(elapsed);
+        }
+
+        self.factory_arrays.mark_computed(factory_id, current_tick);
+
+        // Get config for output emission
+        let config = self.factory_arrays.config(factory_id).cloned();
+
+        // If cycle completed, emit outputs and try to start a new one
+        if remaining == 0 {
+            // Emit outputs from any previously completed cycle
+            if let Some(ref cfg) = config {
+                self.factory_arrays
+                    .emit_outputs(factory_id, &cfg.output_products);
+            }
+
+            // Start new cycle immediately (inputs are assumed available)
+            self.factory_arrays
+                .set_remaining_ticks_in_cycle(factory_id, ticks_per_cycle - 1);
+        } else {
+            // Mid-cycle: decrement remaining
+            remaining -= 1;
+            self.factory_arrays
+                .set_remaining_ticks_in_cycle(factory_id, remaining);
+
+            // If cycle just completed, emit outputs
+            if remaining == 0
+                && let Some(ref cfg) = config
+            {
+                self.factory_arrays
+                    .emit_outputs(factory_id, &cfg.output_products);
+            }
+        }
     }
 
     /// Linear walk through execution_order, running each awake component.
@@ -3225,6 +3539,460 @@ mod tests {
         assert_eq!(
             update.available, 70,
             "Should broadcast reduced capacity (100 - 30 = 70)"
+        );
+    }
+
+    #[test]
+    fn segment_compilation_basic() {
+        use crate::execution::CompilationMode;
+
+        // Create a simple valid segment: Factory0 -> Belt -> Factory1
+        let mut factory_arrays = FactoryArrays::new();
+
+        // Factory 0: produces item type 1 (10 ticks per cycle, 5 items per cycle)
+        factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 5,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 10,
+        });
+
+        // Factory 1: consumes item type 1 (15 ticks per cycle, 5 items per cycle)
+        factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 5,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
+            output_products: vec![],
+            output_connections: vec![],
+            ticks_per_cycle: 15,
+        });
+
+        let belt = Belt::new(1000, 128);
+        let edges = vec![Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(1)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        )];
+
+        let mut segment = Segment::new(
+            vec![belt],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            edges,
+        );
+
+        // Initially not compiled
+        assert!(
+            !segment.is_compiled(),
+            "Segment should not be compiled initially"
+        );
+
+        // Compile the segment
+        let result = segment.compile(CompilationMode::Soft);
+        assert!(result.is_ok(), "Compilation should succeed");
+
+        // Now compiled
+        assert!(segment.is_compiled(), "Segment should be compiled");
+
+        // Check source and dest nodes were identified correctly
+        let compiled = segment.compiled_state().unwrap();
+        // Factory 0 has no internal inputs, so it's a source node
+        assert!(
+            compiled
+                .source_nodes
+                .contains(&NodeId::Factory(FactoryId(0))),
+            "Factory 0 should be a source node"
+        );
+        // Factory 1 has no internal outputs, so it's a dest node
+        assert!(
+            compiled.dest_nodes.contains(&NodeId::Factory(FactoryId(1))),
+            "Factory 1 should be a dest node"
+        );
+
+        // Run a few ticks in compiled mode
+        for _ in 0..5 {
+            segment.run();
+        }
+
+        // Should still be compiled and running
+        let compiled = segment.compiled_state().unwrap();
+        assert!(compiled.is_running(), "Segment should still be running");
+
+        // Decompile
+        segment.decompile();
+        assert!(
+            !segment.is_compiled(),
+            "Segment should not be compiled after decompile"
+        );
+    }
+
+    #[test]
+    fn segment_compilation_rejects_invalid() {
+        use crate::execution::CompilationMode;
+
+        // Create a cycle-only segment (no sources or dests)
+        let mut factory_arrays = FactoryArrays::new();
+
+        factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, Some(vec![2]))],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 10,
+        });
+
+        factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 10,
+        });
+
+        let belts = vec![Belt::new(1000, 128), Belt::new(1000, 128)];
+        let edges = vec![
+            Edge::new(
+                BeltId(0),
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(0)),
+                    kind: ConnectionKind::Output,
+                    index: 0,
+                },
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(1)),
+                    kind: ConnectionKind::Input,
+                    index: 0,
+                },
+            ),
+            Edge::new(
+                BeltId(1),
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(1)),
+                    kind: ConnectionKind::Output,
+                    index: 0,
+                },
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(0)),
+                    kind: ConnectionKind::Input,
+                    index: 0,
+                },
+            ),
+        ];
+
+        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
+
+        // Compilation should fail (cycle-only)
+        let result = segment.compile(CompilationMode::Soft);
+        assert!(
+            result.is_err(),
+            "Compilation should fail for cycle-only segment"
+        );
+        assert!(!segment.is_compiled(), "Segment should not be compiled");
+    }
+
+    #[test]
+    fn compiled_segment_intermediate_factories_drain_power() {
+        use crate::execution::CompilationMode;
+        use crate::power::PowerNetworkId;
+        use crate::production::FactoryPowerParams;
+
+        // Create a 3-factory chain: Source -> Intermediate -> Dest
+        // All three require power. Compiled mode should drain power from all.
+        let mut factory_arrays = FactoryArrays::new();
+        let power_network_id = PowerNetworkId(0);
+
+        // Factory 0 (source): produces item type 1
+        factory_arrays.add_factory_with_power(
+            FactoryCoreParams {
+                input_requirements: vec![],
+                input_connections: vec![],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 5,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 100,
+                energy_buffer_capacity: 1000,
+                network_id: power_network_id,
+            },
+        );
+
+        // Factory 1 (intermediate): consumes type 1, produces type 2
+        factory_arrays.add_factory_with_power(
+            FactoryCoreParams {
+                input_requirements: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
+                output_products: vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+                ticks_per_cycle: 5,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 200, // Different power requirement
+                energy_buffer_capacity: 1000,
+                network_id: power_network_id,
+            },
+        );
+
+        // Factory 2 (dest): consumes type 2
+        factory_arrays.add_factory_with_power(
+            FactoryCoreParams {
+                input_requirements: vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                input_connections: vec![BufferedInputConnection::new(10, Some(vec![2]))],
+                output_products: vec![],
+                output_connections: vec![],
+                ticks_per_cycle: 5,
+            },
+            FactoryPowerParams {
+                energy_per_tick: 150,
+                energy_buffer_capacity: 1000,
+                network_id: power_network_id,
+            },
+        );
+
+        let belts = vec![Belt::new(1000, 128), Belt::new(1000, 128)];
+        let edges = vec![
+            Edge::new(
+                BeltId(0),
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(0)),
+                    kind: ConnectionKind::Output,
+                    index: 0,
+                },
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(1)),
+                    kind: ConnectionKind::Input,
+                    index: 0,
+                },
+            ),
+            Edge::new(
+                BeltId(1),
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(1)),
+                    kind: ConnectionKind::Output,
+                    index: 0,
+                },
+                ConnectionHandle {
+                    node: NodeId::Factory(FactoryId(2)),
+                    kind: ConnectionKind::Input,
+                    index: 0,
+                },
+            ),
+        ];
+
+        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
+
+        // Compile the segment
+        let result = segment.compile(CompilationMode::Soft);
+        assert!(result.is_ok(), "Compilation should succeed");
+
+        // Verify source/dest identification
+        let compiled = segment.compiled_state().unwrap();
+        assert!(
+            compiled
+                .source_nodes
+                .contains(&NodeId::Factory(FactoryId(0))),
+            "Factory 0 should be source"
+        );
+        assert!(
+            compiled.dest_nodes.contains(&NodeId::Factory(FactoryId(2))),
+            "Factory 2 should be dest"
+        );
+        // Factory 1 is intermediate (neither source nor dest)
+        assert!(
+            !compiled
+                .source_nodes
+                .contains(&NodeId::Factory(FactoryId(1))),
+            "Factory 1 should NOT be source"
+        );
+        assert!(
+            !compiled.dest_nodes.contains(&NodeId::Factory(FactoryId(1))),
+            "Factory 1 should NOT be dest"
+        );
+
+        // Get consumer IDs for each factory
+        let consumer0 = segment
+            .factory_arrays()
+            .power_consumer_id(FactoryId(0))
+            .unwrap();
+        let consumer1 = segment
+            .factory_arrays()
+            .power_consumer_id(FactoryId(1))
+            .unwrap();
+        let consumer2 = segment
+            .factory_arrays()
+            .power_consumer_id(FactoryId(2))
+            .unwrap();
+
+        // Fill all power buffers with 500 energy
+        segment.power_buffers_mut().add_energy(consumer0, 500);
+        segment.power_buffers_mut().add_energy(consumer1, 500);
+        segment.power_buffers_mut().add_energy(consumer2, 500);
+
+        // Run one tick in compiled mode
+        segment.run();
+
+        // All factories should have consumed power:
+        // Factory 0: 500 - 100 = 400
+        // Factory 1: 500 - 200 = 300 (intermediate still drains power)
+        // Factory 2: 500 - 150 = 350
+        assert_eq!(
+            segment.power_buffers().energy_buffer(consumer0),
+            400,
+            "Source factory should have consumed 100 energy"
+        );
+        assert_eq!(
+            segment.power_buffers().energy_buffer(consumer1),
+            300,
+            "Intermediate factory should have consumed 200 energy"
+        );
+        assert_eq!(
+            segment.power_buffers().energy_buffer(consumer2),
+            350,
+            "Dest factory should have consumed 150 energy"
+        );
+    }
+
+    #[test]
+    fn compiled_segment_only_source_consumes_dest_emits() {
+        use crate::execution::CompilationMode;
+
+        // Create Source -> Dest chain (simple case for testing I/O behavior)
+        // Source produces items, Dest consumes and emits final output
+        let mut factory_arrays = FactoryArrays::new();
+
+        // Factory 0 (source): pure producer, no inputs needed
+        factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 3,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
+            ticks_per_cycle: 1, // Quick cycle for testing
+        });
+
+        // Factory 1 (dest): consumes type 1, produces type 2 (final output)
+        factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: 1,
+                quantity: 3,
+            }],
+            input_connections: vec![BufferedInputConnection::new(20, Some(vec![1]))],
+            output_products: vec![ItemBatch {
+                item_type: 2,
+                quantity: 5,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        // Fast belt to satisfy throughput validation
+        // Belt::new(length, speed) - need speed >= 3 * ITEM_SIZE (3 * 128 = 384) for 3 items/tick
+        let belts = vec![Belt::new(1000, 512)];
+        let edges = vec![Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::Factory(FactoryId(1)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        )];
+
+        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
+
+        // Compile
+        let result = segment.compile(CompilationMode::Soft);
+        assert!(
+            result.is_ok(),
+            "Compilation should succeed: {:?}",
+            result.err()
+        );
+
+        // Verify source/dest identification
+        let compiled = segment.compiled_state().unwrap();
+        assert!(
+            compiled
+                .source_nodes
+                .contains(&NodeId::Factory(FactoryId(0))),
+            "Factory 0 should be source"
+        );
+        assert!(
+            compiled.dest_nodes.contains(&NodeId::Factory(FactoryId(1))),
+            "Factory 1 should be dest"
+        );
+
+        // Run one tick in compiled mode
+        segment.run();
+
+        // Source's internal output should NOT have emitted (absorbed by compiled segment)
+        // In compiled mode, source factories skip their internal output emission
+        let source_output = &segment.factory_arrays().output_connections(FactoryId(0))[0];
+        assert_eq!(
+            source_output.buffered_item_count(),
+            0,
+            "Source's internal output should not emit in compiled mode"
+        );
+
+        // Dest's internal input should be empty (not fed by belts in compiled mode)
+        let dest_input = &segment.factory_arrays().input_connections(FactoryId(1))[0];
+        assert_eq!(
+            dest_input.buffered_item_count(),
+            0,
+            "Dest's internal input should be empty (not fed in compiled mode)"
+        );
+
+        // Dest should have emitted to its external output
+        // In compiled mode, dest factories emit outputs without checking inputs
+        let dest_output = &segment.factory_arrays().output_connections(FactoryId(1))[0];
+        assert_eq!(
+            dest_output.buffered_item_count(),
+            5, // Dest produces 5 items
+            "Dest should have emitted 5 items to external output"
         );
     }
 }

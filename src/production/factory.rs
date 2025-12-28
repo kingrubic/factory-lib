@@ -430,7 +430,9 @@ impl FactoryArrays {
         true
     }
 
-    fn can_start_cycle(
+    /// Checks if a factory can start a new production cycle.
+    /// Returns true if inputs are available and outputs have space.
+    pub fn can_start_cycle(
         &self,
         id: FactoryId,
         input_requirements: &[ItemBatch],
@@ -463,7 +465,9 @@ impl FactoryArrays {
         })
     }
 
-    fn consume_inputs(&mut self, id: FactoryId, input_requirements: &[ItemBatch]) {
+    /// Consumes input items from the factory's input connections.
+    /// Used by compiled mode to run source factories.
+    pub fn consume_inputs(&mut self, id: FactoryId, input_requirements: &[ItemBatch]) {
         let input_conns = match self.input_connections.get_mut(id.0) {
             Some(conns) => conns,
             None => return,
@@ -506,7 +510,9 @@ impl FactoryArrays {
         }
     }
 
-    fn emit_outputs(&mut self, id: FactoryId, output_products: &[ItemBatch]) {
+    /// Emits output products to the factory's output connections.
+    /// Used by compiled mode to run dest factories.
+    pub fn emit_outputs(&mut self, id: FactoryId, output_products: &[ItemBatch]) {
         let output_conns = match self.output_connections.get_mut(id.0) {
             Some(conns) => conns,
             None => return,

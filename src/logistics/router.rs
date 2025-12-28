@@ -148,6 +148,22 @@ impl RouterArrays {
             .unwrap_or(&[])
     }
 
+    /// Returns an iterator over all input belts for a router (priority + round-robin).
+    pub fn all_input_belts(&self, id: RouterId) -> impl Iterator<Item = BeltId> + '_ {
+        self.priority_input_belts(id)
+            .iter()
+            .copied()
+            .chain(self.rr_input_belts(id).iter().copied())
+    }
+
+    /// Returns an iterator over all output belts for a router (priority + round-robin).
+    pub fn all_output_belts(&self, id: RouterId) -> impl Iterator<Item = BeltId> + '_ {
+        self.priority_output_belts(id)
+            .iter()
+            .copied()
+            .chain(self.rr_output_belts(id).iter().copied())
+    }
+
     /// Returns the current round-robin indices (input, output).
     pub fn rr_indices(&self, id: RouterId) -> (usize, usize) {
         let input = self.input_rr_indices.get(id.0).copied().unwrap_or(0);

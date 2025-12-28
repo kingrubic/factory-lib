@@ -1,5 +1,6 @@
 pub mod segment;
 pub mod serde;
+pub mod validation;
 
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
