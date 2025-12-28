@@ -1,6 +1,6 @@
+use crate::execution::{SleepState, WakeEvent, WakeQueue};
 use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::scheduling::{SleepState, WakeEvent, WakeQueue};
 use crate::types::{ITEM_SIZE, Ticks};
 use std::collections::VecDeque;
 

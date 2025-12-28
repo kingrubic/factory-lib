@@ -1,8 +1,8 @@
+use crate::execution::{ComponentId, ExecutionStep, WakeEvent, WakeQueue};
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, RouterId, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryId};
-use crate::scheduling::{ComponentId, ExecutionStep, WakeEvent, WakeQueue};
 use crate::types::{Energy, Ticks};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -3089,7 +3089,7 @@ mod tests {
 
     #[test]
     fn deferred_wake_delivers_at_correct_tick() {
-        use crate::scheduling::WakeEvent;
+        use crate::execution::WakeEvent;
 
         let mut factory_arrays = FactoryArrays::new();
         let fid = factory_arrays.add_factory(FactoryCoreParams {

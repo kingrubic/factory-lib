@@ -3,13 +3,13 @@
 //! This module provides YAML-based serialization of factory segments, allowing
 //! factory configurations to be saved to files and loaded back.
 
+use crate::execution::SleepState;
 use crate::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, RouterId,
     Storage, StorageMode,
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use crate::scheduling::SleepState;
 use crate::types::{Energy, ITEM_SIZE, ItemBatch, Ticks};
 
 use super::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId};

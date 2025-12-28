@@ -1,11 +1,11 @@
 //! Power network that distributes energy from generators to consumers.
 
+use crate::execution::WakeEvent;
 use crate::logistics::BufferedInputConnection;
 use crate::power::generator::{
     ConstantGeneratorConfig, ConstantGeneratorId, FuelGeneratorConfig, FuelGeneratorId,
     GeneratorArrays,
 };
-use crate::scheduling::WakeEvent;
 use crate::types::{Energy, Ticks};
 use crate::world::segment::{PowerConsumerType, Segment};
 

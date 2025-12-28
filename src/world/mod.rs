@@ -1,4 +1,3 @@
-pub mod parallel;
 pub mod segment;
 pub mod serde;
 
@@ -6,13 +5,13 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
 };
 use crate::drone::{DroneNetwork, FlightArrays, StationArrays};
+use crate::execution::SegmentDependencyGraph;
 use crate::power::{PowerNetwork, PowerNetworkId};
 use crate::types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
-use parallel::SegmentDependencyGraph;
 use segment::Segment;
 
 pub use crate::drone::station::{StationConfig, StationSlotConfig};
-pub use parallel::{CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig};
+pub use crate::execution::{CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig};
 
 /// Collected outputs from drone network processing.
 ///
@@ -209,8 +208,6 @@ impl World {
         to_node: segment::NodeId,
         to_input_idx: usize,
     ) -> CrossSegmentEdgeId {
-        use parallel::CrossSegmentEdge;
-
         let edge = CrossSegmentEdge::new(
             from_segment,
             to_segment,
@@ -463,7 +460,7 @@ impl World {
         let edge_count = self.dependency_graph.edges().count();
 
         for edge_idx in 0..edge_count {
-            let edge_id = parallel::CrossSegmentEdgeId(edge_idx);
+            let edge_id = CrossSegmentEdgeId(edge_idx);
 
             // Check if this edge's destination is in the current wave
             let (to_segment, to_node, to_input_idx) = {
@@ -495,7 +492,7 @@ impl World {
         let edge_count = self.dependency_graph.edges().count();
 
         for edge_idx in 0..edge_count {
-            let edge_id = parallel::CrossSegmentEdgeId(edge_idx);
+            let edge_id = CrossSegmentEdgeId(edge_idx);
 
             // Check if this edge's source is in the current wave
             let (from_segment, from_node, from_output_idx) = {

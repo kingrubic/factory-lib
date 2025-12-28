@@ -1,6 +1,6 @@
+use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::PowerNetworkId;
-use crate::scheduling::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::types::{Energy, ItemBatch, Ticks};
 use crate::world::segment::SegmentConsumerId;
 
