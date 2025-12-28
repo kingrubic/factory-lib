@@ -3,7 +3,7 @@ use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::buffered_connection::Connection;
 use crate::logistics::{Belt, BeltEndpoints, BeltId, Router, RouterArrays, RouterId, Storage};
 use crate::power::PowerNetworkId;
-use crate::production::{FactoryArrays, FactoryId};
+use crate::production::{FactoryArrays, FactoryId, WAKE_LIST_THRESHOLD};
 use crate::types::{Energy, Ticks};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -2388,19 +2388,34 @@ impl Segment {
     /// - wake_at_tick <= current_tick (timed wake due)
     ///
     /// Sets bits in wake_bitmap. Component state is cleared by run_lazy/run methods.
+    ///
+    /// For factories, uses hybrid dispatch:
+    /// - n ≤ WAKE_LIST_THRESHOLD: O(n) SoA scan (better cache locality)
+    /// - n > WAKE_LIST_THRESHOLD: O(k) wake wheel (k = awake factories)
     fn wake_timed_components_to_bitmap(&mut self) {
         let current_tick = self.current_tick;
 
         // Wake factories based on lazy evaluation conditions
-        for i in 0..self.factory_arrays.len() {
-            let fid = FactoryId(i);
-            let sleep_state = self.factory_arrays.sleep_state(fid);
+        if self.factory_arrays.len() <= WAKE_LIST_THRESHOLD {
+            // Small segment: O(n) scan with good cache locality
+            for i in 0..self.factory_arrays.len() {
+                let fid = FactoryId(i);
+                let sleep_state = self.factory_arrays.sleep_state(fid);
 
-            let should_wake =
-                sleep_state.is_awake || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick);
+                let should_wake = sleep_state.is_awake
+                    || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick);
 
-            if should_wake && let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.wake_in_bitmap(idx);
+                if should_wake && let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
+                    self.wake_in_bitmap(idx);
+                }
+            }
+        } else {
+            // Large segment: O(k) via wake wheel
+            let awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
+            for fid in awake_factories {
+                if let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
+                    self.wake_in_bitmap(idx);
+                }
             }
         }
 
