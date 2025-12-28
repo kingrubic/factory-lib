@@ -81,6 +81,8 @@ pub struct FlightArrays {
     states: Vec<DroneFlightState>,
 
     // === WARM PATH (on arrival) ===
+    /// One-way travel time in ticks (for return journey calculation).
+    travel_ticks: Vec<Ticks>,
     /// Station that owns the drone (where it returns to).
     owner_stations: Vec<GlobalStationId>,
     /// Source station (where cargo was picked up).
@@ -139,6 +141,7 @@ impl FlightArrays {
         source_slot: StationSlotId,
         dest_slot: StationSlotId,
         arrival_tick: Ticks,
+        travel_ticks: Ticks,
         network_id: DroneNetworkId,
     ) -> FlightId {
         // Reuse a free slot if available
@@ -147,6 +150,7 @@ impl FlightArrays {
             self.arrival_ticks[idx] = arrival_tick;
             self.is_active[idx] = true;
             self.states[idx] = DroneFlightState::Outbound;
+            self.travel_ticks[idx] = travel_ticks;
             self.owner_stations[idx] = owner_station;
             self.from_stations[idx] = from_station;
             self.to_stations[idx] = to_station;
@@ -166,6 +170,7 @@ impl FlightArrays {
         self.arrival_ticks.push(arrival_tick);
         self.is_active.push(true);
         self.states.push(DroneFlightState::Outbound);
+        self.travel_ticks.push(travel_ticks);
         self.owner_stations.push(owner_station);
         self.from_stations.push(from_station);
         self.to_stations.push(to_station);
@@ -213,6 +218,14 @@ impl FlightArrays {
         if let Some(slot) = self.arrival_ticks.get_mut(id.0) {
             *slot = tick;
         }
+    }
+
+    /// Returns the one-way travel time in ticks for a flight.
+    pub fn travel_ticks(&self, id: FlightId) -> Option<Ticks> {
+        if !self.is_active(id) {
+            return None;
+        }
+        self.travel_ticks.get(id.0).copied()
     }
 
     /// Returns the owner station for a flight.
@@ -394,6 +407,7 @@ mod tests {
             StationSlotId(0),  // source_slot
             StationSlotId(1),  // dest_slot
             10,                // arrival_tick
+            1,                 // travel_ticks
             DroneNetworkId(0), // network
         );
 
@@ -420,6 +434,7 @@ mod tests {
             StationSlotId(0),
             StationSlotId(1),
             10,
+            1,
             DroneNetworkId(0),
         );
 
@@ -435,6 +450,7 @@ mod tests {
             StationSlotId(0),
             StationSlotId(1),
             20,
+            1,
             DroneNetworkId(0),
         );
 
@@ -455,6 +471,7 @@ mod tests {
             StationSlotId(0),
             StationSlotId(1),
             10,
+            1,
             DroneNetworkId(0),
         );
 
@@ -482,6 +499,7 @@ mod tests {
             StationSlotId(0),
             StationSlotId(1),
             5,
+            1,
             DroneNetworkId(0),
         );
 
@@ -494,6 +512,7 @@ mod tests {
             StationSlotId(0),
             StationSlotId(1),
             10,
+            1,
             DroneNetworkId(0),
         );
 
@@ -506,6 +525,7 @@ mod tests {
             StationSlotId(0),
             StationSlotId(1),
             15,
+            1,
             DroneNetworkId(0),
         );
 
@@ -516,5 +536,35 @@ mod tests {
         // At tick 12, id1 and id2 should have arrived
         let arrived = flights.process_outbound_arrivals(12);
         assert_eq!(arrived.len(), 2);
+    }
+
+    #[test]
+    fn travel_ticks_stored_and_retrieved() {
+        let mut flights = FlightArrays::new();
+
+        // Create flight with specific travel_ticks
+        let id = flights.start_flight(
+            station(0, 0),
+            station(0, 1),
+            station(0, 0),
+            1,
+            100,
+            StationSlotId(0),
+            StationSlotId(1),
+            10,
+            5, // travel_ticks = 5
+            DroneNetworkId(0),
+        );
+
+        // Verify travel_ticks is stored correctly
+        assert_eq!(flights.travel_ticks(id), Some(5));
+
+        // Verify travel_ticks survives state transitions
+        flights.set_state(id, DroneFlightState::Returning);
+        assert_eq!(flights.travel_ticks(id), Some(5));
+
+        // Verify travel_ticks returns None for inactive flight
+        flights.complete_flight(id);
+        assert_eq!(flights.travel_ticks(id), None);
     }
 }

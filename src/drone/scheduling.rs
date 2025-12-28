@@ -370,6 +370,7 @@ fn initiate_trip(
         source_slot,
         dest_slot,
         arrival_tick,
+        travel_ticks,
         network_id,
     );
 

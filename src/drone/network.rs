@@ -191,6 +191,7 @@ impl DroneNetwork {
             supplier_slot,
             request.demander_slot,
             arrival_tick,
+            travel_ticks,
             self.id,
         );
 
@@ -266,9 +267,8 @@ impl DroneNetwork {
                 },
             ));
 
-            // Calculate return journey time (same as outbound for now)
-            // TODO: Could optimize to use cached distance
-            let travel_ticks = 1; // Minimum 1 tick return time
+            // Use stored travel time for return journey (same as outbound)
+            let travel_ticks = flights.travel_ticks(flight_id).unwrap_or(1);
             let return_arrival = current_tick.wrapping_add(travel_ticks);
 
             // Transition flight to returning state
@@ -811,5 +811,102 @@ mod tests {
 
         // Only one flight should have been created
         assert_eq!(flights.active_count(), 1);
+    }
+
+    #[test]
+    fn advance_flights_uses_correct_travel_time() {
+        use crate::drone::flight::DroneFlightState;
+        use crate::drone::messages::CapacityUpdate;
+        use crate::types::{GlobalStationId, RequestId, SegmentLocalStationId};
+
+        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let mut flights = FlightArrays::new();
+
+        // Set up supplier at distance 100 from origin
+        // With drone_speed = 10, travel_ticks = ceil(100/10) = 10
+        let supplier = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(1),
+        };
+
+        let updates = vec![CapacityUpdate {
+            supplier,
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 100,
+            coordinates: Coordinates::new(100.0, 0.0), // Distance 100 from origin
+            network_id: DroneNetworkId(0),
+            tick: 0,
+        }];
+        network.ingest_capacity_updates(&updates);
+
+        // Create a request from a demander at origin with drone_speed = 10
+        let demander = GlobalStationId {
+            segment_id: crate::types::SegmentId(0),
+            local_id: SegmentLocalStationId(0),
+        };
+        let request = LogisticsRequest {
+            request_id: RequestId(1),
+            network_id: DroneNetworkId(0),
+            demander,
+            demander_slot: StationSlotId(0),
+            demander_coords: Coordinates::new(0.0, 0.0),
+            item_type: 42,
+            quantity: 10,
+            energy_budget: 10000, // Plenty of energy
+            tick: 0,
+            energy_per_distance: 1,
+            drone_speed: 10.0, // 10 units per tick → travel_ticks = 10 for distance 100
+        };
+
+        // Process request at tick 0
+        network.set_tick(0);
+        let (responses, _) = network.process_requests(&[request], &mut flights);
+
+        // Verify request was fulfilled
+        assert_eq!(responses.len(), 1);
+        let flight_id = match &responses[0].1 {
+            LogisticsResponse::Fulfilled {
+                flight_id,
+                arrival_tick,
+                ..
+            } => {
+                // Outbound should arrive at tick 10 (0 + 10)
+                assert_eq!(*arrival_tick, 10, "Outbound arrival should be at tick 10");
+                *flight_id
+            }
+            LogisticsResponse::Rejected { .. } => panic!("Expected Fulfilled, got Rejected"),
+        };
+
+        // Verify flight is outbound with correct arrival_tick and travel_ticks
+        assert_eq!(flights.state(flight_id), Some(DroneFlightState::Outbound));
+        assert_eq!(flights.arrival_tick(flight_id), Some(10));
+        assert_eq!(flights.travel_ticks(flight_id), Some(10));
+
+        // Advance to tick 10: outbound arrives, return journey starts
+        let (cargo_deliveries, drone_returns) = network.advance_flights(&mut flights, 10);
+
+        // Verify cargo was delivered
+        assert_eq!(cargo_deliveries.len(), 1);
+        assert_eq!(drone_returns.len(), 0); // Not returned yet
+
+        // Verify flight is now returning with arrival at tick 20 (10 + 10)
+        assert_eq!(flights.state(flight_id), Some(DroneFlightState::Returning));
+        assert_eq!(
+            flights.arrival_tick(flight_id),
+            Some(20),
+            "Return arrival should be at tick 20 (10 + travel_ticks 10)"
+        );
+
+        // Advance to tick 20: drone returns
+        let (cargo_deliveries, drone_returns) = network.advance_flights(&mut flights, 20);
+
+        // Verify drone returned
+        assert_eq!(cargo_deliveries.len(), 0);
+        assert_eq!(drone_returns.len(), 1);
+        assert_eq!(drone_returns[0].1.owner_station, demander);
+
+        // Flight should be completed
+        assert!(!flights.is_active(flight_id));
     }
 }
