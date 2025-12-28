@@ -352,15 +352,8 @@ impl World {
             network.ingest_capacity_updates(&network_capacity);
 
             // Process requests and collect responses/pickups
-            // TODO: Get energy_per_distance and drone_speed from station config
-            let energy_per_distance = 1; // Default: 1 energy per unit distance
-            let drone_speed = 10.0; // Default: 10 units per tick
-            let (responses, pickups) = network.process_requests(
-                &network_requests,
-                &mut self.flight_arrays,
-                energy_per_distance,
-                drone_speed,
-            );
+            let (responses, pickups) =
+                network.process_requests(&network_requests, &mut self.flight_arrays);
             outputs.responses.extend(responses);
             outputs.pickups.extend(pickups);
 

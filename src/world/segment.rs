@@ -1402,6 +1402,12 @@ impl Segment {
 
     /// Processes demand slots for a single station.
     fn process_station_demands(&mut self, station_id: SegmentLocalStationId, tick: Ticks) {
+        let Some(config) = self.station_arrays.config(station_id) else {
+            return;
+        };
+        let energy_per_distance = config.energy_per_distance;
+        let drone_speed = config.drone_speed;
+
         let network_id = self.station_arrays.network_id(station_id);
         let demander_coords = self.station_arrays.coordinates(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
@@ -1469,6 +1475,8 @@ impl Segment {
                 quantity,
                 energy_budget: max_energy_budget,
                 tick,
+                energy_per_distance,
+                drone_speed,
             };
 
             // Track pending request for rejection handling

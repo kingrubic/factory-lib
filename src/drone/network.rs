@@ -107,8 +107,6 @@ impl DroneNetwork {
         &mut self,
         requests: &[LogisticsRequest],
         flights: &mut FlightArrays,
-        energy_per_distance: Energy,
-        drone_speed: f32,
     ) -> (Vec<(SegmentId, LogisticsResponse)>, CargoPickupBatch) {
         let mut responses = Vec::with_capacity(requests.len());
         let mut pickups = Vec::with_capacity(requests.len());
@@ -119,8 +117,7 @@ impl DroneNetwork {
                 continue;
             }
 
-            let (response, pickup) =
-                self.process_single_request(request, flights, energy_per_distance, drone_speed);
+            let (response, pickup) = self.process_single_request(request, flights);
 
             responses.push((request.demander.segment_id, response));
             if let Some(p) = pickup {
@@ -137,8 +134,6 @@ impl DroneNetwork {
         &mut self,
         request: &LogisticsRequest,
         flights: &mut FlightArrays,
-        energy_per_distance: Energy,
-        drone_speed: f32,
     ) -> (LogisticsResponse, Option<(SegmentId, CargoPickup)>) {
         // Find closest supplier with sufficient capacity
         let supplier_match = self.supplier_cache.find_supplier(
@@ -162,7 +157,7 @@ impl DroneNetwork {
         // Calculate actual trip energy cost
         let distance = request.demander_coords.distance_to(&capacity.coordinates);
         let round_trip_distance = distance * 2.0;
-        let energy_used = (round_trip_distance as Energy) * energy_per_distance;
+        let energy_used = (round_trip_distance as Energy) * request.energy_per_distance;
 
         // Check if the prepaid budget covers the actual cost
         if energy_used > request.energy_budget {
@@ -179,8 +174,8 @@ impl DroneNetwork {
         }
 
         // Calculate travel time and arrival tick
-        let travel_ticks = if drone_speed > 0.0 {
-            (distance / drone_speed).ceil() as Ticks
+        let travel_ticks = if request.drone_speed > 0.0 {
+            (distance / request.drone_speed).ceil() as Ticks
         } else {
             1 // Minimum 1 tick travel time
         };
@@ -634,9 +629,11 @@ mod tests {
             quantity: 10,
             energy_budget: 1000, // Plenty of energy
             tick: 0,
+            energy_per_distance: 1,
+            drone_speed: 10.0,
         };
 
-        let (responses, pickups) = network.process_requests(&[request], &mut flights, 1, 10.0);
+        let (responses, pickups) = network.process_requests(&[request], &mut flights);
 
         assert_eq!(responses.len(), 1);
         let (segment_id, response) = &responses[0];
@@ -692,9 +689,11 @@ mod tests {
             quantity: 10,
             energy_budget: 1000,
             tick: 0,
+            energy_per_distance: 1,
+            drone_speed: 10.0,
         };
 
-        let (responses, pickups) = network.process_requests(&[request], &mut flights, 1, 10.0);
+        let (responses, pickups) = network.process_requests(&[request], &mut flights);
 
         assert_eq!(responses.len(), 1);
         let (_, response) = &responses[0];
@@ -766,6 +765,8 @@ mod tests {
                 quantity: 10,
                 energy_budget: 1000,
                 tick: 0,
+                energy_per_distance: 1,
+                drone_speed: 10.0,
             },
             LogisticsRequest {
                 request_id: RequestId(2),
@@ -777,10 +778,12 @@ mod tests {
                 quantity: 10,
                 energy_budget: 1000,
                 tick: 0,
+                energy_per_distance: 1,
+                drone_speed: 10.0,
             },
         ];
 
-        let (responses, pickups) = network.process_requests(&requests, &mut flights, 1, 10.0);
+        let (responses, pickups) = network.process_requests(&requests, &mut flights);
 
         // Should have 2 responses
         assert_eq!(responses.len(), 2);

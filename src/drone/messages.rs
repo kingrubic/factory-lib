@@ -67,6 +67,10 @@ pub struct LogisticsRequest {
     pub energy_budget: Energy,
     /// Tick when this request was submitted.
     pub tick: Ticks,
+    /// Energy cost per unit distance for this station's drones.
+    pub energy_per_distance: Energy,
+    /// Drone speed (distance units per tick) for this station.
+    pub drone_speed: f32,
 }
 
 // =============================================================================
@@ -214,6 +218,8 @@ mod tests {
             quantity: 10,
             energy_budget: 500,
             tick: 1000,
+            energy_per_distance: 1,
+            drone_speed: 10.0,
         };
 
         assert_eq!(request.quantity, 10);
