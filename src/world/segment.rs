@@ -16,29 +16,28 @@ pub struct StorageId(pub usize);
 pub struct SegmentConsumerId(pub usize);
 
 /// Type of power consumer (for wake event routing).
+/// Currently only stations use power buffers; factories use network satisfaction directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerConsumerType {
-    /// Factory with fixed per-tick consumption.
-    Factory(FactoryId),
     /// Station with variable consumption (per-trip energy).
     Station(crate::types::StationId),
 }
 
-/// Segment-local energy storage for power consumers.
-/// Data layout is SIMD-friendly with parallel arrays.
+/// Segment-local energy storage for station power consumers.
+///
+/// Stations accumulate energy based on network satisfaction and consume it per-trip.
+/// Factories no longer use power buffers; they use network satisfaction directly.
 #[derive(Default)]
 pub struct SegmentPowerBuffers {
-    /// Current energy in each consumer's buffer (Joules).
+    /// Current energy in each station's buffer (Joules).
     energy_buffers: Vec<Energy>,
-    /// Maximum capacity per consumer.
+    /// Maximum capacity per station.
     energy_capacities: Vec<Energy>,
-    /// Energy consumed per tick when running (0 for variable consumers like stations).
-    energy_per_tick: Vec<Energy>,
-    /// Which power network each consumer belongs to (None = no power).
+    /// Which power network each station belongs to (None = no power).
     network_ids: Vec<Option<PowerNetworkId>>,
-    /// Consumer type (factory or station) for wake event routing.
+    /// Station IDs for wake event routing.
     consumer_types: Vec<PowerConsumerType>,
-    /// Tracks which consumers are waiting for power (couldn't consume last tick).
+    /// Tracks which stations are waiting for power (couldn't consume last tick).
     waiting_for_power: Vec<bool>,
 }
 
@@ -47,34 +46,14 @@ impl SegmentPowerBuffers {
         Self {
             energy_buffers: Vec::new(),
             energy_capacities: Vec::new(),
-            energy_per_tick: Vec::new(),
             network_ids: Vec::new(),
             consumer_types: Vec::new(),
             waiting_for_power: Vec::new(),
         }
     }
 
-    /// Registers a factory as a power consumer and returns its segment-local ID.
-    pub fn add_consumer(
-        &mut self,
-        network_id: Option<PowerNetworkId>,
-        buffer_capacity: Energy,
-        energy_per_tick: Energy,
-        factory_id: FactoryId,
-    ) -> SegmentConsumerId {
-        let id = SegmentConsumerId(self.energy_buffers.len());
-        self.energy_buffers.push(0);
-        self.energy_capacities.push(buffer_capacity);
-        self.energy_per_tick.push(energy_per_tick);
-        self.network_ids.push(network_id);
-        self.consumer_types
-            .push(PowerConsumerType::Factory(factory_id));
-        self.waiting_for_power.push(false);
-        id
-    }
-
     /// Registers a station as a power consumer with variable consumption.
-    /// Stations don't have per-tick consumption; they consume energy per trip.
+    /// Stations consume energy per trip, not per tick.
     pub fn add_station_consumer(
         &mut self,
         network_id: Option<PowerNetworkId>,
@@ -84,47 +63,11 @@ impl SegmentPowerBuffers {
         let id = SegmentConsumerId(self.energy_buffers.len());
         self.energy_buffers.push(0);
         self.energy_capacities.push(buffer_capacity);
-        self.energy_per_tick.push(0); // Variable consumption, not per-tick
         self.network_ids.push(network_id);
         self.consumer_types
             .push(PowerConsumerType::Station(station_id));
         self.waiting_for_power.push(false);
         id
-    }
-
-    /// Check if consumer has enough energy for a single tick.
-    pub fn can_consume(&self, id: SegmentConsumerId) -> bool {
-        let idx = id.0;
-        if idx >= self.energy_buffers.len() {
-            return false;
-        }
-        let required = self.energy_per_tick[idx];
-        self.energy_buffers[idx] >= required
-    }
-
-    /// Consume energy from a consumer's buffer for a single tick. Returns true if powered.
-    pub fn consume(&mut self, id: SegmentConsumerId) -> bool {
-        let idx = id.0;
-        if idx >= self.energy_buffers.len() {
-            return false;
-        }
-
-        let per_tick = self.energy_per_tick[idx];
-        if per_tick == 0 {
-            return true; // No power requirement
-        }
-
-        let available = self.energy_buffers[idx];
-
-        if available >= per_tick {
-            self.energy_buffers[idx] -= per_tick;
-            // Consumer is no longer waiting for power
-            self.waiting_for_power[idx] = false;
-            true
-        } else {
-            // Not enough energy - stall completely
-            false
-        }
     }
 
     /// Marks a consumer as waiting for power (will be woken when power arrives).
@@ -142,14 +85,6 @@ impl SegmentPowerBuffers {
     /// Returns the current energy in a consumer's buffer.
     pub fn energy_buffer(&self, id: SegmentConsumerId) -> Energy {
         self.energy_buffers.get(id.0).copied().unwrap_or(0)
-    }
-
-    /// Returns the factory ID for a consumer (if it's a factory).
-    pub fn factory_for_consumer(&self, id: SegmentConsumerId) -> Option<FactoryId> {
-        match self.consumer_types.get(id.0)? {
-            PowerConsumerType::Factory(fid) => Some(*fid),
-            PowerConsumerType::Station(_) => None,
-        }
     }
 
     /// Returns the consumer type for a consumer.
@@ -198,68 +133,6 @@ impl SegmentPowerBuffers {
         self.energy_buffers.is_empty()
     }
 
-    /// Calculate total demand for a specific network.
-    pub fn demand_for_network(&self, network_id: PowerNetworkId) -> Energy {
-        let mut total = 0;
-        for i in 0..self.network_ids.len() {
-            if self.network_ids[i] == Some(network_id) {
-                let space = self.energy_capacities[i].saturating_sub(self.energy_buffers[i]);
-                total += space;
-            }
-        }
-        total
-    }
-
-    /// Fill buffers for a specific network with proportional share.
-    /// Returns consumers that were waiting for power and now have enough to run.
-    pub fn fill_from_network(
-        &mut self,
-        network_id: PowerNetworkId,
-        available_energy: Energy,
-        total_demand: Energy,
-    ) -> Vec<PowerConsumerType> {
-        let mut woken_consumers = Vec::new();
-
-        if total_demand == 0 || available_energy == 0 {
-            return woken_consumers;
-        }
-
-        for i in 0..self.network_ids.len() {
-            if self.network_ids[i] == Some(network_id) {
-                let was_waiting = self.waiting_for_power[i];
-                let could_consume_before = self.energy_buffers[i] >= self.energy_per_tick[i];
-
-                let space = self.energy_capacities[i].saturating_sub(self.energy_buffers[i]);
-                if space == 0 {
-                    continue;
-                }
-
-                if available_energy >= total_demand {
-                    // Enough power: fill completely
-                    self.energy_buffers[i] += space;
-                } else {
-                    // Not enough: distribute proportionally
-                    let share = (available_energy * space) / total_demand;
-                    self.energy_buffers[i] += share;
-                }
-
-                // Check if this consumer was waiting and now has enough power
-                // For factories: check per_tick consumption
-                // For stations: any energy means they can potentially run
-                let can_consume_now = if self.energy_per_tick[i] > 0 {
-                    self.energy_buffers[i] >= self.energy_per_tick[i]
-                } else {
-                    self.energy_buffers[i] > 0
-                };
-                if was_waiting && !could_consume_before && can_consume_now {
-                    woken_consumers.push(self.consumer_types[i]);
-                }
-            }
-        }
-
-        woken_consumers
-    }
-
     /// Returns the current buffer level for a consumer.
     pub fn buffer_level(&self, id: SegmentConsumerId) -> Energy {
         self.energy_buffers.get(id.0).copied().unwrap_or(0)
@@ -275,11 +148,6 @@ impl SegmentPowerBuffers {
         let mut woken_consumers = Vec::new();
 
         for i in 0..self.network_ids.len() {
-            // Only process stations (energy_per_tick == 0)
-            if self.energy_per_tick[i] != 0 {
-                continue;
-            }
-
             let Some(network_id) = self.network_ids[i] else {
                 continue;
             };
@@ -1129,7 +997,7 @@ impl Segment {
     pub fn with_id(
         segment_id: SegmentId,
         belts: Vec<Belt>,
-        mut factory_arrays: FactoryArrays,
+        factory_arrays: FactoryArrays,
         router_arrays: RouterArrays,
         storages: Vec<Storage>,
         edges: Vec<Edge>,
@@ -1139,24 +1007,8 @@ impl Segment {
             belt_to_edge.insert(edge.belt, idx);
         }
 
-        // Auto-register powered factories with segment-local power buffers
-        let mut power_buffers = SegmentPowerBuffers::new();
-
-        for i in 0..factory_arrays.len() {
-            let id = FactoryId(i);
-            // Get power config from arrays
-            if let Some(config) = factory_arrays.config(id)
-                && config.energy_per_tick > 0
-            {
-                let consumer_id = power_buffers.add_consumer(
-                    config.network_id,
-                    config.energy_buffer_capacity,
-                    config.energy_per_tick,
-                    id,
-                );
-                factory_arrays.set_power_consumer(id, consumer_id);
-            }
-        }
+        // Power buffers are used for stations only (factories use network satisfaction directly)
+        let power_buffers = SegmentPowerBuffers::new();
 
         // Initialize belt sleep arrays from belt sleep states
         let mut belt_sleep_arrays = BeltSleepArrays::new();

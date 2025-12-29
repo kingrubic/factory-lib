@@ -2,7 +2,6 @@ use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::PowerNetworkId;
 use crate::types::{Energy, ItemBatch, Ticks};
-use crate::world::segment::SegmentConsumerId;
 
 /// Identifies a factory within a FactoryArrays collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,8 +122,6 @@ pub struct FactoryArrays {
     // === COLD PATH (construction, rarely accessed) ===
     /// Factory configurations (input requirements, output production, energy config)
     configs: Vec<FactoryConfig>,
-    /// Segment-local consumer ID for power (set during segment construction).
-    power_consumer_ids: Vec<Option<SegmentConsumerId>>,
 
     // === WAKE WHEEL (secondary index for O(k) wake scanning) ===
     /// Timing wheel for efficient per-tick wake scanning.
@@ -166,7 +163,6 @@ impl FactoryArrays {
         self.input_connections.push(input_connections);
         self.output_connections.push(output_connections);
         self.configs.push(config);
-        self.power_consumer_ids.push(None);
         id
     }
 
@@ -190,7 +186,6 @@ impl FactoryArrays {
         self.input_connections.push(input_connections);
         self.output_connections.push(output_connections);
         self.configs.push(config);
-        self.power_consumer_ids.push(None);
         // Populate wake wheel for deserialized state
         if let Some(wake_tick) = sleep_state.wake_at_tick {
             self.wake_wheel.insert(wake_tick, id);
@@ -375,18 +370,6 @@ impl FactoryArrays {
             .get_mut(to_factory.0)
             .and_then(|conns| conns.get_mut(to_input_idx));
         (output, input)
-    }
-
-    /// Returns the power consumer ID for a factory.
-    pub fn power_consumer_id(&self, id: FactoryId) -> Option<SegmentConsumerId> {
-        self.power_consumer_ids.get(id.0).copied().flatten()
-    }
-
-    /// Sets the power consumer ID for a factory.
-    pub fn set_power_consumer(&mut self, id: FactoryId, consumer_id: SegmentConsumerId) {
-        if let Some(slot) = self.power_consumer_ids.get_mut(id.0) {
-            *slot = Some(consumer_id);
-        }
     }
 
     /// Wakes factories whose wake_at_tick <= current_tick.

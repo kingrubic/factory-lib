@@ -494,21 +494,18 @@ impl World {
                     // Set network satisfactions before running
                     segment.set_network_satisfactions(&satisfactions);
 
-                    // Fill station power buffers based on satisfaction
-                    // (bridge until Phase 4 station lazy accumulation)
+                    // Fill station power buffers based on network satisfaction
                     let woken = segment
                         .power_buffers_mut()
                         .fill_station_buffers(&satisfactions);
                     for consumer in woken {
-                        if let crate::world::segment::PowerConsumerType::Station(station_id) =
-                            consumer
-                        {
-                            segment.wake_queue_mut().push(
-                                crate::execution::WakeEvent::StationPowerAvailable {
-                                    station: station_id,
-                                },
-                            );
-                        }
+                        let crate::world::segment::PowerConsumerType::Station(station_id) =
+                            consumer;
+                        segment.wake_queue_mut().push(
+                            crate::execution::WakeEvent::StationPowerAvailable {
+                                station: station_id,
+                            },
+                        );
                     }
 
                     segment.run();
