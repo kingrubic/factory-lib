@@ -13,6 +13,7 @@ use crate::execution::{
 };
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
+use tracing::info_span;
 
 use super::segment::Segment;
 
@@ -308,23 +309,28 @@ impl World {
     ///    - Drone Networks: process pending requests, advance flights
     /// 3. Sync barrier: swap outgoing -> pending queues
     pub fn run(&mut self) {
+        let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
+
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation
         // =====================================================================
-        self.generate_power_networks();
+        {
+            let _span = info_span!("power_phase").entered();
+            self.generate_power_networks();
 
-        // Broadcast wake events for networks where power just became available (0 → >0)
-        // Collect network IDs first to avoid borrow conflict
-        let networks_to_wake: Vec<_> = self
-            .power_networks
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.satisfaction_just_became_available())
-            .map(|(idx, _)| PowerNetworkId(idx))
-            .collect();
+            // Broadcast wake events for networks where power just became available (0 → >0)
+            // Collect network IDs first to avoid borrow conflict
+            let networks_to_wake: Vec<_> = self
+                .power_networks
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.satisfaction_just_became_available())
+                .map(|(idx, _)| PowerNetworkId(idx))
+                .collect();
 
-        for network_id in networks_to_wake {
-            self.broadcast_power_wake(network_id);
+            for network_id in networks_to_wake {
+                self.broadcast_power_wake(network_id);
+            }
         }
 
         // =====================================================================
@@ -353,6 +359,8 @@ impl World {
     /// 2. Running all segments in wave order
     /// 3. Generating outgoing requests and capacity broadcasts
     fn run_segments_phase(&mut self) {
+        let _span = info_span!("segments_phase").entered();
+
         // 1. Drain incoming messages from drone networks (results of N-1 processing)
         for segment in &mut self.segments {
             segment.drain_incoming_pickups();
@@ -377,6 +385,8 @@ impl World {
     /// Returns collected outputs to be pushed at the sync barrier.
     /// This allows parallel execution with segments.
     fn run_drone_networks_phase(&mut self) -> NetworkOutputs {
+        let _span = info_span!("drone_networks_phase").entered();
+
         let mut outputs = NetworkOutputs::default();
 
         // Collect pending messages from all segments
@@ -391,6 +401,8 @@ impl World {
 
         // Process each drone network
         for (network_idx, network) in self.drone_networks.iter_mut().enumerate() {
+            let _network_span = info_span!("drone_network_run", network_id = network_idx).entered();
+
             let network_id = DroneNetworkId(network_idx);
 
             // Filter messages for this network
@@ -505,6 +517,8 @@ impl World {
     /// - Thread A: Segment phase (drain incoming, run waves, generate outgoing)
     /// - Thread B: Drone network phase (process pending, advance flights)
     fn run_phase2_parallel(&mut self) -> NetworkOutputs {
+        let _span = info_span!("phase2_parallel").entered();
+
         // Pre-extract pending messages before splitting borrows
         let collected = self.collect_pending_from_segments();
 
@@ -526,6 +540,8 @@ impl World {
         std::thread::scope(|scope| {
             // Thread A: Segment phase
             let segment_handle = scope.spawn(|| {
+                let _span = info_span!("segments_phase").entered();
+
                 // 1. Drain incoming messages from drone networks
                 for segment in segments.iter_mut() {
                     segment.drain_incoming_pickups();
@@ -573,6 +589,7 @@ impl World {
 
             // Thread B: Drone network phase
             let network_handle = scope.spawn(|| {
+                let _span = info_span!("drone_networks_phase").entered();
                 Self::run_drone_networks_with_pending(
                     drone_networks,
                     flight_arrays,
@@ -707,6 +724,8 @@ impl World {
     /// 3. Distributes capacity updates to all segment caches
     /// 4. Swaps all buffers for next tick
     fn sync_drone_queues(&mut self, outputs: NetworkOutputs) {
+        let _span = info_span!("sync_phase").entered();
+
         // Push network outputs to segment write buffers
         for (segment_id, response) in outputs.responses {
             if let Some(segment) = self.segments.get_mut(segment_id.0) {
@@ -769,7 +788,14 @@ impl World {
         // Get waves (cloned to avoid borrow issues)
         let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
 
-        for wave in waves {
+        for (wave_idx, wave) in waves.into_iter().enumerate() {
+            let _wave_span = info_span!(
+                "wave_execution",
+                wave = wave_idx,
+                segment_count = wave.len()
+            )
+            .entered();
+
             // 1. Transfer items from previous waves via cross-segment edges
             self.transfer_cross_segment_items(&wave);
 

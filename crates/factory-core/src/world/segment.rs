@@ -15,6 +15,7 @@ use factory_types::{
     SegmentLocalStationId, StationSlotId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
+use tracing::{info_span, trace_span};
 
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -673,6 +674,8 @@ impl Segment {
     /// 7. Linear walk through execution_order, running awake components
     /// 8. Clear wake_bitmap
     pub fn run(&mut self) {
+        let _span = info_span!("segment_run", segment_id = self.id.0).entered();
+
         // Check compilation state and dispatch accordingly
         if let Some(ref compiled) = self.compiled_state {
             if compiled.needs_decompilation() {
@@ -748,12 +751,15 @@ impl Segment {
 
             match self.execution_order[idx] {
                 ExecutionStep::Node(node_id) => {
+                    let _span = trace_span!("factory_run").entered();
                     self.run_node_linear(node_id, current_tick, idx);
                 }
                 ExecutionStep::Belt(belt_id) => {
+                    let _span = trace_span!("belt_run").entered();
                     self.run_belt_linear(belt_id, current_tick, idx);
                 }
                 ExecutionStep::Router(router_id) => {
+                    let _span = trace_span!("router_run").entered();
                     self.run_router_linear(router_id, idx);
                 }
             }
