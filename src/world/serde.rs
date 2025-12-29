@@ -1304,7 +1304,6 @@ mod tests {
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Serialized YAML:\n{}", yaml);
 
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -1354,7 +1353,6 @@ mod tests {
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Factory with power YAML:\n{}", yaml);
 
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -1409,7 +1407,6 @@ mod tests {
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Factory without power YAML:\n{}", yaml);
 
         // Verify power field is not in the YAML (skip_serializing_if = "Option::is_none")
         assert!(
@@ -1456,7 +1453,6 @@ mod tests {
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Router config YAML:\n{}", yaml);
 
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -1768,7 +1764,6 @@ sinks:
 
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Full state YAML:\n{}", yaml);
 
         // Deserialize back
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -1883,7 +1878,6 @@ sinks:
 
         // Serialize
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Router state YAML:\n{}", yaml);
 
         // Deserialize
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -1929,7 +1923,6 @@ sinks:
 
         // Serialize
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Belt items YAML:\n{}", yaml);
 
         // Deserialize
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
@@ -2002,7 +1995,6 @@ sinks:
 
         // Serialize
         let yaml = segment.to_yaml().expect("should serialize");
-        println!("Storage contents YAML:\n{}", yaml);
 
         // Deserialize
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");

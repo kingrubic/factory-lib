@@ -597,22 +597,6 @@ impl Segment {
         slots
     }
 
-    /// Calculates energy cost for a drone trip (round-trip distance).
-    /// Note: Currently unused but kept for future network-side energy calculation after matching.
-    #[allow(dead_code)]
-    fn calculate_trip_energy(
-        &self,
-        station_id: SegmentLocalStationId,
-        one_way_distance: f32,
-    ) -> Energy {
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return 0;
-        };
-        // Round-trip energy cost
-        let round_trip = one_way_distance * 2.0;
-        (round_trip as Energy) * config.energy_per_distance
-    }
-
     /// Calculates the worst-case energy budget for a trip (using max trip distance).
     ///
     /// When submitting requests, segments pre-pay for worst-case energy.
@@ -2011,22 +1995,7 @@ mod tests {
         }
 
         // Tick 5: Factory wakes, completes cycle, emits output
-        eprintln!("Before tick 5: exec_order={:?}", segment.execution_order);
-        eprintln!(
-            "Before tick 5: wake_bitmap len={}",
-            segment.wake_bitmap.len()
-        );
-        eprintln!("Before tick 5: current_tick={}", segment.current_tick);
-        eprintln!(
-            "Before tick 5: factory sleep_state={:?}",
-            segment.factory_arrays().sleep_state(fid)
-        );
         segment.run();
-        eprintln!(
-            "After tick 5: remaining={}, wake_at_tick={:?}",
-            segment.factory_arrays().remaining_ticks_in_cycle(fid),
-            segment.factory_arrays().sleep_state(fid).wake_at_tick
-        );
         assert_eq!(
             segment.factory_arrays().remaining_ticks_in_cycle(fid),
             0,

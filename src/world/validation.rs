@@ -723,48 +723,6 @@ fn compute_belt_capacity(segment: &Segment, belt_id: BeltId) -> ThroughputRate {
     }
 }
 
-/// Finds what FlowNode feeds into a belt (could be Node or Router).
-#[allow(dead_code)]
-pub fn find_belt_source(segment: &Segment, belt_id: BeltId) -> Option<FlowNode> {
-    // Check edges first (Node sources)
-    for edge in segment.edges() {
-        if edge.belt == belt_id {
-            return Some(FlowNode::Node(edge.from.node));
-        }
-    }
-    // Check router outputs (Router sources)
-    for rid in 0..segment.router_arrays().len() {
-        let router_id = RouterId(rid);
-        for output_belt in segment.router_arrays().all_output_belts(router_id) {
-            if output_belt == belt_id {
-                return Some(FlowNode::Router(router_id));
-            }
-        }
-    }
-    None
-}
-
-/// Finds what FlowNode a belt feeds into (could be Node or Router).
-#[allow(dead_code)]
-pub fn find_belt_dest(segment: &Segment, belt_id: BeltId) -> Option<FlowNode> {
-    // Check edges first (Node destinations)
-    for edge in segment.edges() {
-        if edge.belt == belt_id {
-            return Some(FlowNode::Node(edge.to.node));
-        }
-    }
-    // Check router inputs (Router destinations)
-    for rid in 0..segment.router_arrays().len() {
-        let router_id = RouterId(rid);
-        for input_belt in segment.router_arrays().all_input_belts(router_id) {
-            if input_belt == belt_id {
-                return Some(FlowNode::Router(router_id));
-            }
-        }
-    }
-    None
-}
-
 // =============================================================================
 // LCM Calculation for Factory Cycles
 // =============================================================================

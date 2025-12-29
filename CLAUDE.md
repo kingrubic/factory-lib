@@ -42,8 +42,10 @@ This is a Rust library for modeling factory game logistics, inspired by Satisfac
 - **`logistics`**: Item transport primitives (belts, connections, routers, storage)
 - **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
-- **`scheduling`**: Lazy evaluation with sleep/wake state tracking
+- **`execution`**: Lazy evaluation (sleep/wake), wave-based parallel execution, compiled segment execution
+- **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program)
 - **`world`**: Segment orchestration and high-level simulation scheduling
+- **`utils`**: Utility builders and test helpers
 
 ### Logistics System
 
@@ -80,26 +82,27 @@ Sleep conditions:
 
 ### Power System
 
-- **Power networks** generate energy and distribute it to segments, but do not own per-factory buffers.
-- **`StationPowerBuffers`** (in `power/buffers.rs`): Segment-local SoA storage for station energy buffers. Stations accumulate energy based on network satisfaction and consume it per-trip. Factories use network satisfaction directly.
+- **Power networks** generate energy and distribute it to segments via satisfaction ratios.
+- **`StationPowerBuffers`** (in `power/buffers.rs`): Segment-local SoA storage for station energy buffers. Stations accumulate energy based on network satisfaction and consume it per-trip.
+- **Factory power**: Factories use network satisfaction ratios directly (no per-factory buffers). Production speed scales with satisfaction.
 - **Execution model** is explicitly three-phase in `World::run`:
   1. Generate energy on each network.
-  2. Distribute energy from networks into segment-local buffers.
-  3. Run segments independently using only their local power buffers.
+  2. Distribute energy from networks into segment-local station buffers.
+  3. Run segments independently using satisfaction ratios and local power buffers.
 - **Parallelism preservation**: Keeping power buffers local to segments preserves future opportunities to run segments in parallel without shared mutable state.
 
 ### World and Segment Structure
 
 - **`World`**: Contains segments and power networks. Orchestrates three-phase execution.
 - **`Segment`**: Self-contained execution unit with:
-  - `belts: Vec<Belt>`
+  - `belts: Vec<Belt>`, `storages: Vec<Storage>`
   - `factory_arrays: FactoryArrays` (SoA factory state)
   - `router_arrays: RouterArrays` (SoA router state)
-  - `storages: Vec<Storage>`
+  - `belt_sleep_arrays: BeltSleepArrays` (SoA belt sleep/wake state)
   - `edges: Vec<Edge>` (belt connections between nodes)
-  - `power_buffers: StationPowerBuffers`
-  - `wake_queue: WakeQueue`
-  - `current_tick: Ticks`
+  - `power_buffers: StationPowerBuffers` (station energy buffers)
+  - `wake_queue: WakeQueue`, `current_tick: Ticks`
+  - `execution_order: Vec<ExecutionStep>`, `wake_bitmap: Vec<bool>` (linear execution scheduling)
 
 - **`NodeId`**: Either `Factory(FactoryId)` or `Storage(StorageId)`
 - **`Edge`**: Connects a belt between two node connections, with pre-computed wake targets
@@ -133,7 +136,7 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Router | `RouterArrays` | `logistics/router.rs` |
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
 | Generator | `GeneratorArrays` | `power/generator.rs` |
-| Power Consumer | `StationPowerBuffers` | `power/buffers.rs` |
+| Station Power | `StationPowerBuffers` | `power/buffers.rs` |
 | Station (world) | `StationArrays` | `drone/station.rs` |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
 | Flight | `FlightArrays` | `drone/flight.rs` |
