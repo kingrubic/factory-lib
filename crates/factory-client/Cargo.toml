@@ -1,0 +1,20 @@
+[package]
+name = "factory-client"
+description = "Client library for factory simulation with QUIC networking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+factory-types = { workspace = true }
+factory-core = { workspace = true }
+factory-protocol = { workspace = true }
+rkyv = { workspace = true }
+quinn = { workspace = true }
+tokio = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = "0.8"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio-test = "0.4"

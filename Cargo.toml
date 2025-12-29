@@ -13,6 +13,7 @@ factory-types = { path = "crates/factory-types" }
 factory-core = { path = "crates/factory-core" }
 factory-protocol = { path = "crates/factory-protocol" }
 factory-server = { path = "crates/factory-server" }
+factory-client = { path = "crates/factory-client" }
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 rkyv = "0.8"
