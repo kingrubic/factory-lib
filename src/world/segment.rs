@@ -1365,11 +1365,39 @@ impl Segment {
             return Err(validation);
         }
 
+        // Collect unique network IDs from all factories
+        let mut network_ids: std::collections::HashSet<PowerNetworkId> =
+            std::collections::HashSet::new();
+        for i in 0..self.factory_arrays.len() {
+            if let Some(config) = self.factory_arrays.config(FactoryId(i))
+                && let Some(network_id) = config.network_id
+            {
+                network_ids.insert(network_id);
+            }
+        }
+
+        // Compiled segments require all factories on same network
+        if network_ids.len() > 1 {
+            // Create a validation result with an error
+            let mut invalid_result = validation.clone();
+            invalid_result.is_valid = false;
+            invalid_result.errors.push(
+                crate::world::validation::ValidationError::MultipleNetworksInCompiledSegment {
+                    network_ids: network_ids.iter().copied().collect(),
+                },
+            );
+            return Err(invalid_result);
+        }
+
+        // Get the single network ID (if any)
+        let network_id = network_ids.into_iter().next();
+
         // Create compiled state with source and dest nodes from validation
         let compiled = crate::execution::CompiledSegmentState::new(
             mode,
             validation.source_nodes,
             validation.dest_nodes,
+            network_id,
         );
 
         self.compiled_state = Some(compiled);
@@ -1829,18 +1857,6 @@ impl Segment {
                 }
                 // Still interrupted, skip execution
                 return;
-            } else if compiled.is_waiting_for_power() {
-                // Hard mode: waiting for power - check if all factories now have power
-                // TODO: Replace this polling with lazy evaluation wake events
-                if self.check_compiled_power_available() {
-                    if let Some(ref mut compiled) = self.compiled_state {
-                        compiled.set_waiting_for_power(false);
-                    }
-                    self.run_compiled();
-                    return;
-                }
-                // Still waiting for power, skip execution
-                return;
             } else if compiled.is_running() {
                 // Compiled mode: run compiled execution
                 self.run_compiled();
@@ -1940,33 +1956,22 @@ impl Segment {
         }
     }
 
-    /// Checks if all factories in the compiled segment have enough power to run.
+    /// Returns the satisfaction ratio for the compiled segment's power network.
     ///
-    /// Returns true if all powered factories can consume their per-tick energy.
-    /// This is used for polling power availability when the compiled segment
-    /// is waiting for power (hard mode).
-    ///
-    /// TODO: Replace this polling with lazy evaluation wake events for power
-    /// availability, using NetworkPowerRestored events when satisfaction transitions from 0 to >0.
-    fn check_compiled_power_available(&self) -> bool {
-        if self.compiled_state.is_none() {
-            return false;
-        }
-
-        // Check all factories in the compiled segment
-        for fid in 0..self.factory_arrays.len() {
-            let factory_id = FactoryId(fid);
-
-            // Only check factories that have power requirements
-            // All factories (source, dest, or intermediate) need power to run
-            if let Some(cid) = self.factory_arrays.power_consumer_id(factory_id)
-                && !self.power_buffers.can_consume(cid)
-            {
-                return false;
-            }
-        }
-
-        true
+    /// Returns POWER_SCALE (100%) if no network is configured (unpowered segment).
+    /// Since all factories in a compiled segment must be on the same network,
+    /// we only need to look up one network's satisfaction.
+    fn compiled_satisfaction(&self) -> u64 {
+        let Some(ref compiled) = self.compiled_state else {
+            return crate::power::POWER_SCALE;
+        };
+        let Some(network_id) = compiled.network_id else {
+            return crate::power::POWER_SCALE; // No power requirement
+        };
+        self.network_satisfactions
+            .get(network_id.0)
+            .copied()
+            .unwrap_or(crate::power::POWER_SCALE)
     }
 
     /// Interpreted execution mode (per-tick component execution).
@@ -2014,15 +2019,12 @@ impl Segment {
     ///   but skip emitting to internal outputs (they're "absorbed" by the segment)
     /// - Dest nodes: run their production cycle, emit to external outputs,
     ///   but skip checking internal inputs (they're "provided" by the segment)
-    /// - Intermediate factories: don't execute, but still consume power
+    /// - Intermediate factories: don't execute (their power is accounted in network consumption)
     fn run_compiled(&mut self) {
-        // Check if all factories have enough power to run this tick BEFORE taking state.
-        // If not, set the waiting_for_power flag and pause the entire segment.
-        // TODO: Replace this polling with lazy evaluation wake events for power.
-        if !self.check_compiled_power_available() {
-            if let Some(ref mut compiled) = self.compiled_state {
-                compiled.set_waiting_for_power(true);
-            }
+        // Check network satisfaction - if 0, segment makes no progress
+        // Wake will come via NetworkPowerRestored event when satisfaction > 0
+        let satisfaction = self.compiled_satisfaction();
+        if satisfaction == 0 {
             return;
         }
 
@@ -2035,36 +2037,21 @@ impl Segment {
         self.current_tick = self.current_tick.wrapping_add(1);
         let current_tick = self.current_tick;
 
-        // Drain power from intermediate factories (not source or dest)
-        // They don't execute but still consume power to maintain parity with interpreted mode
-        // TODO: when we migrate to wake lists, we can skip iterating over all the factories and
-        // only check those that are "awake" or active in some way.
-        for fid in 0..self.factory_arrays.len() {
-            let factory_id = FactoryId(fid);
-            let node_id = NodeId::Factory(factory_id);
-
-            // Skip source and dest nodes (they handle their own power)
-            if compiled.source_nodes.contains(&node_id) || compiled.dest_nodes.contains(&node_id) {
-                continue;
-            }
-
-            // Consume power for intermediate factory
-            if let Some(cid) = self.factory_arrays.power_consumer_id(factory_id) {
-                self.power_buffers.consume(cid);
-            }
-        }
+        // Note: Intermediate factories don't need per-tick power consumption anymore.
+        // Their power is accounted for in the network's total_consumption, and the
+        // satisfaction ratio already reflects the overall power availability.
 
         // Run source node factories (consume external inputs, skip internal outputs)
         for source_node in &compiled.source_nodes {
             if let NodeId::Factory(factory_id) = source_node {
-                self.run_factory_as_source(*factory_id, current_tick);
+                self.run_factory_as_source(*factory_id, current_tick, satisfaction);
             }
         }
 
         // Run dest node factories (skip internal inputs, emit external outputs)
         for dest_node in &compiled.dest_nodes {
             if let NodeId::Factory(factory_id) = dest_node {
-                self.run_factory_as_dest(*factory_id, current_tick);
+                self.run_factory_as_dest(*factory_id, current_tick, satisfaction);
             }
         }
 
@@ -2076,15 +2063,16 @@ impl Segment {
     ///
     /// Source nodes consume from their external input connections and run their
     /// production cycle, but their outputs are ignored (absorbed by the compiled segment).
-    fn run_factory_as_source(&mut self, factory_id: FactoryId, current_tick: Ticks) {
-        // Check power requirement
-        let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
-        if let Some(cid) = consumer_id
-            && !self.power_buffers.consume(cid)
-        {
-            self.power_buffers.mark_waiting_for_power(cid);
-            return;
-        }
+    ///
+    /// Power satisfaction is checked at the compiled segment level before this is called.
+    fn run_factory_as_source(
+        &mut self,
+        factory_id: FactoryId,
+        current_tick: Ticks,
+        _satisfaction: u64,
+    ) {
+        // Note: Power is handled at compiled segment level via satisfaction ratio.
+        // No per-factory buffer consumption needed.
 
         // Get factory state
         let mut remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
@@ -2096,6 +2084,7 @@ impl Segment {
         }
 
         // Fast-forward if we've been sleeping
+        // TODO: Apply brownout scaling with satisfaction
         let elapsed = current_tick.saturating_sub(last_computed);
         if elapsed > 0 && remaining > 0 {
             remaining = remaining.saturating_sub(elapsed);
@@ -2134,15 +2123,16 @@ impl Segment {
     ///
     /// Dest nodes run their production cycle assuming inputs are always available
     /// (provided by the compiled segment), and emit to their external output connections.
-    fn run_factory_as_dest(&mut self, factory_id: FactoryId, current_tick: Ticks) {
-        // Check power requirement
-        let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
-        if let Some(cid) = consumer_id
-            && !self.power_buffers.consume(cid)
-        {
-            self.power_buffers.mark_waiting_for_power(cid);
-            return;
-        }
+    ///
+    /// Power satisfaction is checked at the compiled segment level before this is called.
+    fn run_factory_as_dest(
+        &mut self,
+        factory_id: FactoryId,
+        current_tick: Ticks,
+        _satisfaction: u64,
+    ) {
+        // Note: Power is handled at compiled segment level via satisfaction ratio.
+        // No per-factory buffer consumption needed.
 
         // Get factory state
         let mut remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
@@ -2154,6 +2144,7 @@ impl Segment {
         }
 
         // Fast-forward if we've been sleeping
+        // TODO: Apply brownout scaling with satisfaction
         let elapsed = current_tick.saturating_sub(last_computed);
         if elapsed > 0 && remaining > 0 {
             remaining = remaining.saturating_sub(elapsed);
@@ -3989,13 +3980,13 @@ mod tests {
     }
 
     #[test]
-    fn compiled_segment_intermediate_factories_drain_power() {
+    fn compiled_segment_uses_single_network_satisfaction() {
         use crate::execution::CompilationMode;
-        use crate::power::PowerNetworkId;
+        use crate::power::{POWER_SCALE, PowerNetworkId};
         use crate::production::FactoryPowerParams;
 
         // Create a 3-factory chain: Source -> Intermediate -> Dest
-        // All three require power. Compiled mode should drain power from all.
+        // All three are on the same power network.
         let mut factory_arrays = FactoryArrays::new();
         let power_network_id = PowerNetworkId(0);
 
@@ -4034,7 +4025,7 @@ mod tests {
                 ticks_per_cycle: 5,
             },
             FactoryPowerParams {
-                energy_per_tick: 200, // Different power requirement
+                energy_per_tick: 200,
                 energy_buffer_capacity: 1000,
                 network_id: power_network_id,
             },
@@ -4119,46 +4110,23 @@ mod tests {
             "Factory 1 should NOT be dest"
         );
 
-        // Get consumer IDs for each factory
-        let consumer0 = segment
-            .factory_arrays()
-            .power_consumer_id(FactoryId(0))
-            .unwrap();
-        let consumer1 = segment
-            .factory_arrays()
-            .power_consumer_id(FactoryId(1))
-            .unwrap();
-        let consumer2 = segment
-            .factory_arrays()
-            .power_consumer_id(FactoryId(2))
-            .unwrap();
+        // Verify the compiled state has the correct network ID
+        assert_eq!(
+            compiled.network_id,
+            Some(power_network_id),
+            "Compiled state should have the network ID"
+        );
 
-        // Fill all power buffers with 500 energy
-        segment.power_buffers_mut().add_energy(consumer0, 500);
-        segment.power_buffers_mut().add_energy(consumer1, 500);
-        segment.power_buffers_mut().add_energy(consumer2, 500);
-
-        // Run one tick in compiled mode
+        // Set satisfaction to 100% and run
+        segment.set_network_satisfactions(&[POWER_SCALE]);
+        let initial_tick = segment.current_tick();
         segment.run();
 
-        // All factories should have consumed power:
-        // Factory 0: 500 - 100 = 400
-        // Factory 1: 500 - 200 = 300 (intermediate still drains power)
-        // Factory 2: 500 - 150 = 350
+        // Tick should have advanced (power available via satisfaction)
         assert_eq!(
-            segment.power_buffers().energy_buffer(consumer0),
-            400,
-            "Source factory should have consumed 100 energy"
-        );
-        assert_eq!(
-            segment.power_buffers().energy_buffer(consumer1),
-            300,
-            "Intermediate factory should have consumed 200 energy"
-        );
-        assert_eq!(
-            segment.power_buffers().energy_buffer(consumer2),
-            350,
-            "Dest factory should have consumed 150 energy"
+            segment.current_tick(),
+            initial_tick + 1,
+            "Tick should advance with full satisfaction"
         );
     }
 
@@ -4300,6 +4268,7 @@ mod tests {
             CompilationMode::Hard,
             vec![NodeId::Factory(FactoryId(0))],
             vec![NodeId::Factory(FactoryId(0))],
+            None,
         ));
 
         // Simulate interruption due to missing input
@@ -4375,6 +4344,7 @@ mod tests {
             CompilationMode::Hard,
             vec![NodeId::Factory(FactoryId(0))],
             vec![NodeId::Factory(FactoryId(0))],
+            None,
         ));
 
         // Fill the output buffer to cause a blocked output condition
@@ -4458,6 +4428,7 @@ mod tests {
             CompilationMode::Soft,
             vec![NodeId::Factory(FactoryId(0))],
             vec![NodeId::Factory(FactoryId(0))],
+            None,
         ));
 
         // Simulate interruption (soft mode should mark for decompilation)
@@ -4499,16 +4470,16 @@ mod tests {
     }
 
     #[test]
-    fn compiled_segment_pauses_when_lacking_power() {
+    fn compiled_segment_pauses_when_satisfaction_zero() {
         use crate::execution::CompilationMode;
-        use crate::power::PowerNetworkId;
+        use crate::power::{POWER_SCALE, PowerNetworkId};
         use crate::production::FactoryPowerParams;
 
-        // Create a simple source -> dest chain, both requiring power
+        // Create a simple source -> dest chain, both on same power network
         let mut factory_arrays = FactoryArrays::new();
         let power_network_id = PowerNetworkId(0);
 
-        // Factory 0 (source): produces item type 1, requires 100 energy/tick
+        // Factory 0 (source): produces item type 1
         factory_arrays.add_factory_with_power(
             FactoryCoreParams {
                 input_requirements: vec![],
@@ -4527,7 +4498,7 @@ mod tests {
             },
         );
 
-        // Factory 1 (dest): consumes type 1, requires 150 energy/tick
+        // Factory 1 (dest): consumes type 1
         factory_arrays.add_factory_with_power(
             FactoryCoreParams {
                 input_requirements: vec![ItemBatch {
@@ -4563,7 +4534,7 @@ mod tests {
 
         let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
 
-        // Compile the segment in hard mode (so it pauses instead of decompiling)
+        // Compile the segment in hard mode
         let result = segment.compile(CompilationMode::Hard);
         assert!(result.is_ok(), "Compilation should succeed");
         assert!(segment.compiled_state().is_some(), "Should be compiled");
@@ -4571,79 +4542,44 @@ mod tests {
         // Initial tick counter
         let initial_tick = segment.current_tick();
 
-        // Don't fill power buffers - factories lack power
-        // Run the segment
+        // Set network satisfaction to 0 (no power)
+        segment.set_network_satisfactions(&[0]);
+
+        // Run the segment - should pause (no tick advancement)
         segment.run();
 
-        // Segment should still be compiled but now waiting_for_power
         assert!(
             segment.compiled_state().is_some(),
             "Should still be compiled"
         );
-        assert!(
-            segment.compiled_state().unwrap().is_waiting_for_power(),
-            "Should be waiting for power"
-        );
-        // Tick should NOT have advanced (execution was paused)
         assert_eq!(
             segment.current_tick(),
             initial_tick,
-            "Tick should not advance when waiting for power"
+            "Tick should not advance when satisfaction is 0"
         );
 
-        // Run again without power - should still be waiting
+        // Run again with 0 satisfaction - should still be paused
         segment.run();
-        assert!(
-            segment.compiled_state().unwrap().is_waiting_for_power(),
-            "Should still be waiting for power"
-        );
         assert_eq!(
             segment.current_tick(),
             initial_tick,
             "Tick should still not advance"
         );
 
-        // Now fill power buffers
-        let consumer0 = segment
-            .factory_arrays()
-            .power_consumer_id(FactoryId(0))
-            .unwrap();
-        let consumer1 = segment
-            .factory_arrays()
-            .power_consumer_id(FactoryId(1))
-            .unwrap();
-        segment.power_buffers_mut().add_energy(consumer0, 500);
-        segment.power_buffers_mut().add_energy(consumer1, 500);
+        // Now set satisfaction to 100%
+        segment.set_network_satisfactions(&[POWER_SCALE]);
 
-        // Run the segment - should resume compiled execution
+        // Run the segment - should execute
         segment.run();
 
-        // Segment should still be compiled and no longer waiting_for_power
         assert!(
             segment.compiled_state().is_some(),
-            "Should still be compiled after resuming"
+            "Should still be compiled after power restored"
         );
-        assert!(
-            !segment.compiled_state().unwrap().is_waiting_for_power(),
-            "Should no longer be waiting for power"
-        );
-        // Tick should have advanced
         assert_eq!(
             segment.current_tick(),
             initial_tick + 1,
-            "Tick should have advanced after power restored"
-        );
-
-        // Power should have been consumed
-        assert_eq!(
-            segment.power_buffers().energy_buffer(consumer0),
-            500 - 100,
-            "Source factory should have consumed power"
-        );
-        assert_eq!(
-            segment.power_buffers().energy_buffer(consumer1),
-            500 - 150,
-            "Dest factory should have consumed power"
+            "Tick should have advanced after satisfaction restored"
         );
     }
 }

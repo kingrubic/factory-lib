@@ -94,6 +94,10 @@ pub enum CompiledExecutionState {
 /// When a segment is compiled, only source and destination nodes execute.
 /// Everything in between (belts, routers, intermediate factories) is skipped
 /// because validation has already proven the internal segment is correct.
+///
+/// **Constraint:** All factories in a compiled segment must be on the same power network.
+/// This is validated during compilation. The single network ID is stored here for
+/// efficient satisfaction lookup during execution.
 #[derive(Debug, Clone)]
 pub struct CompiledSegmentState {
     /// Compilation mode (soft or hard).
@@ -106,14 +110,9 @@ pub struct CompiledSegmentState {
     pub dest_nodes: Vec<NodeId>,
     /// Current execution state.
     pub execution_state: CompiledExecutionState,
-    /// Flag indicating the compiled segment is waiting for power.
-    /// When true, execution is paused until all factories have sufficient power.
-    /// This is checked every tick until power is restored.
-    ///
-    /// TODO: Implement lazy evaluation wake events for power availability
-    /// instead of polling every tick. Should emit NetworkPowerRestored wake event
-    /// when network satisfaction transitions from 0 to >0.
-    pub waiting_for_power: bool,
+    /// The single power network ID for all factories in this compiled segment.
+    /// None if no factories require power, or all factories have no network.
+    pub network_id: Option<PowerNetworkId>,
 }
 
 impl CompiledSegmentState {
@@ -123,24 +122,20 @@ impl CompiledSegmentState {
     /// - `mode`: Compilation mode (soft or hard)
     /// - `source_nodes`: Nodes with no internal inputs
     /// - `dest_nodes`: Nodes with no internal outputs
-    pub fn new(mode: CompilationMode, source_nodes: Vec<NodeId>, dest_nodes: Vec<NodeId>) -> Self {
+    /// - `network_id`: The single power network for all factories (None if unpowered)
+    pub fn new(
+        mode: CompilationMode,
+        source_nodes: Vec<NodeId>,
+        dest_nodes: Vec<NodeId>,
+        network_id: Option<PowerNetworkId>,
+    ) -> Self {
         Self {
             mode,
             source_nodes,
             dest_nodes,
             execution_state: CompiledExecutionState::Running,
-            waiting_for_power: false,
+            network_id,
         }
-    }
-
-    /// Returns true if the segment is waiting for power.
-    pub fn is_waiting_for_power(&self) -> bool {
-        self.waiting_for_power
-    }
-
-    /// Marks the segment as waiting for power.
-    pub fn set_waiting_for_power(&mut self, waiting: bool) {
-        self.waiting_for_power = waiting;
     }
 
     /// Marks the segment as interrupted.
@@ -206,7 +201,8 @@ mod tests {
         let source_nodes = vec![NodeId::Factory(FactoryId(0))];
         let dest_nodes = vec![NodeId::Factory(FactoryId(1))];
 
-        let state = CompiledSegmentState::new(CompilationMode::Soft, source_nodes, dest_nodes);
+        let state =
+            CompiledSegmentState::new(CompilationMode::Soft, source_nodes, dest_nodes, None);
 
         assert!(state.is_running());
         assert_eq!(state.source_nodes.len(), 1);
@@ -215,7 +211,7 @@ mod tests {
 
     #[test]
     fn compiled_state_interruption_soft() {
-        let mut state = CompiledSegmentState::new(CompilationMode::Soft, vec![], vec![]);
+        let mut state = CompiledSegmentState::new(CompilationMode::Soft, vec![], vec![], None);
 
         assert!(state.is_running());
 
@@ -237,7 +233,7 @@ mod tests {
 
     #[test]
     fn compiled_state_interruption_hard() {
-        let mut state = CompiledSegmentState::new(CompilationMode::Hard, vec![], vec![]);
+        let mut state = CompiledSegmentState::new(CompilationMode::Hard, vec![], vec![], None);
 
         assert!(state.is_running());
 

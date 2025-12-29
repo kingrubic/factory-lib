@@ -221,6 +221,12 @@ pub enum ValidationError {
         /// Belt's capacity.
         belt_capacity: ThroughputRate,
     },
+    /// Compiled segment contains factories on multiple power networks.
+    /// All factories in a compiled segment must be on the same power network.
+    MultipleNetworksInCompiledSegment {
+        /// The distinct network IDs found in the segment.
+        network_ids: Vec<crate::power::PowerNetworkId>,
+    },
 }
 
 /// Warnings that do not prevent compilation but indicate potential issues.
