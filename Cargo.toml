@@ -12,6 +12,12 @@ repository = "https://github.com/richkcho/factory-lib"
 factory-types = { path = "crates/factory-types" }
 factory-core = { path = "crates/factory-core" }
 factory-protocol = { path = "crates/factory-protocol" }
+factory-server = { path = "crates/factory-server" }
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 rkyv = "0.8"
+quinn = "0.11"
+tokio = { version = "1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+tracing = "0.1"

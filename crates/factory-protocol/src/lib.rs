@@ -63,14 +63,12 @@ pub struct DroneFlightSchedule {
 pub struct ServerWelcome {
     /// Segments assigned to this client (connected graph via belt edges).
     pub assigned_segments: Vec<SegmentId>,
-    /// Initial state snapshots for each assigned segment.
-    pub initial_states: Vec<SegmentSnapshot>,
-    /// Power network configurations for networks in the client's graph.
-    pub power_networks: Vec<PowerNetworkSnapshot>,
-    /// Drone network configurations for networks in the client's graph.
-    pub drone_networks: Vec<DroneNetworkSnapshot>,
     /// Current tick when client joins.
-    pub current_tick: Ticks,
+    pub initial_tick: Ticks,
+    // TODO: Add these when implementing full state sync:
+    // pub initial_states: Vec<SegmentSnapshot>,
+    // pub power_networks: Vec<PowerNetworkSnapshot>,
+    // pub drone_networks: Vec<DroneNetworkSnapshot>,
 }
 
 // =============================================================================
