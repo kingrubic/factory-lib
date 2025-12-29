@@ -11,5 +11,7 @@ pub mod power;
 pub mod production;
 /// Shared primitive types.
 pub mod types;
+/// Utility builders and test helpers.
+pub mod utils;
 /// World simulation primitives (segments, world state).
 pub mod world;

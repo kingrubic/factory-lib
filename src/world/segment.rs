@@ -1821,22 +1821,17 @@ mod tests {
     use crate::production::{FactoryArrays, FactoryCoreParams};
     use crate::types::ITEM_SIZE;
     use crate::types::ItemBatch;
+    use crate::utils::test::{
+        edge_factory_to_factory, edge_factory_to_storage, factories_only_segment, fast_belt,
+        processor_factory, sink_factory, source_factory,
+    };
 
     #[test]
     fn run_single_factory_produces_outputs() {
         let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![], // no inputs required
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![crate::types::ItemBatch {
-                item_type: 2,
-                quantity: 2,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        source_factory(&mut factory_arrays, 2, 2, 1);
 
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let mut segment = factories_only_segment(factory_arrays);
 
         segment.run();
 
@@ -1848,21 +1843,10 @@ mod tests {
 
     #[test]
     fn factory_to_belt_to_storage_sink_is_storage() {
-        let belts = vec![Belt::new(ITEM_SIZE, 1)];
+        let belts = vec![Belt::new(ITEM_SIZE, 1)]; // slow belt for test timing
         let mut factory_arrays = FactoryArrays::new();
-        let fid = factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![crate::types::ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![crate::types::ItemBatch {
-                item_type: 2,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        let fid = processor_factory(&mut factory_arrays, 1, 1, 2, 1, 1);
+
         // Prefill input so one cycle can run.
         factory_arrays
             .input_connection_mut(fid, 0)
@@ -1870,20 +1854,7 @@ mod tests {
             .inc_item_count(1, 1);
 
         let storage = Storage::new(10, u16::MAX);
-
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
+        let edges = vec![edge_factory_to_storage(BeltId(0), 0, 0)];
 
         let segment = Segment::new(
             belts,
@@ -2065,20 +2036,11 @@ mod tests {
     fn factory_mid_cycle_sleeps_until_completion() {
         // Factory with 5-tick cycle should sleep during mid-cycle
         let mut factory_arrays = FactoryArrays::new();
-        let fid = factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 5,
-        });
+        let fid = source_factory(&mut factory_arrays, 1, 1, 5);
         // Force factory to start awake
         factory_arrays.wake(fid);
 
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let mut segment = factories_only_segment(factory_arrays);
 
         // Tick 1: Factory starts cycle
         segment.run();
@@ -2142,37 +2104,15 @@ mod tests {
     fn belt_idle_sleeps_and_wakes_on_input() {
         use crate::logistics::Belt;
 
-        // Create an empty belt
+        // Create an empty belt (slow for test timing)
         let belt = Belt::new(ITEM_SIZE, 1);
 
         // Factory produces items onto the belt
         let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        source_factory(&mut factory_arrays, 1, 1, 1);
 
         let storage = Storage::new(10, u16::MAX);
-
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
+        let edges = vec![edge_factory_to_storage(BeltId(0), 0, 0)];
 
         let mut segment = Segment::new(
             vec![belt],
@@ -2203,18 +2143,9 @@ mod tests {
     fn timed_wake_is_one_shot() {
         // Factory with 3-tick cycle to test one-shot timed wake
         let mut factory_arrays = FactoryArrays::new();
-        let fid = factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 3,
-        });
+        let fid = source_factory(&mut factory_arrays, 1, 1, 3);
 
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let mut segment = factories_only_segment(factory_arrays);
 
         // Tick 1: Factory starts cycle, schedules wake at tick 3
         segment.run();
@@ -2260,21 +2191,9 @@ mod tests {
         use crate::execution::WakeEvent;
 
         let mut factory_arrays = FactoryArrays::new();
-        let fid = factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        let fid = processor_factory(&mut factory_arrays, 1, 1, 2, 1, 1);
 
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let mut segment = factories_only_segment(factory_arrays);
 
         // Factory can't start (no inputs), put it to sleep
         segment.run();
@@ -2396,46 +2315,14 @@ mod tests {
         let mut factory_arrays = FactoryArrays::new();
 
         // Factory 0: produces item type 1 (10 ticks per cycle, 5 items per cycle)
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 10,
-        });
-
+        source_factory(&mut factory_arrays, 1, 5, 10);
         // Factory 1: consumes item type 1 (15 ticks per cycle, 5 items per cycle)
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
-            input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-            output_products: vec![],
-            output_connections: vec![],
-            ticks_per_cycle: 15,
-        });
+        sink_factory(&mut factory_arrays, 1, 5, 15);
 
-        let belt = Belt::new(1000, 128);
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
+        let edges = vec![edge_factory_to_factory(BeltId(0), 0, 0, 1, 0)];
 
         let mut segment = Segment::new(
-            vec![belt],
+            vec![fast_belt()],
             factory_arrays,
             RouterArrays::new(),
             vec![],
@@ -2494,62 +2381,15 @@ mod tests {
         // Create a cycle-only segment (no sources or dests)
         let mut factory_arrays = FactoryArrays::new();
 
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: 2,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(10, Some(vec![2]))],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 10,
-        });
+        // Factory 0: type 2 -> type 1
+        processor_factory(&mut factory_arrays, 2, 1, 1, 1, 10);
+        // Factory 1: type 1 -> type 2
+        processor_factory(&mut factory_arrays, 1, 1, 2, 1, 10);
 
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 10,
-        });
-
-        let belts = vec![Belt::new(1000, 128), Belt::new(1000, 128)];
+        let belts = vec![fast_belt(), fast_belt()];
         let edges = vec![
-            Edge::new(
-                BeltId(0),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            ),
-            Edge::new(
-                BeltId(1),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            ),
+            edge_factory_to_factory(BeltId(0), 0, 0, 1, 0),
+            edge_factory_to_factory(BeltId(1), 1, 0, 0, 0),
         ];
 
         let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
@@ -2902,26 +2742,14 @@ mod tests {
     #[test]
     fn hard_mode_resumes_when_output_condition_met() {
         use crate::execution::{CompilationMode, InterruptionReason};
-        use crate::logistics::BufferedOutputConnection;
-        use crate::production::{FactoryArrays, FactoryCoreParams};
-        use crate::types::ItemBatch;
 
         // Create a segment with dest factory that has blocked output
         let mut factory_arrays = FactoryArrays::new();
 
         // Dest factory: produces 5 of item type 2
-        factory_arrays.add_factory(FactoryCoreParams {
-            ticks_per_cycle: 10,
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 5,
-            }],
-            input_connections: vec![],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-        });
+        source_factory(&mut factory_arrays, 2, 5, 10);
 
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let mut segment = factories_only_segment(factory_arrays);
 
         // Compile in hard mode
         segment.compiled_state = Some(crate::execution::CompiledSegmentState::new(

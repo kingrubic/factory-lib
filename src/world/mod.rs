@@ -593,24 +593,16 @@ mod tests {
     use crate::power::{ConstantGeneratorConfig, PowerNetwork};
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::types::ItemBatch;
+    use crate::utils::test::{factories_only_segment, powered_source_factory, source_factory};
 
     #[test]
     fn world_runs_segment_without_power() {
         let mut world = World::new();
 
         let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 2,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        source_factory(&mut factory_arrays, 1, 2, 1);
 
-        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let segment = factories_only_segment(factory_arrays);
 
         let segment_id = world.add_segment(segment);
         world.run();
@@ -640,27 +632,10 @@ mod tests {
         let power_network_id = world.add_power_network(network);
 
         // Create a factory that requires power
-        // Note: Segment::new() will auto-register this factory with the power buffers
         let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![BufferedInputConnection::new(10, None)],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 2,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 1,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
 
-        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let segment = factories_only_segment(factory_arrays);
 
         let segment_id = world.add_segment(segment);
 
@@ -695,25 +670,9 @@ mod tests {
 
         // Create a factory that requires power
         let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![BufferedInputConnection::new(10, None)],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 2,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 1,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
 
-        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let segment = factories_only_segment(factory_arrays);
 
         let segment_id = world.add_segment(segment);
 
