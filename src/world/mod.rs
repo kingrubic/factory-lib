@@ -15,6 +15,15 @@ use segment::Segment;
 pub use crate::drone::station::{StationConfig, StationSlotConfig};
 pub use crate::execution::{CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig};
 
+/// Pending messages collected from segments before parallel execution.
+///
+/// Pre-extracting these allows the segment phase and drone network phase
+/// to run concurrently without contending on segment access.
+struct CollectedPending {
+    requests: Vec<LogisticsRequest>,
+    capacity: Vec<CapacityUpdate>,
+}
+
 /// Collected outputs from drone network processing.
 ///
 /// Used to defer pushing messages to segments until the sync barrier,
@@ -301,9 +310,7 @@ impl World {
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation
         // =====================================================================
-        for network in &mut self.power_networks {
-            network.generate(1);
-        }
+        self.generate_power_networks();
 
         // Broadcast wake events for networks where power just became available (0 → >0)
         // Collect network IDs first to avoid borrow conflict
@@ -320,11 +327,15 @@ impl World {
         }
 
         // =====================================================================
-        // PHASE 2: Parallel Execution (sequential for now)
-        // These two phases can run concurrently with std::thread::scope
+        // PHASE 2: Parallel Execution
+        // Segments and drone networks can run concurrently with std::thread::scope
         // =====================================================================
-        self.run_segments_phase();
-        let outputs = self.run_drone_networks_phase();
+        let outputs = if self.parallel_config.enabled {
+            self.run_phase2_parallel()
+        } else {
+            self.run_segments_phase();
+            self.run_drone_networks_phase()
+        };
 
         // =====================================================================
         // PHASE 3: Sync Barrier
@@ -415,6 +426,279 @@ impl World {
         outputs
     }
 
+    /// Collects pending messages from all segments' drone queues.
+    ///
+    /// This pre-drains the pending buffers before the parallel phase,
+    /// eliminating contention between segment and network threads.
+    fn collect_pending_from_segments(&mut self) -> CollectedPending {
+        let mut collected = CollectedPending {
+            requests: Vec::new(),
+            capacity: Vec::new(),
+        };
+        for segment in &mut self.segments {
+            collected
+                .requests
+                .extend(segment.drone_queues_mut().drain_pending_requests());
+            collected
+                .capacity
+                .extend(segment.drone_queues_mut().drain_pending_capacity());
+        }
+        collected
+    }
+
+    /// Processes drone networks using pre-collected pending data.
+    ///
+    /// This variant does not access segments, enabling parallel execution
+    /// with the segment phase.
+    fn run_drone_networks_with_pending(
+        drone_networks: &mut [DroneNetwork],
+        flight_arrays: &mut FlightArrays,
+        collected: CollectedPending,
+        current_tick: Ticks,
+    ) -> NetworkOutputs {
+        let mut outputs = NetworkOutputs {
+            pending_requests: collected.requests,
+            pending_capacity: collected.capacity,
+            ..Default::default()
+        };
+
+        for (network_idx, network) in drone_networks.iter_mut().enumerate() {
+            let network_id = DroneNetworkId(network_idx);
+
+            // Filter messages for this network
+            let network_capacity: Vec<_> = outputs
+                .pending_capacity
+                .iter()
+                .filter(|u| u.network_id == network_id)
+                .cloned()
+                .collect();
+            let network_requests: Vec<_> = outputs
+                .pending_requests
+                .iter()
+                .filter(|r| r.network_id == network_id)
+                .cloned()
+                .collect();
+
+            // Ingest capacity updates
+            network.ingest_capacity_updates(&network_capacity);
+
+            // Process requests and collect responses/pickups
+            let (responses, pickups) = network.process_requests(&network_requests, flight_arrays);
+            outputs.responses.extend(responses);
+            outputs.pickups.extend(pickups);
+
+            // Advance flights and collect deliveries/returns
+            let (cargo_deliveries, drone_returns) =
+                network.advance_flights(flight_arrays, current_tick);
+
+            outputs.cargo.extend(cargo_deliveries);
+            outputs.returns.extend(drone_returns);
+        }
+
+        outputs
+    }
+
+    /// Runs Phase 2 with segments and drone networks executing concurrently.
+    ///
+    /// Uses `std::thread::scope` to safely parallelize:
+    /// - Thread A: Segment phase (drain incoming, run waves, generate outgoing)
+    /// - Thread B: Drone network phase (process pending, advance flights)
+    fn run_phase2_parallel(&mut self) -> NetworkOutputs {
+        // Pre-extract pending messages before splitting borrows
+        let collected = self.collect_pending_from_segments();
+
+        // Collect data needed for segment execution
+        let satisfactions: Vec<u64> = self
+            .power_networks
+            .iter()
+            .map(|n| n.satisfaction())
+            .collect();
+
+        // Split World into disjoint mutable borrows
+        let segments = &mut self.segments;
+        let dependency_graph = &mut self.dependency_graph;
+        let drone_networks = &mut self.drone_networks;
+        let flight_arrays = &mut self.flight_arrays;
+        let current_tick = self.current_tick;
+        let parallel_config = &self.parallel_config;
+
+        std::thread::scope(|scope| {
+            // Thread A: Segment phase
+            let segment_handle = scope.spawn(|| {
+                // 1. Drain incoming messages from drone networks
+                for segment in segments.iter_mut() {
+                    segment.drain_incoming_pickups();
+                    segment.drain_incoming_cargo();
+                    segment.drain_drone_returns();
+                    segment.drain_incoming_responses();
+                }
+
+                // 2. Run segments in wave order
+                dependency_graph.ensure_computed(segments.len());
+                let waves: Vec<Vec<SegmentId>> = dependency_graph.waves().to_vec();
+
+                for wave in waves {
+                    // Transfer items from previous waves
+                    // Note: We inline this since we can't access dependency_graph edges
+                    // during parallel segment execution. The edge data was already computed.
+                    Self::transfer_cross_segment_items_inline(segments, dependency_graph, &wave);
+
+                    // Run segments in wave
+                    if parallel_config.enabled && wave.len() > 1 {
+                        Self::run_wave_parallel_inline(
+                            segments,
+                            &wave,
+                            &satisfactions,
+                            parallel_config,
+                        );
+                    } else {
+                        for seg_id in &wave {
+                            if let Some(segment) = segments.get_mut(seg_id.0) {
+                                Self::prepare_and_run_segment(segment, &satisfactions);
+                            }
+                        }
+                    }
+
+                    // Collect outputs from this wave
+                    Self::collect_cross_segment_outputs_inline(segments, dependency_graph, &wave);
+                }
+
+                // 3. Generate outgoing messages
+                for segment in segments.iter_mut() {
+                    segment.generate_logistics_requests();
+                    segment.maybe_broadcast_capacity_updates();
+                }
+            });
+
+            // Thread B: Drone network phase
+            let network_handle = scope.spawn(|| {
+                Self::run_drone_networks_with_pending(
+                    drone_networks,
+                    flight_arrays,
+                    collected,
+                    current_tick,
+                )
+            });
+
+            // Wait for segment thread (drone thread returns the outputs)
+            segment_handle.join().expect("segment thread panicked");
+            network_handle.join().expect("network thread panicked")
+        })
+    }
+
+    /// Inline version of transfer_cross_segment_items for use within parallel scope.
+    fn transfer_cross_segment_items_inline(
+        segments: &mut [Segment],
+        dependency_graph: &mut SegmentDependencyGraph,
+        wave_segments: &[SegmentId],
+    ) {
+        let edge_count = dependency_graph.edges().count();
+
+        for edge_idx in 0..edge_count {
+            let edge_id = CrossSegmentEdgeId(edge_idx);
+
+            let (to_segment, to_node, to_input_idx) = {
+                let Some(edge) = dependency_graph.edge(edge_id) else {
+                    continue;
+                };
+                if !wave_segments.contains(&edge.to_segment) {
+                    continue;
+                }
+                (edge.to_segment, edge.to_node, edge.to_input_idx)
+            };
+
+            // Drain items from edge buffer and deliver to destination segment
+            if let Some(edge) = dependency_graph.edge_mut(edge_id) {
+                let items: Vec<_> = edge.drain_items().collect();
+
+                if let Some(segment) = segments.get_mut(to_segment.0) {
+                    for stack in items {
+                        segment.accept_cross_segment_input(to_node, to_input_idx, stack);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inline version of collect_cross_segment_outputs for use within parallel scope.
+    fn collect_cross_segment_outputs_inline(
+        segments: &mut [Segment],
+        dependency_graph: &mut SegmentDependencyGraph,
+        wave_segments: &[SegmentId],
+    ) {
+        let edge_count = dependency_graph.edges().count();
+
+        for edge_idx in 0..edge_count {
+            let edge_id = CrossSegmentEdgeId(edge_idx);
+
+            let (from_segment, from_node, from_output_idx) = {
+                let Some(edge) = dependency_graph.edge(edge_id) else {
+                    continue;
+                };
+                if !wave_segments.contains(&edge.from_segment) {
+                    continue;
+                }
+                (edge.from_segment, edge.from_node, edge.from_output_idx)
+            };
+
+            if let Some(segment) = segments.get_mut(from_segment.0)
+                && let Some(stack) = segment.take_cross_segment_output(from_node, from_output_idx)
+                && let Some(edge) = dependency_graph.edge_mut(edge_id)
+            {
+                edge.push_items(stack);
+            }
+        }
+    }
+
+    /// Inline version of run_wave_parallel for use within parallel scope.
+    fn run_wave_parallel_inline(
+        segments: &mut [Segment],
+        wave: &[SegmentId],
+        satisfactions: &[u64],
+        parallel_config: &ParallelConfig,
+    ) {
+        let mut sorted_indices: Vec<usize> = wave.iter().map(|id| id.0).collect();
+        sorted_indices.sort_unstable();
+
+        let valid_indices: Vec<usize> = sorted_indices
+            .into_iter()
+            .filter(|&idx| idx < segments.len())
+            .collect();
+
+        if valid_indices.is_empty() {
+            return;
+        }
+
+        let mut segment_refs: Vec<&mut Segment> = Vec::with_capacity(valid_indices.len());
+        {
+            let mut remaining: &mut [Segment] = segments;
+            let mut offset = 0;
+
+            for idx in &valid_indices {
+                let local_idx = idx - offset;
+                let (left, right) = remaining.split_at_mut(local_idx + 1);
+                segment_refs.push(&mut left[local_idx]);
+                remaining = right;
+                offset = idx + 1;
+            }
+        }
+
+        let thread_count = parallel_config
+            .effective_thread_count()
+            .min(segment_refs.len());
+        let chunk_size = segment_refs.len().div_ceil(thread_count);
+
+        std::thread::scope(|scope| {
+            for chunk in segment_refs.chunks_mut(chunk_size) {
+                scope.spawn(|| {
+                    for segment in chunk {
+                        Self::prepare_and_run_segment(segment, satisfactions);
+                    }
+                });
+            }
+        });
+    }
+
     /// Syncs drone queues at the barrier between phases.
     ///
     /// 1. Pushes network outputs to segment write buffers
@@ -489,32 +773,98 @@ impl World {
             self.transfer_cross_segment_items(&wave);
 
             // 2. Run all segments in this wave
-            // TODO: When parallel_config.enabled, use thread::scope for parallel execution
-            for seg_id in &wave {
-                if let Some(segment) = self.segments.get_mut(seg_id.0) {
-                    // Set network satisfactions before running
-                    segment.set_network_satisfactions(&satisfactions);
-
-                    // Fill station power buffers based on network satisfaction
-                    let woken = segment
-                        .power_buffers_mut()
-                        .fill_station_buffers(&satisfactions);
-                    for consumer in woken {
-                        let crate::power::PowerConsumerType::Station(station_id) = consumer;
-                        segment.wake_queue_mut().push(
-                            crate::execution::WakeEvent::StationPowerAvailable {
-                                station: station_id,
-                            },
-                        );
-                    }
-
-                    segment.run();
-                }
+            if self.parallel_config.enabled && wave.len() > 1 {
+                self.run_wave_parallel(&wave, &satisfactions);
+            } else {
+                self.run_wave_sequential(&wave, &satisfactions);
             }
 
             // 3. Collect output from source segments for cross-segment edges
             self.collect_cross_segment_outputs(&wave);
         }
+    }
+
+    /// Prepares and runs a single segment.
+    ///
+    /// Sets network satisfactions, fills station power buffers, emits wake events,
+    /// and runs the segment's execution step.
+    fn prepare_and_run_segment(segment: &mut Segment, satisfactions: &[u64]) {
+        segment.set_network_satisfactions(satisfactions);
+
+        let woken = segment
+            .power_buffers_mut()
+            .fill_station_buffers(satisfactions);
+        for consumer in woken {
+            let crate::power::PowerConsumerType::Station(station_id) = consumer;
+            segment
+                .wake_queue_mut()
+                .push(crate::execution::WakeEvent::StationPowerAvailable {
+                    station: station_id,
+                });
+        }
+
+        segment.run();
+    }
+
+    /// Runs a wave of segments sequentially.
+    fn run_wave_sequential(&mut self, wave: &[SegmentId], satisfactions: &[u64]) {
+        for seg_id in wave {
+            if let Some(segment) = self.segments.get_mut(seg_id.0) {
+                Self::prepare_and_run_segment(segment, satisfactions);
+            }
+        }
+    }
+
+    /// Runs a wave of segments in parallel using `std::thread::scope`.
+    ///
+    /// Segments are sorted by index to enable safe `split_at_mut` partitioning,
+    /// then chunked across available threads.
+    fn run_wave_parallel(&mut self, wave: &[SegmentId], satisfactions: &[u64]) {
+        // Sort segment indices for split_at_mut partitioning
+        let mut sorted_indices: Vec<usize> = wave.iter().map(|id| id.0).collect();
+        sorted_indices.sort_unstable();
+
+        // Filter to valid indices only
+        let valid_indices: Vec<usize> = sorted_indices
+            .into_iter()
+            .filter(|&idx| idx < self.segments.len())
+            .collect();
+
+        if valid_indices.is_empty() {
+            return;
+        }
+
+        // Extract mutable segment references using split_at_mut pattern
+        let mut segment_refs: Vec<&mut Segment> = Vec::with_capacity(valid_indices.len());
+        {
+            let mut remaining: &mut [Segment] = &mut self.segments;
+            let mut offset = 0;
+
+            for idx in &valid_indices {
+                let local_idx = idx - offset;
+                let (left, right) = remaining.split_at_mut(local_idx + 1);
+                segment_refs.push(&mut left[local_idx]);
+                remaining = right;
+                offset = idx + 1;
+            }
+        }
+
+        // Chunk and spawn threads
+        let thread_count = self
+            .parallel_config
+            .effective_thread_count()
+            .min(segment_refs.len());
+        let chunk_size = segment_refs.len().div_ceil(thread_count);
+
+        std::thread::scope(|scope| {
+            for chunk in segment_refs.chunks_mut(chunk_size) {
+                scope.spawn(|| {
+                    for segment in chunk {
+                        Self::prepare_and_run_segment(segment, satisfactions);
+                    }
+                });
+            }
+        });
     }
 
     /// Transfers items from cross-segment edge buffers to destination segments.
@@ -576,6 +926,58 @@ impl World {
                 edge.push_items(stack);
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Parallel Power Generation
+    // -------------------------------------------------------------------------
+
+    /// Generates power for all networks, optionally in parallel.
+    ///
+    /// When `parallel_config.enabled` is true and there are 2+ networks,
+    /// uses `std::thread::scope` to parallelize generation across networks.
+    fn generate_power_networks(&mut self) {
+        if self.power_networks.is_empty() {
+            return;
+        }
+
+        if self.parallel_config.enabled && self.power_networks.len() >= 2 {
+            self.generate_power_networks_parallel();
+        } else {
+            for network in &mut self.power_networks {
+                network.generate(1);
+            }
+        }
+    }
+
+    /// Parallel power generation using `std::thread::scope`.
+    ///
+    /// Each network is assigned to a thread; threads are automatically joined
+    /// when the scope exits. Networks are chunked to respect thread count limits.
+    fn generate_power_networks_parallel(&mut self) {
+        let thread_count = self.parallel_config.effective_thread_count();
+        let networks = &mut self.power_networks;
+
+        std::thread::scope(|s| {
+            if networks.len() <= thread_count {
+                // One thread per network
+                for network in networks.iter_mut() {
+                    s.spawn(move || {
+                        network.generate(1);
+                    });
+                }
+            } else {
+                // Chunk networks across available threads
+                let chunk_size = networks.len().div_ceil(thread_count);
+                for chunk in networks.chunks_mut(chunk_size) {
+                    s.spawn(move || {
+                        for network in chunk {
+                            network.generate(1);
+                        }
+                    });
+                }
+            }
+        });
     }
 }
 
