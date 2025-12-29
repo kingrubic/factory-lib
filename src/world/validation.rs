@@ -1556,4 +1556,197 @@ mod tests {
         assert!(sccs[0].contains(&NodeId::Factory(FactoryId(0))));
         assert!(sccs[0].contains(&NodeId::Factory(FactoryId(1))));
     }
+
+    #[test]
+    fn validates_mn_manifold_2_producers_2_consumers() {
+        // True M:N manifold: 2 producers -> 1 router -> 2 consumers
+        //
+        // Producer0 (5/tick) ──┐     ┌── Consumer0 (5/tick)
+        //                      ├──R──┤
+        // Producer1 (5/tick) ──┘     └── Consumer1 (5/tick)
+        let mut graph = FlowGraph::new();
+
+        let producer0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        let producer1 = FlowNode::Node(NodeId::Factory(FactoryId(1)));
+        let router = FlowNode::Router(RouterId(0));
+        let consumer0 = FlowNode::Node(NodeId::Factory(FactoryId(2)));
+        let consumer1 = FlowNode::Node(NodeId::Factory(FactoryId(3)));
+
+        graph.add_node(producer0);
+        graph.add_node(producer1);
+        graph.add_node(router);
+        graph.add_node(consumer0);
+        graph.add_node(consumer1);
+
+        // Each producer makes 5 items per tick (10 total)
+        graph.set_production(producer0, 1, ThroughputRate::items_per_tick(5));
+        graph.set_production(producer1, 1, ThroughputRate::items_per_tick(5));
+
+        // Each consumer needs 5 items per tick (10 total, matches production)
+        graph.set_consumption(consumer0, 1, ThroughputRate::items_per_tick(5));
+        graph.set_consumption(consumer1, 1, ThroughputRate::items_per_tick(5));
+
+        // Input belts: producers -> router
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: producer0,
+            to: router,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(1),
+            from: producer1,
+            to: router,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        // Output belts: router -> consumers
+        graph.add_edge(FlowEdge {
+            belt: BeltId(2),
+            from: router,
+            to: consumer0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(3),
+            from: router,
+            to: consumer1,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        // Verify production traces through router to both consumers
+        let available_to_consumer0 = graph.trace_upstream_production(consumer0, 1);
+        let available_to_consumer1 = graph.trace_upstream_production(consumer1, 1);
+
+        assert!(
+            available_to_consumer0.can_satisfy(&ThroughputRate::items_per_tick(5)),
+            "Consumer0 should see 10 items/tick upstream (producers through router)"
+        );
+        assert!(
+            available_to_consumer1.can_satisfy(&ThroughputRate::items_per_tick(5)),
+            "Consumer1 should see 10 items/tick upstream (producers through router)"
+        );
+
+        // No production balance errors
+        let balance_errors = graph.validate_production_balance();
+        assert!(
+            balance_errors.is_empty(),
+            "M:N manifold should have balanced production: {:?}",
+            balance_errors
+        );
+
+        // No router bottleneck
+        let router_errors = graph.validate_router_throughput();
+        assert!(
+            router_errors.is_empty(),
+            "Router should not be a bottleneck: {:?}",
+            router_errors
+        );
+    }
+
+    #[test]
+    fn validates_mn_manifold_chained_routers() {
+        // Multi-layer router chain: 3 producers -> R0 -> R1 -> 2 consumers
+        //
+        // Producer0 (4/tick) ──┐          ┌── Consumer0 (6/tick)
+        // Producer1 (4/tick) ──┼── R0 ── R1 ──┤
+        // Producer2 (4/tick) ──┘          └── Consumer1 (6/tick)
+        let mut graph = FlowGraph::new();
+
+        let producer0 = FlowNode::Node(NodeId::Factory(FactoryId(0)));
+        let producer1 = FlowNode::Node(NodeId::Factory(FactoryId(1)));
+        let producer2 = FlowNode::Node(NodeId::Factory(FactoryId(2)));
+        let router0 = FlowNode::Router(RouterId(0));
+        let router1 = FlowNode::Router(RouterId(1));
+        let consumer0 = FlowNode::Node(NodeId::Factory(FactoryId(3)));
+        let consumer1 = FlowNode::Node(NodeId::Factory(FactoryId(4)));
+
+        graph.add_node(producer0);
+        graph.add_node(producer1);
+        graph.add_node(producer2);
+        graph.add_node(router0);
+        graph.add_node(router1);
+        graph.add_node(consumer0);
+        graph.add_node(consumer1);
+
+        // Each producer makes 4 items per tick (12 total)
+        graph.set_production(producer0, 1, ThroughputRate::items_per_tick(4));
+        graph.set_production(producer1, 1, ThroughputRate::items_per_tick(4));
+        graph.set_production(producer2, 1, ThroughputRate::items_per_tick(4));
+
+        // Each consumer needs 6 items per tick (12 total, matches production)
+        graph.set_consumption(consumer0, 1, ThroughputRate::items_per_tick(6));
+        graph.set_consumption(consumer1, 1, ThroughputRate::items_per_tick(6));
+
+        // Input belts: producers -> router0
+        graph.add_edge(FlowEdge {
+            belt: BeltId(0),
+            from: producer0,
+            to: router0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(1),
+            from: producer1,
+            to: router0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(2),
+            from: producer2,
+            to: router0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        // Chain belt: router0 -> router1
+        graph.add_edge(FlowEdge {
+            belt: BeltId(3),
+            from: router0,
+            to: router1,
+            throughput_capacity: ThroughputRate::items_per_tick(15),
+        });
+
+        // Output belts: router1 -> consumers
+        graph.add_edge(FlowEdge {
+            belt: BeltId(4),
+            from: router1,
+            to: consumer0,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+        graph.add_edge(FlowEdge {
+            belt: BeltId(5),
+            from: router1,
+            to: consumer1,
+            throughput_capacity: ThroughputRate::items_per_tick(10),
+        });
+
+        // Verify production traces through router chain to both consumers
+        let available_to_consumer0 = graph.trace_upstream_production(consumer0, 1);
+        let available_to_consumer1 = graph.trace_upstream_production(consumer1, 1);
+
+        assert!(
+            available_to_consumer0.can_satisfy(&ThroughputRate::items_per_tick(6)),
+            "Consumer0 should see 12 items/tick upstream through router chain"
+        );
+        assert!(
+            available_to_consumer1.can_satisfy(&ThroughputRate::items_per_tick(6)),
+            "Consumer1 should see 12 items/tick upstream through router chain"
+        );
+
+        // No production balance errors
+        let balance_errors = graph.validate_production_balance();
+        assert!(
+            balance_errors.is_empty(),
+            "Chained router manifold should have balanced production: {:?}",
+            balance_errors
+        );
+
+        // No router bottleneck at either router
+        let router_errors = graph.validate_router_throughput();
+        assert!(
+            router_errors.is_empty(),
+            "Neither router should be a bottleneck: {:?}",
+            router_errors
+        );
+    }
 }
