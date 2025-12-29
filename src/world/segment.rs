@@ -809,10 +809,10 @@ impl Segment {
                     self.collect_factory_wake_targets_with_belt_ids(factory_id);
 
                 // Run the factory with satisfaction-based efficiency
-                // TODO: Pass satisfaction to run_lazy for brownout scaling
                 let produced = self.factory_arrays.run_lazy(
                     factory_id,
                     current_tick,
+                    satisfaction,
                     &mut self.wake_queue,
                     &upstream_targets,
                     &[], // We'll handle downstream wake via bitmap directly

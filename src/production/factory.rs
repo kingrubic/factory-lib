@@ -1,6 +1,6 @@
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
-use crate::power::PowerNetworkId;
+use crate::power::{POWER_SHIFT, PowerNetworkId};
 use crate::types::{Energy, ItemBatch, Ticks};
 
 /// Identifies a factory within a FactoryArrays collection.
@@ -439,12 +439,17 @@ impl FactoryArrays {
     /// Lazy execution: runs the factory only if it has work to do.
     /// Returns true if the factory did meaningful work this tick.
     ///
+    /// The `satisfaction` parameter (0-1024 scale, where 1024 = 100%) controls
+    /// brownout behavior: elapsed time is scaled by satisfaction to determine
+    /// effective progress. At < 100% satisfaction, factories make slower progress.
+    ///
     /// Wake targets are provided so the factory can emit wake events for
     /// upstream (when consuming inputs) and downstream (when emitting outputs).
     pub fn run_lazy(
         &mut self,
         id: FactoryId,
         current_tick: Ticks,
+        satisfaction: u64,
         wake_queue: &mut WakeQueue,
         upstream_targets: &[ComponentId],
         downstream_targets: &[ComponentId],
@@ -471,10 +476,12 @@ impl FactoryArrays {
         }
 
         // Fast-forward remaining_ticks_in_cycle if we've been sleeping
+        // Scale elapsed time by satisfaction for brownout behavior
         let elapsed = current_tick.saturating_sub(last_computed);
         let was_mid_cycle = remaining > 0;
         if elapsed > 0 && remaining > 0 {
-            remaining = remaining.saturating_sub(elapsed);
+            let effective_elapsed = (elapsed * satisfaction) >> POWER_SHIFT;
+            remaining = remaining.saturating_sub(effective_elapsed);
         }
 
         // Clear awake flag (we're processing now)
@@ -509,7 +516,9 @@ impl FactoryArrays {
         }
 
         if remaining > 0 {
-            remaining -= 1;
+            // Scale current tick's work by satisfaction (1 at 100%, 0 at <100%)
+            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+            remaining = remaining.saturating_sub(tick_progress);
 
             if remaining == 0 {
                 // Cycle completes; push products to outputs
@@ -771,10 +780,11 @@ mod tests {
         })
     }
 
-    /// Helper to run a factory for one tick using run_lazy.
+    /// Helper to run a factory for one tick using run_lazy at 100% power.
     fn run_tick(id: FactoryId, arrays: &mut FactoryArrays, tick: Ticks) {
+        use crate::power::POWER_SCALE;
         let mut wake_queue = WakeQueue::new();
-        arrays.run_lazy(id, tick, &mut wake_queue, &[], &[]);
+        arrays.run_lazy(id, tick, POWER_SCALE, &mut wake_queue, &[], &[]);
     }
 
     #[test]
@@ -1345,5 +1355,84 @@ mod tests {
         assert_eq!(awake[0], fid);
 
         // Total active time: 20 + 20 + 60 = 100 ticks (matches ticks_per_cycle)
+    }
+
+    // === Brownout Scaling Tests ===
+    //
+    // These tests verify that factories run slower when power satisfaction is below 100%.
+
+    #[test]
+    fn brownout_scales_factory_progress() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 100); // 100-tick cycle
+        let mut wake_queue = WakeQueue::new();
+
+        // Start mid-cycle with remaining=80
+        arrays.set_remaining_ticks_in_cycle(fid, 80);
+        arrays.mark_computed(fid, 0);
+        arrays.wake(fid);
+
+        // At 50% power, 20 elapsed ticks should give 10 effective ticks
+        // (20 * 512) >> 10 = 10
+        let _ = arrays.run_lazy(fid, 20, POWER_SCALE / 2, &mut wake_queue, &[], &[]);
+
+        // remaining should be 80 - 10 = 70
+        assert_eq!(
+            arrays.remaining_ticks_in_cycle(fid),
+            70,
+            "At 50% power, 20 elapsed ticks should give 10 effective ticks of progress"
+        );
+    }
+
+    #[test]
+    fn brownout_truncation_at_low_elapsed() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 100);
+        let mut wake_queue = WakeQueue::new();
+
+        // Start mid-cycle
+        arrays.set_remaining_ticks_in_cycle(fid, 80);
+        arrays.mark_computed(fid, 0);
+        arrays.wake(fid);
+
+        // At 25% power (256/1024), 1 elapsed tick gives 0 effective ticks
+        // (1 * 256) >> 10 = 0
+        let _ = arrays.run_lazy(fid, 1, POWER_SCALE / 4, &mut wake_queue, &[], &[]);
+
+        // No progress made due to truncation (need 4 ticks to accumulate 1 effective)
+        assert_eq!(
+            arrays.remaining_ticks_in_cycle(fid),
+            80,
+            "At 25% power with 1 elapsed tick, no progress due to truncation"
+        );
+    }
+
+    #[test]
+    fn brownout_accumulates_over_elapsed_time() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 100);
+        let mut wake_queue = WakeQueue::new();
+
+        // Start mid-cycle
+        arrays.set_remaining_ticks_in_cycle(fid, 80);
+        arrays.mark_computed(fid, 0);
+        arrays.wake(fid);
+
+        // At 25% power (256/1024), 4 elapsed ticks gives 1 effective tick
+        // (4 * 256) >> 10 = 1
+        let _ = arrays.run_lazy(fid, 4, POWER_SCALE / 4, &mut wake_queue, &[], &[]);
+
+        // 1 effective tick of progress: 80 - 1 = 79
+        assert_eq!(
+            arrays.remaining_ticks_in_cycle(fid),
+            79,
+            "At 25% power with 4 elapsed ticks, should make 1 effective tick of progress"
+        );
     }
 }
