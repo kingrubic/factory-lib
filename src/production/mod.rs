@@ -1,8 +1,5 @@
-pub mod factory;
+//! Production systems (factories).
+//!
+//! Re-exported from `factory-core`.
 
-pub use factory::{
-    FactoryArrays, FactoryConfig, FactoryCoreParams, FactoryPowerParams, WAKE_LIST_THRESHOLD,
-};
-
-// Re-export ID types from factory-types for convenience
-pub use crate::types::FactoryId;
+pub use factory_core::production::*;

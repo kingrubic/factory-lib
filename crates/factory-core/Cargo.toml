@@ -1,0 +1,11 @@
+[package]
+name = "factory-core"
+description = "Core simulation types for factory-lib (segments, logistics, production, power)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+factory-types = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }

@@ -1,0 +1,545 @@
+use crate::logistics::{Belt, BeltId, Stack};
+use factory_types::{ITEM_SIZE, RouterId};
+
+/// SoA layout for router execution data.
+/// Indexed by RouterId (dense indices within segment).
+///
+/// Routers only wake on events (no timed wakes), so we don't need
+/// `wake_at_tick` or `last_computed_tick` like factories.
+#[derive(Debug, Default, Clone)]
+pub struct RouterArrays {
+    // === HOT PATH (every tick) ===
+    /// Wake state - checked every tick to skip sleeping routers
+    is_awake: Vec<bool>,
+
+    // === WARM PATH (execution) ===
+    /// Belt indices for priority inputs (processed first, in order).
+    priority_input_belts: Vec<Vec<BeltId>>,
+    /// Belt indices for round-robin inputs.
+    rr_input_belts: Vec<Vec<BeltId>>,
+    /// Belt indices for priority outputs (filled first, in order).
+    priority_output_belts: Vec<Vec<BeltId>>,
+    /// Belt indices for round-robin outputs.
+    rr_output_belts: Vec<Vec<BeltId>>,
+    /// Current round-robin index for inputs (persistent across ticks).
+    input_rr_indices: Vec<usize>,
+    /// Current round-robin index for outputs (persistent across ticks).
+    output_rr_indices: Vec<usize>,
+}
+
+impl RouterArrays {
+    /// Creates a new empty router arrays structure.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of routers tracked.
+    pub fn len(&self) -> usize {
+        self.is_awake.len()
+    }
+
+    /// Returns true if there are no routers.
+    pub fn is_empty(&self) -> bool {
+        self.is_awake.is_empty()
+    }
+
+    /// Adds a router's execution state to the arrays.
+    /// Returns the RouterId for the new entry.
+    pub fn add(
+        &mut self,
+        priority_input_belts: Vec<BeltId>,
+        rr_input_belts: Vec<BeltId>,
+        priority_output_belts: Vec<BeltId>,
+        rr_output_belts: Vec<BeltId>,
+    ) -> RouterId {
+        let id = RouterId(self.is_awake.len());
+        self.is_awake.push(true); // Start awake
+        self.priority_input_belts.push(priority_input_belts);
+        self.rr_input_belts.push(rr_input_belts);
+        self.priority_output_belts.push(priority_output_belts);
+        self.rr_output_belts.push(rr_output_belts);
+        self.input_rr_indices.push(0);
+        self.output_rr_indices.push(0);
+        id
+    }
+
+    /// Adds a router with specified round-robin indices. Used for deserialization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_with_state(
+        &mut self,
+        priority_input_belts: Vec<BeltId>,
+        rr_input_belts: Vec<BeltId>,
+        priority_output_belts: Vec<BeltId>,
+        rr_output_belts: Vec<BeltId>,
+        input_rr_index: usize,
+        output_rr_index: usize,
+        is_awake: bool,
+    ) -> RouterId {
+        let id = RouterId(self.is_awake.len());
+        self.is_awake.push(is_awake);
+        self.priority_input_belts.push(priority_input_belts);
+        self.rr_input_belts.push(rr_input_belts);
+        self.priority_output_belts.push(priority_output_belts);
+        self.rr_output_belts.push(rr_output_belts);
+        self.input_rr_indices.push(input_rr_index);
+        self.output_rr_indices.push(output_rr_index);
+        id
+    }
+
+    // === Sleep State Methods ===
+
+    /// Returns whether a router is awake.
+    #[inline]
+    pub fn is_awake(&self, id: RouterId) -> bool {
+        self.is_awake.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Wakes a router.
+    #[inline]
+    pub fn wake(&mut self, id: RouterId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = true;
+        }
+    }
+
+    /// Clears the awake flag for a router.
+    #[inline]
+    pub fn clear_awake(&mut self, id: RouterId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = false;
+        }
+    }
+
+    // === Configuration Accessors ===
+
+    /// Returns the priority input belts for a router.
+    pub fn priority_input_belts(&self, id: RouterId) -> &[BeltId] {
+        self.priority_input_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the round-robin input belts for a router.
+    pub fn rr_input_belts(&self, id: RouterId) -> &[BeltId] {
+        self.rr_input_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the priority output belts for a router.
+    pub fn priority_output_belts(&self, id: RouterId) -> &[BeltId] {
+        self.priority_output_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the round-robin output belts for a router.
+    pub fn rr_output_belts(&self, id: RouterId) -> &[BeltId] {
+        self.rr_output_belts
+            .get(id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns an iterator over all input belts for a router (priority + round-robin).
+    pub fn all_input_belts(&self, id: RouterId) -> impl Iterator<Item = BeltId> + '_ {
+        self.priority_input_belts(id)
+            .iter()
+            .copied()
+            .chain(self.rr_input_belts(id).iter().copied())
+    }
+
+    /// Returns an iterator over all output belts for a router (priority + round-robin).
+    pub fn all_output_belts(&self, id: RouterId) -> impl Iterator<Item = BeltId> + '_ {
+        self.priority_output_belts(id)
+            .iter()
+            .copied()
+            .chain(self.rr_output_belts(id).iter().copied())
+    }
+
+    /// Returns the current round-robin indices (input, output).
+    pub fn rr_indices(&self, id: RouterId) -> (usize, usize) {
+        let input = self.input_rr_indices.get(id.0).copied().unwrap_or(0);
+        let output = self.output_rr_indices.get(id.0).copied().unwrap_or(0);
+        (input, output)
+    }
+
+    /// Sets the round-robin indices for a router.
+    pub fn set_rr_indices(&mut self, id: RouterId, input: usize, output: usize) {
+        if let Some(slot) = self.input_rr_indices.get_mut(id.0) {
+            *slot = input;
+        }
+        if let Some(slot) = self.output_rr_indices.get_mut(id.0) {
+            *slot = output;
+        }
+    }
+
+    // === Execution Helpers ===
+
+    /// Returns true if any input belt has an item at its front.
+    pub fn any_input_has_front_item(&self, id: RouterId, belts: &[Belt]) -> bool {
+        let check_belt = |belt_id: &BeltId| -> bool {
+            belts
+                .get(belt_id.0)
+                .is_some_and(|b| b.peek_front_stack().is_some())
+        };
+
+        self.priority_input_belts(id).iter().any(check_belt)
+            || self.rr_input_belts(id).iter().any(check_belt)
+    }
+
+    /// Returns true if any output belt has space at its back.
+    pub fn any_output_has_back_space(&self, id: RouterId, belts: &[Belt]) -> bool {
+        let check_belt = |belt_id: &BeltId| -> bool {
+            belts
+                .get(belt_id.0)
+                .is_some_and(|b| b.empty_space_back() >= ITEM_SIZE)
+        };
+
+        self.priority_output_belts(id).iter().any(check_belt)
+            || self.rr_output_belts(id).iter().any(check_belt)
+    }
+}
+
+/// A router that merges and splits items between belts.
+/// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
+/// Priority groups are processed greedily in order, while RR groups advance internal indices
+/// to maintain round-robin fairness between ticks.
+///
+/// The router holds mutable references to belts and is tied to their lifetime.
+#[derive(Debug)]
+pub struct Router<'a> {
+    priority_inputs: Vec<&'a mut Belt>,
+    rr_inputs: Vec<&'a mut Belt>,
+    priority_outputs: Vec<&'a mut Belt>,
+    rr_outputs: Vec<&'a mut Belt>,
+    input_rr_index: usize,
+    output_rr_index: usize,
+}
+
+impl<'a> Router<'a> {
+    /// Creates a new router with the given belt references.
+    pub fn new(
+        priority_inputs: Vec<&'a mut Belt>,
+        rr_inputs: Vec<&'a mut Belt>,
+        priority_outputs: Vec<&'a mut Belt>,
+        rr_outputs: Vec<&'a mut Belt>,
+    ) -> Self {
+        Self {
+            priority_inputs,
+            rr_inputs,
+            priority_outputs,
+            rr_outputs,
+            input_rr_index: 0,
+            output_rr_index: 0,
+        }
+    }
+
+    /// Creates a new router with the given belt references and initial round-robin indices.
+    /// This is used when restoring a router's state from a previous run.
+    pub fn new_with_indices(
+        priority_inputs: Vec<&'a mut Belt>,
+        rr_inputs: Vec<&'a mut Belt>,
+        priority_outputs: Vec<&'a mut Belt>,
+        rr_outputs: Vec<&'a mut Belt>,
+        input_rr_index: usize,
+        output_rr_index: usize,
+    ) -> Self {
+        Self {
+            priority_inputs,
+            rr_inputs,
+            priority_outputs,
+            rr_outputs,
+            input_rr_index,
+            output_rr_index,
+        }
+    }
+
+    /// Returns the current round-robin indices (input, output).
+    pub fn rr_indices(&self) -> (usize, usize) {
+        (self.input_rr_index, self.output_rr_index)
+    }
+
+    /// Advances the router by a single tick.
+    /// Belts need to be run separately - without running the belts, no new items
+    /// will arrive at the router inputs, and no items will be moved along the
+    /// belts after being output by the router.
+    pub fn run(&mut self) {
+        self.run_once();
+    }
+
+    /// Runs a single tick of the router. Only the belt ends are touched: items are read from
+    /// the head of input belts and appended to the tail of output belts.
+    /// Priority inputs feed priority outputs first, then RR outputs. Round-robin inputs fill
+    /// any remaining priority outputs before participating in RR distribution.
+    fn run_once(&mut self) {
+        if self.rr_inputs.is_empty() {
+            self.input_rr_index = 0;
+        } else if self.input_rr_index >= self.rr_inputs.len() {
+            self.input_rr_index %= self.rr_inputs.len();
+        }
+
+        if self.rr_outputs.is_empty() {
+            self.output_rr_index = 0;
+        } else if self.output_rr_index >= self.rr_outputs.len() {
+            self.output_rr_index %= self.rr_outputs.len();
+        }
+
+        self.drain_priority_inputs();
+        self.drain_rr_inputs_to_priority();
+        self.drain_rr_inputs_to_rr();
+    }
+
+    fn drain_priority_inputs(&mut self) {
+        // Process priority inputs one at a time to work around borrow checker
+        for input_idx in 0..self.priority_inputs.len() {
+            loop {
+                let Some((stack, _)) = self.priority_inputs[input_idx].peek_front_stack() else {
+                    break;
+                };
+
+                if !self.try_assign_full(&stack) {
+                    break;
+                }
+
+                let removed = self.priority_inputs[input_idx].remove_item();
+                debug_assert!(removed.is_some());
+            }
+        }
+    }
+
+    fn drain_rr_inputs_to_priority(&mut self) {
+        if self.priority_outputs.is_empty() {
+            return;
+        }
+
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for input_idx in 0..self.rr_inputs.len() {
+                loop {
+                    let Some((stack, _)) = self.rr_inputs[input_idx].peek_front_stack() else {
+                        break;
+                    };
+
+                    if !self.try_assign_priority(&stack) {
+                        break;
+                    }
+
+                    let removed = self.rr_inputs[input_idx].remove_item();
+                    debug_assert!(removed.is_some());
+                    progress = true;
+                }
+            }
+        }
+    }
+
+    fn drain_rr_inputs_to_rr(&mut self) {
+        let input_len = self.rr_inputs.len();
+        if input_len == 0 || self.rr_outputs.is_empty() {
+            return;
+        }
+
+        if self.input_rr_index >= input_len {
+            self.input_rr_index %= input_len;
+        }
+
+        let mut progress = true;
+        while progress {
+            progress = false;
+
+            for _ in 0..input_len {
+                let idx = self.input_rr_index;
+
+                let assigned = if let Some((stack, _)) = self.rr_inputs[idx].peek_front_stack() {
+                    self.try_assign_rr(&stack)
+                } else {
+                    false
+                };
+
+                if assigned {
+                    let removed = self.rr_inputs[idx].remove_item();
+                    debug_assert!(removed.is_some());
+                    progress = true;
+                }
+
+                self.input_rr_index = (self.input_rr_index + 1) % input_len;
+            }
+        }
+    }
+
+    fn try_assign_full(&mut self, stack: &Stack) -> bool {
+        if self.try_assign_priority(stack) {
+            return true;
+        }
+
+        self.try_assign_rr(stack)
+    }
+
+    fn try_assign_priority(&mut self, stack: &Stack) -> bool {
+        let item_type = stack.item_type;
+        let item_count = stack.item_count;
+
+        for output in self.priority_outputs.iter_mut() {
+            if output.add_item(Stack::new(item_type, item_count)) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn try_assign_rr(&mut self, stack: &Stack) -> bool {
+        let len = self.rr_outputs.len();
+        if len == 0 {
+            return false;
+        }
+
+        if self.output_rr_index >= len {
+            self.output_rr_index %= len;
+        }
+
+        let item_type = stack.item_type;
+        let item_count = stack.item_count;
+
+        for offset in 0..len {
+            let idx = (self.output_rr_index + offset) % len;
+            if self.rr_outputs[idx].add_item(Stack::new(item_type, item_count)) {
+                self.output_rr_index = (idx + 1) % len;
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_types::ITEM_SIZE;
+
+    fn stack(item_type: u16, item_count: u16) -> Stack {
+        Stack::new(item_type, item_count)
+    }
+
+    #[test]
+    fn priority_input_to_priority_output() {
+        let mut input = Belt::new(ITEM_SIZE, 1);
+        let mut output = Belt::new(ITEM_SIZE * 2, 1);
+
+        assert!(input.add_item(stack(10, 3)));
+
+        let mut router = Router::new(vec![&mut input], vec![], vec![&mut output], vec![]);
+
+        router.run();
+
+        drop(router);
+
+        assert!(input.is_empty());
+        assert_eq!(output.item_count(), 1);
+    }
+
+    #[test]
+    fn priority_input_round_robins_outputs() {
+        let mut input_a = Belt::new(ITEM_SIZE, 1);
+        let mut input_b = Belt::new(ITEM_SIZE, 1);
+        let mut output_a = Belt::new(ITEM_SIZE, 1);
+        let mut output_b = Belt::new(ITEM_SIZE, 1);
+
+        // Use two priority inputs, each with one item at the front
+        assert!(input_a.add_item(stack(1, 1)));
+        assert!(input_b.add_item(stack(1, 1)));
+
+        {
+            let mut router = Router::new(
+                vec![&mut input_a, &mut input_b],
+                vec![],
+                vec![],
+                vec![&mut output_a, &mut output_b],
+            );
+
+            router.run();
+        }
+
+        assert!(input_a.is_empty());
+        assert!(input_b.is_empty());
+        assert_eq!(output_a.item_count(), 1);
+        assert_eq!(output_b.item_count(), 1);
+    }
+
+    #[test]
+    fn rr_inputs_fill_priority_outputs_first() {
+        let mut input_a = Belt::new(ITEM_SIZE, 1);
+        let mut input_b = Belt::new(ITEM_SIZE, 1);
+        let mut priority_output_a = Belt::new(ITEM_SIZE, 1);
+        let mut priority_output_b = Belt::new(ITEM_SIZE, 1);
+
+        assert!(input_a.add_item(stack(5, 1)));
+        assert!(input_b.add_item(stack(5, 1)));
+
+        {
+            let mut router = Router::new(
+                vec![],
+                vec![&mut input_a, &mut input_b],
+                vec![&mut priority_output_a, &mut priority_output_b],
+                vec![],
+            );
+
+            router.run();
+        }
+
+        assert!(input_a.is_empty());
+        assert!(input_b.is_empty());
+        assert_eq!(priority_output_a.item_count(), 1);
+        assert_eq!(priority_output_b.item_count(), 1);
+    }
+
+    #[test]
+    fn rr_inputs_round_robin_to_rr_outputs() {
+        let mut input_a = Belt::new(ITEM_SIZE, 1);
+        let mut input_b = Belt::new(ITEM_SIZE, 1);
+        let mut rr_output_a = Belt::new(ITEM_SIZE, 1);
+        let mut rr_output_b = Belt::new(ITEM_SIZE, 1);
+
+        assert!(input_a.add_item(stack(7, 2)));
+        assert!(input_b.add_item(stack(7, 2)));
+
+        {
+            let mut router = Router::new(
+                vec![],
+                vec![&mut input_a, &mut input_b],
+                vec![],
+                vec![&mut rr_output_a, &mut rr_output_b],
+            );
+
+            router.run();
+        }
+
+        assert!(input_a.is_empty());
+        assert!(input_b.is_empty());
+        assert_eq!(rr_output_a.item_count(), 1);
+        assert_eq!(rr_output_b.item_count(), 1);
+    }
+
+    #[test]
+    fn input_stalls_when_outputs_full() {
+        let mut input = Belt::new(ITEM_SIZE, 1);
+        let mut output = Belt::new(ITEM_SIZE, 1);
+
+        assert!(input.add_item(stack(3, 2)));
+        assert!(output.add_item(stack(3, 2)));
+
+        {
+            let mut router = Router::new(vec![&mut input], vec![], vec![&mut output], vec![]);
+
+            router.run();
+        }
+
+        assert_eq!(input.item_count(), 1);
+        assert_eq!(output.item_count(), 1);
+    }
+}

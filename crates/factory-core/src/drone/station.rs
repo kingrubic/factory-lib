@@ -1,0 +1,1058 @@
+//! Logistics station types and SoA storage.
+//!
+//! Stations are world-level entities that store items and coordinate drone delivery.
+//! Each station has multiple storage slots, each locked to a specific item type.
+
+use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+use crate::power::PowerConsumerId;
+use crate::power::PowerNetworkId;
+use factory_types::{
+    Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, SegmentId,
+    SegmentLocalStationId, StationId, StationSlotId, Ticks,
+};
+
+// =============================================================================
+// Slot Configuration and State
+// =============================================================================
+
+/// Mode for a station slot: supply items to the network or demand items from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SlotMode {
+    /// Slot supplies items to the network (other stations can pull from here).
+    /// If `push_enabled` is true, this station can initiate trips to demanders.
+    Supply { push_enabled: bool },
+    /// Slot demands items from the network (will pull from suppliers).
+    Demand,
+    /// Slot is disabled and does not participate in drone logistics.
+    #[default]
+    Disabled,
+}
+
+/// Immutable configuration for a station slot.
+#[derive(Debug, Clone)]
+pub struct StationSlotConfig {
+    /// Item type this slot is locked to.
+    pub item_type: ItemType,
+    /// Maximum number of items this slot can hold.
+    pub capacity: u32,
+    /// Mode: supply or demand.
+    pub mode: SlotMode,
+    /// Minimum batch size before shipping (wait until this many items available).
+    pub min_batch_size: u32,
+    /// Belt input connection (items entering slot from belt).
+    pub input_connection: Option<BufferedInputConnection>,
+    /// Belt output connection (items leaving slot to belt).
+    pub output_connection: Option<BufferedOutputConnection>,
+}
+
+impl StationSlotConfig {
+    /// Creates a new supply slot configuration.
+    pub fn supply(item_type: ItemType, capacity: u32, push_enabled: bool) -> Self {
+        Self {
+            item_type,
+            capacity,
+            mode: SlotMode::Supply { push_enabled },
+            min_batch_size: 1,
+            input_connection: None,
+            output_connection: None,
+        }
+    }
+
+    /// Creates a new demand slot configuration.
+    pub fn demand(item_type: ItemType, capacity: u32) -> Self {
+        Self {
+            item_type,
+            capacity,
+            mode: SlotMode::Demand,
+            min_batch_size: 1,
+            input_connection: None,
+            output_connection: None,
+        }
+    }
+
+    /// Sets the minimum batch size for shipping.
+    pub fn with_min_batch_size(mut self, min_batch_size: u32) -> Self {
+        self.min_batch_size = min_batch_size;
+        self
+    }
+
+    /// Returns true if this is a supply slot.
+    pub fn is_supply(&self) -> bool {
+        matches!(self.mode, SlotMode::Supply { .. })
+    }
+
+    /// Returns true if this is a demand slot.
+    pub fn is_demand(&self) -> bool {
+        matches!(self.mode, SlotMode::Demand)
+    }
+
+    /// Returns true if push is enabled (only meaningful for supply slots).
+    pub fn is_push_enabled(&self) -> bool {
+        matches!(self.mode, SlotMode::Supply { push_enabled: true })
+    }
+}
+
+/// Mutable runtime state for a station slot.
+#[derive(Debug, Clone, Default)]
+pub struct StationSlotState {
+    /// Current number of items in this slot.
+    pub item_count: u32,
+    /// Items reserved for outbound flights (supply slots).
+    pub reserved_outgoing: u32,
+    /// Space reserved for inbound flights (demand slots).
+    pub reserved_incoming: u32,
+}
+
+impl StationSlotState {
+    /// Creates a new slot state with the given item count.
+    pub fn new(item_count: u32) -> Self {
+        Self {
+            item_count,
+            reserved_outgoing: 0,
+            reserved_incoming: 0,
+        }
+    }
+
+    /// Returns items available for new outgoing reservations (supply slots).
+    pub fn available_to_supply(&self) -> u32 {
+        self.item_count.saturating_sub(self.reserved_outgoing)
+    }
+
+    /// Returns space available for new incoming reservations (demand slots).
+    /// Prevents unbounded overflow - OK to exceed by one shipment in-flight.
+    pub fn available_to_receive(&self, capacity: u32) -> u32 {
+        let committed = self.item_count + self.reserved_incoming;
+        capacity.saturating_sub(committed)
+    }
+
+    /// Returns space needed to fill this slot to capacity (for demand calculation).
+    pub fn space_needed(&self, capacity: u32) -> u32 {
+        capacity.saturating_sub(self.item_count)
+    }
+
+    /// Reserves items for an outbound flight.
+    pub fn reserve_outgoing(&mut self, quantity: u32) {
+        self.reserved_outgoing += quantity;
+    }
+
+    /// Reserves space for an inbound flight.
+    pub fn reserve_incoming(&mut self, quantity: u32) {
+        self.reserved_incoming += quantity;
+    }
+
+    /// Removes items from this slot (after reservation, when drone departs).
+    pub fn remove_items(&mut self, quantity: u32) {
+        self.item_count = self.item_count.saturating_sub(quantity);
+        self.reserved_outgoing = self.reserved_outgoing.saturating_sub(quantity);
+    }
+
+    /// Adds items to this slot (when drone arrives).
+    pub fn add_items(&mut self, quantity: u32) {
+        self.item_count += quantity;
+    }
+
+    /// Clears incoming reservation (after drone delivers).
+    pub fn clear_incoming_reservation(&mut self, quantity: u32) {
+        self.reserved_incoming = self.reserved_incoming.saturating_sub(quantity);
+    }
+}
+
+// =============================================================================
+// Station Configuration
+// =============================================================================
+
+/// Immutable configuration for a logistics station.
+#[derive(Debug, Clone)]
+pub struct StationConfig {
+    /// Slot configurations for this station.
+    pub slots: Vec<StationSlotConfig>,
+    /// Total drones assigned to this station.
+    pub total_drones: u16,
+    /// Energy cost per unit distance for drone trips.
+    pub energy_per_distance: Energy,
+    /// Drone speed (distance units per tick).
+    pub drone_speed: f32,
+    /// Energy buffer capacity.
+    pub energy_buffer_capacity: Energy,
+    /// Maximum one-way trip distance (for worst-case energy budget calculation).
+    /// When a segment submits a request, it pre-pays for worst-case energy.
+    /// The network refunds the excess after matching the actual supplier.
+    pub max_trip_distance: f32,
+}
+
+impl StationConfig {
+    /// Creates a new station configuration with the given slots.
+    pub fn new(slots: Vec<StationSlotConfig>) -> Self {
+        Self {
+            slots,
+            total_drones: 0,
+            energy_per_distance: 1,
+            drone_speed: 1.0,
+            energy_buffer_capacity: 1000,
+            max_trip_distance: 1000.0, // Default max trip distance
+        }
+    }
+
+    /// Sets the number of drones.
+    pub fn with_drones(mut self, count: u16) -> Self {
+        self.total_drones = count;
+        self
+    }
+
+    /// Sets the energy cost per unit distance.
+    pub fn with_energy_per_distance(mut self, cost: Energy) -> Self {
+        self.energy_per_distance = cost;
+        self
+    }
+
+    /// Sets the drone speed.
+    pub fn with_drone_speed(mut self, speed: f32) -> Self {
+        self.drone_speed = speed;
+        self
+    }
+
+    /// Sets the energy buffer capacity.
+    pub fn with_energy_buffer_capacity(mut self, capacity: Energy) -> Self {
+        self.energy_buffer_capacity = capacity;
+        self
+    }
+
+    /// Sets the maximum one-way trip distance.
+    pub fn with_max_trip_distance(mut self, distance: f32) -> Self {
+        self.max_trip_distance = distance;
+        self
+    }
+}
+
+// =============================================================================
+// StationArrays - SoA Storage
+// =============================================================================
+
+/// SoA (Structure-of-Arrays) storage for all station data.
+/// Indexed by StationId (dense indices within world).
+#[derive(Debug, Default)]
+pub struct StationArrays {
+    // === HOT PATH (every drone scheduling tick) ===
+    /// Is this station awake (has pending work)?
+    is_awake: Vec<bool>,
+    /// Scheduled wake tick (if sleeping).
+    wake_at_tick: Vec<Option<Ticks>>,
+    /// Number of drones currently available at this station.
+    available_drones: Vec<u16>,
+    /// Number of drones currently in flight from this station.
+    in_flight_drones: Vec<u16>,
+
+    // === WARM PATH (scheduling decisions) ===
+    /// 2D coordinates for distance calculation.
+    coordinates: Vec<Coordinates>,
+    /// Drone network membership.
+    network_ids: Vec<DroneNetworkId>,
+    /// Bound segment for belt integration.
+    segment_ids: Vec<Option<SegmentId>>,
+    /// Segment-local power consumer ID (set when bound to a segment).
+    power_consumer_ids: Vec<Option<PowerConsumerId>>,
+    /// Current energy buffer for drone trips (deprecated - will be removed when
+    /// scheduling uses segment power buffers).
+    energy_buffers: Vec<Energy>,
+    /// Power network for energy distribution.
+    power_network_ids: Vec<Option<PowerNetworkId>>,
+
+    // === COLD PATH (configuration) ===
+    /// Station configurations.
+    configs: Vec<StationConfig>,
+    /// Runtime state for each slot.
+    slot_states: Vec<Vec<StationSlotState>>,
+}
+
+impl StationArrays {
+    /// Creates a new empty station arrays structure.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of stations tracked.
+    pub fn len(&self) -> usize {
+        self.is_awake.len()
+    }
+
+    /// Returns true if there are no stations.
+    pub fn is_empty(&self) -> bool {
+        self.is_awake.is_empty()
+    }
+
+    /// Adds a station and returns its ID.
+    pub fn add(
+        &mut self,
+        config: StationConfig,
+        coordinates: Coordinates,
+        network_id: DroneNetworkId,
+    ) -> StationId {
+        let id = StationId(self.is_awake.len());
+
+        // Initialize slot states from config
+        let slot_states: Vec<StationSlotState> = config
+            .slots
+            .iter()
+            .map(|_| StationSlotState::default())
+            .collect();
+
+        let total_drones = config.total_drones;
+
+        self.is_awake.push(true); // Start awake
+        self.wake_at_tick.push(None);
+        self.available_drones.push(total_drones);
+        self.in_flight_drones.push(0);
+        self.coordinates.push(coordinates);
+        self.network_ids.push(network_id);
+        self.segment_ids.push(None);
+        self.power_consumer_ids.push(None);
+        self.energy_buffers.push(0);
+        self.power_network_ids.push(None);
+        self.configs.push(config);
+        self.slot_states.push(slot_states);
+
+        id
+    }
+
+    /// Sets the power consumer ID for a station (called when bound to segment).
+    pub fn set_power_consumer_id(&mut self, id: StationId, consumer_id: PowerConsumerId) {
+        if let Some(slot) = self.power_consumer_ids.get_mut(id.0) {
+            *slot = Some(consumer_id);
+        }
+    }
+
+    /// Returns the power consumer ID for a station.
+    pub fn power_consumer_id(&self, id: StationId) -> Option<PowerConsumerId> {
+        self.power_consumer_ids.get(id.0).copied().flatten()
+    }
+
+    /// Binds a station to a segment for belt integration.
+    pub fn bind_to_segment(&mut self, id: StationId, segment_id: SegmentId) {
+        if let Some(slot) = self.segment_ids.get_mut(id.0) {
+            *slot = Some(segment_id);
+        }
+    }
+
+    /// Sets the power network for a station.
+    pub fn set_power_network(&mut self, id: StationId, network_id: PowerNetworkId) {
+        if let Some(slot) = self.power_network_ids.get_mut(id.0) {
+            *slot = Some(network_id);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Hot Path Accessors
+    // -------------------------------------------------------------------------
+
+    /// Returns whether a station is awake.
+    #[inline]
+    pub fn is_awake(&self, id: StationId) -> bool {
+        self.is_awake.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Wakes a station.
+    #[inline]
+    pub fn wake(&mut self, id: StationId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = true;
+        }
+    }
+
+    /// Clears the awake flag.
+    #[inline]
+    pub fn clear_awake(&mut self, id: StationId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = false;
+        }
+    }
+
+    /// Returns the number of available drones at a station.
+    #[inline]
+    pub fn available_drones(&self, id: StationId) -> u16 {
+        self.available_drones.get(id.0).copied().unwrap_or(0)
+    }
+
+    /// Dispatches a drone from a station (moves from available to in-flight).
+    pub fn dispatch_drone(&mut self, id: StationId) -> bool {
+        let idx = id.0;
+        if idx >= self.available_drones.len() {
+            return false;
+        }
+        if self.available_drones[idx] == 0 {
+            return false;
+        }
+        self.available_drones[idx] -= 1;
+        self.in_flight_drones[idx] += 1;
+        true
+    }
+
+    /// Returns a drone to a station (moves from in-flight to available).
+    pub fn return_drone(&mut self, id: StationId) {
+        let idx = id.0;
+        if idx >= self.in_flight_drones.len() {
+            return;
+        }
+        if self.in_flight_drones[idx] > 0 {
+            self.in_flight_drones[idx] -= 1;
+            self.available_drones[idx] += 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Warm Path Accessors
+    // -------------------------------------------------------------------------
+
+    /// Returns the coordinates of a station.
+    pub fn coordinates(&self, id: StationId) -> Coordinates {
+        self.coordinates.get(id.0).copied().unwrap_or_default()
+    }
+
+    /// Returns the drone network ID for a station.
+    pub fn network_id(&self, id: StationId) -> DroneNetworkId {
+        self.network_ids.get(id.0).copied().unwrap_or_default()
+    }
+
+    /// Returns the bound segment ID for a station.
+    pub fn segment_id(&self, id: StationId) -> Option<SegmentId> {
+        self.segment_ids.get(id.0).copied().flatten()
+    }
+
+    /// Returns the current energy buffer level.
+    pub fn energy_buffer(&self, id: StationId) -> Energy {
+        self.energy_buffers.get(id.0).copied().unwrap_or(0)
+    }
+
+    /// Deducts energy from a station's buffer.
+    pub fn deduct_energy(&mut self, id: StationId, amount: Energy) -> bool {
+        let idx = id.0;
+        if idx >= self.energy_buffers.len() {
+            return false;
+        }
+        if self.energy_buffers[idx] >= amount {
+            self.energy_buffers[idx] -= amount;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Adds energy to a station's buffer.
+    pub fn add_energy(&mut self, id: StationId, amount: Energy) {
+        let idx = id.0;
+        if idx >= self.energy_buffers.len() {
+            return;
+        }
+        let capacity = self.configs[idx].energy_buffer_capacity;
+        self.energy_buffers[idx] = (self.energy_buffers[idx] + amount).min(capacity);
+    }
+
+    /// Returns the power network ID for a station.
+    pub fn power_network_id(&self, id: StationId) -> Option<PowerNetworkId> {
+        self.power_network_ids.get(id.0).copied().flatten()
+    }
+
+    /// Calculates distance between two stations.
+    pub fn distance(&self, from: StationId, to: StationId) -> f32 {
+        let from_coords = self.coordinates(from);
+        let to_coords = self.coordinates(to);
+        from_coords.distance_to(&to_coords)
+    }
+
+    /// Calculates travel time in ticks between two stations.
+    pub fn travel_ticks(&self, from: StationId, to: StationId) -> Ticks {
+        let distance = self.distance(from, to);
+        let speed = self.drone_speed(from);
+        if speed <= 0.0 {
+            return Ticks::MAX;
+        }
+        (distance / speed).ceil() as Ticks
+    }
+
+    /// Calculates energy cost for a trip from a station.
+    pub fn trip_energy_cost(&self, from: StationId, distance: f32) -> Energy {
+        let idx = from.0;
+        if idx >= self.configs.len() {
+            return Energy::MAX;
+        }
+        let cost_per_unit = self.configs[idx].energy_per_distance;
+        (distance * cost_per_unit as f32).ceil() as Energy
+    }
+
+    /// Returns true if a station can afford a trip with the given energy cost.
+    pub fn can_afford_trip(&self, id: StationId, energy_cost: Energy) -> bool {
+        self.energy_buffer(id) >= energy_cost
+    }
+
+    // -------------------------------------------------------------------------
+    // Cold Path Accessors
+    // -------------------------------------------------------------------------
+
+    /// Returns the configuration for a station.
+    pub fn config(&self, id: StationId) -> Option<&StationConfig> {
+        self.configs.get(id.0)
+    }
+
+    /// Returns the drone speed for a station.
+    pub fn drone_speed(&self, id: StationId) -> f32 {
+        self.configs.get(id.0).map(|c| c.drone_speed).unwrap_or(1.0)
+    }
+
+    /// Returns the number of slots in a station.
+    pub fn slot_count(&self, id: StationId) -> usize {
+        self.configs.get(id.0).map(|c| c.slots.len()).unwrap_or(0)
+    }
+
+    /// Returns the slot configuration for a station slot.
+    pub fn slot_config(
+        &self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+    ) -> Option<&StationSlotConfig> {
+        self.configs.get(station_id.0)?.slots.get(slot_id.0)
+    }
+
+    /// Returns the slot state for a station slot.
+    pub fn slot_state(
+        &self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+    ) -> Option<&StationSlotState> {
+        self.slot_states.get(station_id.0)?.get(slot_id.0)
+    }
+
+    /// Returns a mutable reference to slot state.
+    pub fn slot_state_mut(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+    ) -> Option<&mut StationSlotState> {
+        self.slot_states.get_mut(station_id.0)?.get_mut(slot_id.0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Slot Operations
+    // -------------------------------------------------------------------------
+
+    /// Finds a demand slot that needs items and has available space.
+    pub fn find_demand_slot_needing_items(
+        &self,
+        station_id: StationId,
+    ) -> Option<(StationSlotId, ItemType, u32)> {
+        let config = self.configs.get(station_id.0)?;
+        let states = self.slot_states.get(station_id.0)?;
+
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_demand() {
+                continue;
+            }
+            let state = &states[i];
+            let available_space = state.available_to_receive(slot_config.capacity);
+            if available_space >= slot_config.min_batch_size {
+                return Some((StationSlotId(i), slot_config.item_type, available_space));
+            }
+        }
+        None
+    }
+
+    /// Finds a supply slot with enough items to ship.
+    pub fn find_supply_slot_with_items(
+        &self,
+        station_id: StationId,
+    ) -> Option<(StationSlotId, ItemType, u32)> {
+        let config = self.configs.get(station_id.0)?;
+        let states = self.slot_states.get(station_id.0)?;
+
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_supply() {
+                continue;
+            }
+            let state = &states[i];
+            let available = state.available_to_supply();
+            if available >= slot_config.min_batch_size {
+                return Some((StationSlotId(i), slot_config.item_type, available));
+            }
+        }
+        None
+    }
+
+    /// Finds a supply slot for a specific item type with enough items.
+    pub fn find_supply_slot_for_item(
+        &self,
+        station_id: StationId,
+        item_type: ItemType,
+        min_quantity: u32,
+    ) -> Option<(StationSlotId, u32)> {
+        let config = self.configs.get(station_id.0)?;
+        let states = self.slot_states.get(station_id.0)?;
+
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_supply() || slot_config.item_type != item_type {
+                continue;
+            }
+            let state = &states[i];
+            let available = state.available_to_supply();
+            if available >= min_quantity {
+                return Some((StationSlotId(i), available));
+            }
+        }
+        None
+    }
+
+    /// Finds a demand slot for a specific item type with available space.
+    pub fn find_demand_slot_for_item(
+        &self,
+        station_id: StationId,
+        item_type: ItemType,
+    ) -> Option<(StationSlotId, u32)> {
+        let config = self.configs.get(station_id.0)?;
+        let states = self.slot_states.get(station_id.0)?;
+
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_demand() || slot_config.item_type != item_type {
+                continue;
+            }
+            let state = &states[i];
+            let available_space = state.available_to_receive(slot_config.capacity);
+            if available_space > 0 {
+                return Some((StationSlotId(i), available_space));
+            }
+        }
+        None
+    }
+
+    /// Returns all station IDs in a given network.
+    pub fn stations_in_network(&self, network_id: DroneNetworkId) -> Vec<StationId> {
+        self.network_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, nid)| **nid == network_id)
+            .map(|(i, _)| StationId(i))
+            .collect()
+    }
+
+    /// Returns all station IDs with available drones in a given network.
+    pub fn stations_with_available_drones(&self, network_id: DroneNetworkId) -> Vec<StationId> {
+        self.network_ids
+            .iter()
+            .enumerate()
+            .filter(|(i, nid)| **nid == network_id && self.available_drones[*i] > 0)
+            .map(|(i, _)| StationId(i))
+            .collect()
+    }
+
+    /// Returns all station IDs with push-enabled supply slots in a given network.
+    pub fn stations_with_push_enabled(&self, network_id: DroneNetworkId) -> Vec<StationId> {
+        self.network_ids
+            .iter()
+            .enumerate()
+            .filter(|(i, nid)| {
+                if **nid != network_id {
+                    return false;
+                }
+                // Check if any slot has push enabled
+                self.configs
+                    .get(*i)
+                    .map(|c| c.slots.iter().any(|s| s.is_push_enabled()))
+                    .unwrap_or(false)
+            })
+            .map(|(i, _)| StationId(i))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_state_available_to_supply() {
+        let mut state = StationSlotState::new(100);
+        assert_eq!(state.available_to_supply(), 100);
+
+        state.reserve_outgoing(30);
+        assert_eq!(state.available_to_supply(), 70);
+
+        state.remove_items(30);
+        assert_eq!(state.item_count, 70);
+        assert_eq!(state.reserved_outgoing, 0);
+    }
+
+    #[test]
+    fn slot_state_available_to_receive() {
+        let state = StationSlotState::new(50);
+        assert_eq!(state.available_to_receive(100), 50);
+
+        let mut state2 = StationSlotState::new(50);
+        state2.reserve_incoming(30);
+        assert_eq!(state2.available_to_receive(100), 20);
+    }
+
+    #[test]
+    fn station_arrays_add_and_dispatch() {
+        let mut arrays = StationArrays::new();
+
+        let config = StationConfig::new(vec![
+            StationSlotConfig::supply(1, 100, false),
+            StationSlotConfig::demand(2, 100),
+        ])
+        .with_drones(5);
+
+        let id = arrays.add(config, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
+
+        assert_eq!(arrays.available_drones(id), 5);
+        assert!(arrays.dispatch_drone(id));
+        assert_eq!(arrays.available_drones(id), 4);
+
+        arrays.return_drone(id);
+        assert_eq!(arrays.available_drones(id), 5);
+    }
+
+    #[test]
+    fn distance_calculation() {
+        let mut arrays = StationArrays::new();
+
+        let config = StationConfig::new(vec![])
+            .with_drones(1)
+            .with_drone_speed(10.0);
+
+        let a = arrays.add(
+            config.clone(),
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+        );
+        let b = arrays.add(config, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
+
+        // Distance should be 50 (3-4-5 triangle scaled by 10)
+        assert!((arrays.distance(a, b) - 50.0).abs() < 0.001);
+
+        // Travel time: 50 distance / 10 speed = 5 ticks
+        assert_eq!(arrays.travel_ticks(a, b), 5);
+    }
+}
+
+// =============================================================================
+// Segment-Local Station Arrays (for parallel drone logistics)
+// =============================================================================
+
+/// SoA (Structure-of-Arrays) storage for segment-local stations.
+/// Indexed by SegmentLocalStationId (dense indices within this segment).
+///
+/// Stations are OWNED by segments in the parallel architecture.
+/// This enables each segment to process its stations without shared mutable state.
+#[derive(Debug, Default)]
+pub struct SegmentStationArrays {
+    // === HOT PATH (every drone scheduling tick) ===
+    /// Is this station awake (has pending work)?
+    is_awake: Vec<bool>,
+    /// Scheduled wake tick (if sleeping).
+    wake_at_tick: Vec<Option<Ticks>>,
+    /// Number of drones currently available at this station.
+    available_drones: Vec<u16>,
+    /// Number of drones currently in flight from this station.
+    in_flight_drones: Vec<u16>,
+
+    // === WARM PATH (scheduling decisions) ===
+    /// 2D coordinates for distance calculation.
+    coordinates: Vec<Coordinates>,
+    /// Drone network membership.
+    network_ids: Vec<DroneNetworkId>,
+    /// Segment-local power consumer ID.
+    power_consumer_ids: Vec<PowerConsumerId>,
+
+    // === COLD PATH (configuration) ===
+    /// Station configurations.
+    configs: Vec<StationConfig>,
+    /// Runtime state for each slot.
+    slot_states: Vec<Vec<StationSlotState>>,
+    /// Maps to global identity (segment_id + local_id).
+    global_ids: Vec<GlobalStationId>,
+}
+
+impl SegmentStationArrays {
+    /// Creates a new empty station arrays structure.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of stations in this segment.
+    pub fn len(&self) -> usize {
+        self.is_awake.len()
+    }
+
+    /// Returns true if there are no stations.
+    pub fn is_empty(&self) -> bool {
+        self.is_awake.is_empty()
+    }
+
+    /// Adds a station and returns its segment-local ID.
+    pub fn add(
+        &mut self,
+        segment_id: SegmentId,
+        config: StationConfig,
+        coordinates: Coordinates,
+        network_id: DroneNetworkId,
+        power_consumer_id: PowerConsumerId,
+    ) -> SegmentLocalStationId {
+        let local_id = SegmentLocalStationId(self.is_awake.len() as u32);
+
+        // Initialize slot states from config
+        let slot_states: Vec<StationSlotState> = config
+            .slots
+            .iter()
+            .map(|_| StationSlotState::default())
+            .collect();
+
+        let total_drones = config.total_drones;
+
+        self.is_awake.push(true); // Start awake
+        self.wake_at_tick.push(None);
+        self.available_drones.push(total_drones);
+        self.in_flight_drones.push(0);
+        self.coordinates.push(coordinates);
+        self.network_ids.push(network_id);
+        self.power_consumer_ids.push(power_consumer_id);
+        self.configs.push(config);
+        self.slot_states.push(slot_states);
+        self.global_ids.push(GlobalStationId {
+            segment_id,
+            local_id,
+        });
+
+        local_id
+    }
+
+    /// Returns whether a station is awake.
+    #[inline]
+    pub fn is_awake(&self, id: SegmentLocalStationId) -> bool {
+        self.is_awake.get(id.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// Wakes a station.
+    #[inline]
+    pub fn wake(&mut self, id: SegmentLocalStationId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
+            *slot = true;
+        }
+    }
+
+    /// Puts a station to sleep.
+    #[inline]
+    pub fn sleep(&mut self, id: SegmentLocalStationId) {
+        if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
+            *slot = false;
+        }
+    }
+
+    /// Returns the wake_at_tick for a station.
+    #[inline]
+    pub fn wake_at_tick(&self, id: SegmentLocalStationId) -> Option<Ticks> {
+        self.wake_at_tick.get(id.0 as usize).copied().flatten()
+    }
+
+    /// Schedules a timed wake for a station.
+    #[inline]
+    pub fn schedule_wake(&mut self, id: SegmentLocalStationId, tick: Ticks) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
+            *slot = Some(tick);
+        }
+    }
+
+    /// Returns the number of available drones.
+    #[inline]
+    pub fn available_drones(&self, id: SegmentLocalStationId) -> u16 {
+        self.available_drones
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Dispatches a drone (decrements available, increments in-flight).
+    /// Returns true if successful.
+    #[inline]
+    pub fn dispatch_drone(&mut self, id: SegmentLocalStationId) -> bool {
+        let idx = id.0 as usize;
+        if idx >= self.available_drones.len() {
+            return false;
+        }
+        if self.available_drones[idx] == 0 {
+            return false;
+        }
+        self.available_drones[idx] -= 1;
+        self.in_flight_drones[idx] += 1;
+        true
+    }
+
+    /// Returns a drone to the station (increments available, decrements in-flight).
+    #[inline]
+    pub fn return_drone(&mut self, id: SegmentLocalStationId) {
+        let idx = id.0 as usize;
+        if idx >= self.available_drones.len() {
+            return;
+        }
+        self.available_drones[idx] += 1;
+        self.in_flight_drones[idx] = self.in_flight_drones[idx].saturating_sub(1);
+    }
+
+    /// Returns the coordinates of a station.
+    #[inline]
+    pub fn coordinates(&self, id: SegmentLocalStationId) -> Coordinates {
+        self.coordinates
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Returns the drone network ID for a station.
+    #[inline]
+    pub fn network_id(&self, id: SegmentLocalStationId) -> DroneNetworkId {
+        self.network_ids
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Returns the power consumer ID for a station.
+    #[inline]
+    pub fn power_consumer_id(&self, id: SegmentLocalStationId) -> PowerConsumerId {
+        self.power_consumer_ids
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(PowerConsumerId(0))
+    }
+
+    /// Returns the global station ID.
+    #[inline]
+    pub fn global_id(&self, id: SegmentLocalStationId) -> Option<GlobalStationId> {
+        self.global_ids.get(id.0 as usize).copied()
+    }
+
+    /// Returns a reference to the station config.
+    pub fn config(&self, id: SegmentLocalStationId) -> Option<&StationConfig> {
+        self.configs.get(id.0 as usize)
+    }
+
+    /// Returns a reference to slot state.
+    pub fn slot_state(
+        &self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+    ) -> Option<&StationSlotState> {
+        self.slot_states.get(station_id.0 as usize)?.get(slot_id.0)
+    }
+
+    /// Returns a mutable reference to slot state.
+    pub fn slot_state_mut(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+    ) -> Option<&mut StationSlotState> {
+        self.slot_states
+            .get_mut(station_id.0 as usize)?
+            .get_mut(slot_id.0)
+    }
+
+    /// Adds items to a station slot.
+    pub fn add_items(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        if let Some(state) = self.slot_state_mut(station_id, slot_id) {
+            state.add_items(quantity);
+        }
+    }
+
+    /// Removes items from a station slot (for pickup by drones).
+    pub fn remove_items(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        if let Some(state) = self.slot_state_mut(station_id, slot_id) {
+            state.remove_items(quantity);
+        }
+    }
+
+    /// Calculates the distance to a target coordinate.
+    pub fn distance_to(&self, station_id: SegmentLocalStationId, target: Coordinates) -> f32 {
+        self.coordinates(station_id).distance_to(&target)
+    }
+
+    /// Calculates energy cost for a given distance.
+    pub fn energy_for_distance(&self, station_id: SegmentLocalStationId, distance: f32) -> Energy {
+        let config = match self.config(station_id) {
+            Some(c) => c,
+            None => return 0,
+        };
+        (distance * config.energy_per_distance as f32) as Energy
+    }
+
+    /// Returns an iterator over all awake station IDs.
+    pub fn awake_stations(&self) -> impl Iterator<Item = SegmentLocalStationId> + '_ {
+        self.is_awake
+            .iter()
+            .enumerate()
+            .filter(|&(_, awake)| *awake)
+            .map(|(idx, _)| SegmentLocalStationId(idx as u32))
+    }
+
+    /// Returns demand slots that need items (have space and are in demand mode).
+    pub fn demand_slots_needing(
+        &self,
+        station_id: SegmentLocalStationId,
+    ) -> Vec<(StationSlotId, ItemType, u32)> {
+        let idx = station_id.0 as usize;
+        let config = match self.configs.get(idx) {
+            Some(c) => c,
+            None => return vec![],
+        };
+        let states = match self.slot_states.get(idx) {
+            Some(s) => s,
+            None => return vec![],
+        };
+
+        let mut result = Vec::new();
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_demand() {
+                continue;
+            }
+            let state = &states[i];
+            let available_space = state.available_to_receive(slot_config.capacity);
+            if available_space >= slot_config.min_batch_size {
+                result.push((StationSlotId(i), slot_config.item_type, available_space));
+            }
+        }
+        result
+    }
+
+    /// Returns supply slots with available items.
+    pub fn supply_slots(
+        &self,
+        station_id: SegmentLocalStationId,
+    ) -> Vec<(StationSlotId, ItemType, u32)> {
+        let idx = station_id.0 as usize;
+        let config = match self.configs.get(idx) {
+            Some(c) => c,
+            None => return vec![],
+        };
+        let states = match self.slot_states.get(idx) {
+            Some(s) => s,
+            None => return vec![],
+        };
+
+        let mut result = Vec::new();
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_supply() {
+                continue;
+            }
+            let state = &states[i];
+            let available = state.available_to_supply();
+            if available > 0 {
+                result.push((StationSlotId(i), slot_config.item_type, available));
+            }
+        }
+        result
+    }
+}

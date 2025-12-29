@@ -1,12 +1,5 @@
-//! Utility builders and helpers for factory/segment construction.
+//! Utility builders and test helpers.
 //!
-//! This module provides:
-//! - `builders`: Production-ready builders for constructing segments from compact descriptions
-//! - `test`: Test-only helpers for common test patterns (behind `#[cfg(test)]`)
+//! Re-exported from `factory-core`.
 
-pub mod builders;
-
-#[cfg(test)]
-pub mod test;
-
-pub use builders::{EdgeSpec, FactorySpec, NodeSpec, RouterSpec, SegmentBuilder};
+pub use factory_core::utils::*;

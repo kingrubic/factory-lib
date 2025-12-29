@@ -6,16 +6,17 @@
 //! Both segments share the same power network (with 2x capacity)
 //! to test parallel power distribution.
 
+use factory_lib::execution::ParallelConfig;
 use factory_lib::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
 use factory_lib::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
 use factory_lib::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_lib::types::{ITEM_SIZE, ItemBatch, ItemType, Ticks};
+use factory_lib::world::World;
 use factory_lib::world::segment::{
     ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
 };
-use factory_lib::world::{ParallelConfig, World};
 
 // Item type constants
 const ITEM_A: ItemType = 1;

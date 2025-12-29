@@ -69,6 +69,20 @@ pub struct StorageId(pub usize);
 pub struct FactoryId(pub usize);
 
 // =============================================================================
+// Node IDs (for segment topology)
+// =============================================================================
+
+/// Identifies a node in a segment's topology graph.
+/// Nodes are either factories or storages that connect via belts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NodeId {
+    Factory(FactoryId),
+    Storage(StorageId),
+    /// Station slot for drone logistics (world-level, belt transfers handled by World).
+    StationSlot(StationId, StationSlotId),
+}
+
+// =============================================================================
 // Power IDs
 // =============================================================================
 
