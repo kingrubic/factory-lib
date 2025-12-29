@@ -20,4 +20,7 @@ pub use compiled::{
 pub use lazy::{ComponentId, ExecutionStep, SleepState, WakeEvent, WakeQueue};
 
 // Wave-based parallel execution
-pub use waves::{CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig, SegmentDependencyGraph};
+pub use waves::{CrossSegmentEdge, ParallelConfig, SegmentDependencyGraph};
+
+// Re-export ID types from factory-types for convenience
+pub use crate::types::CrossSegmentEdgeId;

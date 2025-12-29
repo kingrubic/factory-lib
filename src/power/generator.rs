@@ -2,19 +2,7 @@
 
 use crate::logistics::BufferedInputConnection;
 use crate::logistics::buffered_connection::Connection;
-use crate::types::{Energy, ItemType, Ticks};
-
-// ============================================================================
-// ID Types
-// ============================================================================
-
-/// Identifier for a constant generator within a power network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ConstantGeneratorId(pub usize);
-
-/// Identifier for a fuel generator within a power network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FuelGeneratorId(pub usize);
+use crate::types::{ConstantGeneratorId, Energy, FuelGeneratorId, ItemType, Ticks};
 
 // ============================================================================
 // Config Structs (Immutable)

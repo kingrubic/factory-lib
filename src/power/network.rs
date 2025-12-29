@@ -5,21 +5,14 @@
 //! proportional to this ratio (brownout model).
 
 use crate::logistics::BufferedInputConnection;
-use crate::power::generator::{
-    ConstantGeneratorConfig, ConstantGeneratorId, FuelGeneratorConfig, FuelGeneratorId,
-    GeneratorArrays,
-};
-use crate::types::{Power, Ticks};
+use crate::power::generator::{ConstantGeneratorConfig, FuelGeneratorConfig, GeneratorArrays};
+use crate::types::{ConstantGeneratorId, FuelGeneratorId, Power, Ticks};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
 pub const POWER_SCALE: u64 = 1024;
 
 /// Bit shift for satisfaction calculations (log2 of POWER_SCALE).
 pub const POWER_SHIFT: u32 = 10;
-
-/// Identifier for a power network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PowerNetworkId(pub usize);
 
 /// A power network using satisfaction ratios for power distribution.
 ///

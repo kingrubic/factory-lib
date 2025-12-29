@@ -4,11 +4,7 @@
 //! Factories use network satisfaction directly and do not use power buffers.
 
 use crate::power::PowerNetworkId;
-use crate::types::{Energy, StationId};
-
-/// Identifier for a power consumer within a segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PowerConsumerId(pub usize);
+use crate::types::{Energy, PowerConsumerId, StationId};
 
 /// Type of power consumer (for wake event routing).
 /// Currently only stations use power buffers; factories use network satisfaction directly.

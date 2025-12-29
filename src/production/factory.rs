@@ -1,11 +1,7 @@
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::{POWER_SHIFT, PowerNetworkId};
-use crate::types::{Energy, ItemBatch, Ticks};
-
-/// Identifies a factory within a FactoryArrays collection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FactoryId(pub usize);
+use crate::types::{Energy, FactoryId, ItemBatch, Ticks};
 
 // === Wake Wheel Constants ===
 const WHEEL_SIZE: usize = 4096; // Power of 2 for fast modulo

@@ -1,9 +1,5 @@
 use crate::logistics::{Belt, BeltId, Stack};
-use crate::types::ITEM_SIZE;
-
-/// Identifier for a router within a segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RouterId(pub usize);
+use crate::types::{ITEM_SIZE, RouterId};
 
 /// SoA layout for router execution data.
 /// Indexed by RouterId (dense indices within segment).

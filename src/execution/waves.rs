@@ -16,16 +16,8 @@
 use std::collections::VecDeque;
 
 use crate::logistics::Stack;
-use crate::types::SegmentId;
+use crate::types::{CrossSegmentEdgeId, SegmentId};
 use crate::world::segment::NodeId;
-
-// =============================================================================
-// Cross-Segment Edges
-// =============================================================================
-
-/// Unique identifier for a cross-segment edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct CrossSegmentEdgeId(pub usize);
 
 /// A belt connection crossing segment boundaries.
 ///

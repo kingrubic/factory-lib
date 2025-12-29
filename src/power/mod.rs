@@ -12,9 +12,9 @@ pub mod buffers;
 pub mod generator;
 pub mod network;
 
-pub use buffers::{PowerConsumerId, PowerConsumerType, StationPowerBuffers};
-pub use generator::{
-    ConstantGeneratorConfig, ConstantGeneratorId, FuelGeneratorConfig, FuelGeneratorId,
-    GeneratorArrays,
-};
-pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};
+pub use buffers::{PowerConsumerType, StationPowerBuffers};
+pub use generator::{ConstantGeneratorConfig, FuelGeneratorConfig, GeneratorArrays};
+pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
+
+// Re-export ID types from factory-types for convenience
+pub use crate::types::{ConstantGeneratorId, FuelGeneratorId, PowerConsumerId, PowerNetworkId};

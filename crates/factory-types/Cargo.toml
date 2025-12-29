@@ -1,0 +1,9 @@
+[package]
+name = "factory-types"
+description = "Shared primitive types and IDs for factory-lib"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }

@@ -1,12 +1,8 @@
 use crate::execution::{SleepState, WakeEvent, WakeQueue};
 use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::types::{ITEM_SIZE, Ticks};
+use crate::types::{BeltId, ITEM_SIZE, Ticks};
 use std::collections::VecDeque;
-
-/// Identifier for a belt within a segment (mainly used by RouterArrays).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BeltId(pub usize);
 
 /// Result from running a belt with external sleep state (SoA pattern).
 #[derive(Debug, Clone, Copy)]

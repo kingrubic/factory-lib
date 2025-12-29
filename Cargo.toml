@@ -1,12 +1,27 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/richkcho/factory-lib"
+
+[workspace.dependencies]
+factory-types = { path = "crates/factory-types" }
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"
+
 [package]
 name = "factory-lib"
 description = "Library for modeling logistics in a factory game."
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 readme = "README.md"
-repository = "https://github.com/richkcho/factory-lib"
+repository.workspace = true
 categories = ["game-development"]
-license = "GPL-3.0-only"
+license.workspace = true
 
 [features]
 default = []
@@ -15,5 +30,6 @@ default = []
 clap = { version = "4.4", features = ["derive"] }
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_yaml = "0.9"
+factory-types = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
