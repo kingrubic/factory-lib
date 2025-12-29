@@ -1,0 +1,10 @@
+[package]
+name = "factory-protocol"
+description = "Network protocol messages for factory-lib client/server communication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+factory-types = { workspace = true }
+rkyv = { workspace = true }

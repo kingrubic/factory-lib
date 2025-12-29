@@ -11,8 +11,10 @@ repository = "https://github.com/richkcho/factory-lib"
 [workspace.dependencies]
 factory-types = { path = "crates/factory-types" }
 factory-core = { path = "crates/factory-core" }
+factory-protocol = { path = "crates/factory-protocol" }
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
+rkyv = "0.8"
 
 [package]
 name = "factory-lib"
