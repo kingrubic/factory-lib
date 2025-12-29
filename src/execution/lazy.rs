@@ -160,8 +160,11 @@ pub enum WakeEvent {
     ItemAtFront { belt: BeltId },
     /// Space opened at belt back (can accept items from upstream).
     SpaceAtBack { belt: BeltId },
-    /// Power became available for a factory that was starving.
-    PowerAvailable { factory: FactoryId },
+    /// Network power was restored (satisfaction went from 0 to >0).
+    /// Wake all factories bound to this network.
+    NetworkPowerRestored {
+        network: crate::power::PowerNetworkId,
+    },
     // --- Drone logistics events (handled at World level) ---
     /// A drone has arrived at a station with cargo.
     DroneArrived { station: crate::types::StationId },

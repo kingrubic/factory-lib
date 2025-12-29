@@ -1212,7 +1212,7 @@ mod tests {
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
 
-        // Factory clears its scheduled wake and waits for PowerAvailable
+        // Factory clears its scheduled wake and waits for NetworkPowerRestored
         // (No scheduled wake - waiting for event)
         arrays.clear_scheduled_wake(fid);
         arrays.clear_awake(fid);
@@ -1237,7 +1237,7 @@ mod tests {
         // Remaining work = 50 more ticks
         arrays.set_remaining_ticks_in_cycle(fid, 50);
 
-        // Power returns at tick 200 - power system emits PowerAvailable event
+        // Power returns at tick 200 - power system emits NetworkPowerRestored event
         // (Simulating: PowerNetwork distributes energy, factory's buffer filled)
         arrays.event_wake(fid, 200);
 

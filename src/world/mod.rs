@@ -133,25 +133,19 @@ impl World {
             .unwrap_or(crate::power::POWER_SCALE)
     }
 
-    /// Broadcasts power wake events to all factories on the given network.
-    ///
-    /// Called when a network's satisfaction transitions from 0 to >0.
+    /// Broadcasts power wake event to all segments when a network's satisfaction
+    /// transitions from 0 to >0.
     fn broadcast_power_wake(&mut self, network_id: PowerNetworkId) {
         use crate::execution::WakeEvent;
 
+        // Push a single NetworkPowerRestored event to each segment.
+        // The segment will wake all factories bound to this network.
         for segment in &mut self.segments {
-            // Wake all factories bound to this network
-            let factory_count = segment.factory_arrays().len();
-            for i in 0..factory_count {
-                let factory_id = crate::production::FactoryId(i);
-                if let Some(config) = segment.factory_arrays().config(factory_id)
-                    && config.network_id == Some(network_id)
-                {
-                    segment.wake_queue_mut().push(WakeEvent::PowerAvailable {
-                        factory: factory_id,
-                    });
-                }
-            }
+            segment
+                .wake_queue_mut()
+                .push(WakeEvent::NetworkPowerRestored {
+                    network: network_id,
+                });
         }
     }
 

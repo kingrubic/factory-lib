@@ -1947,7 +1947,7 @@ impl Segment {
     /// is waiting for power (hard mode).
     ///
     /// TODO: Replace this polling with lazy evaluation wake events for power
-    /// availability, similar to how individual factories use PowerAvailable events.
+    /// availability, using NetworkPowerRestored events when satisfaction transitions from 0 to >0.
     fn check_compiled_power_available(&self) -> bool {
         if self.compiled_state.is_none() {
             return false;
@@ -2398,8 +2398,16 @@ impl Segment {
                     self.wake_component_with_flag(target);
                 }
             }
-            WakeEvent::PowerAvailable { factory } => {
-                self.wake_component_with_flag(ComponentId::Factory(factory));
+            WakeEvent::NetworkPowerRestored { network } => {
+                // Wake all factories bound to this network
+                for i in 0..self.factory_arrays.len() {
+                    let factory_id = FactoryId(i);
+                    if let Some(config) = self.factory_arrays.config(factory_id)
+                        && config.network_id == Some(network)
+                    {
+                        self.wake_component_with_flag(ComponentId::Factory(factory_id));
+                    }
+                }
             }
             // Drone logistics events are handled at World level, not in segment
             WakeEvent::DroneArrived { .. }

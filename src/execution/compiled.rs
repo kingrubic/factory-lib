@@ -111,8 +111,8 @@ pub struct CompiledSegmentState {
     /// This is checked every tick until power is restored.
     ///
     /// TODO: Implement lazy evaluation wake events for power availability
-    /// instead of polling every tick. Should emit PowerAvailable wake event
-    /// from PowerNetwork::distribute_to_segments when power becomes available.
+    /// instead of polling every tick. Should emit NetworkPowerRestored wake event
+    /// when network satisfaction transitions from 0 to >0.
     pub waiting_for_power: bool,
 }
 
