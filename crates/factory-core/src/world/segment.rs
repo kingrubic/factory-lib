@@ -8,13 +8,13 @@ use crate::logistics::{
     Belt, BeltEndpoints, BeltId, BeltSleepArrays, Router, RouterArrays, RouterId, Storage,
 };
 use crate::power::{PowerNetworkId, StationPowerBuffers};
-use crate::production::{FactoryArrays, FactoryId, WAKE_LIST_THRESHOLD};
+use crate::production::{FactoryArrays, FactoryId};
 pub use factory_types::NodeId;
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, RequestId, SegmentId,
     SegmentLocalStationId, StationSlotId, Ticks,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +59,7 @@ impl Edge {
 pub struct Segment {
     /// This segment's ID (for GlobalStationId construction).
     id: SegmentId,
+    /// Belts in this segment. Belts are AoS since it's a factorio-style implementation.
     belts: Vec<Belt>,
     /// Storages in this segment.
     storages: Vec<Storage>,
@@ -92,8 +93,6 @@ pub struct Segment {
     /// Maps flattened NodeId to index in execution_order for O(1) lookup.
     /// Layout: [Factory(0), Factory(1), ..., Storage(0), Storage(1), ...]
     node_to_order_index: Vec<usize>,
-    /// Sparse set of ticks with scheduled work (for O(1) segment skip check).
-    scheduled_wake_ticks: BTreeSet<Ticks>,
 
     // === Segment-Local Drone Logistics (for parallel execution) ===
     /// Segment-local station storage (for parallel drone logistics).
@@ -163,7 +162,6 @@ impl Segment {
             belt_to_order_index: Vec::new(),
             router_to_order_index: Vec::new(),
             node_to_order_index: Vec::new(),
-            scheduled_wake_ticks: BTreeSet::new(),
             // Segment-local drone logistics
             station_arrays: SegmentStationArrays::new(),
             drone_queues: DroneQueues::new(),
@@ -731,9 +729,6 @@ impl Segment {
         // 6. Process timed wakes for current_tick → set bits in wake_bitmap
         self.wake_timed_components_to_bitmap();
 
-        // Remove processed tick from scheduled wakes
-        self.scheduled_wake_ticks.remove(&self.current_tick);
-
         // 7. Linear walk through execution_order
         self.run_linear();
 
@@ -1010,26 +1005,10 @@ impl Segment {
         let current_tick = self.current_tick;
 
         // Wake factories based on lazy evaluation conditions
-        if self.factory_arrays.len() <= WAKE_LIST_THRESHOLD {
-            // Small segment: O(n) scan with good cache locality
-            for i in 0..self.factory_arrays.len() {
-                let fid = FactoryId(i);
-                let sleep_state = self.factory_arrays.sleep_state(fid);
-
-                let should_wake = sleep_state.is_awake
-                    || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick);
-
-                if should_wake && let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
-                    self.wake_in_bitmap(idx);
-                }
-            }
-        } else {
-            // Large segment: O(k) via wake wheel
-            let awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
-            for fid in awake_factories {
-                if let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
-                    self.wake_in_bitmap(idx);
-                }
+        let awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
+        for fid in awake_factories {
+            if let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
+                self.wake_in_bitmap(idx);
             }
         }
 
