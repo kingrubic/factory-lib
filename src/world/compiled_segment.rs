@@ -17,7 +17,7 @@
 //! - [`world::segment`](super::segment) - Core Segment struct and interpreted execution
 
 use crate::logistics::buffered_connection::Connection;
-use crate::power::{POWER_SCALE, PowerConsumerId, PowerNetworkId};
+use crate::power::{POWER_SCALE, POWER_SHIFT, PowerConsumerId, PowerNetworkId};
 use crate::production::FactoryId;
 use crate::types::{Energy, Ticks};
 use std::collections::HashSet;
@@ -319,7 +319,7 @@ impl Segment {
         &mut self,
         factory_id: FactoryId,
         current_tick: Ticks,
-        _satisfaction: u64,
+        satisfaction: u64,
     ) {
         // Note: Power is handled at compiled segment level via satisfaction ratio.
         // No per-factory buffer consumption needed.
@@ -333,11 +333,11 @@ impl Segment {
             return;
         }
 
-        // Fast-forward if we've been sleeping
-        // TODO: Apply brownout scaling with satisfaction
+        // Fast-forward if we've been sleeping, scaled by power satisfaction
         let elapsed = current_tick.saturating_sub(last_computed);
         if elapsed > 0 && remaining > 0 {
-            remaining = remaining.saturating_sub(elapsed);
+            let effective_ticks = (elapsed * satisfaction) >> POWER_SHIFT;
+            remaining = remaining.saturating_sub(effective_ticks);
         }
 
         self.factory_arrays.mark_computed(factory_id, current_tick);
@@ -361,11 +361,9 @@ impl Segment {
             }
             // Note: we DON'T emit outputs for source nodes
         } else {
-            // Mid-cycle: decrement remaining
-            remaining -= 1;
+            // Still mid-cycle after fast-forward
             self.factory_arrays
                 .set_remaining_ticks_in_cycle(factory_id, remaining);
-            // Note: we DON'T emit outputs even when cycle completes
         }
     }
 
@@ -379,7 +377,7 @@ impl Segment {
         &mut self,
         factory_id: FactoryId,
         current_tick: Ticks,
-        _satisfaction: u64,
+        satisfaction: u64,
     ) {
         // Note: Power is handled at compiled segment level via satisfaction ratio.
         // No per-factory buffer consumption needed.
@@ -393,11 +391,11 @@ impl Segment {
             return;
         }
 
-        // Fast-forward if we've been sleeping
-        // TODO: Apply brownout scaling with satisfaction
+        // Fast-forward if we've been sleeping, scaled by power satisfaction
         let elapsed = current_tick.saturating_sub(last_computed);
         if elapsed > 0 && remaining > 0 {
-            remaining = remaining.saturating_sub(elapsed);
+            let effective_ticks = (elapsed * satisfaction) >> POWER_SHIFT;
+            remaining = remaining.saturating_sub(effective_ticks);
         }
 
         self.factory_arrays.mark_computed(factory_id, current_tick);
@@ -407,7 +405,7 @@ impl Segment {
 
         // If cycle completed, emit outputs and try to start a new one
         if remaining == 0 {
-            // Emit outputs from any previously completed cycle
+            // Emit outputs from completed cycle
             if let Some(ref cfg) = config {
                 self.factory_arrays
                     .emit_outputs(factory_id, &cfg.output_products);
@@ -417,18 +415,9 @@ impl Segment {
             self.factory_arrays
                 .set_remaining_ticks_in_cycle(factory_id, ticks_per_cycle - 1);
         } else {
-            // Mid-cycle: decrement remaining
-            remaining -= 1;
+            // Still mid-cycle after fast-forward
             self.factory_arrays
                 .set_remaining_ticks_in_cycle(factory_id, remaining);
-
-            // If cycle just completed, emit outputs
-            if remaining == 0
-                && let Some(ref cfg) = config
-            {
-                self.factory_arrays
-                    .emit_outputs(factory_id, &cfg.output_products);
-            }
         }
     }
 }

@@ -17,9 +17,7 @@ pub enum DroneFlightState {
     Outbound,
     /// At destination, waiting for space to deliver.
     WaitingToDeliver,
-    /// At destination, loading backhaul cargo.
-    LoadingBackhaul,
-    /// Returning to owner station (with or without backhaul).
+    /// Returning to owner station.
     /// Arrival tick is stored in the `arrival_ticks` array, not here.
     Returning,
 }
