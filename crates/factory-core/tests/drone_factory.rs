@@ -7,18 +7,18 @@
 //!
 //! Each segment has its own power network.
 
-use factory_lib::drone::station::{StationConfig, StationSlotConfig};
-use factory_lib::logistics::{
+use factory_core::drone::station::{StationConfig, StationSlotConfig};
+use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
-use factory_lib::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
-use factory_lib::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use factory_lib::types::{
-    Coordinates, DroneNetworkId, ITEM_SIZE, ItemBatch, ItemType, SegmentId, StationSlotId, Ticks,
-};
-use factory_lib::world::World;
-use factory_lib::world::segment::{
+use factory_core::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
+use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use factory_core::world::World;
+use factory_core::world::segment::{
     ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
+};
+use factory_types::{
+    Coordinates, DroneNetworkId, ITEM_SIZE, ItemBatch, ItemType, SegmentId, StationSlotId, Ticks,
 };
 
 // Item type constants
@@ -40,7 +40,7 @@ fn source_factory(
     quantity: u32,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: factory_lib::power::PowerNetworkId,
+    network_id: factory_core::power::PowerNetworkId,
 ) -> FactoryId {
     arrays.add_factory_with_power(
         FactoryCoreParams {
@@ -69,7 +69,7 @@ fn processor_factory(
     output_type: ItemType,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: factory_lib::power::PowerNetworkId,
+    network_id: factory_core::power::PowerNetworkId,
 ) -> FactoryId {
     arrays.add_factory_with_power(
         FactoryCoreParams {
@@ -119,7 +119,7 @@ fn build_producer_segment_with_supplier(
     input1: ItemType,
     input2: ItemType,
     output: ItemType,
-    network_id: factory_lib::power::PowerNetworkId,
+    network_id: factory_core::power::PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u32,
 ) -> Segment {
@@ -248,7 +248,7 @@ fn build_producer_segment_with_supplier(
 /// Builds a demander segment with drone stations for receiving items.
 fn build_demander_segment(
     segment_id: SegmentId,
-    network_id: factory_lib::power::PowerNetworkId,
+    network_id: factory_core::power::PowerNetworkId,
     demand_items: &[(ItemType, Coordinates)],
 ) -> Segment {
     let mut segment = Segment::with_id(
@@ -330,10 +330,7 @@ fn drone_transfers_items_between_segments() {
         .segment(seg_1_id)
         .unwrap()
         .station_arrays()
-        .slot_state(
-            factory_lib::types::SegmentLocalStationId(0),
-            StationSlotId(0),
-        )
+        .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
         .map(|s| s.item_count)
         .unwrap_or(0);
 
@@ -432,18 +429,12 @@ fn multi_segment_production_chain() {
     let segment_2_ref = world.segment(seg_2_id).unwrap();
     let demander_c_items = segment_2_ref
         .station_arrays()
-        .slot_state(
-            factory_lib::types::SegmentLocalStationId(0),
-            StationSlotId(0),
-        )
+        .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
         .map(|s| s.item_count)
         .unwrap_or(0);
     let demander_f_items = segment_2_ref
         .station_arrays()
-        .slot_state(
-            factory_lib::types::SegmentLocalStationId(1),
-            StationSlotId(0),
-        )
+        .slot_state(factory_types::SegmentLocalStationId(1), StationSlotId(0))
         .map(|s| s.item_count)
         .unwrap_or(0);
 

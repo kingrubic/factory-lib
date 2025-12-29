@@ -7,16 +7,16 @@
 //!
 //! All factories are powered by a constant generator.
 
-use factory_lib::logistics::{
+use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
-use factory_lib::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
-use factory_lib::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use factory_lib::types::{ITEM_SIZE, ItemBatch, ItemType, Ticks};
-use factory_lib::world::World;
-use factory_lib::world::segment::{
+use factory_core::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
+use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use factory_core::world::World;
+use factory_core::world::segment::{
     ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
 };
+use factory_types::{ITEM_SIZE, ItemBatch, ItemType, Ticks};
 
 // Item type constants
 const ITEM_A: ItemType = 1;
@@ -34,7 +34,7 @@ fn source_factory_dual_output(
     quantity: u32,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: factory_lib::power::PowerNetworkId,
+    network_id: factory_core::power::PowerNetworkId,
 ) -> FactoryId {
     arrays.add_factory_with_power(
         FactoryCoreParams {
@@ -66,7 +66,7 @@ fn processor_factory_dual_input(
     output_type: ItemType,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: factory_lib::power::PowerNetworkId,
+    network_id: factory_core::power::PowerNetworkId,
 ) -> FactoryId {
     arrays.add_factory_with_power(
         FactoryCoreParams {
@@ -106,7 +106,7 @@ fn processor_factory_dual_input(
 /// - Factory 1 (Source B): outputs 0,1 → C1 input 1, C2 input 1
 /// - Factory 2 (Processor C1): input 0,1 → output 0 → Storage
 /// - Factory 3 (Processor C2): input 0,1 → output 0 → Storage
-fn build_production_segment(network_id: factory_lib::power::PowerNetworkId) -> Segment {
+fn build_production_segment(network_id: factory_core::power::PowerNetworkId) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source A (produces item A, has 2 outputs)
