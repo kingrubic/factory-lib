@@ -216,6 +216,31 @@ impl GeneratorArrays {
         self.fuel_buffers.get(id.0).copied().unwrap_or(0)
     }
 
+    /// Returns the total output capacity per tick across all enabled generators.
+    ///
+    /// This is the sum of:
+    /// - `output_per_tick` for enabled constant generators
+    /// - `max_output_per_tick` for enabled fuel generators
+    pub fn total_output_per_tick(&self) -> Energy {
+        let mut total: Energy = 0;
+
+        // Constant generators
+        for i in 0..self.constant_buffers.len() {
+            if self.constant_enabled[i] {
+                total += self.constant_configs[i].output_per_tick;
+            }
+        }
+
+        // Fuel generators (use max_output_per_tick as capacity)
+        for i in 0..self.fuel_buffers.len() {
+            if self.fuel_enabled[i] {
+                total += self.fuel_configs[i].max_output_per_tick;
+            }
+        }
+
+        total
+    }
+
     /// Produce energy from all constant generators.
     ///
     /// Constant generators have trivial O(1) logic and don't benefit from lazy evaluation.

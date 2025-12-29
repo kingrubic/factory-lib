@@ -15,4 +15,4 @@ pub use generator::{
     ConstantGeneratorConfig, ConstantGeneratorId, FuelGeneratorConfig, FuelGeneratorId,
     GeneratorArrays,
 };
-pub use network::{PowerNetwork, PowerNetworkId};
+pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};

@@ -76,6 +76,18 @@ impl World {
 
     /// Adds a segment to the world and returns its ID.
     pub fn add_segment(&mut self, segment: Segment) -> SegmentId {
+        // Register factory power consumption with networks
+        for i in 0..segment.factory_arrays().len() {
+            let factory_id = crate::production::FactoryId(i);
+            if let Some(config) = segment.factory_arrays().config(factory_id)
+                && config.energy_per_tick > 0
+                && let Some(network_id) = config.network_id
+                && let Some(network) = self.power_networks.get_mut(network_id.0)
+            {
+                network.register_consumer(config.energy_per_tick);
+            }
+        }
+
         let id = SegmentId(self.segments.len());
         self.segments.push(segment);
         id
@@ -111,6 +123,36 @@ impl World {
     /// Returns the number of power networks in the world.
     pub fn power_network_count(&self) -> usize {
         self.power_networks.len()
+    }
+
+    /// Returns the satisfaction ratio for a power network (0-1024, where 1024 = 100%).
+    pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
+        self.power_networks
+            .get(network_id.0)
+            .map(|n| n.satisfaction())
+            .unwrap_or(crate::power::POWER_SCALE)
+    }
+
+    /// Broadcasts power wake events to all factories on the given network.
+    ///
+    /// Called when a network's satisfaction transitions from 0 to >0.
+    fn broadcast_power_wake(&mut self, network_id: PowerNetworkId) {
+        use crate::execution::WakeEvent;
+
+        for segment in &mut self.segments {
+            // Wake all factories bound to this network
+            let factory_count = segment.factory_arrays().len();
+            for i in 0..factory_count {
+                let factory_id = crate::production::FactoryId(i);
+                if let Some(config) = segment.factory_arrays().config(factory_id)
+                    && config.network_id == Some(network_id)
+                {
+                    segment.wake_queue_mut().push(WakeEvent::PowerAvailable {
+                        factory: factory_id,
+                    });
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -262,15 +304,24 @@ impl World {
     /// 3. Sync barrier: swap outgoing -> pending queues
     pub fn run(&mut self) {
         // =====================================================================
-        // PHASE 1: Power Generation & Distribution
+        // PHASE 1: Power Generation & Satisfaction Calculation
         // =====================================================================
         for network in &mut self.power_networks {
             network.generate(1);
         }
 
-        for (network_idx, network) in self.power_networks.iter_mut().enumerate() {
-            let network_id = PowerNetworkId(network_idx);
-            network.distribute_to_segments(&mut self.segments, network_id);
+        // Broadcast wake events for networks where power just became available (0 → >0)
+        // Collect network IDs first to avoid borrow conflict
+        let networks_to_wake: Vec<_> = self
+            .power_networks
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.satisfaction_just_became_available())
+            .map(|(idx, _)| PowerNetworkId(idx))
+            .collect();
+
+        for network_id in networks_to_wake {
+            self.broadcast_power_wake(network_id);
         }
 
         // =====================================================================
@@ -428,6 +479,13 @@ impl World {
         // Ensure wave computation is up to date
         self.dependency_graph.ensure_computed(self.segments.len());
 
+        // Collect network satisfactions (indexed by network ID)
+        let satisfactions: Vec<u64> = self
+            .power_networks
+            .iter()
+            .map(|n| n.satisfaction())
+            .collect();
+
         // Get waves (cloned to avoid borrow issues)
         let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
 
@@ -439,6 +497,26 @@ impl World {
             // TODO: When parallel_config.enabled, use thread::scope for parallel execution
             for seg_id in &wave {
                 if let Some(segment) = self.segments.get_mut(seg_id.0) {
+                    // Set network satisfactions before running
+                    segment.set_network_satisfactions(&satisfactions);
+
+                    // Fill station power buffers based on satisfaction
+                    // (bridge until Phase 4 station lazy accumulation)
+                    let woken = segment
+                        .power_buffers_mut()
+                        .fill_station_buffers(&satisfactions);
+                    for consumer in woken {
+                        if let crate::world::segment::PowerConsumerType::Station(station_id) =
+                            consumer
+                        {
+                            segment.wake_queue_mut().push(
+                                crate::execution::WakeEvent::StationPowerAvailable {
+                                    station: station_id,
+                                },
+                            );
+                        }
+                    }
+
                     segment.run();
                 }
             }
@@ -595,10 +673,10 @@ mod tests {
 
         let segment_id = world.add_segment(segment);
 
-        // Run for 1 tick - should generate and distribute power, then run factory
+        // Run for 1 tick - should generate power, calculate satisfaction, then run factory
         world.run();
 
-        // Factory should have produced output
+        // Factory should have produced output (satisfaction = 100%)
         assert_eq!(
             world
                 .segment(segment_id)
@@ -609,14 +687,11 @@ mod tests {
             2
         );
 
-        // Power buffer should have been consumed (200 generated, 100 consumed = 100 left)
-        // The buffer is now segment-local
-        let segment = world.segment(segment_id).unwrap();
-        let consumer_id = segment
-            .factory_arrays()
-            .power_consumer_id(FactoryId(0))
-            .unwrap();
-        assert_eq!(segment.power_buffers().buffer_level(consumer_id), 100);
+        // Verify network satisfaction is 100% (production >= consumption)
+        assert_eq!(
+            world.power_satisfaction(power_network_id),
+            crate::power::POWER_SCALE
+        );
     }
 
     #[test]
@@ -698,7 +773,7 @@ mod tests {
 
         let segment_id = world.add_segment(segment);
 
-        // Run for 1 tick - no power, factory should stall and sleep
+        // Run for 1 tick - no power, factory should stall (satisfaction = 0)
         world.run();
 
         // Factory should NOT have produced (no power)
@@ -724,20 +799,11 @@ mod tests {
             "Factory should be sleeping when starved of power"
         );
 
-        // Verify factory is marked as waiting for power
-        let consumer_id = world
-            .segment(segment_id)
-            .unwrap()
-            .factory_arrays()
-            .power_consumer_id(fid)
-            .unwrap();
-        assert!(
-            world
-                .segment(segment_id)
-                .unwrap()
-                .power_buffers()
-                .is_waiting_for_power(consumer_id),
-            "Factory should be waiting for power"
+        // Verify network satisfaction is 0% (no production)
+        assert_eq!(
+            world.power_satisfaction(power_network_id),
+            0,
+            "Network should have 0% satisfaction with no generators"
         );
 
         // Now add a generator to the power network
@@ -750,7 +816,8 @@ mod tests {
                 refill_threshold: 400,
             });
 
-        // Run another tick - power should be distributed, factory should wake and produce
+        // Run another tick - power should be available, factory should wake and produce
+        // (satisfaction transitions from 0 to 100%, triggering broadcast wake)
         world.run();
 
         // Factory should have produced output (power arrived, factory woke)
@@ -765,20 +832,11 @@ mod tests {
             "Factory should produce after power becomes available"
         );
 
-        // Factory should no longer be waiting for power
-        let consumer_id = world
-            .segment(segment_id)
-            .unwrap()
-            .factory_arrays()
-            .power_consumer_id(fid)
-            .unwrap();
-        assert!(
-            !world
-                .segment(segment_id)
-                .unwrap()
-                .power_buffers()
-                .is_waiting_for_power(consumer_id),
-            "Factory should no longer be waiting for power"
+        // Verify network satisfaction is now 100%
+        assert_eq!(
+            world.power_satisfaction(power_network_id),
+            crate::power::POWER_SCALE,
+            "Network should have 100% satisfaction with generator"
         );
     }
 

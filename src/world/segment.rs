@@ -264,6 +264,55 @@ impl SegmentPowerBuffers {
     pub fn buffer_level(&self, id: SegmentConsumerId) -> Energy {
         self.energy_buffers.get(id.0).copied().unwrap_or(0)
     }
+
+    /// Fills station buffers based on network satisfaction ratios.
+    ///
+    /// This is a bridge method for station power while factories use satisfaction directly.
+    /// Stations accumulate energy proportional to satisfaction each tick.
+    pub fn fill_station_buffers(&mut self, satisfactions: &[u64]) -> Vec<PowerConsumerType> {
+        use crate::power::POWER_SCALE;
+
+        let mut woken_consumers = Vec::new();
+
+        for i in 0..self.network_ids.len() {
+            // Only process stations (energy_per_tick == 0)
+            if self.energy_per_tick[i] != 0 {
+                continue;
+            }
+
+            let Some(network_id) = self.network_ids[i] else {
+                continue;
+            };
+
+            let satisfaction = satisfactions
+                .get(network_id.0)
+                .copied()
+                .unwrap_or(POWER_SCALE);
+            if satisfaction == 0 {
+                continue;
+            }
+
+            let was_waiting = self.waiting_for_power[i];
+            let was_empty = self.energy_buffers[i] == 0;
+
+            // Station accumulates energy based on capacity and satisfaction
+            // For simplicity, add a fixed amount per tick scaled by satisfaction
+            // This gives stations ~capacity/10 ticks worth of energy per tick at 100% satisfaction
+            let max_add = self.energy_capacities[i] / 10;
+            let add_amount = (max_add * satisfaction) >> 10; // Scale by satisfaction
+
+            self.energy_buffers[i] =
+                (self.energy_buffers[i] + add_amount).min(self.energy_capacities[i]);
+
+            // Wake station if it was waiting and now has energy
+            if was_waiting && was_empty && self.energy_buffers[i] > 0 {
+                woken_consumers.push(self.consumer_types[i]);
+                self.waiting_for_power[i] = false;
+            }
+        }
+
+        woken_consumers
+    }
 }
 
 /// SoA storage for belt sleep/wake state.
@@ -1063,6 +1112,11 @@ pub struct Segment {
     // === Compiled Execution (Mega-Factory Mode) ===
     /// Compiled segment state (when segment is compiled into mega-factory mode).
     compiled_state: Option<crate::execution::CompiledSegmentState>,
+
+    // === Power Satisfaction ===
+    /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
+    /// Updated by World before each run() call.
+    network_satisfactions: Vec<u64>,
 }
 
 impl Segment {
@@ -1137,6 +1191,8 @@ impl Segment {
             pending_requests: HashMap::new(),
             // Compiled execution (not compiled by default)
             compiled_state: None,
+            // Power satisfaction (populated by World before run)
+            network_satisfactions: Vec::new(),
         };
 
         // Build the initial execution order
@@ -2163,12 +2219,11 @@ impl Segment {
     fn run_node_linear(&mut self, node_id: NodeId, current_tick: Ticks, _order_idx: usize) {
         match node_id {
             NodeId::Factory(factory_id) => {
-                // Check power requirement
-                let consumer_id = self.factory_arrays.power_consumer_id(factory_id);
-                if let Some(cid) = consumer_id
-                    && !self.power_buffers.consume(cid)
-                {
-                    self.power_buffers.mark_waiting_for_power(cid);
+                // Check power satisfaction
+                let satisfaction = self.factory_satisfaction(factory_id);
+                if satisfaction == 0 {
+                    // No power available - factory makes no progress
+                    // Clear wake state so it waits for power wake event
                     self.factory_arrays.clear_awake(factory_id);
                     self.factory_arrays.clear_scheduled_wake(factory_id);
                     return;
@@ -2178,7 +2233,8 @@ impl Segment {
                 let (upstream_targets, downstream_belt_ids) =
                     self.collect_factory_wake_targets_with_belt_ids(factory_id);
 
-                // Run the factory
+                // Run the factory with satisfaction-based efficiency
+                // TODO: Pass satisfaction to run_lazy for brownout scaling
                 let produced = self.factory_arrays.run_lazy(
                     factory_id,
                     current_tick,
@@ -2451,6 +2507,33 @@ impl Segment {
     /// Returns a mutable reference to the segment's power buffers.
     pub fn power_buffers_mut(&mut self) -> &mut SegmentPowerBuffers {
         &mut self.power_buffers
+    }
+
+    /// Sets the network satisfaction ratios for this segment.
+    ///
+    /// Called by World before each run() to cache satisfaction values.
+    /// Index corresponds to PowerNetworkId.
+    pub fn set_network_satisfactions(&mut self, satisfactions: &[u64]) {
+        self.network_satisfactions.clear();
+        self.network_satisfactions.extend_from_slice(satisfactions);
+    }
+
+    /// Returns the satisfaction ratio for a factory's power network.
+    ///
+    /// Returns POWER_SCALE (100%) if the factory has no power requirement.
+    pub fn factory_satisfaction(&self, factory_id: FactoryId) -> u64 {
+        use crate::power::POWER_SCALE;
+
+        if let Some(config) = self.factory_arrays.config(factory_id)
+            && let Some(network_id) = config.network_id
+        {
+            return self
+                .network_satisfactions
+                .get(network_id.0)
+                .copied()
+                .unwrap_or(POWER_SCALE);
+        }
+        POWER_SCALE // No power requirement = 100% satisfied
     }
 
     /// Returns a reference to the segment's factory arrays (SoA execution state).
