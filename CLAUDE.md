@@ -81,7 +81,7 @@ Sleep conditions:
 ### Power System
 
 - **Power networks** generate energy and distribute it to segments, but do not own per-factory buffers.
-- **`SegmentPowerBuffers`**: Segment-local SoA storage for per-factory energy buffers, capacities, per-tick demand, and network bindings. Tracks which factories are waiting for power.
+- **`StationPowerBuffers`** (in `power/buffers.rs`): Segment-local SoA storage for station energy buffers. Stations accumulate energy based on network satisfaction and consume it per-trip. Factories use network satisfaction directly.
 - **Execution model** is explicitly three-phase in `World::run`:
   1. Generate energy on each network.
   2. Distribute energy from networks into segment-local buffers.
@@ -97,7 +97,7 @@ Sleep conditions:
   - `router_arrays: RouterArrays` (SoA router state)
   - `storages: Vec<Storage>`
   - `edges: Vec<Edge>` (belt connections between nodes)
-  - `power_buffers: SegmentPowerBuffers`
+  - `power_buffers: StationPowerBuffers`
   - `wake_queue: WakeQueue`
   - `current_tick: Ticks`
 
@@ -116,12 +116,50 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 
 ## Design Philosophy
 
-- **SoA over AoS**: Hot execution data uses Structure-of-Arrays for cache efficiency (e.g., `FactoryArrays`, `RouterArrays`, `SegmentPowerBuffers`)
+- **SoA over AoS**: Hot execution data uses Structure-of-Arrays for cache efficiency (e.g., `FactoryArrays`, `RouterArrays`, `StationPowerBuffers`)
 - **Lazy evaluation**: Components sleep when idle and wake on events or scheduled ticks
 - **Segment-local data**: All mutable state lives in segments for future parallelism
 - **Compile-time checking**: Prefer compile-time over runtime checks (avoid `RefCell`)
 - **Safe borrowing**: Use `split_at_mut` for multiple mutable references, never `unsafe`
 - **Data-oriented design**: Keep systems modular; `World` orchestrates phases but doesn't absorb all storage
+
+## SoA Type Placement Guidelines
+
+SoA (Structure-of-Arrays) types belong in their domain module, not in `world/segment.rs`:
+
+| Entity | SoA Type | Location |
+|--------|----------|----------|
+| Factory | `FactoryArrays` | `production/factory.rs` |
+| Router | `RouterArrays` | `logistics/router.rs` |
+| Belt | `BeltSleepArrays` | `logistics/belt.rs` |
+| Generator | `GeneratorArrays` | `power/generator.rs` |
+| Power Consumer | `StationPowerBuffers` | `power/buffers.rs` |
+| Station (world) | `StationArrays` | `drone/station.rs` |
+| Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
+| Flight | `FlightArrays` | `drone/flight.rs` |
+| Drone Queues | `DroneQueues` | `drone/queues.rs` |
+| Storage | `StorageId` | `logistics/storage.rs` |
+
+**`segment.rs` should only contain:** `Segment` struct, `NodeId`, `Edge`, `ConnectionHandle`, and interpreted execution methods.
+
+When adding new SoA types, place them alongside their primary entity type (e.g., `FooArrays` goes in the same file as `Foo`).
+
+## Segment Compilation Module Layout
+
+Compilation-related code is split by purpose:
+
+| Module | Purpose |
+|--------|---------|
+| `execution/compiled.rs` | Pure state types (`CompiledSegmentState`, `InterruptionReason`, `CompilationMode`) |
+| `world/compiled_segment.rs` | Compilation orchestration (`impl Segment` methods: `validate`, `compile`, `decompile`, `run_compiled`) |
+| `world/segment.rs` | Core Segment struct, interpreted execution, general accessors |
+| `world/validation.rs` | Flow graph analysis, throughput validation |
+
+When adding compilation features:
+- **New interruption types or state**: Add to `execution/compiled.rs`
+- **New validation rules**: Add to `world/validation.rs`
+- **New `impl Segment` methods for compiled mode**: Add to `world/compiled_segment.rs`
+- **General segment methods (not compilation-specific)**: Add to `world/segment.rs`
 
 ## Rust Edition
 

@@ -1,3 +1,4 @@
+pub mod compiled_segment;
 pub mod segment;
 pub mod serde;
 pub mod validation;
@@ -499,8 +500,7 @@ impl World {
                         .power_buffers_mut()
                         .fill_station_buffers(&satisfactions);
                     for consumer in woken {
-                        let crate::world::segment::PowerConsumerType::Station(station_id) =
-                            consumer;
+                        let crate::power::PowerConsumerType::Station(station_id) = consumer;
                         segment.wake_queue_mut().push(
                             crate::execution::WakeEvent::StationPowerAvailable {
                                 station: station_id,

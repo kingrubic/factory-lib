@@ -24,6 +24,7 @@ pub mod cache;
 pub mod flight;
 pub mod messages;
 pub mod network;
+pub mod queues;
 pub mod scheduling;
 pub mod station;
 
@@ -34,7 +35,10 @@ pub use messages::{
     RejectionReason,
 };
 pub use network::DroneNetwork;
+pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use scheduling::{
     process_arrived_flights, process_return_arrivals, schedule_trips_for_network,
 };
-pub use station::{SlotMode, StationArrays, StationSlotConfig, StationSlotState};
+pub use station::{
+    SegmentStationArrays, SlotMode, StationArrays, StationSlotConfig, StationSlotState,
+};

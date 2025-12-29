@@ -1352,3 +1352,120 @@ mod tests {
         belt.sanity_check();
     }
 }
+
+// =============================================================================
+// Belt Sleep Arrays (SoA storage for belt sleep/wake state)
+// =============================================================================
+
+/// SoA storage for belt sleep/wake state.
+/// Indexed by BeltId.0 (dense indices within segment).
+#[derive(Debug, Default)]
+pub struct BeltSleepArrays {
+    // === HOT PATH ===
+    /// SleepState.is_awake - checked every tick
+    is_awake: Vec<bool>,
+    /// SleepState.wake_at_tick - checked during wake_timed_components
+    wake_at_tick: Vec<Option<Ticks>>,
+
+    // === WARM PATH ===
+    /// SleepState.last_computed_tick - for lazy observation
+    last_computed_tick: Vec<Ticks>,
+}
+
+impl BeltSleepArrays {
+    /// Creates a new empty belt sleep arrays structure.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of belts tracked.
+    pub fn len(&self) -> usize {
+        self.is_awake.len()
+    }
+
+    /// Returns true if there are no belts.
+    pub fn is_empty(&self) -> bool {
+        self.is_awake.is_empty()
+    }
+
+    /// Adds a belt's sleep state (starts awake).
+    pub fn add(&mut self) {
+        self.is_awake.push(true);
+        self.wake_at_tick.push(None);
+        self.last_computed_tick.push(0);
+    }
+
+    /// Adds a belt with initial state (for deserialization).
+    pub fn add_with_state(
+        &mut self,
+        is_awake: bool,
+        wake_at_tick: Option<Ticks>,
+        last_computed_tick: Ticks,
+    ) {
+        self.is_awake.push(is_awake);
+        self.wake_at_tick.push(wake_at_tick);
+        self.last_computed_tick.push(last_computed_tick);
+    }
+
+    /// Returns whether a belt is awake.
+    #[inline]
+    pub fn is_awake(&self, id: BeltId) -> bool {
+        self.is_awake.get(id.0).copied().unwrap_or(false)
+    }
+
+    /// Sets whether a belt is awake.
+    #[inline]
+    pub fn set_awake(&mut self, id: BeltId, awake: bool) {
+        if let Some(slot) = self.is_awake.get_mut(id.0) {
+            *slot = awake;
+        }
+    }
+
+    /// Wakes a belt.
+    #[inline]
+    pub fn wake(&mut self, id: BeltId) {
+        self.set_awake(id, true);
+    }
+
+    /// Clears the awake flag for a belt.
+    #[inline]
+    pub fn clear_awake(&mut self, id: BeltId) {
+        self.set_awake(id, false);
+    }
+
+    /// Returns the wake_at_tick for a belt.
+    #[inline]
+    pub fn wake_at_tick(&self, id: BeltId) -> Option<Ticks> {
+        self.wake_at_tick.get(id.0).copied().flatten()
+    }
+
+    /// Schedules a timed wake for a belt.
+    #[inline]
+    pub fn schedule_wake(&mut self, id: BeltId, tick: Ticks) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+            *slot = Some(tick);
+        }
+    }
+
+    /// Clears a scheduled wake for a belt.
+    #[inline]
+    pub fn clear_scheduled_wake(&mut self, id: BeltId) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+            *slot = None;
+        }
+    }
+
+    /// Returns the last computed tick for a belt.
+    #[inline]
+    pub fn last_computed_tick(&self, id: BeltId) -> Ticks {
+        self.last_computed_tick.get(id.0).copied().unwrap_or(0)
+    }
+
+    /// Marks a belt as computed at the given tick.
+    #[inline]
+    pub fn mark_computed(&mut self, id: BeltId, tick: Ticks) {
+        if let Some(slot) = self.last_computed_tick.get_mut(id.0) {
+            *slot = tick;
+        }
+    }
+}

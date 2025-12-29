@@ -8,11 +8,11 @@ pub mod stack;
 pub mod storage;
 
 // Re-export the main types for easier access
-pub use belt::{Belt, BeltEndpoints, BeltId, BeltRunResult};
+pub use belt::{Belt, BeltEndpoints, BeltId, BeltRunResult, BeltSleepArrays};
 pub use buffer::{BeltSink, BeltSource, Buffer};
 pub use buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
 pub use router::{Router, RouterArrays, RouterId};
 pub use stack::Stack;
-pub use storage::{Storage, StorageMode};
+pub use storage::{Storage, StorageId, StorageMode};

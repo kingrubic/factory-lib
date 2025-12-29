@@ -8,9 +8,11 @@
 //! or when no fuel is available, and wake only when BOTH conditions are met:
 //! the buffer needs refilling AND fuel is available.
 
+pub mod buffers;
 pub mod generator;
 pub mod network;
 
+pub use buffers::{PowerConsumerId, PowerConsumerType, StationPowerBuffers};
 pub use generator::{
     ConstantGeneratorConfig, ConstantGeneratorId, FuelGeneratorConfig, FuelGeneratorId,
     GeneratorArrays,

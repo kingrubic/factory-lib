@@ -1182,7 +1182,7 @@ mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 100);
 
         // At tick 50, power drops - power system would event-wake the factory
-        // (Simulating: SegmentPowerBuffers detects buffer empty, emits wake event)
+        // (Simulating: StationPowerBuffers detects buffer empty, emits wake event)
         arrays.event_wake(fid, 50);
 
         // Factory should be awake (event-woken)

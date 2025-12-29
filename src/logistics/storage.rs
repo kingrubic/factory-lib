@@ -3,6 +3,10 @@ use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::types::ItemType;
 use std::collections::{HashMap, VecDeque};
 
+/// Identifier for storage within a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StorageId(pub usize);
+
 /// Controls whether items are pulled from the front (FIFO) or back (LIFO) of storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StorageMode {
