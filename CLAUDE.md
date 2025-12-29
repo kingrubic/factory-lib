@@ -32,13 +32,53 @@ The repository has a pre-commit hook that:
 
 Both must pass before commits succeed.
 
+## Workspace Structure
+
+This is a Cargo workspace for factory game simulation with QUIC-based networking:
+
+```
+factory-lib/
+├── Cargo.toml                    # Workspace root
+├── crates/
+│   ├── factory-types/           # Shared primitives + IDs (wire format)
+│   ├── factory-core/            # Deterministic segment simulation
+│   ├── factory-protocol/        # Network messages (rkyv serialization)
+│   ├── factory-server/          # Authoritative QUIC server
+│   └── factory-client/          # Game engine integration library
+```
+
+### Crate Dependency Graph
+
+```
+              factory-types
+                    │
+          ┌─────────┼─────────┐
+          │         │         │
+          ▼         ▼         ▼
+     factory-core  factory-protocol
+          │         │         │
+          ├─────────┼─────────┤
+          │         │         │
+          ▼         ▼         ▼
+     factory-server      factory-client
+```
+
+### Crate Descriptions
+
+| Crate | Description |
+|-------|-------------|
+| **factory-types** | Shared ID types and primitives with rkyv derives for wire format |
+| **factory-core** | Deterministic simulation: segments, factories, belts, power, drones |
+| **factory-protocol** | Network messages: `ServerTick`, `ClientHello`, `ServerWelcome`, etc. |
+| **factory-server** | Authoritative server running full `World` simulation via QUIC |
+| **factory-client** | Client library for Bevy/Godot with local simulation + server sync |
+
 ## Code Architecture
 
-This is a Rust library for modeling factory game logistics, inspired by Satisfactory's splitter-based item transport (as opposed to Factorio's inserter model).
+This models factory game logistics inspired by Satisfactory's splitter-based item transport (as opposed to Factorio's inserter model).
 
-### Core Modules
+### Modules (in factory-core)
 
-- **`types`**: Primitive types (`ItemType`, `Energy`, `Ticks`, `ItemBatch`, `ITEM_SIZE` constant)
 - **`logistics`**: Item transport primitives (belts, connections, routers, storage)
 - **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
