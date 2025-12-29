@@ -1817,14 +1817,13 @@ fn endpoints_for_edge<'a>(
 mod tests {
     use super::*;
     use crate::logistics::buffered_connection::Connection;
-    use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
-    use crate::production::{FactoryArrays, FactoryCoreParams};
+    use crate::production::FactoryArrays;
     use crate::types::ITEM_SIZE;
-    use crate::types::ItemBatch;
     use crate::utils::test::{
-        edge_factory_to_factory, edge_factory_to_storage, factories_only_segment, fast_belt,
-        powered_sink_factory, powered_source_factory, processor_factory, sink_factory,
-        source_factory,
+        dual_input_processor_factory, edge_factory_to_factory, edge_factory_to_storage,
+        factories_only_segment, fast_belt, powered_sink_factory, powered_source_factory,
+        processor_factory, processor_factory_with_buffer, sink_factory, source_factory,
+        source_factory_with_buffer,
     };
 
     #[test]
@@ -1888,83 +1887,22 @@ mod tests {
 
         // Bottom layer: four factories that each consume two inputs to produce a unique output.
         for i in 0..4 {
-            let input_a = 1 + i * 2;
-            let input_b = 2 + i * 2;
-            let output = 9 + i;
-            factory_arrays.add_factory(FactoryCoreParams {
-                input_requirements: vec![
-                    ItemBatch {
-                        item_type: input_a as u16,
-                        quantity: 1,
-                    },
-                    ItemBatch {
-                        item_type: input_b as u16,
-                        quantity: 1,
-                    },
-                ],
-                input_connections: vec![
-                    BufferedInputConnection::new(10, None),
-                    BufferedInputConnection::new(10, None),
-                ],
-                output_products: vec![ItemBatch {
-                    item_type: output as u16,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 1,
-            });
+            let input_a = (1 + i * 2) as u16;
+            let input_b = (2 + i * 2) as u16;
+            let output = (9 + i) as u16;
+            dual_input_processor_factory(&mut factory_arrays, input_a, 1, input_b, 1, output, 1, 1);
         }
 
         // Mid layer: two factories combining bottom outputs.
         for i in 0..2 {
-            let output = 13 + i;
-            factory_arrays.add_factory(FactoryCoreParams {
-                input_requirements: vec![
-                    ItemBatch {
-                        item_type: (9 + i * 2) as u16,
-                        quantity: 1,
-                    },
-                    ItemBatch {
-                        item_type: (10 + i * 2) as u16,
-                        quantity: 1,
-                    },
-                ],
-                input_connections: vec![
-                    BufferedInputConnection::new(10, None),
-                    BufferedInputConnection::new(10, None),
-                ],
-                output_products: vec![ItemBatch {
-                    item_type: output as u16,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 1,
-            });
+            let input_a = (9 + i * 2) as u16;
+            let input_b = (10 + i * 2) as u16;
+            let output = (13 + i) as u16;
+            dual_input_processor_factory(&mut factory_arrays, input_a, 1, input_b, 1, output, 1, 1);
         }
 
         // Top layer: one factory combining mid outputs.
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![
-                ItemBatch {
-                    item_type: 13,
-                    quantity: 1,
-                },
-                ItemBatch {
-                    item_type: 14,
-                    quantity: 1,
-                },
-            ],
-            input_connections: vec![
-                BufferedInputConnection::new(10, None),
-                BufferedInputConnection::new(10, None),
-            ],
-            output_products: vec![ItemBatch {
-                item_type: 15,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        dual_input_processor_factory(&mut factory_arrays, 13, 1, 14, 1, 15, 1, 1);
 
         // Prefill bottom layer inputs with one item each.
         for i in 0..4 {
@@ -2486,49 +2424,14 @@ mod tests {
         // Source produces items, Dest consumes and emits final output
         let mut factory_arrays = FactoryArrays::new();
 
-        // Factory 0 (source): pure producer, no inputs needed
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 3,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-            ticks_per_cycle: 1, // Quick cycle for testing
-        });
+        // Factory 0 (source): pure producer, no inputs needed (buffer=20)
+        source_factory_with_buffer(&mut factory_arrays, 1, 3, 1, 20);
+        // Factory 1 (dest): consumes type 1, produces type 2 (final output, buffer=20)
+        processor_factory_with_buffer(&mut factory_arrays, 1, 3, 2, 5, 1, 20);
 
-        // Factory 1 (dest): consumes type 1, produces type 2 (final output)
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 3,
-            }],
-            input_connections: vec![BufferedInputConnection::new(20, Some(vec![1]))],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 5,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-            ticks_per_cycle: 1,
-        });
-
-        // Fast belt to satisfy throughput validation
-        // Belt::new(length, speed) - need speed >= 3 * ITEM_SIZE (3 * 128 = 384) for 3 items/tick
+        // Fast belt to satisfy throughput validation (speed=512 for 3 items/tick)
         let belts = vec![Belt::new(1000, 512)];
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
+        let edges = vec![edge_factory_to_factory(BeltId(0), 0, 0, 1, 0)];
 
         let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
 
@@ -2586,30 +2489,14 @@ mod tests {
     #[test]
     fn hard_mode_resumes_when_input_condition_met() {
         use crate::execution::{CompilationMode, InterruptionReason};
-        use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
-        use crate::production::{FactoryArrays, FactoryCoreParams};
-        use crate::types::ItemBatch;
 
         // Create a simple segment with source factory that needs external input
         let mut factory_arrays = FactoryArrays::new();
 
-        // Source factory: consumes 5 of item type 1, produces 5 of item type 2
-        factory_arrays.add_factory(FactoryCoreParams {
-            ticks_per_cycle: 10,
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 5,
-            }],
-            input_connections: vec![BufferedInputConnection::new(20, None)],
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-        });
+        // Processor factory: consumes 5 of item type 1, produces 5 of item type 2 (buffer=20)
+        processor_factory_with_buffer(&mut factory_arrays, 1, 5, 2, 5, 10, 20);
 
-        let edges = vec![];
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], edges);
+        let mut segment = factories_only_segment(factory_arrays);
 
         // Compile the segment in hard mode
         segment.compiled_state = Some(crate::execution::CompiledSegmentState::new(
@@ -2736,28 +2623,14 @@ mod tests {
     #[test]
     fn soft_mode_decompiles_on_interruption() {
         use crate::execution::{CompilationMode, InterruptionReason};
-        use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
-        use crate::production::{FactoryArrays, FactoryCoreParams};
-        use crate::types::ItemBatch;
 
         // Create a simple segment
         let mut factory_arrays = FactoryArrays::new();
 
-        factory_arrays.add_factory(FactoryCoreParams {
-            ticks_per_cycle: 10,
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 5,
-            }],
-            input_connections: vec![BufferedInputConnection::new(20, None)],
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-        });
+        // Processor factory with buffer=20
+        processor_factory_with_buffer(&mut factory_arrays, 1, 5, 2, 5, 10, 20);
 
-        let mut segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let mut segment = factories_only_segment(factory_arrays);
 
         // Compile in soft mode
         segment.compiled_state = Some(crate::execution::CompiledSegmentState::new(

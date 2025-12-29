@@ -77,6 +77,88 @@ pub fn processor_factory(
     })
 }
 
+/// Creates a source factory with custom buffer capacity.
+pub fn source_factory_with_buffer(
+    arrays: &mut FactoryArrays,
+    output_type: ItemType,
+    quantity: u32,
+    cycle_ticks: Ticks,
+    buffer_capacity: u16,
+) -> FactoryId {
+    arrays.add_factory(FactoryCoreParams {
+        input_requirements: vec![],
+        input_connections: vec![],
+        output_products: vec![ItemBatch {
+            item_type: output_type,
+            quantity,
+        }],
+        output_connections: vec![BufferedOutputConnection::new(buffer_capacity, 1, None)],
+        ticks_per_cycle: cycle_ticks,
+    })
+}
+
+/// Creates a processing factory with custom buffer capacity.
+#[allow(clippy::too_many_arguments)]
+pub fn processor_factory_with_buffer(
+    arrays: &mut FactoryArrays,
+    input_type: ItemType,
+    input_qty: u32,
+    output_type: ItemType,
+    output_qty: u32,
+    cycle_ticks: Ticks,
+    buffer_capacity: u16,
+) -> FactoryId {
+    arrays.add_factory(FactoryCoreParams {
+        input_requirements: vec![ItemBatch {
+            item_type: input_type,
+            quantity: input_qty,
+        }],
+        input_connections: vec![BufferedInputConnection::new(buffer_capacity, None)],
+        output_products: vec![ItemBatch {
+            item_type: output_type,
+            quantity: output_qty,
+        }],
+        output_connections: vec![BufferedOutputConnection::new(buffer_capacity, 1, None)],
+        ticks_per_cycle: cycle_ticks,
+    })
+}
+
+/// Creates a dual-input processing factory (2 input types -> 1 output type).
+#[allow(clippy::too_many_arguments)]
+pub fn dual_input_processor_factory(
+    arrays: &mut FactoryArrays,
+    input1_type: ItemType,
+    input1_qty: u32,
+    input2_type: ItemType,
+    input2_qty: u32,
+    output_type: ItemType,
+    output_qty: u32,
+    cycle_ticks: Ticks,
+) -> FactoryId {
+    arrays.add_factory(FactoryCoreParams {
+        input_requirements: vec![
+            ItemBatch {
+                item_type: input1_type,
+                quantity: input1_qty,
+            },
+            ItemBatch {
+                item_type: input2_type,
+                quantity: input2_qty,
+            },
+        ],
+        input_connections: vec![
+            BufferedInputConnection::new(10, None),
+            BufferedInputConnection::new(10, None),
+        ],
+        output_products: vec![ItemBatch {
+            item_type: output_type,
+            quantity: output_qty,
+        }],
+        output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+        ticks_per_cycle: cycle_ticks,
+    })
+}
+
 /// Creates a powered source factory.
 pub fn powered_source_factory(
     arrays: &mut FactoryArrays,
