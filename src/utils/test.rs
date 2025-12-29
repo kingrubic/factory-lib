@@ -249,6 +249,51 @@ pub fn powered_sink_factory(
     )
 }
 
+/// Creates a powered dual-input processing factory (2 input types -> 1 output type).
+#[allow(clippy::too_many_arguments)]
+pub fn powered_dual_input_processor_factory(
+    arrays: &mut FactoryArrays,
+    input1_type: ItemType,
+    input1_qty: u32,
+    input2_type: ItemType,
+    input2_qty: u32,
+    output_type: ItemType,
+    output_qty: u32,
+    cycle_ticks: Ticks,
+    energy_per_tick: Energy,
+    network_id: PowerNetworkId,
+) -> FactoryId {
+    arrays.add_factory_with_power(
+        FactoryCoreParams {
+            input_requirements: vec![
+                ItemBatch {
+                    item_type: input1_type,
+                    quantity: input1_qty,
+                },
+                ItemBatch {
+                    item_type: input2_type,
+                    quantity: input2_qty,
+                },
+            ],
+            input_connections: vec![
+                BufferedInputConnection::new(10, None),
+                BufferedInputConnection::new(10, None),
+            ],
+            output_products: vec![ItemBatch {
+                item_type: output_type,
+                quantity: output_qty,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: cycle_ticks,
+        },
+        FactoryPowerParams {
+            energy_per_tick,
+            energy_buffer_capacity: energy_per_tick * 10,
+            network_id,
+        },
+    )
+}
+
 // =============================================================================
 // Edge/Belt Shortcuts
 // =============================================================================
