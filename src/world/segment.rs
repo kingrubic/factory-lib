@@ -1823,7 +1823,8 @@ mod tests {
     use crate::types::ItemBatch;
     use crate::utils::test::{
         edge_factory_to_factory, edge_factory_to_storage, factories_only_segment, fast_belt,
-        processor_factory, sink_factory, source_factory,
+        powered_sink_factory, powered_source_factory, processor_factory, sink_factory,
+        source_factory,
     };
 
     #[test]
@@ -2407,7 +2408,7 @@ mod tests {
     fn compiled_segment_uses_single_network_satisfaction() {
         use crate::execution::CompilationMode;
         use crate::power::{POWER_SCALE, PowerNetworkId};
-        use crate::production::FactoryPowerParams;
+        use crate::utils::test::powered_processor_factory;
 
         // Create a 3-factory chain: Source -> Intermediate -> Dest
         // All three are on the same power network.
@@ -2415,93 +2416,16 @@ mod tests {
         let power_network_id = PowerNetworkId(0);
 
         // Factory 0 (source): produces item type 1
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 5,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
-
+        powered_source_factory(&mut factory_arrays, 1, 1, 5, 100, power_network_id);
         // Factory 1 (intermediate): consumes type 1, produces type 2
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-                output_products: vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 5,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 200,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
-
+        powered_processor_factory(&mut factory_arrays, 1, 1, 2, 1, 5, 200, power_network_id);
         // Factory 2 (dest): consumes type 2
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                input_connections: vec![BufferedInputConnection::new(10, Some(vec![2]))],
-                output_products: vec![],
-                output_connections: vec![],
-                ticks_per_cycle: 5,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 150,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
+        powered_sink_factory(&mut factory_arrays, 2, 1, 5, 150, power_network_id);
 
-        let belts = vec![Belt::new(1000, 128), Belt::new(1000, 128)];
+        let belts = vec![fast_belt(), fast_belt()];
         let edges = vec![
-            Edge::new(
-                BeltId(0),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            ),
-            Edge::new(
-                BeltId(1),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(2)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
-            ),
+            edge_factory_to_factory(BeltId(0), 0, 0, 1, 0),
+            edge_factory_to_factory(BeltId(1), 1, 0, 2, 0),
         ];
 
         let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
@@ -2885,66 +2809,25 @@ mod tests {
     fn compiled_segment_pauses_when_satisfaction_zero() {
         use crate::execution::CompilationMode;
         use crate::power::{POWER_SCALE, PowerNetworkId};
-        use crate::production::FactoryPowerParams;
 
         // Create a simple source -> dest chain, both on same power network
         let mut factory_arrays = FactoryArrays::new();
         let power_network_id = PowerNetworkId(0);
 
         // Factory 0 (source): produces item type 1
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 5,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
-
+        powered_source_factory(&mut factory_arrays, 1, 1, 5, 100, power_network_id);
         // Factory 1 (dest): consumes type 1
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-                output_products: vec![],
-                output_connections: vec![],
-                ticks_per_cycle: 5,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 150,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
+        powered_sink_factory(&mut factory_arrays, 1, 1, 5, 150, power_network_id);
+
+        let edges = vec![edge_factory_to_factory(BeltId(0), 0, 0, 1, 0)];
+
+        let mut segment = Segment::new(
+            vec![fast_belt()],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            edges,
         );
-
-        let belts = vec![Belt::new(1000, 128)];
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
-
-        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
 
         // Compile the segment in hard mode
         let result = segment.compile(CompilationMode::Hard);
@@ -2999,66 +2882,25 @@ mod tests {
     fn compiled_segment_brownout_slows_production() {
         use crate::execution::CompilationMode;
         use crate::power::{POWER_SCALE, PowerNetworkId};
-        use crate::production::FactoryPowerParams;
 
         // Create a simple source -> dest chain
         let mut factory_arrays = FactoryArrays::new();
         let power_network_id = PowerNetworkId(0);
 
         // Factory 0 (source): 10-tick cycle, no inputs needed
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 10,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
-
+        powered_source_factory(&mut factory_arrays, 1, 1, 10, 100, power_network_id);
         // Factory 1 (dest): consumes type 1
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-                output_products: vec![],
-                output_connections: vec![],
-                ticks_per_cycle: 10,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
+        powered_sink_factory(&mut factory_arrays, 1, 1, 10, 100, power_network_id);
+
+        let edges = vec![edge_factory_to_factory(BeltId(0), 0, 0, 1, 0)];
+
+        let mut segment = Segment::new(
+            vec![fast_belt()],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            edges,
         );
-
-        let belts = vec![Belt::new(1000, 128)];
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
-
-        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
 
         // Compile the segment
         segment.compile(CompilationMode::Hard).unwrap();
@@ -3111,66 +2953,25 @@ mod tests {
     fn compiled_segment_brownout_quarter_power() {
         use crate::execution::CompilationMode;
         use crate::power::{POWER_SCALE, PowerNetworkId};
-        use crate::production::FactoryPowerParams;
 
         // Create a simple source -> dest chain
         let mut factory_arrays = FactoryArrays::new();
         let power_network_id = PowerNetworkId(0);
 
         // Factory 0 (source): produces item type 1
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 10,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
-
+        powered_source_factory(&mut factory_arrays, 1, 1, 10, 100, power_network_id);
         // Factory 1 (dest): consumes type 1
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-                output_products: vec![],
-                output_connections: vec![],
-                ticks_per_cycle: 10,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
+        powered_sink_factory(&mut factory_arrays, 1, 1, 10, 100, power_network_id);
+
+        let edges = vec![edge_factory_to_factory(BeltId(0), 0, 0, 1, 0)];
+
+        let mut segment = Segment::new(
+            vec![fast_belt()],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            edges,
         );
-
-        let belts = vec![Belt::new(1000, 128)];
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
-
-        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
 
         // Compile the segment
         segment.compile(CompilationMode::Hard).unwrap();
@@ -3213,67 +3014,26 @@ mod tests {
     fn compiled_segment_brownout_with_elapsed_time() {
         use crate::execution::CompilationMode;
         use crate::power::{POWER_SCALE, PowerNetworkId};
-        use crate::production::FactoryPowerParams;
 
         // This test verifies brownout scaling when factories have been sleeping
         // and wake up with multiple elapsed ticks.
         let mut factory_arrays = FactoryArrays::new();
         let power_network_id = PowerNetworkId(0);
 
-        // Factory 0 (source)
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![],
-                input_connections: vec![],
-                output_products: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 20,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
+        // Factory 0 (source): 20-tick cycle
+        powered_source_factory(&mut factory_arrays, 1, 1, 20, 100, power_network_id);
+        // Factory 1 (dest): 20-tick cycle
+        powered_sink_factory(&mut factory_arrays, 1, 1, 20, 100, power_network_id);
+
+        let edges = vec![edge_factory_to_factory(BeltId(0), 0, 0, 1, 0)];
+
+        let mut segment = Segment::new(
+            vec![fast_belt()],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            edges,
         );
-
-        // Factory 1 (dest)
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
-                input_requirements: vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                input_connections: vec![BufferedInputConnection::new(10, Some(vec![1]))],
-                output_products: vec![],
-                output_connections: vec![],
-                ticks_per_cycle: 20,
-            },
-            FactoryPowerParams {
-                energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
-                network_id: power_network_id,
-            },
-        );
-
-        let belts = vec![Belt::new(1000, 128)];
-        let edges = vec![Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
-        )];
-
-        let mut segment = Segment::new(belts, factory_arrays, RouterArrays::new(), vec![], edges);
         segment.compile(CompilationMode::Hard).unwrap();
 
         // Set up: dest factory mid-cycle with remaining=16, last_computed far in past

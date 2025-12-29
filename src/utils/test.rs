@@ -139,6 +139,34 @@ pub fn powered_processor_factory(
     )
 }
 
+/// Creates a powered sink factory (consumes items, no outputs).
+pub fn powered_sink_factory(
+    arrays: &mut FactoryArrays,
+    input_type: ItemType,
+    quantity: u32,
+    cycle_ticks: Ticks,
+    energy_per_tick: Energy,
+    network_id: PowerNetworkId,
+) -> FactoryId {
+    arrays.add_factory_with_power(
+        FactoryCoreParams {
+            input_requirements: vec![ItemBatch {
+                item_type: input_type,
+                quantity,
+            }],
+            input_connections: vec![BufferedInputConnection::new(10, Some(vec![input_type]))],
+            output_products: vec![],
+            output_connections: vec![],
+            ticks_per_cycle: cycle_ticks,
+        },
+        FactoryPowerParams {
+            energy_per_tick,
+            energy_buffer_capacity: energy_per_tick * 10,
+            network_id,
+        },
+    )
+}
+
 // =============================================================================
 // Edge/Belt Shortcuts
 // =============================================================================
