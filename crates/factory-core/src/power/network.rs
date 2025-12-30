@@ -60,7 +60,7 @@ impl PowerNetwork {
             current_satisfaction: POWER_SCALE, // 100% when no consumption
             min_satisfaction_since: POWER_SCALE,
             last_satisfaction_tick: 0,
-            previous_satisfaction: POWER_SCALE,
+            previous_satisfaction: 0, // Start at 0 so first generation triggers wake broadcast
         }
     }
 

@@ -43,12 +43,11 @@ use factory_core::world::segment::{
 use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
 
 // Configuration constants
-// Testing with original 50x10 scale to verify belt bug fix
 const NUM_PRODUCERS: usize = 50;
 const NUM_LAYERS: usize = 10;
-const PRODUCER_CYCLE_TICKS: Ticks = 15;
-const PROCESSOR_CYCLE_TICKS: Ticks = 15;
-const ENDGAME_CYCLE_TICKS: Ticks = 75;
+const PRODUCER_CYCLE_TICKS: Ticks = 10;
+const PROCESSOR_CYCLE_TICKS: Ticks = 10;
+const ENDGAME_CYCLE_TICKS: Ticks = 15;
 const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: u32 = ITEM_SIZE * 30;
 
@@ -149,7 +148,8 @@ fn create_multi_input_processor(
 
 /// Builds a segment with parallel linear pipelines (one per item type).
 ///
-/// Each pipeline: Producer → Layer1 → Layer2 → ... → Layer10 → Storage
+/// Each pipeline: Producer → Layer1 → Layer2 → ... → Layer10
+/// The last factory output is left unconnected for cross-segment edges.
 /// This creates 50 independent pipelines, which is a realistic stress test.
 fn build_linear_pipeline_segment(
     segment_id: SegmentId,
@@ -179,14 +179,14 @@ fn build_linear_pipeline_segment(
     }
 
     // Total factories: 50 pipelines * 11 factories per pipeline = 550 factories
-    // Total belts: 50 pipelines * 11 connections per pipeline = 550 belts
+    // Total belts: 50 pipelines * 11 connections = 550 belts (including last factory to storage)
     let total_belts = NUM_PRODUCERS * (NUM_LAYERS + 1);
 
     let belts: Vec<Belt> = (0..total_belts)
         .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
         .collect();
 
-    // Create storage containers (one per pipeline)
+    // One storage per pipeline to capture items
     let storages: Vec<Storage> = (0..NUM_PRODUCERS)
         .map(|_| Storage::new(10000, u16::MAX))
         .collect();
@@ -219,10 +219,8 @@ fn build_linear_pipeline_segment(
             belt_idx += 1;
         }
 
-        // Connect last processor to storage
+        // Connect last factory (Layer 10) to storage
         let last_factory_id = FactoryId(pipeline_start + NUM_LAYERS);
-        let storage_id = StorageId(pipeline_idx);
-
         edges.push(Edge::new(
             BeltId(belt_idx),
             ConnectionHandle {
@@ -231,7 +229,7 @@ fn build_linear_pipeline_segment(
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(storage_id),
+                node: NodeId::Storage(StorageId(pipeline_idx)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -275,13 +273,13 @@ fn build_merging_segment(
         );
     }
 
-    // Create reduction layer: 5 factories, each taking 10 inputs
+    // Create reduction layer: 5 factories, each taking 10 inputs (1:1 ratio for faster flow)
     let reduction_item_base = 40000 as ItemType;
     for i in 0..5 {
         let inputs: Vec<ItemType> = (0..10)
             .map(|j| merger_item_base + (i * 10 + j) as ItemType)
             .collect();
-        let input_quantities = vec![10; 10]; // 10 of each input
+        let input_quantities = vec![1; 10]; // 1 of each input (fast throughput)
         create_multi_input_processor(
             &mut factory_arrays,
             &inputs,
@@ -293,7 +291,7 @@ fn build_merging_segment(
         );
     }
 
-    // Final factory: takes 5 inputs, produces 1 output
+    // Final factory: takes 5 inputs, produces 1 output (1:1 ratio for faster flow)
     let final_inputs: Vec<ItemType> = (0..5)
         .map(|i| reduction_item_base + i as ItemType)
         .collect();
@@ -301,7 +299,7 @@ fn build_merging_segment(
     create_multi_input_processor(
         &mut factory_arrays,
         &final_inputs,
-        &[10; 5],
+        &[1; 5],
         final_output,
         1,
         ENDGAME_CYCLE_TICKS,
@@ -469,10 +467,55 @@ fn stress_test_dense_world() {
         factory_core::power::POWER_SCALE
     );
 
-    // Temporarily disable cross-segment edges to debug
-    println!("Skipping cross-segment edges for debugging...");
+    // Debug: Print segment IDs
+    println!(
+        "Segment IDs: seg_1_id={:?}, seg_2_id={:?}, seg_3_id={:?}",
+        seg_1_id, seg_2_id, seg_3_id
+    );
 
-    // Try sequential execution first to debug
+    // Enable cross-segment edges
+    let add_cross_edges = true;
+    if add_cross_edges {
+        // Add cross-segment edges from segments 1 and 2 STORAGES to segment 3 mergers
+        // Each merger in segment 3 has 2 inputs:
+        //   - Input 0: from segment 1's storage (pipeline i)
+        //   - Input 1: from segment 2's storage (pipeline i)
+        println!("Adding cross-segment edges from storages...");
+        for pipeline_idx in 0..NUM_PRODUCERS {
+            let storage_id = factory_types::StorageId(pipeline_idx);
+            let merger_id = FactoryId(pipeline_idx);
+
+            // Segment 1 storage → Segment 3 merger input 0
+            world.connect_segments(
+                seg_1_id,
+                factory_types::NodeId::Storage(storage_id),
+                0, // output index
+                seg_3_id,
+                factory_types::NodeId::Factory(factory_types::FactoryId(merger_id.0)),
+                0, // input index
+            );
+
+            // Segment 2 storage → Segment 3 merger input 1
+            world.connect_segments(
+                seg_2_id,
+                factory_types::NodeId::Storage(storage_id),
+                0, // output index
+                seg_3_id,
+                factory_types::NodeId::Factory(factory_types::FactoryId(merger_id.0)),
+                1, // input index
+            );
+        }
+        println!("Added {} cross-segment edges", NUM_PRODUCERS * 2);
+        // Verify edges were created correctly
+        println!(
+            "Cross-segment edge count: {}",
+            world.cross_segment_edge_count()
+        );
+    } else {
+        println!("Cross-segment edges DISABLED for debugging");
+    }
+
+    // Use sequential execution first to debug
     println!("Configuring sequential execution...");
     world.set_parallel_config(ParallelConfig::sequential());
 
@@ -481,6 +524,25 @@ fn stress_test_dense_world() {
         "Total factories: {}",
         seg1_factories + seg2_factories + seg3_factories
     );
+
+    // Debug: Check segment 1 structure
+    let seg1 = world.segment(seg_1_id).unwrap();
+    println!(
+        "Segment 1: {} factories, {} belts, {} storages, {} edges",
+        seg1.factory_arrays().len(),
+        seg1.belts().len(),
+        seg1.storages().len(),
+        seg1.edges().len()
+    );
+    // Check a sample last-factory→storage edge (pipeline 0, last belt)
+    let last_belt_idx = NUM_LAYERS; // Belt that connects layer 10 to storage
+    if let Some(edge) = seg1.edges().get(last_belt_idx) {
+        println!(
+            "  Edge {}: from {:?} (kind={:?}) to {:?} (kind={:?})",
+            last_belt_idx, edge.from.node, edge.from.kind, edge.to.node, edge.to.kind
+        );
+    }
+
     println!("Starting simulation...");
 
     // Run simulation for 1000 ticks
@@ -490,8 +552,103 @@ fn stress_test_dense_world() {
     for tick in 0..num_ticks {
         if tick % 100 == 0 {
             println!("Tick {}/{}", tick, num_ticks);
+            // Check power satisfaction each 100 ticks
+            println!(
+                "  Power: net1={}, net2={}, net3={}",
+                world.power_satisfaction(power_net_1),
+                world.power_satisfaction(power_net_2),
+                world.power_satisfaction(power_net_3)
+            );
+
+            // At tick 100+, power is available - check factory state
+            if tick >= 100 {
+                let seg1 = world.segment(seg_1_id).unwrap();
+                let remaining = seg1.factory_arrays().remaining_ticks_in_cycle(FactoryId(0));
+                let is_awake = seg1.factory_arrays().is_awake(FactoryId(0));
+                let belt_items: u32 = seg1.belts().iter().map(|b| b.item_count() as u32).sum();
+                let storage_items: u32 = seg1.storages().iter().map(|s| s.total_item_count()).sum();
+                let transit_count = world.cross_segment_transit_item_count();
+                // Detailed check for pipeline 0
+                let belt_10 = seg1
+                    .belts()
+                    .get(NUM_LAYERS)
+                    .map(|b| b.item_count())
+                    .unwrap_or(0);
+                let storage_0 = seg1
+                    .storages()
+                    .first()
+                    .map(|s| s.total_item_count())
+                    .unwrap_or(0);
+                let seg_tick = seg1.current_tick();
+                println!(
+                    "  Factory0: remaining={:?} awake={} | belts={} storage={} | transit={} | belt10={} storage0={} | seg_tick={}",
+                    remaining,
+                    is_awake,
+                    belt_items,
+                    storage_items,
+                    transit_count,
+                    belt_10,
+                    storage_0,
+                    seg_tick
+                );
+            }
         }
         world.run();
+
+        // Check storage state AFTER world.run() at key ticks
+        if (298..=302).contains(&tick) {
+            let seg1 = world.segment(seg_1_id).unwrap();
+            let storage_0_after = seg1
+                .storages()
+                .first()
+                .map(|s| s.total_item_count())
+                .unwrap_or(0);
+            let storage_0_slots = seg1.storages().first().map(|s| s.used_slots()).unwrap_or(0);
+            let belt_10_after = seg1
+                .belts()
+                .get(NUM_LAYERS)
+                .map(|b| b.item_count())
+                .unwrap_or(0);
+            let transit_after = world.cross_segment_transit_item_count();
+            // Check belt10's sleep state
+            let belt10_awake = seg1.belt_sleep_arrays().is_awake(BeltId(NUM_LAYERS));
+            let belt10_wake_tick = seg1.belt_sleep_arrays().wake_at_tick(BeltId(NUM_LAYERS));
+            // Also check segment 3's merger input
+            let seg3 = world.segment(seg_3_id).unwrap();
+            let merger_0_input: u32 = seg3
+                .factory_arrays()
+                .input_connections(FactoryId(0))
+                .iter()
+                .map(|c| c.buffered_item_count() as u32)
+                .sum();
+            println!(
+                "  AFTER tick {}: belt10={} storage0={} (slots={}) transit={} seg3_merger0_in={} | belt10_awake={} wake_tick={:?}",
+                tick,
+                belt_10_after,
+                storage_0_after,
+                storage_0_slots,
+                transit_after,
+                merger_0_input,
+                belt10_awake,
+                belt10_wake_tick
+            );
+        }
+
+        // Debug at tick 20: Check if producer is making progress
+        if tick == 20 {
+            let seg1 = world.segment(seg_1_id).unwrap();
+            let remaining = seg1.factory_arrays().remaining_ticks_in_cycle(FactoryId(0));
+            let is_awake = seg1.factory_arrays().is_awake(FactoryId(0));
+            println!(
+                "  Tick 20: Factory 0 remaining_ticks={:?}, is_awake={}",
+                remaining, is_awake
+            );
+
+            // Check output buffer
+            let output_buf =
+                seg1.factory_arrays().output_connections(FactoryId(0))[0].buffered_item_count();
+            println!("  Tick 20: Factory 0 output buffer = {}", output_buf);
+        }
 
         // Early diagnostics at tick 50
         if tick == 50 {
@@ -546,17 +703,15 @@ fn stress_test_dense_world() {
                 total_input_items
             );
 
-            // Count total items in storage
+            // Sum total (now with storage)
             let total_storage_items: u32 =
                 seg1.storages().iter().map(|s| s.total_item_count()).sum();
+            let grand_total =
+                total_belt_items + total_output_items + total_input_items + total_storage_items;
             println!(
                 "  Early check: Total items in storage = {}",
                 total_storage_items
             );
-
-            // Sum total
-            let grand_total =
-                total_belt_items + total_output_items + total_input_items + total_storage_items;
             println!(
                 "  Early check: GRAND TOTAL items in segment = {}",
                 grand_total
@@ -569,12 +724,9 @@ fn stress_test_dense_world() {
     // Verify results
     println!("\n=== Results ===");
 
-    // Check segment 1 storage
+    // Check segment 1 belt/buffer/storage state
     let seg1 = world.segment(seg_1_id).unwrap();
-    let seg1_total_items: u32 = seg1.storages().iter().map(|s| s.total_item_count()).sum();
-    println!("Segment 1 items in storage: {}", seg1_total_items);
-
-    // Debug: Check factory output buffers in segment 1
+    let seg1_belt_items: u32 = seg1.belts().iter().map(|b| b.item_count() as u32).sum();
     let seg1_factory_outputs: u32 = (0..seg1_factories)
         .map(|i| {
             seg1.factory_arrays()
@@ -584,14 +736,15 @@ fn stress_test_dense_world() {
                 .sum::<u32>()
         })
         .sum();
-    println!("Segment 1 factory output buffers: {}", seg1_factory_outputs);
+    let seg1_storage_items: u32 = seg1.storages().iter().map(|s| s.total_item_count()).sum();
+    println!(
+        "Segment 1: {} items in belts, {} in output buffers, {} in storage",
+        seg1_belt_items, seg1_factory_outputs, seg1_storage_items
+    );
 
-    // Check segment 2 storage
+    // Check segment 2 belt/buffer/storage state
     let seg2 = world.segment(seg_2_id).unwrap();
-    let seg2_total_items: u32 = seg2.storages().iter().map(|s| s.total_item_count()).sum();
-    println!("Segment 2 items in storage: {}", seg2_total_items);
-
-    // Debug: Check factory output buffers in segment 2
+    let seg2_belt_items: u32 = seg2.belts().iter().map(|b| b.item_count() as u32).sum();
     let seg2_factory_outputs: u32 = (0..seg2_factories)
         .map(|i| {
             seg2.factory_arrays()
@@ -601,15 +754,17 @@ fn stress_test_dense_world() {
                 .sum::<u32>()
         })
         .sum();
-    println!("Segment 2 factory output buffers: {}", seg2_factory_outputs);
+    let seg2_storage_items: u32 = seg2.storages().iter().map(|s| s.total_item_count()).sum();
+    println!(
+        "Segment 2: {} items in belts, {} in output buffers, {} in storage",
+        seg2_belt_items, seg2_factory_outputs, seg2_storage_items
+    );
 
     // Check segment 3 (cross-segment destination)
-    // Segment 3 receives items from storage outputs in segments 1 and 2
+    // Segment 3 receives items from storages in segments 1 and 2
     let seg3 = world.segment(seg_3_id).unwrap();
-    let seg3_total_items = seg3.storages()[0].total_item_count();
-    println!("Segment 3 items in storage: {}", seg3_total_items);
-
-    // Debug: Check segment 3 merger input buffers
+    let seg3_storage_items = seg3.storages()[0].total_item_count();
+    let seg3_belt_items: u32 = seg3.belts().iter().map(|b| b.item_count() as u32).sum();
     let seg3_merger_inputs: u32 = (0..NUM_PRODUCERS)
         .map(|i| {
             seg3.factory_arrays()
@@ -619,7 +774,34 @@ fn stress_test_dense_world() {
                 .sum::<u32>()
         })
         .sum();
-    println!("Segment 3 merger input buffers: {}", seg3_merger_inputs);
+    // Also count ALL factory buffers (inputs and outputs) in segment 3
+    let seg3_total_factory_count = seg3.factory_arrays().len();
+    let seg3_factory_inputs: u32 = (0..seg3_total_factory_count)
+        .map(|i| {
+            seg3.factory_arrays()
+                .input_connections(FactoryId(i))
+                .iter()
+                .map(|c| c.buffered_item_count() as u32)
+                .sum::<u32>()
+        })
+        .sum();
+    let seg3_factory_outputs: u32 = (0..seg3_total_factory_count)
+        .map(|i| {
+            seg3.factory_arrays()
+                .output_connections(FactoryId(i))
+                .iter()
+                .map(|c| c.buffered_item_count() as u32)
+                .sum::<u32>()
+        })
+        .sum();
+    println!(
+        "Segment 3: {} items in storage, {} in belts, {} in merger inputs, {} in all factory inputs, {} in all factory outputs",
+        seg3_storage_items,
+        seg3_belt_items,
+        seg3_merger_inputs,
+        seg3_factory_inputs,
+        seg3_factory_outputs
+    );
 
     // Check power satisfaction
     println!(
@@ -632,21 +814,43 @@ fn stress_test_dense_world() {
         factory_core::power::POWER_SCALE
     );
 
-    // Verify production occurred
+    // Verify items are flowing through the system
+    // With cross-segment edges enabled, items flow from segments 1/2 to segment 3 via storages.
+    // Items may not accumulate in segments 1/2 if the cross-segment edges pull them immediately.
+    let seg1_total = seg1_belt_items + seg1_factory_outputs + seg1_storage_items;
+    let seg2_total = seg2_belt_items + seg2_factory_outputs + seg2_storage_items;
+    let seg3_total_items =
+        seg3_storage_items as u32 + seg3_belt_items + seg3_factory_inputs + seg3_factory_outputs;
+
+    // Check that items exist SOMEWHERE in the system (production is working)
+    let grand_total = seg1_total + seg2_total + seg3_total_items;
     assert!(
-        seg1_total_items > 0,
-        "Segment 1 should have produced items, got {}",
-        seg1_total_items
-    );
-    assert!(
-        seg2_total_items > 0,
-        "Segment 2 should have produced items, got {}",
-        seg2_total_items
+        grand_total > 0,
+        "Items should exist somewhere in the system, got {} total (seg1={}, seg2={}, seg3={})",
+        grand_total,
+        seg1_total,
+        seg2_total,
+        seg3_total_items
     );
 
+    // With cross-segment edges enabled, verify items reached segment 3
+    if add_cross_edges {
+        assert!(
+            seg3_total_items > 0,
+            "Segment 3 should have received items via cross-segment edges, got {} total (storage={}, belts={}, inputs={}, outputs={})",
+            seg3_total_items,
+            seg3_storage_items,
+            seg3_belt_items,
+            seg3_factory_inputs,
+            seg3_factory_outputs
+        );
+    }
+
     println!(
-        "\n✓ Stress test passed: {} factories, {} items produced",
+        "\n✓ Stress test passed: {} factories, seg1={}, seg2={}, seg3={}",
         seg1_factories + seg2_factories + seg3_factories,
-        seg1_total_items + seg2_total_items
+        seg1_total,
+        seg2_total,
+        seg3_total_items
     );
 }

@@ -145,6 +145,21 @@ impl World {
             .unwrap_or(crate::power::POWER_SCALE)
     }
 
+    /// Returns the count of cross-segment edges with pending items.
+    /// Used for debugging.
+    pub fn cross_segment_transit_item_count(&self) -> usize {
+        self.dependency_graph
+            .edges()
+            .filter(|e| e.has_pending_items())
+            .count()
+    }
+
+    /// Returns the total number of cross-segment edges.
+    /// Used for debugging.
+    pub fn cross_segment_edge_count(&self) -> usize {
+        self.dependency_graph.edges().count()
+    }
+
     /// Broadcasts power wake event to all segments when a network's satisfaction
     /// transitions from 0 to >0.
     fn broadcast_power_wake(&mut self, network_id: PowerNetworkId) {
