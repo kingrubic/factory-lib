@@ -1,7 +1,8 @@
 pub mod factory;
 
 pub use factory::{
-    FactoryArrays, FactoryConfig, FactoryCoreParams, FactoryPowerParams, WAKE_LIST_THRESHOLD,
+    FactoryArrays, FactoryBatchClassification, FactoryClassificationResult, FactoryConfig,
+    FactoryCoreParams, FactoryPowerParams, StartingBatchResult, WAKE_LIST_THRESHOLD,
 };
 
 // Re-export ID types from factory-types for convenience

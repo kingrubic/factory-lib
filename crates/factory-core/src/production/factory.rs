@@ -766,6 +766,309 @@ impl FactoryArrays {
     }
 }
 
+// ============================================================================
+// Batch Classification and Execution
+// ============================================================================
+
+/// Factory execution state for batch classification.
+///
+/// Factories are classified each tick to group those with the same execution
+/// requirements, enabling batch processing for cache-efficient execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactoryBatchClassification {
+    /// Zero power satisfaction → skip entirely.
+    NoPower,
+
+    /// Mid-cycle, unblocked → can batch decrement remaining_ticks_in_cycle.
+    /// Conditions: remaining > tick_progress, no fast-forward needed.
+    MidCycleUnblocked,
+
+    /// Cycle completing this tick → batch output emission.
+    /// Conditions: remaining <= tick_progress, remaining > 0.
+    CycleCompleting,
+
+    /// Ready to start new cycle → batch input consumption.
+    /// Conditions: remaining == 0, can_start_cycle() == true.
+    CycleStarting,
+
+    /// Blocked on I/O or needs scalar handling.
+    /// Conditions: fast-forward case, brownout, or I/O blocked.
+    Blocked,
+}
+
+/// Result of batch factory classification.
+#[derive(Debug, Default)]
+pub struct FactoryClassificationResult {
+    /// Factories with no power (skip).
+    pub no_power: Vec<FactoryId>,
+    /// Mid-cycle factories with their satisfaction values.
+    pub mid_cycle: Vec<(FactoryId, u64)>,
+    /// Factories completing their cycle this tick.
+    pub completing: Vec<FactoryId>,
+    /// Factories ready to start a new cycle.
+    pub starting: Vec<FactoryId>,
+    /// Factories needing scalar execution.
+    pub blocked: Vec<FactoryId>,
+}
+
+/// Result of starting a batch of factories.
+#[derive(Debug, Default)]
+pub struct StartingBatchResult {
+    /// Factories that successfully started a new cycle.
+    pub started: Vec<FactoryId>,
+    /// Factories that produced output immediately (1-tick cycles).
+    pub produced_immediate: Vec<FactoryId>,
+}
+
+impl FactoryArrays {
+    // === Batch Classification API ===
+
+    /// Classify a single factory for batch execution.
+    ///
+    /// The `satisfaction` parameter is a fixed-point fraction (0-POWER_SCALE)
+    /// representing the power network's satisfaction ratio for this factory.
+    pub fn classify_single(
+        &self,
+        fid: FactoryId,
+        current_tick: Ticks,
+        satisfaction: u64,
+    ) -> FactoryBatchClassification {
+        use FactoryBatchClassification::*;
+
+        // 1. Check power
+        if satisfaction == 0 {
+            return NoPower;
+        }
+
+        let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+        if tick_progress == 0 {
+            return Blocked; // Brownout: no effective progress this tick
+        }
+
+        // 2. Check for fast-forward case (multiple ticks elapsed since last run)
+        let last_computed = self.last_computed_tick(fid);
+        if current_tick.saturating_sub(last_computed) > 1 {
+            // Need scalar path to handle accumulated time correctly
+            return Blocked;
+        }
+
+        // 3. Check remaining ticks
+        let remaining = self.remaining_ticks_in_cycle(fid);
+
+        if remaining == 0 {
+            // Cycle complete, try to start new one
+            if self.can_start_cycle_from_config(fid) {
+                return CycleStarting;
+            }
+            return Blocked; // Waiting for inputs or output space
+        }
+
+        // 4. Check if cycle completes this tick
+        if remaining <= tick_progress {
+            return CycleCompleting;
+        }
+
+        // 5. Mid-cycle, just need to decrement
+        MidCycleUnblocked
+    }
+
+    /// Classify a set of factories for batch execution.
+    /// Returns grouped factory IDs by their execution state.
+    ///
+    /// Only classifies factories that are currently awake.
+    pub fn classify_batch(
+        &self,
+        factory_ids: &[FactoryId],
+        current_tick: Ticks,
+        satisfaction_fn: impl Fn(FactoryId) -> u64,
+    ) -> FactoryClassificationResult {
+        let mut result = FactoryClassificationResult::default();
+
+        for &fid in factory_ids {
+            // Skip if not awake
+            if !self.is_awake(fid) {
+                continue;
+            }
+
+            let satisfaction = satisfaction_fn(fid);
+            match self.classify_single(fid, current_tick, satisfaction) {
+                FactoryBatchClassification::NoPower => result.no_power.push(fid),
+                FactoryBatchClassification::MidCycleUnblocked => {
+                    result.mid_cycle.push((fid, satisfaction));
+                }
+                FactoryBatchClassification::CycleCompleting => result.completing.push(fid),
+                FactoryBatchClassification::CycleStarting => result.starting.push(fid),
+                FactoryBatchClassification::Blocked => result.blocked.push(fid),
+            }
+        }
+
+        result
+    }
+
+    /// Check if factory can start a new cycle by reading config internally.
+    ///
+    /// This is a convenience method that gets input_requirements and output_products
+    /// from the factory's stored configuration.
+    pub fn can_start_cycle_from_config(&self, fid: FactoryId) -> bool {
+        let config = match self.config(fid) {
+            Some(c) => c,
+            None => return false,
+        };
+        self.can_start_cycle(fid, &config.input_requirements, &config.output_products)
+    }
+
+    // === Batch Execution API ===
+
+    /// Clear awake flag and scheduled wake for a batch of factories.
+    /// Used for NoPower factories that should skip execution entirely.
+    pub fn clear_awake_batch(&mut self, factory_ids: &[FactoryId]) {
+        for &fid in factory_ids {
+            self.clear_awake(fid);
+            self.clear_scheduled_wake(fid);
+        }
+    }
+
+    /// Execute mid-cycle factories in batch (just decrement remaining_ticks_in_cycle).
+    ///
+    /// Returns a list of (factory_id, wake_tick) for factories that need timed wakes.
+    /// The caller should schedule these wakes appropriately.
+    pub fn run_mid_cycle_batch(
+        &mut self,
+        factories: &[(FactoryId, u64)], // (id, satisfaction)
+        current_tick: Ticks,
+    ) -> Vec<(FactoryId, Ticks)> {
+        let mut wake_schedule = Vec::with_capacity(factories.len());
+
+        for &(fid, satisfaction) in factories {
+            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+
+            // Decrement remaining
+            let remaining = self.remaining_ticks_in_cycle(fid);
+            let new_remaining = remaining.saturating_sub(tick_progress);
+            self.set_remaining_ticks_in_cycle(fid, new_remaining);
+
+            // Clear awake, update last_computed
+            self.clear_awake(fid);
+            self.mark_computed(fid, current_tick);
+
+            if new_remaining > 0 {
+                // Schedule wake when cycle will complete
+                let wake_tick = current_tick + new_remaining;
+                wake_schedule.push((fid, wake_tick));
+            }
+            // If new_remaining == 0, cycle completed - caller will handle output emission
+        }
+
+        wake_schedule
+    }
+
+    /// Execute completing factories in batch (emit outputs).
+    ///
+    /// Returns list of factories that produced output (for wake propagation to downstream).
+    pub fn run_completing_batch(
+        &mut self,
+        factories: &[FactoryId],
+        current_tick: Ticks,
+    ) -> Vec<FactoryId> {
+        let mut produced = Vec::with_capacity(factories.len());
+
+        for &fid in factories {
+            self.set_remaining_ticks_in_cycle(fid, 0);
+
+            if let Some(config) = self.config(fid).cloned() {
+                self.emit_outputs(fid, &config.output_products);
+                produced.push(fid);
+            }
+
+            self.clear_awake(fid);
+            self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
+            self.mark_computed(fid, current_tick);
+            // Schedule wake next tick to attempt a new cycle
+            self.schedule_wake(fid, current_tick + 1);
+        }
+
+        produced
+    }
+
+    /// Execute starting factories in batch (consume inputs, start cycle).
+    ///
+    /// Returns information about which factories started and which produced immediately.
+    pub fn run_starting_batch(
+        &mut self,
+        factories: &[FactoryId],
+        current_tick: Ticks,
+    ) -> StartingBatchResult {
+        let mut result = StartingBatchResult::default();
+
+        for &fid in factories {
+            // Re-check can start (conditions may have changed since classification)
+            if !self.can_start_cycle_from_config(fid) {
+                self.clear_awake(fid);
+                continue;
+            }
+
+            if let Some(config) = self.config(fid).cloned() {
+                // Consume inputs
+                self.consume_inputs(fid, &config.input_requirements);
+
+                // Start cycle: remaining = ticks_per_cycle - 1
+                let ticks_per_cycle = self.ticks_per_cycle(fid);
+                let remaining = ticks_per_cycle.saturating_sub(1);
+                self.set_remaining_ticks_in_cycle(fid, remaining);
+                result.started.push(fid);
+
+                if remaining == 0 {
+                    // 1-tick cycle: emit immediately
+                    self.emit_outputs(fid, &config.output_products);
+                    self.clear_scheduled_wake(fid);
+                    self.schedule_wake(fid, current_tick + 1);
+                    result.produced_immediate.push(fid);
+                } else {
+                    // Multi-tick cycle: schedule wake for completion
+                    self.schedule_wake(fid, current_tick + remaining);
+                }
+            }
+
+            self.clear_awake(fid);
+            self.mark_computed(fid, current_tick);
+        }
+
+        result
+    }
+
+    // === Slice Accessors for SIMD ===
+
+    /// Returns slice of remaining_ticks_in_cycle values for potential SIMD operations.
+    pub fn remaining_ticks_slice(&self) -> &[Ticks] {
+        &self.remaining_ticks_in_cycle
+    }
+
+    /// Returns mutable slice of remaining_ticks_in_cycle values for potential SIMD operations.
+    pub fn remaining_ticks_slice_mut(&mut self) -> &mut [Ticks] {
+        &mut self.remaining_ticks_in_cycle
+    }
+
+    /// Returns slice of is_awake flags for potential SIMD operations.
+    pub fn is_awake_slice(&self) -> &[bool] {
+        &self.is_awake
+    }
+
+    /// Returns mutable slice of is_awake flags for potential SIMD operations.
+    pub fn is_awake_slice_mut(&mut self) -> &mut [bool] {
+        &mut self.is_awake
+    }
+
+    /// Returns slice of wake_at_tick values for potential SIMD operations.
+    pub fn wake_at_tick_slice(&self) -> &[Option<Ticks>] {
+        &self.wake_at_tick
+    }
+
+    /// Returns slice of last_computed_tick values for potential SIMD operations.
+    pub fn last_computed_tick_slice(&self) -> &[Ticks] {
+        &self.last_computed_tick
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,5 +1850,386 @@ mod tests {
             79,
             "At 25% power with 4 elapsed ticks, should make 1 effective tick of progress"
         );
+    }
+
+    // === Batch Classification Tests ===
+
+    #[test]
+    fn classify_no_power() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up mid-cycle state but zero power
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 99);
+
+        let classification = arrays.classify_single(fid, 100, 0);
+        assert_eq!(classification, FactoryBatchClassification::NoPower);
+
+        // Also test brownout (satisfaction > 0 but tick_progress == 0)
+        // Satisfaction of 512 (50%) >> 10 = 0, so no progress
+        let brownout_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2 - 1);
+        assert_eq!(brownout_classification, FactoryBatchClassification::Blocked);
+    }
+
+    #[test]
+    fn classify_mid_cycle_unblocked() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up mid-cycle state: remaining = 5, full power
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 99); // Last computed was tick 99, now is tick 100
+
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE);
+        assert_eq!(
+            classification,
+            FactoryBatchClassification::MidCycleUnblocked
+        );
+    }
+
+    #[test]
+    fn classify_cycle_completing() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up completing state: remaining = 1, full power (tick_progress = 1)
+        arrays.set_remaining_ticks_in_cycle(fid, 1);
+        arrays.mark_computed(fid, 99);
+
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE);
+        assert_eq!(classification, FactoryBatchClassification::CycleCompleting);
+
+        // Also test when remaining == tick_progress
+        arrays.set_remaining_ticks_in_cycle(fid, 2);
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE * 2);
+        assert_eq!(classification, FactoryBatchClassification::CycleCompleting);
+    }
+
+    #[test]
+    fn classify_cycle_starting() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up starting state: remaining = 0, has inputs
+        arrays.set_remaining_ticks_in_cycle(fid, 0);
+        arrays.mark_computed(fid, 99);
+
+        // Add inputs to satisfy requirements
+        arrays
+            .input_connection_mut(fid, 0)
+            .unwrap()
+            .inc_item_count(INPUT_TYPE, 2);
+
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE);
+        assert_eq!(classification, FactoryBatchClassification::CycleStarting);
+    }
+
+    #[test]
+    fn classify_blocked_no_inputs() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up blocked state: remaining = 0, no inputs
+        arrays.set_remaining_ticks_in_cycle(fid, 0);
+        arrays.mark_computed(fid, 99);
+
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE);
+        assert_eq!(classification, FactoryBatchClassification::Blocked);
+    }
+
+    #[test]
+    fn classify_blocked_fast_forward() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up fast-forward case: last_computed is 5 ticks ago
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 95); // Current tick is 100, so elapsed = 5 > 1
+
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE);
+        assert_eq!(classification, FactoryBatchClassification::Blocked);
+    }
+
+    #[test]
+    fn batch_classification_groups_correctly() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+
+        // Create multiple factories in different states
+        let fid0 = sample_factory(&mut arrays, 10); // Will be mid-cycle
+        let fid1 = sample_factory(&mut arrays, 10); // Will be completing
+        let fid2 = sample_factory(&mut arrays, 10); // Will be starting
+        let fid3 = sample_factory(&mut arrays, 10); // Will be blocked
+
+        // Set up fid0: mid-cycle
+        arrays.set_remaining_ticks_in_cycle(fid0, 5);
+        arrays.mark_computed(fid0, 99);
+        arrays.wake(fid0);
+
+        // Set up fid1: completing
+        arrays.set_remaining_ticks_in_cycle(fid1, 1);
+        arrays.mark_computed(fid1, 99);
+        arrays.wake(fid1);
+
+        // Set up fid2: starting (has inputs)
+        arrays.set_remaining_ticks_in_cycle(fid2, 0);
+        arrays.mark_computed(fid2, 99);
+        arrays.wake(fid2);
+        arrays
+            .input_connection_mut(fid2, 0)
+            .unwrap()
+            .inc_item_count(INPUT_TYPE, 2);
+
+        // Set up fid3: blocked (no inputs)
+        arrays.set_remaining_ticks_in_cycle(fid3, 0);
+        arrays.mark_computed(fid3, 99);
+        arrays.wake(fid3);
+
+        let factory_ids = vec![fid0, fid1, fid2, fid3];
+        let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE);
+
+        assert_eq!(result.mid_cycle.len(), 1);
+        assert_eq!(result.mid_cycle[0].0, fid0);
+
+        assert_eq!(result.completing.len(), 1);
+        assert_eq!(result.completing[0], fid1);
+
+        assert_eq!(result.starting.len(), 1);
+        assert_eq!(result.starting[0], fid2);
+
+        assert_eq!(result.blocked.len(), 1);
+        assert_eq!(result.blocked[0], fid3);
+
+        assert!(result.no_power.is_empty());
+    }
+
+    #[test]
+    fn batch_classification_skips_sleeping_factories() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up mid-cycle state but factory is asleep
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 99);
+        arrays.clear_awake(fid);
+
+        let factory_ids = vec![fid];
+        let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE);
+
+        // Sleeping factory should not be classified
+        assert!(result.mid_cycle.is_empty());
+        assert!(result.completing.is_empty());
+        assert!(result.starting.is_empty());
+        assert!(result.blocked.is_empty());
+        assert!(result.no_power.is_empty());
+    }
+
+    // === Batch Execution Tests ===
+
+    #[test]
+    fn run_mid_cycle_batch_decrements_remaining() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 10);
+
+        // Set up mid-cycle state
+        arrays.set_remaining_ticks_in_cycle(fid0, 5);
+        arrays.set_remaining_ticks_in_cycle(fid1, 3);
+        arrays.wake(fid0);
+        arrays.wake(fid1);
+
+        let factories = vec![(fid0, POWER_SCALE), (fid1, POWER_SCALE)];
+        let wake_schedule = arrays.run_mid_cycle_batch(&factories, 100);
+
+        // Remaining should be decremented by 1 (tick_progress at 100% power)
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 4);
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid1), 2);
+
+        // Factories should be asleep now
+        assert!(!arrays.is_awake(fid0));
+        assert!(!arrays.is_awake(fid1));
+
+        // Wake schedule should contain both factories
+        assert_eq!(wake_schedule.len(), 2);
+        assert!(
+            wake_schedule
+                .iter()
+                .any(|(id, tick)| *id == fid0 && *tick == 104)
+        );
+        assert!(
+            wake_schedule
+                .iter()
+                .any(|(id, tick)| *id == fid1 && *tick == 102)
+        );
+    }
+
+    #[test]
+    fn run_completing_batch_emits_outputs() {
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 10);
+
+        // Set up completing state
+        arrays.set_remaining_ticks_in_cycle(fid, 1);
+        arrays.wake(fid);
+
+        let produced = arrays.run_completing_batch(&[fid], 100);
+
+        // Should have produced output
+        assert_eq!(produced.len(), 1);
+        assert_eq!(produced[0], fid);
+
+        // Remaining should be 0
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
+
+        // Output buffer should have products
+        assert_eq!(arrays.output_connections(fid)[0].buffered_item_count(), 3);
+
+        // Factory should be asleep with wake scheduled
+        assert!(!arrays.is_awake(fid));
+        assert_eq!(arrays.wake_at_tick(fid), Some(101));
+    }
+
+    #[test]
+    fn run_starting_batch_consumes_inputs() {
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 5); // 5-tick cycle
+
+        // Set up starting state
+        arrays.set_remaining_ticks_in_cycle(fid, 0);
+        arrays.wake(fid);
+        arrays
+            .input_connection_mut(fid, 0)
+            .unwrap()
+            .inc_item_count(INPUT_TYPE, 2);
+
+        let result = arrays.run_starting_batch(&[fid], 100);
+
+        // Should have started
+        assert_eq!(result.started.len(), 1);
+        assert_eq!(result.started[0], fid);
+        assert!(result.produced_immediate.is_empty()); // 5-tick cycle, not immediate
+
+        // Input buffer should be empty
+        assert_eq!(arrays.input_connections(fid)[0].buffered_item_count(), 0);
+
+        // Remaining should be ticks_per_cycle - 1 = 4
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 4);
+
+        // Factory should be asleep with wake scheduled for completion
+        assert!(!arrays.is_awake(fid));
+        assert_eq!(arrays.wake_at_tick(fid), Some(104));
+    }
+
+    #[test]
+    fn run_starting_batch_one_tick_cycle_produces_immediately() {
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 1); // 1-tick cycle
+
+        // Set up starting state
+        arrays.set_remaining_ticks_in_cycle(fid, 0);
+        arrays.wake(fid);
+        arrays
+            .input_connection_mut(fid, 0)
+            .unwrap()
+            .inc_item_count(INPUT_TYPE, 2);
+
+        let result = arrays.run_starting_batch(&[fid], 100);
+
+        // Should have started AND produced immediately
+        assert_eq!(result.started.len(), 1);
+        assert_eq!(result.produced_immediate.len(), 1);
+        assert_eq!(result.produced_immediate[0], fid);
+
+        // Remaining should be 0 (1-tick cycle completes immediately)
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
+
+        // Output buffer should have products
+        assert_eq!(arrays.output_connections(fid)[0].buffered_item_count(), 3);
+
+        // Factory should be asleep with wake scheduled for next cycle attempt
+        assert!(!arrays.is_awake(fid));
+        assert_eq!(arrays.wake_at_tick(fid), Some(101));
+    }
+
+    #[test]
+    fn run_starting_batch_skips_if_cannot_start() {
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 5);
+
+        // Set up starting state but without inputs
+        arrays.set_remaining_ticks_in_cycle(fid, 0);
+        arrays.wake(fid);
+        // No inputs added!
+
+        let result = arrays.run_starting_batch(&[fid], 100);
+
+        // Should NOT have started (no inputs)
+        assert!(result.started.is_empty());
+        assert!(result.produced_immediate.is_empty());
+
+        // Remaining should still be 0
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
+
+        // Factory should be asleep (cleared because it couldn't start)
+        assert!(!arrays.is_awake(fid));
+    }
+
+    #[test]
+    fn clear_awake_batch_clears_all() {
+        let mut arrays = FactoryArrays::new();
+        let fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 10);
+
+        // Set up awake with scheduled wakes
+        arrays.wake(fid0);
+        arrays.wake(fid1);
+        arrays.schedule_wake(fid0, 100);
+        arrays.schedule_wake(fid1, 100);
+
+        arrays.clear_awake_batch(&[fid0, fid1]);
+
+        assert!(!arrays.is_awake(fid0));
+        assert!(!arrays.is_awake(fid1));
+        assert_eq!(arrays.wake_at_tick(fid0), None);
+        assert_eq!(arrays.wake_at_tick(fid1), None);
+    }
+
+    // === Slice Accessor Tests ===
+
+    #[test]
+    fn slice_accessors_return_correct_data() {
+        let mut arrays = FactoryArrays::new();
+        let _fid0 = sample_factory(&mut arrays, 10);
+        let _fid1 = sample_factory(&mut arrays, 20);
+
+        assert_eq!(arrays.remaining_ticks_slice().len(), 2);
+        assert_eq!(arrays.is_awake_slice().len(), 2);
+        assert_eq!(arrays.wake_at_tick_slice().len(), 2);
+        assert_eq!(arrays.last_computed_tick_slice().len(), 2);
+
+        // Verify mutable access works
+        arrays.remaining_ticks_slice_mut()[0] = 42;
+        assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId(0)), 42);
+
+        arrays.is_awake_slice_mut()[1] = false;
+        assert!(!arrays.is_awake(FactoryId(1)));
     }
 }
