@@ -108,6 +108,7 @@ impl Belt {
         }
 
         let mut group_size = 1;
+        let mut extending_group = false;
         match self.items.back_mut() {
             Some(item) => {
                 debug_assert_eq!(item.next_item_dist, None);
@@ -121,12 +122,7 @@ impl Belt {
                 // check if we are extending a group
                 if spacing == 0 {
                     group_size = item.group_size + 1;
-
-                    // now update the group head's record of group size
-                    // We work backwards from the previous tail (current len - group_size) to reach the group head.
-                    // Adding 1 accounts for the item we just pushed to the queue.
-                    let group_head_index = 1 + self.items.len() - group_size as usize;
-                    self.items[group_head_index].group_size = group_size;
+                    extending_group = true;
                 }
                 self.empty_space_back = 0;
             }
@@ -142,6 +138,18 @@ impl Belt {
             next_item_dist: None,
             group_size,
         });
+
+        // Update group_size values after releasing the borrow (O(1) - only head and tail)
+        if extending_group {
+            let len = self.items.len();
+            let tail_index = len - 2; // Previous last item (now second-to-last)
+            let group_head_index = len - group_size as usize;
+
+            // Update head
+            self.items[group_head_index].group_size = group_size;
+            // Update previous tail (now second-to-last)
+            self.items[tail_index].group_size = group_size;
+        }
 
         true
     }
