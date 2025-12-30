@@ -8,7 +8,10 @@ pub mod stack;
 pub mod storage;
 
 // Re-export the main types for easier access
-pub use belt::{Belt, BeltEndpoints, BeltRunResult, BeltSleepArrays};
+pub use belt::{
+    Belt, BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltClassificationResult,
+    BeltEndpoints, BeltRunResult, BeltSleepArrays,
+};
 pub use buffer::{BeltSink, BeltSource, Buffer};
 pub use buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,

@@ -161,6 +161,10 @@ pub struct Segment {
     /// Pre-computed batch schedule for grouping independent components.
     /// Rebuilt when topology changes (alongside execution_order).
     batch_schedule: BatchSchedule,
+    /// Belts that are inputs to routers (pre-computed for O(1) lookup).
+    router_input_belts: HashSet<BeltId>,
+    /// Belts that are outputs of routers (pre-computed for O(1) lookup).
+    router_output_belts: HashSet<BeltId>,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -228,11 +232,13 @@ impl Segment {
             compiled_state: None,
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
+            router_input_belts: HashSet::new(),
+            router_output_belts: HashSet::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
         };
 
-        // Build the initial execution order
+        // Build the initial execution order (also computes router belt membership)
         segment.recompute_execution_order();
 
         segment
@@ -1212,11 +1218,74 @@ impl Segment {
         &mut self.wake_queue
     }
 
+    // === Router Belt Membership (Batch Classification Helpers) ===
+
+    /// Pre-compute which belts are router inputs/outputs for O(1) lookup.
+    ///
+    /// Called at segment construction and when topology changes.
+    fn compute_router_belt_membership(&mut self) {
+        self.router_input_belts.clear();
+        self.router_output_belts.clear();
+
+        for router_idx in 0..self.router_arrays.len() {
+            let rid = RouterId(router_idx);
+            for bid in self.router_arrays.all_input_belts(rid) {
+                self.router_input_belts.insert(bid);
+            }
+            for bid in self.router_arrays.all_output_belts(rid) {
+                self.router_output_belts.insert(bid);
+            }
+        }
+    }
+
+    /// Check if belt is an input to any router.
+    #[inline]
+    pub fn belt_is_router_input(&self, belt_id: BeltId) -> bool {
+        self.router_input_belts.contains(&belt_id)
+    }
+
+    /// Check if belt is an output of any router.
+    #[inline]
+    pub fn belt_is_router_output(&self, belt_id: BeltId) -> bool {
+        self.router_output_belts.contains(&belt_id)
+    }
+
+    /// Check if belt has an input source (edge from node or router output).
+    #[inline]
+    pub fn belt_has_input(&self, belt_id: BeltId) -> bool {
+        // Check if belt has an edge with a "from" connection (node outputs to belt)
+        if let Some(&edge_idx) = self.belt_to_edge.get(&belt_id)
+            && let Some(edge) = self.edges.get(edge_idx)
+            && edge.from.kind == ConnectionKind::Output
+        {
+            return true;
+        }
+        // Also check if belt is a router output (router feeds into belt)
+        self.belt_is_router_output(belt_id)
+    }
+
+    /// Check if belt has an output sink (edge to node or router input).
+    #[inline]
+    pub fn belt_has_output(&self, belt_id: BeltId) -> bool {
+        // Check if belt has an edge with a "to" connection (belt outputs to node)
+        if let Some(&edge_idx) = self.belt_to_edge.get(&belt_id)
+            && let Some(edge) = self.edges.get(edge_idx)
+            && edge.to.kind == ConnectionKind::Input
+        {
+            return true;
+        }
+        // Also check if belt is a router input (belt feeds into router)
+        self.belt_is_router_input(belt_id)
+    }
+
     // === Linear Execution Order Methods ===
 
     /// Recomputes the execution order based on the current topology.
     /// Uses Tarjan's SCC algorithm to handle cycles, then topologically sorts.
     fn recompute_execution_order(&mut self) {
+        // Refresh router belt membership (topology may have changed)
+        self.compute_router_belt_membership();
+
         // Build adjacency list for the dependency graph
         // Vertices: all components (nodes, belts, routers)
         // Edges: dependency relationships (A -> B means A must run before B)
