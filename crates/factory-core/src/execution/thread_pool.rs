@@ -1,146 +1,149 @@
-//! Persistent thread pool with work-stealing for parallel simulation execution.
+//! Thread pool for parallel simulation execution.
 //!
-//! This module provides a thread pool that persists across simulation ticks,
-//! avoiding the overhead of creating/destroying threads each tick. Workers use
-//! local deques with work-stealing from other workers when idle.
-//!
-//! # Design
-//!
-//! - Each worker has a local FIFO deque for cache-friendly execution
-//! - Workers steal from a global injector when local deque is empty
-//! - If injector is empty, workers steal from other workers' deques
-//! - Batch stealing amortizes synchronization overhead
-//!
-//! # Safety
-//!
-//! Work items contain raw pointers to segments/networks. Safety is guaranteed by:
-//! - Wave structure ensures no two workers access the same segment
-//! - Main thread blocks until all work completes before returning
-//! - Pointers are valid for the duration of the parallel execution
+//! Provides a persistent thread pool that avoids thread creation/deletion
+//! overhead on every tick. Workers stay alive between batches of work.
 
-use crossbeam_deque::{Injector, Steal, Stealer, Worker};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 
-use crate::power::PowerNetwork;
-use crate::world::segment::Segment;
-use factory_types::Ticks;
+/// A job is a boxed closure that can be sent across threads.
+type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// A unit of work for the thread pool.
-pub enum WorkItem {
-    /// Run a segment with the given power satisfaction ratios.
-    RunSegment {
-        segment_ptr: *mut Segment,
-        satisfactions: Arc<Vec<u64>>,
-    },
-    /// Generate power for a network.
-    GeneratePower { network_ptr: *mut PowerNetwork },
-    /// Process a drone network (requests + flights).
-    RunDroneNetwork {
-        network_ptr: *mut crate::drone::DroneNetwork,
-        current_tick: Ticks,
-        pending_requests: Arc<Vec<crate::drone::LogisticsRequest>>,
-        pending_capacity: Arc<Vec<crate::drone::CapacityUpdate>>,
-    },
+/// Barrier for waiting on batch completion.
+///
+/// Tracks how many jobs remain in the current batch and allows
+/// the main thread to block until all jobs complete.
+struct CompletionBarrier {
+    state: Mutex<BarrierState>,
+    condvar: Condvar,
 }
 
-// SAFETY: Work items contain raw pointers, but:
-// - Each segment/network is accessed by exactly one worker at a time
-// - Wave structure and submission order guarantee exclusive access
-// - Main thread blocks until all work completes
-unsafe impl Send for WorkItem {}
+struct BarrierState {
+    /// Number of jobs remaining in current batch.
+    remaining: usize,
+    /// Generation counter to distinguish between batches.
+    generation: u64,
+}
 
-/// A persistent thread pool with work-stealing.
+impl CompletionBarrier {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BarrierState {
+                remaining: 0,
+                generation: 0,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    /// Set the number of jobs to wait for in a new batch.
+    fn set_count(&self, count: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.remaining = count;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Signal that one job has completed.
+    fn signal_one(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.remaining > 0 {
+            state.remaining -= 1;
+            if state.remaining == 0 {
+                self.condvar.notify_all();
+            }
+        }
+    }
+
+    /// Block until all jobs in the current batch complete.
+    fn wait_all(&self) {
+        let mut state = self.state.lock().unwrap();
+        let target_gen = state.generation;
+        while state.remaining > 0 && state.generation == target_gen {
+            state = self.condvar.wait(state).unwrap();
+        }
+    }
+}
+
+/// A worker thread in the pool.
+struct Worker {
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Spawn a new worker that pulls jobs from the shared receiver.
+    fn new(
+        id: usize,
+        receiver: Arc<Mutex<Receiver<Job>>>,
+        completion: Arc<CompletionBarrier>,
+    ) -> Self {
+        let thread = thread::Builder::new()
+            .name(format!("pool-worker-{}", id))
+            .spawn(move || {
+                loop {
+                    // Lock the receiver only long enough to get a job
+                    let job = {
+                        let lock = receiver.lock().unwrap();
+                        lock.recv()
+                    };
+
+                    match job {
+                        Ok(job) => {
+                            job();
+                            completion.signal_one();
+                        }
+                        Err(_) => {
+                            // Channel closed, exit worker
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn pool worker thread");
+
+        Self {
+            thread: Some(thread),
+        }
+    }
+}
+
+/// Thread pool for parallel task execution.
 ///
-/// Workers pull from their local deque first, then steal from the global
-/// injector, then steal from other workers. This provides good cache locality
-/// while balancing load across workers.
+/// Maintains a fixed set of worker threads that persist between batches.
+/// Jobs are distributed via a channel and completion is tracked via a barrier.
 pub struct ThreadPool {
-    /// Number of worker threads.
+    workers: Vec<Worker>,
+    sender: Option<Sender<Job>>,
+    completion: Arc<CompletionBarrier>,
     thread_count: usize,
-    /// Worker thread handles.
-    workers: Vec<JoinHandle<()>>,
-    /// Global work injector - main thread pushes work here.
-    injector: Arc<Injector<WorkItem>>,
-    /// Stealers for work-stealing between workers.
-    /// Note: Not read directly by ThreadPool, but shared via Arc with worker threads.
-    #[allow(dead_code)]
-    stealers: Arc<Vec<Stealer<WorkItem>>>,
-    /// Shutdown signal.
-    shutdown: Arc<AtomicBool>,
-    /// Number of pending work items.
-    pending_count: Arc<AtomicUsize>,
-    /// Completion signal (mutex + condvar).
-    completion: Arc<(Mutex<()>, Condvar)>,
-    /// Signal to wake workers when new work is available.
-    work_available: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl ThreadPool {
     /// Creates a new thread pool with the specified number of workers.
     ///
-    /// Workers are spawned immediately and begin waiting for work.
+    /// # Panics
+    /// Panics if `thread_count` is 0.
     pub fn new(thread_count: usize) -> Self {
         assert!(thread_count > 0, "thread_count must be at least 1");
 
-        let injector = Arc::new(Injector::new());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let pending_count = Arc::new(AtomicUsize::new(0));
-        let completion = Arc::new((Mutex::new(()), Condvar::new()));
-        let work_available = Arc::new((Mutex::new(false), Condvar::new()));
+        let (sender, receiver) = mpsc::channel();
+        let receiver = Arc::new(Mutex::new(receiver));
+        let completion = Arc::new(CompletionBarrier::new());
 
-        // Create local workers and collect their stealers
-        let mut local_workers = Vec::with_capacity(thread_count);
-        let mut stealers = Vec::with_capacity(thread_count);
-
-        for _ in 0..thread_count {
-            let worker = Worker::new_fifo();
-            stealers.push(worker.stealer());
-            local_workers.push(worker);
+        let mut workers = Vec::with_capacity(thread_count);
+        for id in 0..thread_count {
+            workers.push(Worker::new(
+                id,
+                Arc::clone(&receiver),
+                Arc::clone(&completion),
+            ));
         }
 
-        let stealers = Arc::new(stealers);
-
-        // Spawn worker threads
-        let workers: Vec<_> = local_workers
-            .into_iter()
-            .enumerate()
-            .map(|(id, local_worker)| {
-                let injector = Arc::clone(&injector);
-                let stealers = Arc::clone(&stealers);
-                let shutdown = Arc::clone(&shutdown);
-                let pending_count = Arc::clone(&pending_count);
-                let completion = Arc::clone(&completion);
-                let work_available = Arc::clone(&work_available);
-
-                std::thread::Builder::new()
-                    .name(format!("factory-worker-{}", id))
-                    .spawn(move || {
-                        worker_loop(
-                            id,
-                            local_worker,
-                            injector,
-                            stealers,
-                            shutdown,
-                            pending_count,
-                            completion,
-                            work_available,
-                        )
-                    })
-                    .expect("failed to spawn worker thread")
-            })
-            .collect();
-
         Self {
-            thread_count,
             workers,
-            injector,
-            stealers,
-            shutdown,
-            pending_count,
+            sender: Some(sender),
             completion,
-            work_available,
+            thread_count,
         }
     }
 
@@ -149,225 +152,99 @@ impl ThreadPool {
         self.thread_count
     }
 
-    /// Submits a work item to the pool.
+    /// Execute a batch of jobs and wait for all to complete.
     ///
-    /// The item is pushed to the global injector where workers can steal it.
-    pub fn submit(&self, item: WorkItem) {
-        self.pending_count.fetch_add(1, Ordering::SeqCst);
-        self.injector.push(item);
-    }
-
-    /// Signals workers that new work is available.
+    /// Jobs are distributed across workers and this method blocks
+    /// until all jobs have finished executing.
     ///
-    /// Call this after submitting all work items for a batch.
-    pub fn signal_work_ready(&self) {
-        let (lock, cvar) = &*self.work_available;
-        let mut ready = lock.lock().unwrap();
-        *ready = true;
-        cvar.notify_all();
-    }
+    /// # Panics
+    /// Panics if any job panics (the panic will propagate).
+    pub fn execute_batch<I, F>(&self, jobs: I)
+    where
+        I: IntoIterator<Item = F>,
+        F: FnOnce() + Send + 'static,
+    {
+        let jobs: Vec<F> = jobs.into_iter().collect();
+        let count = jobs.len();
 
-    /// Waits for all pending work to complete.
-    ///
-    /// Blocks until all submitted work items have been processed.
-    pub fn wait_completion(&self) {
-        // First signal that work is ready
-        self.signal_work_ready();
-
-        // Wait until pending count reaches zero
-        let (lock, cvar) = &*self.completion;
-        let mut guard = lock.lock().unwrap();
-        while self.pending_count.load(Ordering::SeqCst) > 0 {
-            guard = cvar.wait(guard).unwrap();
-        }
-    }
-
-    /// Submits work items and waits for all to complete.
-    ///
-    /// Convenience method that combines submit + wait_completion.
-    pub fn execute_all(&self, items: impl IntoIterator<Item = WorkItem>) {
-        for item in items {
-            self.submit(item);
-        }
-        self.wait_completion();
-    }
-
-    /// Shuts down the thread pool gracefully.
-    fn shutdown(&mut self) {
-        // Signal shutdown
-        self.shutdown.store(true, Ordering::SeqCst);
-
-        // Wake all workers to see shutdown signal
-        {
-            let (lock, cvar) = &*self.work_available;
-            let mut ready = lock.lock().unwrap();
-            *ready = true;
-            cvar.notify_all();
+        if count == 0 {
+            return;
         }
 
-        // Wait for all workers to exit
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        // Set up the barrier for this batch
+        self.completion.set_count(count);
+
+        // Send all jobs to workers
+        let sender = self.sender.as_ref().expect("pool is shut down");
+        for job in jobs {
+            sender.send(Box::new(job)).expect("failed to send job");
         }
+
+        // Wait for all jobs to complete
+        self.completion.wait_all();
+    }
+
+    /// Execute a batch of jobs and collect their results.
+    ///
+    /// Results are returned in the same order as the input jobs.
+    /// This method blocks until all jobs have finished executing.
+    pub fn execute_batch_with_results<I, F, T>(&self, jobs: I) -> Vec<T>
+    where
+        I: IntoIterator<Item = F>,
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let jobs: Vec<F> = jobs.into_iter().collect();
+        let count = jobs.len();
+
+        if count == 0 {
+            return Vec::new();
+        }
+
+        // Create result slots
+        let results: Arc<Mutex<Vec<Option<T>>>> =
+            Arc::new(Mutex::new((0..count).map(|_| None).collect()));
+
+        // Set up the barrier for this batch
+        self.completion.set_count(count);
+
+        // Send all jobs to workers
+        let sender = self.sender.as_ref().expect("pool is shut down");
+        for (idx, job) in jobs.into_iter().enumerate() {
+            let results = Arc::clone(&results);
+            let wrapped: Job = Box::new(move || {
+                let result = job();
+                results.lock().unwrap()[idx] = Some(result);
+            });
+            sender.send(wrapped).expect("failed to send job");
+        }
+
+        // Wait for all jobs to complete
+        self.completion.wait_all();
+
+        // Extract results - unwrap is safe because we waited for all workers
+        let results = Arc::try_unwrap(results)
+            .ok()
+            .expect("all workers should have finished");
+        results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|opt| opt.expect("all results should be set"))
+            .collect()
     }
 }
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        if !self.workers.is_empty() {
-            self.shutdown();
-        }
-    }
-}
+        // Drop the sender to close the channel, signaling workers to exit
+        drop(self.sender.take());
 
-/// Worker thread main loop.
-///
-/// Each worker:
-/// 1. Pops from local deque (cache-friendly)
-/// 2. Steals from global injector if local empty
-/// 3. Steals from other workers if injector empty
-/// 4. Parks when no work available
-#[allow(clippy::too_many_arguments)]
-fn worker_loop(
-    id: usize,
-    local: Worker<WorkItem>,
-    injector: Arc<Injector<WorkItem>>,
-    stealers: Arc<Vec<Stealer<WorkItem>>>,
-    shutdown: Arc<AtomicBool>,
-    pending_count: Arc<AtomicUsize>,
-    completion: Arc<(Mutex<()>, Condvar)>,
-    work_available: Arc<(Mutex<bool>, Condvar)>,
-) {
-    loop {
-        // Check shutdown
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Try to get work (priority: local > injector > steal from others)
-        let work = find_work(id, &local, &injector, &stealers);
-
-        match work {
-            Some(item) => {
-                execute_work_item(item);
-
-                // Decrement pending count and signal if done
-                let prev = pending_count.fetch_sub(1, Ordering::SeqCst);
-                if prev == 1 {
-                    // Was last item, signal completion
-                    let (lock, cvar) = &*completion;
-                    let _guard = lock.lock().unwrap();
-                    cvar.notify_all();
-                }
+        // Wait for all workers to finish
+        for worker in &mut self.workers {
+            if let Some(thread) = worker.thread.take() {
+                thread.join().expect("worker thread panicked");
             }
-            None => {
-                // No work available, wait for signal
-                let (lock, cvar) = &*work_available;
-                let mut ready = lock.lock().unwrap();
-                while !*ready && !shutdown.load(Ordering::Relaxed) {
-                    ready = cvar.wait(ready).unwrap();
-                }
-                // Reset for next batch (only one worker needs to do this)
-                *ready = false;
-            }
-        }
-    }
-}
-
-/// Finds work by trying local deque, then injector, then stealing from others.
-fn find_work(
-    id: usize,
-    local: &Worker<WorkItem>,
-    injector: &Injector<WorkItem>,
-    stealers: &[Stealer<WorkItem>],
-) -> Option<WorkItem> {
-    // Try local deque first (cache-friendly)
-    if let Some(item) = local.pop() {
-        return Some(item);
-    }
-
-    // Try global injector
-    loop {
-        match injector.steal_batch_and_pop(local) {
-            Steal::Success(item) => return Some(item),
-            Steal::Empty => break,
-            Steal::Retry => continue,
-        }
-    }
-
-    // Steal from other workers (randomized starting point)
-    let num_stealers = stealers.len();
-    if num_stealers == 0 {
-        return None;
-    }
-
-    // Simple hash to randomize victim selection
-    let start = id.wrapping_mul(7);
-    for i in 0..num_stealers {
-        let victim = (start + i) % num_stealers;
-        if victim == id {
-            continue;
-        }
-
-        loop {
-            match stealers[victim].steal_batch_and_pop(local) {
-                Steal::Success(item) => return Some(item),
-                Steal::Empty => break,
-                Steal::Retry => continue,
-            }
-        }
-    }
-
-    None
-}
-
-/// Executes a single work item.
-fn execute_work_item(item: WorkItem) {
-    match item {
-        WorkItem::RunSegment {
-            segment_ptr,
-            satisfactions,
-        } => {
-            // SAFETY: Wave structure guarantees exclusive access
-            let segment = unsafe { &mut *segment_ptr };
-            crate::world::World::prepare_and_run_segment(segment, &satisfactions);
-        }
-        WorkItem::GeneratePower { network_ptr } => {
-            // SAFETY: Each network is processed by exactly one worker
-            let network = unsafe { &mut *network_ptr };
-            network.generate(1);
-        }
-        WorkItem::RunDroneNetwork {
-            network_ptr,
-            current_tick,
-            pending_requests,
-            pending_capacity,
-        } => {
-            // SAFETY: Each network is processed by exactly one worker
-            let network = unsafe { &mut *network_ptr };
-
-            // Filter messages for this network
-            let network_id = network.id();
-
-            let network_capacity: Vec<_> = pending_capacity
-                .iter()
-                .filter(|u| u.network_id == network_id)
-                .cloned()
-                .collect();
-            let network_requests: Vec<_> = pending_requests
-                .iter()
-                .filter(|r| r.network_id == network_id)
-                .cloned()
-                .collect();
-
-            // Ingest capacity updates
-            network.ingest_capacity_updates(&network_capacity);
-
-            // Process requests (creates flights)
-            let _results = network.process_requests(&network_requests);
-
-            // Advance flights
-            network.advance_flights(current_tick);
         }
     }
 }
@@ -375,20 +252,18 @@ fn execute_work_item(item: WorkItem) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn pool_creation_and_shutdown() {
+    fn pool_creation() {
         let pool = ThreadPool::new(4);
         assert_eq!(pool.thread_count(), 4);
-        drop(pool); // Should shut down gracefully
     }
 
     #[test]
     fn pool_with_one_thread() {
         let pool = ThreadPool::new(1);
         assert_eq!(pool.thread_count(), 1);
-        drop(pool);
     }
 
     #[test]
@@ -398,14 +273,104 @@ mod tests {
     }
 
     #[test]
-    fn work_completion_signaling() {
-        // Test that wait_completion works with a simple counter
-        let pool = ThreadPool::new(2);
+    fn execute_batch_runs_all_jobs() {
+        let pool = ThreadPool::new(4);
         let counter = Arc::new(AtomicUsize::new(0));
 
-        // We can't easily test with actual WorkItems without segments,
-        // but we can verify the pool mechanics work
-        pool.wait_completion(); // Should return immediately when nothing pending
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        let jobs: Vec<_> = (0..100)
+            .map(|_| {
+                let counter = Arc::clone(&counter);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .collect();
+
+        pool.execute_batch(jobs);
+
+        assert_eq!(counter.load(Ordering::SeqCst), 100);
+    }
+
+    #[test]
+    fn execute_batch_with_empty_jobs() {
+        let pool = ThreadPool::new(4);
+        pool.execute_batch(Vec::<fn()>::new());
+        // Should not hang or panic
+    }
+
+    #[test]
+    fn execute_batch_with_results() {
+        let pool = ThreadPool::new(4);
+
+        let jobs: Vec<_> = (0..10).map(|i| move || i * 2).collect();
+
+        let results = pool.execute_batch_with_results(jobs);
+
+        assert_eq!(results.len(), 10);
+        for (i, &result) in results.iter().enumerate() {
+            assert_eq!(result, i * 2);
+        }
+    }
+
+    #[test]
+    fn execute_multiple_batches() {
+        let pool = ThreadPool::new(4);
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..5 {
+            let jobs: Vec<_> = (0..20)
+                .map(|_| {
+                    let counter = Arc::clone(&counter);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .collect();
+
+            pool.execute_batch(jobs);
+        }
+
+        assert_eq!(counter.load(Ordering::SeqCst), 100);
+    }
+
+    #[test]
+    fn pool_shutdown_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        {
+            let pool = ThreadPool::new(4);
+            let jobs: Vec<_> = (0..10)
+                .map(|_| {
+                    let counter = Arc::clone(&counter);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .collect();
+
+            pool.execute_batch(jobs);
+        }
+        // Pool is dropped here, workers should exit cleanly
+
+        assert_eq!(counter.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn single_thread_pool_works() {
+        let pool = ThreadPool::new(1);
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        let jobs: Vec<_> = (0..50)
+            .map(|_| {
+                let counter = Arc::clone(&counter);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .collect();
+
+        pool.execute_batch(jobs);
+
+        assert_eq!(counter.load(Ordering::SeqCst), 50);
     }
 }

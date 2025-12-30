@@ -289,7 +289,13 @@ fn production_chain_produces_items() {
     );
 
     // Verify storage has accumulated C items
-    let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
     assert!(
         storage_items > 0,
         "Storage should contain items after 100 ticks, got {}",
@@ -322,13 +328,24 @@ fn factories_are_awake_only_when_needed() {
     }
 
     // Check that source factories are awake (always producing)
-    let _factory_arrays = world.segment(segment_id).unwrap().factory_arrays();
+    let _factory_arrays = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .factory_arrays();
 
     // Source factories should be actively working
     // (their exact awake state depends on timing, but they shouldn't be permanently sleeping)
 
     // Verify the simulation is progressing
-    let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
     assert!(
         storage_items > 0,
         "Production should have started after 20 ticks"

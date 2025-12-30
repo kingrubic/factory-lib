@@ -314,7 +314,8 @@ fn drone_transfers_items_between_segments() {
     }
 
     // Check that segment 0 has produced items to storage
-    let storage_0_items = world.segment(seg_0_id).unwrap().storages()[0].total_item_count();
+    let storage_0_items =
+        world.segment(seg_0_id).unwrap().lock().unwrap().storages()[0].total_item_count();
     assert!(
         storage_0_items > 0,
         "Segment 0 should have produced items, got {}",
@@ -324,6 +325,8 @@ fn drone_transfers_items_between_segments() {
     // Check that demander station received items
     let demander_items = world
         .segment(seg_1_id)
+        .unwrap()
+        .lock()
         .unwrap()
         .station_arrays()
         .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
@@ -402,8 +405,10 @@ fn multi_segment_production_chain() {
     }
 
     // Verify both producer segments are producing
-    let storage_0_items = world.segment(seg_0_id).unwrap().storages()[0].total_item_count();
-    let storage_1_items = world.segment(seg_1_id).unwrap().storages()[0].total_item_count();
+    let storage_0_items =
+        world.segment(seg_0_id).unwrap().lock().unwrap().storages()[0].total_item_count();
+    let storage_1_items =
+        world.segment(seg_1_id).unwrap().lock().unwrap().storages()[0].total_item_count();
 
     assert!(
         storage_0_items > 0,
@@ -418,12 +423,13 @@ fn multi_segment_production_chain() {
 
     // Check that demander stations received items
     let segment_2_ref = world.segment(seg_2_id).unwrap();
-    let demander_c_items = segment_2_ref
+    let segment_2_guard = segment_2_ref.lock().unwrap();
+    let demander_c_items = segment_2_guard
         .station_arrays()
         .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
         .map(|s| s.item_count)
         .unwrap_or(0);
-    let demander_f_items = segment_2_ref
+    let demander_f_items = segment_2_guard
         .station_arrays()
         .slot_state(factory_types::SegmentLocalStationId(1), StationSlotId(0))
         .map(|s| s.item_count)

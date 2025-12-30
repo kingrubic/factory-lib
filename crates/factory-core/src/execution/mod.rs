@@ -4,7 +4,7 @@
 //!   `WakeEvent`, and `WakeQueue`. Wake on events or scheduled ticks.
 //! - **Wave-based execution**: Cross-segment dependencies and parallel wave
 //!   computation via `SegmentDependencyGraph`.
-//! - **Thread pool**: Persistent work-stealing thread pool via `ThreadPool`.
+//! - **Thread pool**: Thread count configuration via `ThreadPool`.
 //! - **Compiled execution**: Replace per-tick component execution with
 //!   simplified edge-node execution for optimized segments.
 
@@ -21,8 +21,8 @@ pub use compiled::{
 // Lazy evaluation (sleep/wake system)
 pub use lazy::{ComponentId, ExecutionStep, SleepState, WakeEvent, WakeQueue};
 
-// Thread pool for parallel execution
-pub use thread_pool::{ThreadPool, WorkItem};
+// Thread pool configuration for parallel execution
+pub use thread_pool::ThreadPool;
 
 // Wave-based parallel execution
 pub use factory_types::CrossSegmentEdgeId;

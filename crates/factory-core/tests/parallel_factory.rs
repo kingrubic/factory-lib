@@ -280,8 +280,10 @@ fn parallel_segments_produce_identical_results_per_tick() {
         world.run();
 
         // Get storage item counts for both segments
-        let storage_0 = world.segment(seg_0_id).unwrap().storages()[0].total_item_count();
-        let storage_1 = world.segment(seg_1_id).unwrap().storages()[0].total_item_count();
+        let storage_0 =
+            world.segment(seg_0_id).unwrap().lock().unwrap().storages()[0].total_item_count();
+        let storage_1 =
+            world.segment(seg_1_id).unwrap().lock().unwrap().storages()[0].total_item_count();
 
         assert_eq!(
             storage_0, storage_1,
@@ -298,7 +300,8 @@ fn parallel_segments_produce_identical_results_per_tick() {
     );
 
     // Verify final state has production
-    let final_storage = world.segment(seg_0_id).unwrap().storages()[0].total_item_count();
+    let final_storage =
+        world.segment(seg_0_id).unwrap().lock().unwrap().storages()[0].total_item_count();
     assert!(
         final_storage > 0,
         "Segments should have produced items, got {}",
@@ -320,8 +323,20 @@ fn parallel_execution_matches_sequential() {
         world_seq.run();
     }
 
-    let seq_storage_0 = world_seq.segment(seg_0_id_seq).unwrap().storages()[0].total_item_count();
-    let seq_storage_1 = world_seq.segment(seg_1_id_seq).unwrap().storages()[0].total_item_count();
+    let seq_storage_0 = world_seq
+        .segment(seg_0_id_seq)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
+    let seq_storage_1 = world_seq
+        .segment(seg_1_id_seq)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
 
     // Parallel run
     let mut world_par = World::new_with_threads(2);
@@ -333,8 +348,20 @@ fn parallel_execution_matches_sequential() {
         world_par.run();
     }
 
-    let par_storage_0 = world_par.segment(seg_0_id_par).unwrap().storages()[0].total_item_count();
-    let par_storage_1 = world_par.segment(seg_1_id_par).unwrap().storages()[0].total_item_count();
+    let par_storage_0 = world_par
+        .segment(seg_0_id_par)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
+    let par_storage_1 = world_par
+        .segment(seg_1_id_par)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
 
     // Compare results
     assert_eq!(

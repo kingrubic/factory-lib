@@ -39,7 +39,13 @@ fn dense_connection_50_inputs() {
     }
 
     // Check that we didn't crash and produced something
-    let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
 
     // With 50 producers each producing 1 item per 10 ticks,
     // and a processor that consumes all 50 to make 1 output per 10 ticks,
@@ -66,7 +72,13 @@ fn dense_connection_various_belt_speeds() {
     }
 
     // Check that we didn't crash and produced something
-    let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
 
     assert!(
         storage_items > 0,

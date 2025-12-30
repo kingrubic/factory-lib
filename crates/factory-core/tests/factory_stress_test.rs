@@ -472,42 +472,68 @@ fn stress_test_dense_world() {
 
     // Check segment 1 belt/buffer/storage state
     let seg1 = world.segment(seg_1_id).unwrap();
-    let seg1_belt_items: u32 = seg1.belts().iter().map(|b| b.item_count() as u32).sum();
+    let seg1_guard = seg1.lock().unwrap();
+    let seg1_belt_items: u32 = seg1_guard
+        .belts()
+        .iter()
+        .map(|b| b.item_count() as u32)
+        .sum();
     let seg1_factory_outputs: u32 = (0..seg1_factories)
         .map(|i| {
-            seg1.factory_arrays()
+            seg1_guard
+                .factory_arrays()
                 .output_connections(FactoryId(i))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
         })
         .sum();
-    let seg1_storage_items: u32 = seg1.storages().iter().map(|s| s.total_item_count()).sum();
+    let seg1_storage_items: u32 = seg1_guard
+        .storages()
+        .iter()
+        .map(|s| s.total_item_count())
+        .sum();
 
     // Check segment 2 belt/buffer/storage state
     let seg2 = world.segment(seg_2_id).unwrap();
-    let seg2_belt_items: u32 = seg2.belts().iter().map(|b| b.item_count() as u32).sum();
+    let seg2_guard = seg2.lock().unwrap();
+    let seg2_belt_items: u32 = seg2_guard
+        .belts()
+        .iter()
+        .map(|b| b.item_count() as u32)
+        .sum();
     let seg2_factory_outputs: u32 = (0..seg2_factories)
         .map(|i| {
-            seg2.factory_arrays()
+            seg2_guard
+                .factory_arrays()
                 .output_connections(FactoryId(i))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
         })
         .sum();
-    let seg2_storage_items: u32 = seg2.storages().iter().map(|s| s.total_item_count()).sum();
+    let seg2_storage_items: u32 = seg2_guard
+        .storages()
+        .iter()
+        .map(|s| s.total_item_count())
+        .sum();
 
     // Check segment 3 (cross-segment destination)
     // Segment 3 receives items from storages in segments 1 and 2
     let seg3 = world.segment(seg_3_id).unwrap();
-    let seg3_storage_items = seg3.storages()[0].total_item_count();
-    let seg3_belt_items: u32 = seg3.belts().iter().map(|b| b.item_count() as u32).sum();
+    let seg3_guard = seg3.lock().unwrap();
+    let seg3_storage_items = seg3_guard.storages()[0].total_item_count();
+    let seg3_belt_items: u32 = seg3_guard
+        .belts()
+        .iter()
+        .map(|b| b.item_count() as u32)
+        .sum();
     // Count ALL factory buffers (inputs and outputs) in segment 3
-    let seg3_total_factory_count = seg3.factory_arrays().len();
+    let seg3_total_factory_count = seg3_guard.factory_arrays().len();
     let seg3_factory_inputs: u32 = (0..seg3_total_factory_count)
         .map(|i| {
-            seg3.factory_arrays()
+            seg3_guard
+                .factory_arrays()
                 .input_connections(FactoryId(i))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
@@ -516,7 +542,8 @@ fn stress_test_dense_world() {
         .sum();
     let seg3_factory_outputs: u32 = (0..seg3_total_factory_count)
         .map(|i| {
-            seg3.factory_arrays()
+            seg3_guard
+                .factory_arrays()
                 .output_connections(FactoryId(i))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
