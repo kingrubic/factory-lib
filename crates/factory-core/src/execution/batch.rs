@@ -1,0 +1,264 @@
+//! Batch execution infrastructure for grouping independent components.
+//!
+//! This module provides data structures and algorithms for:
+//! - Detecting which components can be batched together at segment construction time
+//! - Building conflict graphs for belt contention (router contention, shared sinks/sources)
+//! - Partitioning components into independent batches using greedy graph coloring
+//! - Organizing execution into topological layers
+
+use crate::execution::ExecutionStep;
+use crate::logistics::{BeltId, RouterId};
+use crate::production::FactoryId;
+use factory_types::{NodeId, StorageId};
+use std::collections::{HashMap, HashSet};
+
+/// Identifies a specific connection on a node for conflict detection.
+///
+/// Two belts conflict if they share the same ConnectionIdentity (same node, same port, same direction).
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub struct ConnectionIdentity {
+    pub node: NodeId,
+    pub connection_index: usize,
+    pub is_input: bool,
+}
+
+/// Classification for batch execution (set at runtime each tick).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BatchClassification {
+    #[default]
+    Pending,
+    /// Can be batched with others of same classification
+    Batchable,
+    /// Must execute in linear order (SCC, complex I/O)
+    Scalar,
+    /// Skip execution this tick
+    Skip,
+}
+
+/// A group of components that can execute together (no data dependencies).
+#[derive(Debug, Clone)]
+pub struct BatchGroup<T> {
+    /// Component IDs in this batch (sorted for determinism)
+    pub ids: Vec<T>,
+    /// Runtime classification (updated each tick)
+    pub classification: BatchClassification,
+}
+
+impl<T: Ord + Copy> BatchGroup<T> {
+    /// Creates a new batch group with sorted IDs.
+    pub fn new(mut ids: Vec<T>) -> Self {
+        ids.sort();
+        Self {
+            ids,
+            classification: BatchClassification::Pending,
+        }
+    }
+
+    /// Creates a singleton batch (single component, scalar execution).
+    pub fn singleton(id: T) -> Self {
+        Self {
+            ids: vec![id],
+            classification: BatchClassification::Scalar,
+        }
+    }
+}
+
+/// One topological layer of the dependency graph.
+#[derive(Debug, Clone, Default)]
+pub struct BatchLayer {
+    /// Belt batches in this layer (independent belts grouped together)
+    pub belt_batches: Vec<BatchGroup<BeltId>>,
+    /// Routers in this layer (run after their input belts)
+    pub routers: Vec<RouterId>,
+    /// Factory batches in this layer (independent factories grouped together)
+    pub factory_batches: Vec<BatchGroup<FactoryId>>,
+    /// Storage IDs in this layer
+    pub storages: Vec<StorageId>,
+    /// Stable execution order for this layer (mix of batches + scalars)
+    pub steps: Vec<BatchStep>,
+}
+
+/// Ordered step within a layer or SCC block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchStep {
+    /// Execute a single scalar step in stable order.
+    Scalar(ExecutionStep),
+    /// Execute a precomputed belt batch by index.
+    BeltBatch(usize),
+    /// Execute a precomputed factory batch by index.
+    FactoryBatch(usize),
+    /// Execute a router.
+    Router(RouterId),
+    /// Execute a storage (passive, but tracked for completeness).
+    Storage(StorageId),
+    /// Execute an SCC block by index.
+    SccBlock(usize),
+}
+
+/// Intermediate step order before batches are assembled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerStep {
+    Scalar(ExecutionStep),
+    SccBlock(usize),
+}
+
+/// SCC block with a stable order and optional internal batching.
+///
+/// SCCs (strongly connected components) represent cycles in the dependency graph.
+/// We assign a stable linear order derived from `execution_order`, then attempt
+/// internal batching only when conflict-free.
+#[derive(Debug, Clone, Default)]
+pub struct SccBlock {
+    /// Stable order (derived from execution_order) for determinism
+    pub steps: Vec<BatchStep>,
+    pub belt_batches: Vec<BatchGroup<BeltId>>,
+    pub factory_batches: Vec<BatchGroup<FactoryId>>,
+    pub routers: Vec<RouterId>,
+    pub storages: Vec<StorageId>,
+}
+
+/// Pre-computed batch schedule for a segment.
+#[derive(Debug, Clone, Default)]
+pub struct BatchSchedule {
+    /// Ordered layers from the dependency graph
+    pub layers: Vec<BatchLayer>,
+    /// SCC blocks (size > 1) with stable ordering
+    pub scc_blocks: Vec<SccBlock>,
+    /// Mapping from execution_order index to batch location
+    pub order_to_batch: Vec<BatchLocation>,
+}
+
+/// Location of a component in the batch schedule.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchLocation {
+    pub layer_idx: usize,
+    pub batch_type: BatchType,
+    pub batch_idx: usize,
+    pub idx_in_batch: usize,
+}
+
+/// Type of batch a component belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BatchType {
+    /// Sentinel value for unmapped components.
+    /// If this appears after batch schedule is built, it indicates a bug.
+    #[default]
+    Unknown,
+    Belt,
+    Router,
+    Factory,
+    Storage,
+    /// Component is in an SCC that runs linearly
+    LinearScc,
+}
+
+/// Partitions components into independent batches using greedy graph coloring.
+///
+/// Components with no conflicts are grouped together. The algorithm processes
+/// IDs in sorted order for determinism.
+pub fn partition_into_batches<T: Eq + std::hash::Hash + Copy + Ord>(
+    ids: &[T],
+    conflicts: &HashMap<T, HashSet<T>>,
+) -> Vec<BatchGroup<T>> {
+    if ids.is_empty() {
+        return vec![];
+    }
+
+    // Sort for determinism
+    let mut sorted_ids: Vec<T> = ids.to_vec();
+    sorted_ids.sort();
+
+    let empty_set = HashSet::new();
+    let mut batches: Vec<Vec<T>> = vec![];
+
+    for id in sorted_ids {
+        let conflict_set = conflicts.get(&id).unwrap_or(&empty_set);
+
+        // Find first batch with no conflicts
+        let batch_idx = batches
+            .iter()
+            .enumerate()
+            .find(|(_, batch)| !batch.iter().any(|b| conflict_set.contains(b)))
+            .map(|(idx, _)| idx);
+
+        match batch_idx {
+            Some(idx) => {
+                batches[idx].push(id);
+            }
+            None => {
+                batches.push(vec![id]);
+            }
+        }
+    }
+
+    batches.into_iter().map(BatchGroup::new).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_partition_independent() {
+        // All independent → one batch
+        let ids = vec![1, 2, 3, 4, 5];
+        let conflicts: HashMap<i32, HashSet<i32>> =
+            ids.iter().map(|&id| (id, HashSet::new())).collect();
+
+        let batches = partition_into_batches(&ids, &conflicts);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].ids.len(), 5);
+    }
+
+    #[test]
+    fn test_partition_all_conflict() {
+        // All conflict → N batches
+        let ids = vec![1, 2, 3];
+        let mut conflicts: HashMap<i32, HashSet<i32>> = HashMap::new();
+        conflicts.insert(1, [2, 3].into_iter().collect());
+        conflicts.insert(2, [1, 3].into_iter().collect());
+        conflicts.insert(3, [1, 2].into_iter().collect());
+
+        let batches = partition_into_batches(&ids, &conflicts);
+        assert_eq!(batches.len(), 3);
+    }
+
+    #[test]
+    fn test_partition_partial_conflicts() {
+        // Partial conflicts: 1-2 conflict, 3-4 conflict, but 1-3, 1-4, 2-3, 2-4 don't
+        let ids = vec![1, 2, 3, 4];
+        let mut conflicts: HashMap<i32, HashSet<i32>> = HashMap::new();
+        conflicts.insert(1, [2].into_iter().collect());
+        conflicts.insert(2, [1].into_iter().collect());
+        conflicts.insert(3, [4].into_iter().collect());
+        conflicts.insert(4, [3].into_iter().collect());
+
+        let batches = partition_into_batches(&ids, &conflicts);
+        // Should get 2 batches: [1, 3] and [2, 4] (or similar grouping)
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].ids.len(), 2);
+        assert_eq!(batches[1].ids.len(), 2);
+    }
+
+    #[test]
+    fn test_partition_empty() {
+        let ids: Vec<i32> = vec![];
+        let conflicts: HashMap<i32, HashSet<i32>> = HashMap::new();
+
+        let batches = partition_into_batches(&ids, &conflicts);
+        assert!(batches.is_empty());
+    }
+
+    #[test]
+    fn test_batch_group_sorted() {
+        let group = BatchGroup::new(vec![5, 2, 8, 1, 3]);
+        assert_eq!(group.ids, vec![1, 2, 3, 5, 8]);
+    }
+
+    #[test]
+    fn test_batch_group_singleton() {
+        let group = BatchGroup::singleton(42);
+        assert_eq!(group.ids, vec![42]);
+        assert_eq!(group.classification, BatchClassification::Scalar);
+    }
+}

@@ -7,11 +7,20 @@
 //! - **Thread pool**: Thread count configuration via `ThreadPool`.
 //! - **Compiled execution**: Replace per-tick component execution with
 //!   simplified edge-node execution for optimized segments.
+//! - **Batch execution**: Group independent components for cache-efficient
+//!   execution via `BatchSchedule` and topological layers.
 
+mod batch;
 mod compiled;
 mod lazy;
 mod thread_pool;
 mod waves;
+
+// Batch execution infrastructure
+pub use batch::{
+    BatchClassification, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
+    BatchType, ConnectionIdentity, LayerStep, SccBlock, partition_into_batches,
+};
 
 // Compiled segment execution
 pub use compiled::{

@@ -1,7 +1,11 @@
 use crate::drone::messages::{CapacityUpdate, LogisticsRequest, LogisticsResponse};
 use crate::drone::station::StationConfig;
 use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
-use crate::execution::{ComponentId, ExecutionStep, WakeEvent, WakeQueue};
+use crate::execution::{
+    BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep, BatchType, ComponentId,
+    ConnectionIdentity, ExecutionStep, LayerStep, SccBlock, WakeEvent, WakeQueue,
+    partition_into_batches,
+};
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{
@@ -153,6 +157,11 @@ pub struct Segment {
     /// See [`compiled_segment`](super::compiled_segment) for compilation methods.
     pub(super) compiled_state: Option<crate::execution::CompiledSegmentState>,
 
+    // === Batch Execution ===
+    /// Pre-computed batch schedule for grouping independent components.
+    /// Rebuilt when topology changes (alongside execution_order).
+    batch_schedule: BatchSchedule,
+
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
     /// Updated by World before each run() call.
@@ -217,6 +226,8 @@ impl Segment {
             pending_requests: HashMap::new(),
             // Compiled execution (not compiled by default)
             compiled_state: None,
+            // Batch execution (will be computed below alongside execution_order)
+            batch_schedule: BatchSchedule::default(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
         };
@@ -1209,7 +1220,7 @@ impl Segment {
         // Build adjacency list for the dependency graph
         // Vertices: all components (nodes, belts, routers)
         // Edges: dependency relationships (A -> B means A must run before B)
-        let (graph, vertex_to_step) = self.build_dependency_graph();
+        let (graph, vertex_to_step, step_to_vertex) = self.build_dependency_graph();
 
         // Run Tarjan's SCC algorithm
         let sccs = tarjan_scc(&graph);
@@ -1233,12 +1244,21 @@ impl Segment {
         self.wake_bitmap.clear();
         self.wake_bitmap.resize(self.execution_order.len(), false);
 
+        // Build batch schedule using the same SCCs
+        self.batch_schedule = self.build_batch_schedule(&graph, &sccs, &step_to_vertex);
+
         self.order_dirty = false;
     }
 
     /// Builds the dependency graph over all components.
-    /// Returns (adjacency list, vertex->step map).
-    fn build_dependency_graph(&self) -> (Vec<Vec<usize>>, Vec<ExecutionStep>) {
+    /// Returns (adjacency list, vertex->step map, step->vertex map).
+    fn build_dependency_graph(
+        &self,
+    ) -> (
+        Vec<Vec<usize>>,
+        Vec<ExecutionStep>,
+        HashMap<ExecutionStep, usize>,
+    ) {
         let mut step_to_vertex: HashMap<ExecutionStep, usize> = HashMap::new();
         let mut vertex_to_step: Vec<ExecutionStep> = Vec::new();
 
@@ -1322,7 +1342,7 @@ impl Segment {
             }
         }
 
-        (graph, vertex_to_step)
+        (graph, vertex_to_step, step_to_vertex)
     }
 
     /// Rebuilds the index tables for O(1) lookup from component ID to execution order index.
@@ -1368,6 +1388,580 @@ impl Segment {
                 }
             }
         }
+    }
+
+    // === Batch Execution Schedule ===
+
+    /// Builds the batch schedule using pre-computed SCCs from recompute_execution_order.
+    ///
+    /// This method computes topological layers from the SCC condensation DAG,
+    /// builds conflict graphs for belts within each layer, and partitions
+    /// components into batches that can execute together.
+    fn build_batch_schedule(
+        &self,
+        graph: &[Vec<usize>],
+        sccs: &[Vec<usize>],
+        step_to_vertex: &HashMap<ExecutionStep, usize>,
+    ) -> BatchSchedule {
+        if sccs.is_empty() {
+            return BatchSchedule::default();
+        }
+
+        // Build mapping from vertex to SCC index
+        let mut vertex_to_scc = vec![0usize; graph.len()];
+        for (scc_idx, scc) in sccs.iter().enumerate() {
+            for &v in scc {
+                vertex_to_scc[v] = scc_idx;
+            }
+        }
+
+        // Compute layer index for each SCC
+        let scc_layers = self.compute_scc_layers(sccs, graph, &vertex_to_scc);
+        let num_layers = scc_layers.iter().copied().max().unwrap_or(0) + 1;
+
+        // Group components by layer
+        let mut layer_belts: Vec<Vec<BeltId>> = vec![vec![]; num_layers];
+        let mut layer_routers: Vec<Vec<RouterId>> = vec![vec![]; num_layers];
+        let mut layer_factories: Vec<Vec<FactoryId>> = vec![vec![]; num_layers];
+        let mut layer_storages: Vec<Vec<StorageId>> = vec![vec![]; num_layers];
+        let mut layer_step_order: Vec<Vec<LayerStep>> = vec![vec![]; num_layers];
+
+        // Track which SCCs have been added as blocks
+        let mut scc_to_block: HashMap<usize, usize> = HashMap::new();
+        let mut scc_blocks: Vec<SccBlock> = Vec::new();
+
+        for step in &self.execution_order {
+            let Some(&vertex) = step_to_vertex.get(step) else {
+                continue;
+            };
+            let scc_idx = vertex_to_scc[vertex];
+            let layer_idx = scc_layers[scc_idx];
+
+            // SCC with size > 1 becomes a single block in the layer
+            if sccs[scc_idx].len() > 1 {
+                let block_idx = *scc_to_block.entry(scc_idx).or_insert_with(|| {
+                    let idx = scc_blocks.len();
+                    scc_blocks.push(SccBlock::default());
+                    idx
+                });
+
+                // Add step to SCC block
+                scc_blocks[block_idx].steps.push(BatchStep::Scalar(*step));
+                match step {
+                    ExecutionStep::Belt(_) => {
+                        // Will attempt batching later
+                    }
+                    ExecutionStep::Router(rid) => {
+                        scc_blocks[block_idx].routers.push(*rid);
+                    }
+                    ExecutionStep::Node(NodeId::Factory(_)) => {
+                        // Will attempt batching later
+                    }
+                    ExecutionStep::Node(NodeId::Storage(sid)) => {
+                        scc_blocks[block_idx].storages.push(*sid);
+                    }
+                    ExecutionStep::Node(NodeId::StationSlot(..)) => {}
+                }
+
+                // Add SCC block reference to layer if not already there
+                let layer_step = LayerStep::SccBlock(block_idx);
+                if layer_step_order[layer_idx].last() != Some(&layer_step) {
+                    layer_step_order[layer_idx].push(layer_step);
+                }
+                continue;
+            }
+
+            // Single-component SCC: add to layer for batching
+            match step {
+                ExecutionStep::Belt(bid) => layer_belts[layer_idx].push(*bid),
+                ExecutionStep::Router(rid) => layer_routers[layer_idx].push(*rid),
+                ExecutionStep::Node(NodeId::Factory(fid)) => layer_factories[layer_idx].push(*fid),
+                ExecutionStep::Node(NodeId::Storage(sid)) => layer_storages[layer_idx].push(*sid),
+                ExecutionStep::Node(NodeId::StationSlot(..)) => {}
+            }
+            layer_step_order[layer_idx].push(LayerStep::Scalar(*step));
+        }
+
+        // Build batch layers
+        let mut batch_layers = Vec::with_capacity(num_layers);
+
+        for layer_idx in 0..num_layers {
+            // Build conflict graph for belts in this layer
+            let belt_conflicts = self.build_belt_conflict_graph(&layer_belts[layer_idx]);
+            let belt_batches = partition_into_batches(&layer_belts[layer_idx], &belt_conflicts);
+
+            // Factories: assume all independent (no shared connections within a layer)
+            let factory_batches = if layer_factories[layer_idx].is_empty() {
+                vec![]
+            } else {
+                vec![BatchGroup::new(layer_factories[layer_idx].clone())]
+            };
+
+            // Convert LayerStep -> BatchStep
+            let steps = self.build_layer_steps(
+                &layer_step_order[layer_idx],
+                &belt_batches,
+                &factory_batches,
+                &layer_routers[layer_idx],
+                &layer_storages[layer_idx],
+            );
+
+            batch_layers.push(BatchLayer {
+                belt_batches,
+                routers: layer_routers[layer_idx].clone(),
+                factory_batches,
+                storages: layer_storages[layer_idx].clone(),
+                steps,
+            });
+        }
+
+        // Build order_to_batch mapping
+        let order_to_batch =
+            self.build_order_to_batch_mapping(&batch_layers, &scc_blocks, step_to_vertex);
+
+        BatchSchedule {
+            layers: batch_layers,
+            scc_blocks,
+            order_to_batch,
+        }
+    }
+
+    /// Computes layer index for each SCC in the condensation DAG.
+    ///
+    /// Layer 0 contains SCCs with no incoming edges (sources).
+    /// Layer N contains SCCs whose predecessors are all in layers 0..N-1.
+    fn compute_scc_layers(
+        &self,
+        sccs: &[Vec<usize>],
+        graph: &[Vec<usize>],
+        vertex_to_scc: &[usize],
+    ) -> Vec<usize> {
+        let scc_count = sccs.len();
+        if scc_count == 0 {
+            return vec![];
+        }
+
+        // Build condensation DAG
+        let mut dag: Vec<HashSet<usize>> = vec![HashSet::new(); scc_count];
+        for (u, edges) in graph.iter().enumerate() {
+            let su = vertex_to_scc[u];
+            for &v in edges {
+                let sv = vertex_to_scc[v];
+                if su != sv {
+                    dag[su].insert(sv);
+                }
+            }
+        }
+
+        // Build predecessor list
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
+        for (u, outs) in dag.iter().enumerate() {
+            for &v in outs {
+                preds[v].push(u);
+            }
+        }
+
+        // Compute layers via longest path (topological order)
+        let mut layer = vec![0usize; scc_count];
+        let mut in_degree = vec![0usize; scc_count];
+
+        for outs in &dag {
+            for &v in outs {
+                in_degree[v] += 1;
+            }
+        }
+
+        // Process in topological order using Kahn's algorithm
+        let mut queue: Vec<usize> = (0..scc_count).filter(|&i| in_degree[i] == 0).collect();
+        queue.sort_by_key(|&scc_idx| sccs[scc_idx].iter().min().copied().unwrap_or(usize::MAX));
+
+        let mut idx = 0;
+        while idx < queue.len() {
+            let s = queue[idx];
+            idx += 1;
+
+            // Layer is 1 + max of predecessor layers
+            if let Some(max_pred) = preds[s].iter().map(|&p| layer[p]).max() {
+                layer[s] = max_pred + 1;
+            }
+
+            // Add successors with no remaining predecessors
+            for &v in &dag[s] {
+                in_degree[v] -= 1;
+                if in_degree[v] == 0 {
+                    queue.push(v);
+                }
+            }
+        }
+
+        layer
+    }
+
+    /// Builds conflict graph for belts within a layer.
+    ///
+    /// Two belts conflict if:
+    /// - They share a sink (same destination node + port)
+    /// - They share a source (same source node + port)
+    /// - They contend on the same router (both are inputs or both are outputs)
+    fn build_belt_conflict_graph(&self, belt_ids: &[BeltId]) -> HashMap<BeltId, HashSet<BeltId>> {
+        let mut conflicts: HashMap<BeltId, HashSet<BeltId>> = HashMap::new();
+
+        // Initialize empty conflict sets
+        for &bid in belt_ids {
+            conflicts.insert(bid, HashSet::new());
+        }
+
+        if belt_ids.is_empty() {
+            return conflicts;
+        }
+
+        // Find belts that share sinks/sources
+        let mut connection_to_belts: HashMap<ConnectionIdentity, Vec<BeltId>> = HashMap::new();
+
+        for &bid in belt_ids {
+            if let Some(&edge_idx) = self.belt_to_edge.get(&bid)
+                && let Some(edge) = self.edges.get(edge_idx)
+            {
+                // Source connection
+                let source_conn = ConnectionIdentity {
+                    node: edge.from.node,
+                    connection_index: edge.from.index,
+                    is_input: false,
+                };
+                connection_to_belts
+                    .entry(source_conn)
+                    .or_default()
+                    .push(bid);
+
+                // Sink connection
+                let sink_conn = ConnectionIdentity {
+                    node: edge.to.node,
+                    connection_index: edge.to.index,
+                    is_input: true,
+                };
+                connection_to_belts.entry(sink_conn).or_default().push(bid);
+            }
+        }
+
+        // Belts sharing a connection conflict
+        for belts in connection_to_belts.values() {
+            for i in 0..belts.len() {
+                for j in (i + 1)..belts.len() {
+                    if let Some(set) = conflicts.get_mut(&belts[i]) {
+                        set.insert(belts[j]);
+                    }
+                    if let Some(set) = conflicts.get_mut(&belts[j]) {
+                        set.insert(belts[i]);
+                    }
+                }
+            }
+        }
+
+        // Find belts that contend on routers
+        let belt_id_set: HashSet<BeltId> = belt_ids.iter().copied().collect();
+
+        for router_idx in 0..self.router_arrays.len() {
+            let rid = RouterId(router_idx);
+
+            // Input belts of this router that are in our layer
+            let input_belts: Vec<BeltId> = self
+                .router_arrays
+                .all_input_belts(rid)
+                .filter(|b| belt_id_set.contains(b))
+                .collect();
+
+            // Output belts of this router that are in our layer
+            let output_belts: Vec<BeltId> = self
+                .router_arrays
+                .all_output_belts(rid)
+                .filter(|b| belt_id_set.contains(b))
+                .collect();
+
+            // All input belts conflict with each other
+            for i in 0..input_belts.len() {
+                for j in (i + 1)..input_belts.len() {
+                    if let Some(set) = conflicts.get_mut(&input_belts[i]) {
+                        set.insert(input_belts[j]);
+                    }
+                    if let Some(set) = conflicts.get_mut(&input_belts[j]) {
+                        set.insert(input_belts[i]);
+                    }
+                }
+            }
+
+            // All output belts conflict with each other
+            for i in 0..output_belts.len() {
+                for j in (i + 1)..output_belts.len() {
+                    if let Some(set) = conflicts.get_mut(&output_belts[i]) {
+                        set.insert(output_belts[j]);
+                    }
+                    if let Some(set) = conflicts.get_mut(&output_belts[j]) {
+                        set.insert(output_belts[i]);
+                    }
+                }
+            }
+        }
+
+        conflicts
+    }
+
+    /// Converts LayerStep sequence into BatchStep sequence.
+    ///
+    /// Only batches **contiguous** runs of the same component type that belong
+    /// to the same conflict-free batch. This preserves the stable order from
+    /// execution_order - non-contiguous batch members are emitted as scalars.
+    fn build_layer_steps(
+        &self,
+        order: &[LayerStep],
+        belt_batches: &[BatchGroup<BeltId>],
+        factory_batches: &[BatchGroup<FactoryId>],
+        _routers: &[RouterId],
+        _storages: &[StorageId],
+    ) -> Vec<BatchStep> {
+        // Build lookup maps for batch membership
+        let mut belt_to_batch: HashMap<BeltId, usize> = HashMap::new();
+        for (batch_idx, batch) in belt_batches.iter().enumerate() {
+            for &bid in &batch.ids {
+                belt_to_batch.insert(bid, batch_idx);
+            }
+        }
+
+        let mut factory_to_batch: HashMap<FactoryId, usize> = HashMap::new();
+        for (batch_idx, batch) in factory_batches.iter().enumerate() {
+            for &fid in &batch.ids {
+                factory_to_batch.insert(fid, batch_idx);
+            }
+        }
+
+        // First pass: identify contiguous runs and their batch membership
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum StepKind {
+            Belt(BeltId, Option<usize>),       // (id, batch_idx)
+            Factory(FactoryId, Option<usize>), // (id, batch_idx)
+            Router(RouterId),
+            Storage(StorageId),
+            SccBlock(usize),
+            Other,
+        }
+
+        let classified: Vec<StepKind> = order
+            .iter()
+            .map(|step| match step {
+                LayerStep::Scalar(exec) => match exec {
+                    ExecutionStep::Belt(bid) => {
+                        StepKind::Belt(*bid, belt_to_batch.get(bid).copied())
+                    }
+                    ExecutionStep::Router(rid) => StepKind::Router(*rid),
+                    ExecutionStep::Node(NodeId::Factory(fid)) => {
+                        StepKind::Factory(*fid, factory_to_batch.get(fid).copied())
+                    }
+                    ExecutionStep::Node(NodeId::Storage(sid)) => StepKind::Storage(*sid),
+                    ExecutionStep::Node(NodeId::StationSlot(..)) => StepKind::Other,
+                },
+                LayerStep::SccBlock(idx) => StepKind::SccBlock(*idx),
+            })
+            .collect();
+
+        // Second pass: find contiguous runs of same batch and emit appropriately
+        let mut steps = Vec::new();
+        let mut i = 0;
+
+        while i < classified.len() {
+            match classified[i] {
+                StepKind::Belt(bid, Some(batch_idx)) => {
+                    // Look for contiguous belt steps in the same batch
+                    let run_start = i;
+                    let mut run_ids = vec![bid];
+                    i += 1;
+                    while i < classified.len() {
+                        if let StepKind::Belt(next_bid, Some(next_batch)) = classified[i]
+                            && next_batch == batch_idx
+                        {
+                            run_ids.push(next_bid);
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    // Only emit as batch if we captured the entire batch contiguously
+                    let batch = &belt_batches[batch_idx];
+                    if run_ids.len() == batch.ids.len() {
+                        steps.push(BatchStep::BeltBatch(batch_idx));
+                    } else {
+                        // Emit as individual scalars to preserve order
+                        for step in classified.iter().take(i).skip(run_start) {
+                            if let StepKind::Belt(bid, _) = step {
+                                steps.push(BatchStep::Scalar(ExecutionStep::Belt(*bid)));
+                            }
+                        }
+                    }
+                }
+                StepKind::Belt(bid, None) => {
+                    steps.push(BatchStep::Scalar(ExecutionStep::Belt(bid)));
+                    i += 1;
+                }
+                StepKind::Factory(fid, Some(batch_idx)) => {
+                    // Look for contiguous factory steps in the same batch
+                    let run_start = i;
+                    let mut run_ids = vec![fid];
+                    i += 1;
+                    while i < classified.len() {
+                        if let StepKind::Factory(next_fid, Some(next_batch)) = classified[i]
+                            && next_batch == batch_idx
+                        {
+                            run_ids.push(next_fid);
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    // Only emit as batch if we captured the entire batch contiguously
+                    let batch = &factory_batches[batch_idx];
+                    if run_ids.len() == batch.ids.len() {
+                        steps.push(BatchStep::FactoryBatch(batch_idx));
+                    } else {
+                        // Emit as individual scalars to preserve order
+                        for step in classified.iter().take(i).skip(run_start) {
+                            if let StepKind::Factory(fid, _) = step {
+                                steps.push(BatchStep::Scalar(ExecutionStep::Node(
+                                    NodeId::Factory(*fid),
+                                )));
+                            }
+                        }
+                    }
+                }
+                StepKind::Factory(fid, None) => {
+                    steps.push(BatchStep::Scalar(ExecutionStep::Node(NodeId::Factory(fid))));
+                    i += 1;
+                }
+                StepKind::Router(rid) => {
+                    steps.push(BatchStep::Router(rid));
+                    i += 1;
+                }
+                StepKind::Storage(sid) => {
+                    steps.push(BatchStep::Storage(sid));
+                    i += 1;
+                }
+                StepKind::SccBlock(idx) => {
+                    steps.push(BatchStep::SccBlock(idx));
+                    i += 1;
+                }
+                StepKind::Other => {
+                    // Skip station slots
+                    i += 1;
+                }
+            }
+        }
+
+        steps
+    }
+
+    /// Builds the order_to_batch mapping from execution_order index to batch location.
+    fn build_order_to_batch_mapping(
+        &self,
+        layers: &[BatchLayer],
+        scc_blocks: &[SccBlock],
+        _step_to_vertex: &HashMap<ExecutionStep, usize>,
+    ) -> Vec<BatchLocation> {
+        let mut order_to_batch = vec![BatchLocation::default(); self.execution_order.len()];
+
+        // Build reverse lookup: step -> order index
+        let mut step_to_order: HashMap<ExecutionStep, usize> = HashMap::new();
+        for (idx, step) in self.execution_order.iter().enumerate() {
+            step_to_order.insert(*step, idx);
+        }
+
+        // Map components in layers
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            // Belt batches
+            for (batch_idx, batch) in layer.belt_batches.iter().enumerate() {
+                for (idx_in_batch, &bid) in batch.ids.iter().enumerate() {
+                    let step = ExecutionStep::Belt(bid);
+                    if let Some(&order_idx) = step_to_order.get(&step) {
+                        order_to_batch[order_idx] = BatchLocation {
+                            layer_idx,
+                            batch_type: BatchType::Belt,
+                            batch_idx,
+                            idx_in_batch,
+                        };
+                    }
+                }
+            }
+
+            // Factory batches
+            for (batch_idx, batch) in layer.factory_batches.iter().enumerate() {
+                for (idx_in_batch, &fid) in batch.ids.iter().enumerate() {
+                    let step = ExecutionStep::Node(NodeId::Factory(fid));
+                    if let Some(&order_idx) = step_to_order.get(&step) {
+                        order_to_batch[order_idx] = BatchLocation {
+                            layer_idx,
+                            batch_type: BatchType::Factory,
+                            batch_idx,
+                            idx_in_batch,
+                        };
+                    }
+                }
+            }
+
+            // Routers
+            for (idx, &rid) in layer.routers.iter().enumerate() {
+                let step = ExecutionStep::Router(rid);
+                if let Some(&order_idx) = step_to_order.get(&step) {
+                    order_to_batch[order_idx] = BatchLocation {
+                        layer_idx,
+                        batch_type: BatchType::Router,
+                        batch_idx: idx,
+                        idx_in_batch: 0,
+                    };
+                }
+            }
+
+            // Storages
+            for (idx, &sid) in layer.storages.iter().enumerate() {
+                let step = ExecutionStep::Node(NodeId::Storage(sid));
+                if let Some(&order_idx) = step_to_order.get(&step) {
+                    order_to_batch[order_idx] = BatchLocation {
+                        layer_idx,
+                        batch_type: BatchType::Storage,
+                        batch_idx: idx,
+                        idx_in_batch: 0,
+                    };
+                }
+            }
+        }
+
+        // Map components in SCC blocks
+        for (block_idx, block) in scc_blocks.iter().enumerate() {
+            for (step_idx, batch_step) in block.steps.iter().enumerate() {
+                if let BatchStep::Scalar(step) = batch_step
+                    && let Some(&order_idx) = step_to_order.get(step)
+                {
+                    order_to_batch[order_idx] = BatchLocation {
+                        layer_idx: usize::MAX, // SCC blocks don't have a single layer
+                        batch_type: BatchType::LinearScc,
+                        batch_idx: block_idx,
+                        idx_in_batch: step_idx,
+                    };
+                }
+            }
+        }
+
+        // Debug assertion: all entries should be mapped (no Unknown batch types)
+        debug_assert!(
+            order_to_batch
+                .iter()
+                .all(|loc| loc.batch_type != BatchType::Unknown),
+            "build_order_to_batch_mapping: found unmapped entries in order_to_batch"
+        );
+
+        order_to_batch
+    }
+
+    /// Returns a reference to the batch schedule.
+    pub fn batch_schedule(&self) -> &BatchSchedule {
+        &self.batch_schedule
     }
 
     /// Returns the execution order index for a belt.

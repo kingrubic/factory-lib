@@ -442,8 +442,14 @@ impl World {
         }
 
         // =====================================================================
-        // PHASE 2: Parallel Execution
-        // Segments and drone networks can run concurrently with thread pool
+        // PHASE 2: Segment + Drone Network Execution
+        //
+        // Parallel mode (current): Drone networks run first, then segments.
+        //   - Drone networks process serially within a single job
+        //   - Segments run in wave order (parallel within waves, serial across waves)
+        //   - Station slots are NOT in segment execution_order; drone IPC uses queues
+        //
+        // Sequential mode: Segment phase runs first, then drone network phase.
         // =====================================================================
         let outputs = if self.is_parallel() {
             self.run_phase2_parallel()
@@ -623,11 +629,19 @@ impl World {
         outputs
     }
 
-    /// Runs Phase 2 with segments and drone networks executing concurrently.
+    /// Runs Phase 2 with drone networks first, then segments.
     ///
-    /// Uses thread pool for parallel execution:
-    /// - Segment phase runs waves in parallel via pool.execute_batch
-    /// - Drone network phase runs concurrently
+    /// Execution model:
+    /// - **Drone network phase**: Runs as a single pool job and completes before
+    ///   segments (execute_batch waits for completion). Individual networks process
+    ///   serially within that job.
+    /// - **Segment phase**: Runs in wave order. Segments within a wave execute in
+    ///   parallel via pool.execute_batch. Cross-segment edges create wave barriers.
+    ///
+    /// Station slots are NOT part of segment execution_order. Drone logistics are
+    /// handled separately: segments drain incoming queues before running, and
+    /// generate outgoing requests after running. The actual flight processing
+    /// happens in the drone network phase.
     fn run_phase2_parallel(&mut self) -> NetworkOutputs {
         let _span = info_span!("phase2_parallel").entered();
 
