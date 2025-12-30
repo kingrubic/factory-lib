@@ -24,7 +24,7 @@
 //!
 //! ## Features Demonstrated
 //! - Multi-segment worlds with cross-segment edges
-//! - Parallel execution (4 threads, 2 waves)
+//! - Parallel execution (4 threads)
 //! - Tracing instrumentation (info spans for profiling)
 //! - Power network management across segments
 //! - Complex item flow graphs
@@ -148,8 +148,8 @@ fn create_multi_input_processor(
 
 /// Builds a segment with parallel linear pipelines (one per item type).
 ///
-/// Each pipeline: Producer → Layer1 → Layer2 → ... → Layer10
-/// The last factory output is left unconnected for cross-segment edges.
+/// Each pipeline: Producer → Layer1 → Layer2 → ... → Layer10 → Storage
+/// Cross-segment edges pull items from the storage (not directly from factories).
 /// This creates 50 independent pipelines, which is a realistic stress test.
 fn build_linear_pipeline_segment(
     segment_id: SegmentId,
@@ -273,7 +273,7 @@ fn build_merging_segment(
         );
     }
 
-    // Create reduction layer: 5 factories, each taking 10 inputs (1:1 ratio for faster flow)
+    // Create reduction layer: 5 factories, each taking 10 inputs (quantity 1 each)
     let reduction_item_base = 40000 as ItemType;
     for i in 0..5 {
         let inputs: Vec<ItemType> = (0..10)
@@ -291,7 +291,7 @@ fn build_merging_segment(
         );
     }
 
-    // Final factory: takes 5 inputs, produces 1 output (1:1 ratio for faster flow)
+    // Final factory: takes 5 inputs (quantity 1 each), produces 1 output
     let final_inputs: Vec<ItemType> = (0..5)
         .map(|i| reduction_item_base + i as ItemType)
         .collect();
@@ -515,9 +515,9 @@ fn stress_test_dense_world() {
         println!("Cross-segment edges DISABLED for debugging");
     }
 
-    // Use sequential execution first to debug
-    println!("Configuring sequential execution...");
-    world.set_parallel_config(ParallelConfig::sequential());
+    // Use parallel execution with 4 threads
+    println!("Configuring parallel execution (4 threads)...");
+    world.set_parallel_config(ParallelConfig::with_threads(4));
 
     println!("Wave count: {}", world.wave_count());
     println!(
@@ -546,8 +546,9 @@ fn stress_test_dense_world() {
     println!("Starting simulation...");
 
     // Run simulation for 1000 ticks
-    // With 10 layers at 15 ticks each + producer at 15 ticks = 165 ticks minimum for first item
-    // Belt travel adds ~30 ticks per connection, so ~465 ticks for first item to storage
+    // With 11 factories at 10 ticks each = 110 ticks minimum for factory processing
+    // Belt travel adds ~30 ticks per belt (BELT_LENGTH / ITEM_SIZE), 11 belts = ~330 ticks
+    // Total ~440 ticks for first item to reach storage in segments 1/2
     let num_ticks = 1000;
     for tick in 0..num_ticks {
         if tick % 100 == 0 {
