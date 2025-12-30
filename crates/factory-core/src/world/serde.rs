@@ -356,7 +356,6 @@ impl From<BufferedOutputConnectionSchema> for BufferedOutputConnection {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FactoryPowerSchema {
     pub energy_per_tick: Energy,
-    pub energy_buffer_capacity: Energy,
     pub network_id: usize,
 }
 
@@ -452,7 +451,6 @@ impl FactorySchema {
 
         let power = config.network_id.map(|network_id| FactoryPowerSchema {
             energy_per_tick: config.energy_per_tick,
-            energy_buffer_capacity: config.energy_buffer_capacity,
             network_id: network_id.0,
         });
 
@@ -521,7 +519,6 @@ impl FactorySchema {
                 core,
                 FactoryPowerParams {
                     energy_per_tick: power.energy_per_tick,
-                    energy_buffer_capacity: power.energy_buffer_capacity,
                     network_id: PowerNetworkId(power.network_id),
                 },
             ),
@@ -1344,7 +1341,6 @@ mod tests {
             },
             FactoryPowerParams {
                 energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
                 network_id: PowerNetworkId(42),
             },
         );
@@ -1369,10 +1365,6 @@ mod tests {
         assert_eq!(
             original_config.energy_per_tick, deserialized_config.energy_per_tick,
             "energy_per_tick should be preserved"
-        );
-        assert_eq!(
-            original_config.energy_buffer_capacity, deserialized_config.energy_buffer_capacity,
-            "energy_buffer_capacity should be preserved"
         );
         assert_eq!(
             original_config.network_id, deserialized_config.network_id,

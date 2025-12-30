@@ -24,7 +24,10 @@ fn test_group_size_intermediate_items() {
     // Check group sizes
     println!("After adding 2 different items:");
     for (i, (stack, _, group_size)) in belt.items_iter().enumerate() {
-        println!("  Item {}: type={}, group_size={}", i, stack.item_type, group_size);
+        println!(
+            "  Item {}: type={}, group_size={}",
+            i, stack.item_type, group_size
+        );
     }
 
     // Move belt again
@@ -36,7 +39,10 @@ fn test_group_size_intermediate_items() {
 
     println!("\nAfter adding 3 different items:");
     for (i, (stack, _, group_size)) in belt.items_iter().enumerate() {
-        println!("  Item {}: type={}, group_size={}", i, stack.item_type, group_size);
+        println!(
+            "  Item {}: type={}, group_size={}",
+            i, stack.item_type, group_size
+        );
     }
 
     // Check the invariant: HEAD and TAIL must have group_size=3 (intermediate can be stale)

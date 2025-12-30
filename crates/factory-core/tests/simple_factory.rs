@@ -52,7 +52,6 @@ fn source_factory_dual_output(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -93,7 +92,6 @@ fn processor_factory_dual_input(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -263,8 +261,6 @@ fn create_power_network() -> PowerNetwork {
     // Add 500 to have some headroom
     network.add_constant_generator(ConstantGeneratorConfig {
         output_per_tick: 500,
-        buffer_capacity: 5000,
-        refill_threshold: 1000,
     });
     network
 }

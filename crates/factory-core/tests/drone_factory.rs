@@ -55,7 +55,6 @@ fn source_factory(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -96,7 +95,6 @@ fn processor_factory(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -107,8 +105,6 @@ fn create_segment_power_network() -> PowerNetwork {
     let mut network = PowerNetwork::new();
     network.add_constant_generator(ConstantGeneratorConfig {
         output_per_tick: 500,
-        buffer_capacity: 5000,
-        refill_threshold: 1000,
     });
     network
 }

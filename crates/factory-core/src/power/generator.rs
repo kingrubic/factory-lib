@@ -13,10 +13,6 @@ use factory_types::{ConstantGeneratorId, Energy, FuelGeneratorId, ItemType, Tick
 pub struct ConstantGeneratorConfig {
     /// Power output in Joules per tick.
     pub output_per_tick: Energy,
-    /// Maximum energy stored in the generator buffer.
-    pub buffer_capacity: Energy,
-    /// Refill trigger threshold for the buffer.
-    pub refill_threshold: Energy,
 }
 
 /// Immutable configuration for a fuel generator.
@@ -28,10 +24,6 @@ pub struct FuelGeneratorConfig {
     pub joules_per_fuel_item: Energy,
     /// Maximum power output per tick (throttles consumption).
     pub max_output_per_tick: Energy,
-    /// Maximum energy stored in the generator buffer.
-    pub buffer_capacity: Energy,
-    /// Refill trigger threshold for the buffer.
-    pub refill_threshold: Energy,
 }
 
 // ============================================================================
@@ -43,11 +35,12 @@ pub struct FuelGeneratorConfig {
 /// Uses separate arrays for constant and fuel generators since they have
 /// different update patterns and data requirements. Fuel generators support
 /// lazy evaluation while constant generators run every tick (trivial O(1) logic).
+///
+/// Generators produce energy directly to the network each tick - no internal buffers.
+/// This matches the satisfaction-based consumption model used by factories.
 #[derive(Debug, Default)]
 pub struct GeneratorArrays {
     // === CONSTANT GENERATORS (simple, no lazy eval needed) ===
-    /// Current energy in each constant generator's buffer.
-    constant_buffers: Vec<Energy>,
     /// Whether each constant generator is enabled.
     constant_enabled: Vec<bool>,
     /// Immutable configuration for constant generators.
@@ -60,8 +53,6 @@ pub struct GeneratorArrays {
     fuel_wake_at_tick: Vec<Option<Ticks>>,
     /// Last tick when generator was computed (for lazy fast-forward).
     fuel_last_computed_tick: Vec<Ticks>,
-    /// Current energy in each fuel generator's buffer.
-    fuel_buffers: Vec<Energy>,
 
     // === FUEL GENERATORS - WARM PATH ===
     /// Whether each fuel generator is enabled.
@@ -82,17 +73,7 @@ impl GeneratorArrays {
 
     /// Adds a constant generator and returns its ID.
     pub fn add_constant(&mut self, config: ConstantGeneratorConfig) -> ConstantGeneratorId {
-        assert!(
-            config.output_per_tick < config.buffer_capacity,
-            "output per tick must be less than buffer capacity"
-        );
-        assert!(
-            config.refill_threshold <= config.buffer_capacity,
-            "refill threshold must not exceed buffer capacity"
-        );
-
-        let id = ConstantGeneratorId(self.constant_buffers.len());
-        self.constant_buffers.push(0);
+        let id = ConstantGeneratorId(self.constant_enabled.len());
         self.constant_enabled.push(true);
         self.constant_configs.push(config);
         id
@@ -104,22 +85,12 @@ impl GeneratorArrays {
         config: FuelGeneratorConfig,
         fuel_buffer_capacity: u16,
     ) -> FuelGeneratorId {
-        assert!(
-            config.max_output_per_tick < config.buffer_capacity,
-            "max output per tick must be less than buffer capacity"
-        );
-        assert!(
-            config.refill_threshold <= config.buffer_capacity,
-            "refill threshold must not exceed buffer capacity"
-        );
-
-        let id = FuelGeneratorId(self.fuel_buffers.len());
+        let id = FuelGeneratorId(self.fuel_enabled.len());
 
         // Hot path
         self.fuel_is_awake.push(true); // Start awake to run initial tick
         self.fuel_wake_at_tick.push(None);
         self.fuel_last_computed_tick.push(0);
-        self.fuel_buffers.push(0);
 
         // Warm path
         self.fuel_enabled.push(true);
@@ -136,12 +107,12 @@ impl GeneratorArrays {
 
     /// Returns the number of constant generators.
     pub fn constant_count(&self) -> usize {
-        self.constant_buffers.len()
+        self.constant_enabled.len()
     }
 
     /// Returns the number of fuel generators.
     pub fn fuel_count(&self) -> usize {
-        self.fuel_buffers.len()
+        self.fuel_enabled.len()
     }
 
     /// Returns a mutable reference to a fuel generator's input connection.
@@ -154,21 +125,15 @@ impl GeneratorArrays {
         self.fuel_inputs.get(id.0)
     }
 
-    /// Wakes a fuel generator if it needs refilling (call when fuel is delivered).
+    /// Wakes a fuel generator (call when fuel is delivered).
     ///
-    /// Only wakes the generator if its buffer is below the refill threshold.
-    /// If the buffer is already full, there's no need to wake - the generator
-    /// will be woken when power is consumed and the buffer drops.
+    /// Wakes the generator so it can consume the newly delivered fuel.
     pub fn wake_fuel(&mut self, id: FuelGeneratorId) {
         let idx = id.0;
-        if idx >= self.fuel_buffers.len() {
+        if idx >= self.fuel_enabled.len() {
             return;
         }
-        let config = &self.fuel_configs[idx];
-        // Only wake if buffer needs refilling
-        if self.fuel_buffers[idx] < config.refill_threshold {
-            self.fuel_is_awake[idx] = true;
-        }
+        self.fuel_is_awake[idx] = true;
     }
 
     /// Enables or disables a constant generator.
@@ -199,11 +164,6 @@ impl GeneratorArrays {
         self.fuel_enabled.get(id.0).copied().unwrap_or(false)
     }
 
-    /// Returns the current buffer level of a fuel generator.
-    pub fn fuel_buffer(&self, id: FuelGeneratorId) -> Energy {
-        self.fuel_buffers.get(id.0).copied().unwrap_or(0)
-    }
-
     /// Returns the total output capacity per tick across all enabled generators.
     ///
     /// This is the sum of:
@@ -213,14 +173,14 @@ impl GeneratorArrays {
         let mut total: Energy = 0;
 
         // Constant generators
-        for i in 0..self.constant_buffers.len() {
+        for i in 0..self.constant_enabled.len() {
             if self.constant_enabled[i] {
                 total += self.constant_configs[i].output_per_tick;
             }
         }
 
         // Fuel generators (use max_output_per_tick as capacity)
-        for i in 0..self.fuel_buffers.len() {
+        for i in 0..self.fuel_enabled.len() {
             if self.fuel_enabled[i] {
                 total += self.fuel_configs[i].max_output_per_tick;
             }
@@ -231,33 +191,23 @@ impl GeneratorArrays {
 
     /// Produce energy from all constant generators.
     ///
-    /// Constant generators have trivial O(1) logic and don't benefit from lazy evaluation.
+    /// Constant generators produce directly - no buffers to manage.
+    /// Returns the total energy produced (for API compatibility, though
+    /// satisfaction is calculated from total_output_per_tick()).
     pub fn produce_constant(&mut self, ticks: Ticks) -> Energy {
         let mut total = 0;
-        for i in 0..self.constant_buffers.len() {
-            if !self.constant_enabled[i] {
-                continue;
+        for i in 0..self.constant_enabled.len() {
+            if self.constant_enabled[i] {
+                total += self.constant_configs[i].output_per_tick * ticks;
             }
-            let config = &self.constant_configs[i];
-            let buffer = &mut self.constant_buffers[i];
-
-            if *buffer < config.refill_threshold {
-                *buffer = config.buffer_capacity;
-            }
-
-            let desired = config.output_per_tick * ticks;
-            let produced = desired.min(*buffer);
-            *buffer -= produced;
-            total += produced;
         }
         total
     }
 
     /// Produce energy from fuel generators using lazy evaluation.
     ///
-    /// Only awake generators run. After producing, generators sleep if:
-    /// - Buffer is at capacity (no need to consume fuel)
-    /// - No fuel available and buffer is empty
+    /// Fuel generators consume fuel at their max_output_per_tick rate each tick.
+    /// Generators sleep when no fuel is available and wake when fuel arrives.
     pub fn produce_fuel_lazy(&mut self, ticks: Ticks, current_tick: Ticks) -> Energy {
         let mut total = 0;
 
@@ -277,34 +227,25 @@ impl GeneratorArrays {
             }
 
             let config = &self.fuel_configs[i];
-            let buffer = &mut self.fuel_buffers[i];
             let input = &mut self.fuel_inputs[i];
 
-            // Refill buffer from fuel if needed
-            if *buffer < config.refill_threshold
-                && input.current_item_type() == Some(config.fuel_type)
+            // Consume fuel for this tick's output
+            if input.current_item_type() == Some(config.fuel_type)
                 && config.joules_per_fuel_item > 0
             {
-                let missing = config.buffer_capacity.saturating_sub(*buffer);
-                let fuel_needed = missing.div_ceil(config.joules_per_fuel_item);
+                let energy_needed = config.max_output_per_tick * ticks;
+                let fuel_needed = energy_needed.div_ceil(config.joules_per_fuel_item);
                 let available_fuel = input.buffered_item_count() as u64;
                 let fuel_to_consume = available_fuel.min(fuel_needed) as u16;
 
                 if fuel_to_consume > 0 {
-                    let leftover = input.dec_item_count(fuel_to_consume);
-                    let consumed = fuel_to_consume - leftover;
-                    let added = consumed as u64 * config.joules_per_fuel_item;
-                    *buffer = (*buffer + added).min(config.buffer_capacity);
+                    input.dec_item_count(fuel_to_consume);
+                    // Energy produced is based on fuel consumed
+                    total += fuel_to_consume as u64 * config.joules_per_fuel_item;
                 }
             }
 
-            // Produce energy
-            let desired = config.max_output_per_tick * ticks;
-            let produced = desired.min(*buffer);
-            *buffer -= produced;
-            total += produced;
-
-            // Determine next sleep state
+            // Determine next sleep state based on fuel availability
             self.update_fuel_sleep_state(i);
         }
 
@@ -324,43 +265,29 @@ impl GeneratorArrays {
 
     /// Update sleep state for a fuel generator after it runs.
     fn update_fuel_sleep_state(&mut self, idx: usize) {
-        let config = &self.fuel_configs[idx];
-        let buffer = self.fuel_buffers[idx];
         let has_fuel = self.fuel_inputs[idx].buffered_item_count() > 0;
 
-        // If buffer is at capacity, sleep until power is consumed
-        if buffer >= config.buffer_capacity {
+        // If no fuel, sleep until fuel arrives (wake_fuel will be called)
+        if !has_fuel {
             // Sleep indefinitely until wake_fuel() is called
             return;
         }
 
-        // If no fuel and buffer below threshold, sleep until fuel arrives
-        if !has_fuel && buffer < config.refill_threshold {
-            // Sleep indefinitely until wake_fuel() is called
-            return;
-        }
-
-        // Otherwise, stay awake for next tick (still has fuel to consume or power to produce)
+        // Has fuel - stay awake for next tick
         self.fuel_is_awake[idx] = true;
     }
 
-    /// Wake fuel generators that need refilling AND have fuel available.
+    /// Wake fuel generators that have fuel available.
     ///
-    /// Called after power distribution when generators may need to refill.
-    /// Only wakes generators where BOTH conditions are met:
-    /// 1. Buffer is below refill threshold (needs refilling)
-    /// 2. Fuel is available in the input connection (can refill)
-    pub fn wake_fuel_generators_needing_refill(&mut self) {
-        for i in 0..self.fuel_buffers.len() {
+    /// Called to wake sleeping generators when fuel may have been delivered.
+    pub fn wake_fuel_generators_with_fuel(&mut self) {
+        for i in 0..self.fuel_enabled.len() {
             if !self.fuel_enabled[i] {
                 continue;
             }
-            let config = &self.fuel_configs[i];
-            let needs_refill = self.fuel_buffers[i] < config.refill_threshold;
             let has_fuel = self.fuel_inputs[i].buffered_item_count() > 0;
 
-            // Only wake if buffer needs refilling AND fuel is available
-            if needs_refill && has_fuel {
+            if has_fuel {
                 self.fuel_is_awake[i] = true;
             }
         }
@@ -380,8 +307,6 @@ mod tests {
         let mut arrays = GeneratorArrays::new();
         arrays.add_constant(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
 
         let energy = arrays.produce_constant(1);
@@ -396,8 +321,6 @@ mod tests {
         let mut arrays = GeneratorArrays::new();
         let id = arrays.add_constant(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
 
         arrays.set_constant_enabled(id, false);
@@ -417,8 +340,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -426,9 +347,9 @@ mod tests {
         // Add fuel
         arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 10);
 
-        // Generate for 1 tick (max 500J, needs 1 fuel item at 1000J/item)
+        // Generate for 1 tick - consumes 1 fuel item (1000J), produces 1000J
         let energy = arrays.produce_fuel_lazy(1, 1);
-        assert_eq!(energy, 500); // Capped at max_output_per_tick
+        assert_eq!(energy, 1000); // 1 fuel item consumed * 1000J/item
         assert_eq!(arrays.fuel_input(id).unwrap().buffered_item_count(), 9);
     }
 
@@ -440,8 +361,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -458,8 +377,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -481,8 +398,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1,
                 max_output_per_tick: 1,
-                buffer_capacity: ticks,
-                refill_threshold: 1,
             },
             ticks as u16,
         );
@@ -509,8 +424,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 100,
                 max_output_per_tick: 50,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -532,8 +445,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -550,9 +461,9 @@ mod tests {
         arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 10);
         arrays.wake_fuel(id);
 
-        // Third tick: generator wakes and produces
+        // Third tick: generator wakes and produces (1 fuel = 1000J)
         let energy = arrays.produce_fuel_lazy(1, 3);
-        assert_eq!(energy, 500);
+        assert_eq!(energy, 1000);
     }
 
     #[test]
@@ -563,8 +474,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 100,
                 max_output_per_tick: 50,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -572,10 +481,10 @@ mod tests {
         // Add enough fuel for several ticks
         arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 50);
 
-        // Run multiple ticks - should produce each time
+        // Run multiple ticks - should produce each time (1 fuel = 100J each tick)
         for tick in 1..=5 {
             let energy = arrays.produce_fuel_lazy(1, tick);
-            assert_eq!(energy, 50, "Should produce on tick {}", tick);
+            assert_eq!(energy, 100, "Should produce on tick {}", tick);
         }
     }
 
@@ -587,8 +496,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -611,8 +518,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -628,119 +533,52 @@ mod tests {
         // Re-enable (which should also wake it)
         arrays.set_fuel_enabled(id, true);
 
-        // Second tick: should produce
+        // Second tick: should produce (1 fuel = 1000J)
         let energy = arrays.produce_fuel_lazy(1, 2);
-        assert_eq!(energy, 500);
+        assert_eq!(energy, 1000);
     }
 
     #[test]
-    fn wake_fuel_generators_needing_refill_requires_both_conditions() {
+    fn wake_fuel_generators_with_fuel_wakes_sleeping_generators() {
         let mut arrays = GeneratorArrays::new();
         let id = arrays.add_fuel(
             FuelGeneratorConfig {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
 
-        // Run once without fuel - generator goes to sleep with buffer = 0
+        // Run once without fuel - generator goes to sleep
         arrays.produce_fuel_lazy(1, 1);
-        assert_eq!(arrays.fuel_buffer(id), 0);
 
-        // Case 1: Buffer low, NO fuel -> should NOT wake
-        arrays.wake_fuel_generators_needing_refill();
+        // Case 1: NO fuel -> should NOT wake
+        arrays.wake_fuel_generators_with_fuel();
         let energy = arrays.produce_fuel_lazy(1, 2);
         assert_eq!(energy, 0, "Should not wake when no fuel available");
 
-        // Add fuel now (buffer is still 0, below threshold)
+        // Add fuel
         arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 5);
 
-        // Case 2: Buffer low, HAS fuel -> should wake
-        arrays.wake_fuel_generators_needing_refill();
+        // Case 2: HAS fuel -> should wake
+        arrays.wake_fuel_generators_with_fuel();
         let energy = arrays.produce_fuel_lazy(1, 3);
-        assert_eq!(
-            energy, 500,
-            "Should wake when buffer low AND fuel available"
-        );
+        assert_eq!(energy, 1000, "Should wake when fuel available");
 
-        // Now buffer is high (500 consumed from 1000 = buffer at 500, above threshold 200)
-        // Run until buffer is drained below threshold
-        for tick in 4..=6 {
-            arrays.produce_fuel_lazy(1, tick);
-        }
-        // Buffer should still be above threshold (500 - 3*500 = would need more fuel refills)
-        // But with fuel available it stays awake and refills
-
-        // Verify generator stays awake while it has fuel and buffer needs attention
-        let energy = arrays.produce_fuel_lazy(1, 7);
+        // Verify generator stays awake while it has fuel
+        let energy = arrays.produce_fuel_lazy(1, 4);
         assert!(energy > 0, "Generator should continue producing with fuel");
     }
 
-    // ========================================================================
-    // AND Condition Wake Tests
-    // ========================================================================
-
     #[test]
-    fn wake_fuel_only_wakes_when_buffer_below_threshold() {
-        let mut arrays = GeneratorArrays::new();
-        let id = arrays.add_fuel(
-            FuelGeneratorConfig {
-                fuel_type: 1,
-                joules_per_fuel_item: 500,
-                max_output_per_tick: 100,
-                buffer_capacity: 500,
-                refill_threshold: 200,
-            },
-            100,
-        );
-
-        // Add fuel, run once to consume fuel and produce energy
-        arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 1);
-        arrays.produce_fuel_lazy(1, 1);
-        // Buffer = 500 - 100 = 400 (above threshold 200)
-
-        // Run until buffer drops below threshold
-        // tick 2: 400 - 100 = 300
-        // tick 3: 300 - 100 = 200 (at threshold)
-        // tick 4: 200 - 100 = 100 (below threshold, generator goes to sleep since no fuel)
-        for tick in 2..=4 {
-            arrays.produce_fuel_lazy(1, tick);
-        }
-        assert_eq!(arrays.fuel_buffer(id), 100);
-
-        // Generator is now sleeping (buffer below threshold, no fuel)
-        // Verify it's sleeping by checking no production
-        let energy = arrays.produce_fuel_lazy(1, 5);
-        assert_eq!(energy, 0, "Generator should be sleeping");
-        assert_eq!(
-            arrays.fuel_buffer(id),
-            100,
-            "Buffer unchanged while sleeping"
-        );
-
-        // Add fuel
-        arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 1);
-
-        // wake_fuel should wake it since buffer (100) < threshold (200)
-        arrays.wake_fuel(id);
-        let energy = arrays.produce_fuel_lazy(1, 6);
-        assert_eq!(energy, 100, "Should wake when buffer < threshold");
-    }
-
-    #[test]
-    fn wake_fuel_generators_needing_refill_does_not_wake_without_fuel() {
+    fn wake_fuel_generators_with_fuel_does_not_wake_without_fuel() {
         let mut arrays = GeneratorArrays::new();
         arrays.add_fuel(
             FuelGeneratorConfig {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
@@ -748,9 +586,8 @@ mod tests {
         // Run once - no fuel, generator goes to sleep
         arrays.produce_fuel_lazy(1, 1);
 
-        // Buffer is 0 (below threshold), but no fuel available
-        // wake_fuel_generators_needing_refill should NOT wake
-        arrays.wake_fuel_generators_needing_refill();
+        // No fuel available - wake_fuel_generators_with_fuel should NOT wake
+        arrays.wake_fuel_generators_with_fuel();
 
         // Generator should still be sleeping, produce nothing
         let energy = arrays.produce_fuel_lazy(1, 2);
@@ -758,33 +595,30 @@ mod tests {
     }
 
     #[test]
-    fn wake_requires_both_low_buffer_and_fuel_available() {
+    fn wake_fuel_wakes_generator_when_fuel_added() {
         let mut arrays = GeneratorArrays::new();
         let id = arrays.add_fuel(
             FuelGeneratorConfig {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );
 
         // Run once without fuel - generator sleeps
         arrays.produce_fuel_lazy(1, 1);
-        assert_eq!(arrays.fuel_buffer(id), 0);
 
-        // Try wake_fuel_generators_needing_refill - should NOT wake (no fuel)
-        arrays.wake_fuel_generators_needing_refill();
+        // Try wake_fuel_generators_with_fuel - should NOT wake (no fuel)
+        arrays.wake_fuel_generators_with_fuel();
         let energy = arrays.produce_fuel_lazy(1, 2);
         assert_eq!(energy, 0, "Should not wake without fuel");
 
-        // Now add fuel AND wake - should wake (both conditions met)
+        // Add fuel AND wake
         arrays.fuel_input_mut(id).unwrap().inc_item_count(1, 5);
-        arrays.wake_fuel(id); // This should wake because buffer < threshold
+        arrays.wake_fuel(id);
 
         let energy = arrays.produce_fuel_lazy(1, 3);
-        assert_eq!(energy, 500, "Should produce after fuel added and woken");
+        assert_eq!(energy, 1000, "Should produce after fuel added and woken");
     }
 }

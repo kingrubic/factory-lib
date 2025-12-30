@@ -1055,8 +1055,6 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 200, // 200 J per tick
-            buffer_capacity: 2000,
-            refill_threshold: 400,
         });
         let power_network_id = world.add_power_network(network);
 
@@ -1143,7 +1141,6 @@ mod tests {
             },
             FactoryPowerParams {
                 energy_per_tick: 100,
-                energy_buffer_capacity: 1000,
                 network_id: power_network_id,
             },
         );
@@ -1191,8 +1188,6 @@ mod tests {
             .unwrap()
             .add_constant_generator(ConstantGeneratorConfig {
                 output_per_tick: 200,
-                buffer_capacity: 2000,
-                refill_threshold: 400,
             });
 
         // Run another tick - power should be available, factory should wake and produce
@@ -1233,8 +1228,6 @@ mod tests {
         let mut power_network = PowerNetwork::new();
         power_network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 1000,
-            buffer_capacity: 10000,
-            refill_threshold: 2000,
         });
         let power_network_id = world.add_power_network(power_network);
 
@@ -1345,8 +1338,6 @@ mod tests {
         let mut power_network = PowerNetwork::new();
         power_network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 1000,
-            buffer_capacity: 10000,
-            refill_threshold: 2000,
         });
         let power_network_id = world.add_power_network(power_network);
 

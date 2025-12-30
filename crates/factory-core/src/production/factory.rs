@@ -87,8 +87,6 @@ pub struct FactoryConfig {
     pub output_products: Vec<ItemBatch>,
     /// Energy required per tick of operation (Joules).
     pub energy_per_tick: Energy,
-    /// Energy buffer capacity (Joules).
-    pub energy_buffer_capacity: Energy,
     /// Power network this factory belongs to.
     pub network_id: Option<PowerNetworkId>,
 }
@@ -725,7 +723,6 @@ pub struct FactoryCoreParams {
 #[derive(Debug, Clone, Copy)]
 pub struct FactoryPowerParams {
     pub energy_per_tick: Energy,
-    pub energy_buffer_capacity: Energy,
     pub network_id: PowerNetworkId,
 }
 
@@ -737,7 +734,6 @@ impl FactoryArrays {
             input_requirements: core.input_requirements,
             output_products: core.output_products,
             energy_per_tick: 0,
-            energy_buffer_capacity: 0,
             network_id: None,
         };
         self.add(
@@ -759,7 +755,6 @@ impl FactoryArrays {
             input_requirements: core.input_requirements,
             output_products: core.output_products,
             energy_per_tick: power.energy_per_tick,
-            energy_buffer_capacity: power.energy_buffer_capacity,
             network_id: Some(power.network_id),
         };
         self.add(
@@ -1097,7 +1092,6 @@ mod tests {
             input_requirements: vec![],
             output_products: vec![],
             energy_per_tick: 0,
-            energy_buffer_capacity: 0,
             network_id: None,
         };
         let sleep_state = SleepState {
@@ -1135,7 +1129,6 @@ mod tests {
             input_requirements: vec![],
             output_products: vec![],
             energy_per_tick: 0,
-            energy_buffer_capacity: 0,
             network_id: None,
         };
         let sleep_state = SleepState {
@@ -1351,7 +1344,7 @@ mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 50);
 
         // Power returns at tick 200 - power system emits NetworkPowerRestored event
-        // (Simulating: PowerNetwork distributes energy, factory's buffer filled)
+        // (Simulating: PowerNetwork distributes energy via satisfaction ratio)
         arrays.event_wake(fid, 200);
 
         // Factory should be awake

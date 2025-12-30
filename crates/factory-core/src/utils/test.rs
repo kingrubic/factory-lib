@@ -181,7 +181,6 @@ pub fn powered_source_factory(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -215,7 +214,6 @@ pub fn powered_processor_factory(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -243,7 +241,6 @@ pub fn powered_sink_factory(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )
@@ -288,7 +285,6 @@ pub fn powered_dual_input_processor_factory(
         },
         FactoryPowerParams {
             energy_per_tick,
-            energy_buffer_capacity: energy_per_tick * 10,
             network_id,
         },
     )

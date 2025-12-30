@@ -18,7 +18,6 @@ use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
 #[derive(Debug, Clone, Copy)]
 pub struct FactoryPowerSpec {
     pub energy_per_tick: Energy,
-    pub buffer_capacity: Energy,
     pub network_id: PowerNetworkId,
 }
 
@@ -87,15 +86,9 @@ impl FactorySpec {
     }
 
     /// Adds power requirements to this factory.
-    pub fn with_power(
-        mut self,
-        energy_per_tick: Energy,
-        buffer_capacity: Energy,
-        network_id: PowerNetworkId,
-    ) -> Self {
+    pub fn with_power(mut self, energy_per_tick: Energy, network_id: PowerNetworkId) -> Self {
         self.power = Some(FactoryPowerSpec {
             energy_per_tick,
-            buffer_capacity,
             network_id,
         });
         self
@@ -174,7 +167,6 @@ impl FactorySpec {
                 core,
                 FactoryPowerParams {
                     energy_per_tick: power.energy_per_tick,
-                    energy_buffer_capacity: power.buffer_capacity,
                     network_id: power.network_id,
                 },
             ),

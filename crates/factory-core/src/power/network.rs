@@ -98,20 +98,18 @@ impl PowerNetwork {
 
     /// Generate power and update satisfaction ratio.
     ///
-    /// This runs generators to maintain their internal state (fuel consumption,
-    /// buffer management) and updates total_production based on enabled generators.
-    /// The satisfaction ratio is then recalculated.
+    /// This runs generators to consume fuel and updates total_production based
+    /// on enabled generators. The satisfaction ratio is then recalculated.
     ///
     /// Fuel generators use lazy evaluation and only run when awake.
     pub fn generate(&mut self, ticks: Ticks) {
         self.current_tick = self.current_tick.wrapping_add(ticks);
 
-        // Wake fuel generators that have fuel and need refilling
+        // Wake fuel generators that have fuel
         // (catches fuel delivered in previous tick's Phase 3)
-        self.generators.wake_fuel_generators_needing_refill();
+        self.generators.wake_fuel_generators_with_fuel();
 
-        // Run generators to maintain their internal state
-        // (fuel consumption, buffer levels, sleep/wake)
+        // Run generators to consume fuel and update wake state
         let _ = self.generators.produce_constant(ticks);
         let _ = self.generators.produce_fuel_lazy(ticks, self.current_tick);
 
@@ -252,8 +250,6 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
         network.generate(1);
         assert_eq!(network.total_production(), 100);
@@ -266,8 +262,6 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
         network.generate(1);
 
@@ -287,8 +281,6 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 1000,
-            buffer_capacity: 10000,
-            refill_threshold: 200,
         });
         network.generate(1);
         network.register_consumer(100);
@@ -317,8 +309,6 @@ mod tests {
         // Add a generator
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
         network.generate(1);
         // Now has production -> satisfaction > 0
@@ -335,8 +325,6 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
 
         // Generate first to establish production
@@ -369,8 +357,6 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(ConstantGeneratorConfig {
             output_per_tick: 100,
-            buffer_capacity: 1000,
-            refill_threshold: 200,
         });
         network.register_consumer(100);
         network.register_consumer(100);
@@ -390,8 +376,6 @@ mod tests {
                 fuel_type: 1,
                 joules_per_fuel_item: 1000,
                 max_output_per_tick: 500,
-                buffer_capacity: 1000,
-                refill_threshold: 200,
             },
             100,
         );

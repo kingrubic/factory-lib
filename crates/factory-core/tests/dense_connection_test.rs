@@ -6,7 +6,9 @@
 //!
 //! This should trigger a bug in the belt code under certain conditions.
 
-use factory_core::logistics::{Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage};
+use factory_core::logistics::{
+    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+};
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
@@ -28,8 +30,6 @@ fn dense_connection_50_inputs() {
     let mut power_network = PowerNetwork::new();
     power_network.add_constant_generator(ConstantGeneratorConfig {
         output_per_tick: (NUM_PRODUCERS + 1) as u64 * ENERGY_PER_TICK * 2,
-        buffer_capacity: (NUM_PRODUCERS + 1) as u64 * ENERGY_PER_TICK * 100,
-        refill_threshold: (NUM_PRODUCERS + 1) as u64 * ENERGY_PER_TICK * 10,
     });
     let network_id = world.add_power_network(power_network);
 
@@ -45,7 +45,10 @@ fn dense_connection_50_inputs() {
 
     // Check that we didn't crash and produced something
     let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
-    println!("Storage accumulated {} items after 100 ticks", storage_items);
+    println!(
+        "Storage accumulated {} items after 100 ticks",
+        storage_items
+    );
 }
 
 /// Creates a test with different belt speeds to see if that triggers the bug
@@ -57,8 +60,6 @@ fn dense_connection_various_belt_speeds() {
     let mut power_network = PowerNetwork::new();
     power_network.add_constant_generator(ConstantGeneratorConfig {
         output_per_tick: (NUM_PRODUCERS + 1) as u64 * ENERGY_PER_TICK * 2,
-        buffer_capacity: (NUM_PRODUCERS + 1) as u64 * ENERGY_PER_TICK * 100,
-        refill_threshold: (NUM_PRODUCERS + 1) as u64 * ENERGY_PER_TICK * 10,
     });
     let network_id = world.add_power_network(power_network);
 
@@ -74,7 +75,10 @@ fn dense_connection_various_belt_speeds() {
 
     // Check that we didn't crash and produced something
     let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
-    println!("Storage accumulated {} items after 100 ticks with various belt speeds", storage_items);
+    println!(
+        "Storage accumulated {} items after 100 ticks with various belt speeds",
+        storage_items
+    );
 }
 
 /// Builds a segment with NUM_PRODUCERS source factories and 1 processor
@@ -96,7 +100,6 @@ fn build_dense_segment(network_id: factory_core::power::PowerNetworkId) -> Segme
             },
             FactoryPowerParams {
                 energy_per_tick: ENERGY_PER_TICK,
-                energy_buffer_capacity: ENERGY_PER_TICK * 10,
                 network_id,
             },
         );
@@ -119,7 +122,7 @@ fn build_dense_segment(network_id: factory_core::power::PowerNetworkId) -> Segme
             input_requirements,
             input_connections,
             output_products: vec![ItemBatch {
-                item_type: 100,  // Output item
+                item_type: 100, // Output item
                 quantity: 1,
             }],
             output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
@@ -127,7 +130,6 @@ fn build_dense_segment(network_id: factory_core::power::PowerNetworkId) -> Segme
         },
         FactoryPowerParams {
             energy_per_tick: ENERGY_PER_TICK,
-            energy_buffer_capacity: ENERGY_PER_TICK * 10,
             network_id,
         },
     );
@@ -154,7 +156,7 @@ fn build_dense_segment(network_id: factory_core::power::PowerNetworkId) -> Segme
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(NUM_PRODUCERS)),  // The processor
+                node: NodeId::Factory(FactoryId(NUM_PRODUCERS)), // The processor
                 kind: ConnectionKind::Input,
                 index: producer_idx,
             },
@@ -204,7 +206,6 @@ fn build_dense_segment_with_speeds(network_id: factory_core::power::PowerNetwork
             },
             FactoryPowerParams {
                 energy_per_tick: ENERGY_PER_TICK,
-                energy_buffer_capacity: ENERGY_PER_TICK * 10,
                 network_id,
             },
         );
@@ -227,7 +228,7 @@ fn build_dense_segment_with_speeds(network_id: factory_core::power::PowerNetwork
             input_requirements,
             input_connections,
             output_products: vec![ItemBatch {
-                item_type: 100,  // Output item
+                item_type: 100, // Output item
                 quantity: 1,
             }],
             output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
@@ -235,7 +236,6 @@ fn build_dense_segment_with_speeds(network_id: factory_core::power::PowerNetwork
         },
         FactoryPowerParams {
             energy_per_tick: ENERGY_PER_TICK,
-            energy_buffer_capacity: ENERGY_PER_TICK * 10,
             network_id,
         },
     );
@@ -245,11 +245,11 @@ fn build_dense_segment_with_speeds(network_id: factory_core::power::PowerNetwork
     for i in 0..NUM_PRODUCERS {
         // Vary the belt speeds: some slow, some medium, some fast
         let speed = match i % 5 {
-            0 => 1,              // Very slow
-            1 => ITEM_SIZE / 4,  // Slow
-            2 => ITEM_SIZE / 2,  // Medium
-            3 => ITEM_SIZE,      // Normal
-            4 => ITEM_SIZE * 2,  // Fast
+            0 => 1,             // Very slow
+            1 => ITEM_SIZE / 4, // Slow
+            2 => ITEM_SIZE / 2, // Medium
+            3 => ITEM_SIZE,     // Normal
+            4 => ITEM_SIZE * 2, // Fast
             _ => ITEM_SIZE,
         };
         belts.push(Belt::new(ITEM_SIZE * 10, speed));
@@ -272,7 +272,7 @@ fn build_dense_segment_with_speeds(network_id: factory_core::power::PowerNetwork
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(NUM_PRODUCERS)),  // The processor
+                node: NodeId::Factory(FactoryId(NUM_PRODUCERS)), // The processor
                 kind: ConnectionKind::Input,
                 index: producer_idx,
             },
