@@ -7,10 +7,8 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
 };
 use crate::drone::station::StationConfig;
-use crate::drone::{DroneNetwork, FlightArrays, StationArrays};
-use crate::execution::{
-    CrossSegmentEdge, CrossSegmentEdgeId, ParallelConfig, SegmentDependencyGraph,
-};
+use crate::drone::{DroneNetwork, StationArrays};
+use crate::execution::{CrossSegmentEdge, CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool};
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
 use tracing::info_span;
@@ -63,27 +61,63 @@ pub struct World {
     // Drone logistics
     drone_networks: Vec<DroneNetwork>,
     station_arrays: StationArrays,
-    flight_arrays: FlightArrays,
     current_tick: Ticks,
 
     // Parallel execution
     dependency_graph: SegmentDependencyGraph,
-    parallel_config: ParallelConfig,
+    /// Thread pool for parallel execution. None = sequential execution.
+    pool: Option<ThreadPool>,
 }
 
 impl World {
-    /// Creates a new empty world.
-    pub fn new() -> Self {
+    /// Creates a new world with the specified number of worker threads.
+    ///
+    /// # Arguments
+    /// * `thread_count` - Number of worker threads. 0 = auto-detect, 1 = sequential (no pool).
+    pub fn new_with_threads(thread_count: usize) -> Self {
+        let effective_count = if thread_count == 0 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+        } else {
+            thread_count
+        };
+
+        let pool = if effective_count > 1 {
+            Some(ThreadPool::new(effective_count))
+        } else {
+            None
+        };
+
         Self {
             segments: Vec::new(),
             power_networks: Vec::new(),
             drone_networks: Vec::new(),
             station_arrays: StationArrays::new(),
-            flight_arrays: FlightArrays::new(),
             current_tick: 0,
             dependency_graph: SegmentDependencyGraph::new(),
-            parallel_config: ParallelConfig::new(),
+            pool,
         }
+    }
+
+    /// Creates a new world with auto-detected parallelism.
+    pub fn new() -> Self {
+        Self::new_with_threads(0)
+    }
+
+    /// Creates a new world with sequential execution (no thread pool).
+    pub fn new_sequential() -> Self {
+        Self::new_with_threads(1)
+    }
+
+    /// Returns whether parallel execution is enabled.
+    pub fn is_parallel(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// Returns the number of worker threads, or 1 if sequential.
+    pub fn thread_count(&self) -> usize {
+        self.pool.as_ref().map(|p| p.thread_count()).unwrap_or(1)
     }
 
     /// Adds a segment to the world and returns its ID.
@@ -237,11 +271,6 @@ impl World {
         &mut self.station_arrays
     }
 
-    /// Returns a reference to the flight arrays.
-    pub fn flight_arrays(&self) -> &FlightArrays {
-        &self.flight_arrays
-    }
-
     /// Returns the number of drone networks.
     pub fn drone_network_count(&self) -> usize {
         self.drone_networks.len()
@@ -366,16 +395,6 @@ impl World {
         self.dependency_graph.remove_edge(edge_id);
     }
 
-    /// Sets the parallel execution configuration.
-    pub fn set_parallel_config(&mut self, config: ParallelConfig) {
-        self.parallel_config = config;
-    }
-
-    /// Returns the current parallel configuration.
-    pub fn parallel_config(&self) -> &ParallelConfig {
-        &self.parallel_config
-    }
-
     /// Returns the number of execution waves.
     ///
     /// Segments in the same wave can run in parallel. Call after adding all
@@ -426,9 +445,9 @@ impl World {
 
         // =====================================================================
         // PHASE 2: Parallel Execution
-        // Segments and drone networks can run concurrently with std::thread::scope
+        // Segments and drone networks can run concurrently with thread pool
         // =====================================================================
-        let outputs = if self.parallel_config.enabled {
+        let outputs = if self.pool.is_some() {
             self.run_phase2_parallel()
         } else {
             self.run_segments_phase();
@@ -514,14 +533,12 @@ impl World {
             network.ingest_capacity_updates(&network_capacity);
 
             // Process requests and collect responses/pickups
-            let (responses, pickups) =
-                network.process_requests(&network_requests, &mut self.flight_arrays);
+            let (responses, pickups) = network.process_requests(&network_requests);
             outputs.responses.extend(responses);
             outputs.pickups.extend(pickups);
 
             // Advance flights and collect deliveries/returns
-            let (cargo_deliveries, drone_returns) =
-                network.advance_flights(&mut self.flight_arrays, self.current_tick);
+            let (cargo_deliveries, drone_returns) = network.advance_flights(self.current_tick);
 
             outputs.cargo.extend(cargo_deliveries);
             outputs.returns.extend(drone_returns);
@@ -556,7 +573,6 @@ impl World {
     /// with the segment phase.
     fn run_drone_networks_with_pending(
         drone_networks: &mut [DroneNetwork],
-        flight_arrays: &mut FlightArrays,
         collected: CollectedPending,
         current_tick: Ticks,
     ) -> NetworkOutputs {
@@ -587,13 +603,12 @@ impl World {
             network.ingest_capacity_updates(&network_capacity);
 
             // Process requests and collect responses/pickups
-            let (responses, pickups) = network.process_requests(&network_requests, flight_arrays);
+            let (responses, pickups) = network.process_requests(&network_requests);
             outputs.responses.extend(responses);
             outputs.pickups.extend(pickups);
 
             // Advance flights and collect deliveries/returns
-            let (cargo_deliveries, drone_returns) =
-                network.advance_flights(flight_arrays, current_tick);
+            let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
 
             outputs.cargo.extend(cargo_deliveries);
             outputs.returns.extend(drone_returns);
@@ -624,9 +639,8 @@ impl World {
         let segments = &mut self.segments;
         let dependency_graph = &mut self.dependency_graph;
         let drone_networks = &mut self.drone_networks;
-        let flight_arrays = &mut self.flight_arrays;
         let current_tick = self.current_tick;
-        let parallel_config = &self.parallel_config;
+        let thread_count = self.pool.as_ref().map(|p| p.thread_count()).unwrap_or(1);
 
         std::thread::scope(|scope| {
             // Thread A: Segment phase
@@ -647,17 +661,15 @@ impl World {
 
                 for wave in waves {
                     // Transfer items from previous waves
-                    // Note: We inline this since we can't access dependency_graph edges
-                    // during parallel segment execution. The edge data was already computed.
                     Self::transfer_cross_segment_items_inline(segments, dependency_graph, &wave);
 
-                    // Run segments in wave
-                    if parallel_config.enabled && wave.len() > 1 {
+                    // Run segments in wave (use thread count for parallel decision)
+                    if thread_count > 1 && wave.len() > 1 {
                         Self::run_wave_parallel_inline(
                             segments,
                             &wave,
                             &satisfactions,
-                            parallel_config,
+                            thread_count,
                         );
                     } else {
                         for seg_id in &wave {
@@ -681,12 +693,7 @@ impl World {
             // Thread B: Drone network phase
             let network_handle = scope.spawn(|| {
                 let _span = info_span!("drone_networks_phase").entered();
-                Self::run_drone_networks_with_pending(
-                    drone_networks,
-                    flight_arrays,
-                    collected,
-                    current_tick,
-                )
+                Self::run_drone_networks_with_pending(drone_networks, collected, current_tick)
             });
 
             // Wait for segment thread (drone thread returns the outputs)
@@ -764,7 +771,7 @@ impl World {
         segments: &mut [Segment],
         wave: &[SegmentId],
         satisfactions: &[u64],
-        parallel_config: &ParallelConfig,
+        thread_count: usize,
     ) {
         let mut sorted_indices: Vec<usize> = wave.iter().map(|id| id.0).collect();
         sorted_indices.sort_unstable();
@@ -792,10 +799,8 @@ impl World {
             }
         }
 
-        let thread_count = parallel_config
-            .effective_thread_count()
-            .min(segment_refs.len());
-        let chunk_size = segment_refs.len().div_ceil(thread_count);
+        let effective_threads = thread_count.min(segment_refs.len());
+        let chunk_size = segment_refs.len().div_ceil(effective_threads);
 
         std::thread::scope(|scope| {
             for chunk in segment_refs.chunks_mut(chunk_size) {
@@ -891,7 +896,7 @@ impl World {
             self.transfer_cross_segment_items(&wave);
 
             // 2. Run all segments in this wave
-            if self.parallel_config.enabled && wave.len() > 1 {
+            if self.is_parallel() && wave.len() > 1 {
                 self.run_wave_parallel(&wave, &satisfactions);
             } else {
                 self.run_wave_sequential(&wave, &satisfactions);
@@ -906,7 +911,7 @@ impl World {
     ///
     /// Sets network satisfactions, fills station power buffers, emits wake events,
     /// and runs the segment's execution step.
-    fn prepare_and_run_segment(segment: &mut Segment, satisfactions: &[u64]) {
+    pub fn prepare_and_run_segment(segment: &mut Segment, satisfactions: &[u64]) {
         segment.set_network_satisfactions(satisfactions);
 
         let woken = segment
@@ -938,6 +943,9 @@ impl World {
     /// Segments are sorted by index to enable safe `split_at_mut` partitioning,
     /// then chunked across available threads.
     fn run_wave_parallel(&mut self, wave: &[SegmentId], satisfactions: &[u64]) {
+        // Get thread count before borrowing segments
+        let pool_thread_count = self.thread_count();
+
         // Sort segment indices for split_at_mut partitioning
         let mut sorted_indices: Vec<usize> = wave.iter().map(|id| id.0).collect();
         sorted_indices.sort_unstable();
@@ -968,10 +976,7 @@ impl World {
         }
 
         // Chunk and spawn threads
-        let thread_count = self
-            .parallel_config
-            .effective_thread_count()
-            .min(segment_refs.len());
+        let thread_count = pool_thread_count.min(segment_refs.len());
         let chunk_size = segment_refs.len().div_ceil(thread_count);
 
         std::thread::scope(|scope| {
@@ -1052,14 +1057,14 @@ impl World {
 
     /// Generates power for all networks, optionally in parallel.
     ///
-    /// When `parallel_config.enabled` is true and there are 2+ networks,
+    /// When the thread pool is enabled and there are 2+ networks,
     /// uses `std::thread::scope` to parallelize generation across networks.
     fn generate_power_networks(&mut self) {
         if self.power_networks.is_empty() {
             return;
         }
 
-        if self.parallel_config.enabled && self.power_networks.len() >= 2 {
+        if self.is_parallel() && self.power_networks.len() >= 2 {
             self.generate_power_networks_parallel();
         } else {
             for network in &mut self.power_networks {
@@ -1073,7 +1078,7 @@ impl World {
     /// Each network is assigned to a thread; threads are automatically joined
     /// when the scope exits. Networks are chunked to respect thread count limits.
     fn generate_power_networks_parallel(&mut self) {
-        let thread_count = self.parallel_config.effective_thread_count();
+        let thread_count = self.thread_count();
         let networks = &mut self.power_networks;
 
         std::thread::scope(|s| {

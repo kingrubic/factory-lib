@@ -302,9 +302,9 @@ fn production_chain_produces_items() {
     // - Processors need 1 A and 1 B, and sources each produce 1 per output
     // - So processors should produce 1 C each per cycle after initial pipeline fill
     // After pipeline stabilizes (around tick 10-15), we should see steady production
-    println!(
-        "Storage accumulated {} items of type C after 100 ticks",
-        storage_items
+    assert!(
+        storage_items > 0,
+        "Storage should have accumulated items after 100 ticks"
     );
 }
 

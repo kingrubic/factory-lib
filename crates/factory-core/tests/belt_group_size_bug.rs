@@ -21,15 +21,6 @@ fn test_group_size_intermediate_items() {
     let stack2 = Stack::new(2, 1);
     assert!(belt.add_item(stack2));
 
-    // Check group sizes
-    println!("After adding 2 different items:");
-    for (i, (stack, _, group_size)) in belt.items_iter().enumerate() {
-        println!(
-            "  Item {}: type={}, group_size={}",
-            i, stack.item_type, group_size
-        );
-    }
-
     // Move belt again
     belt.run_with_endpoints(1, factory_core::logistics::BeltEndpoints::disconnected());
 
@@ -37,17 +28,8 @@ fn test_group_size_intermediate_items() {
     let stack3 = Stack::new(3, 1);
     assert!(belt.add_item(stack3));
 
-    println!("\nAfter adding 3 different items:");
-    for (i, (stack, _, group_size)) in belt.items_iter().enumerate() {
-        println!(
-            "  Item {}: type={}, group_size={}",
-            i, stack.item_type, group_size
-        );
-    }
-
     // Check the invariant: HEAD and TAIL must have group_size=3 (intermediate can be stale)
     let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
-    println!("\nGroup sizes: {:?}", group_sizes);
 
     assert_eq!(group_sizes[0], 3, "Head should have group_size=3");
     assert_eq!(group_sizes[2], 3, "Tail should have group_size=3");
@@ -62,16 +44,12 @@ fn test_group_size_after_many_additions() {
     for i in 0..10 {
         let stack = Stack::new((i + 1) as u16, 1);
         assert!(belt.add_item(stack));
-        println!("Added item {} (type {})", i + 1, i + 1);
 
         // Move belt one slot to make empty_space_back = ITEM_SIZE (spacing = 0 for next item)
         belt.run_with_endpoints(1, factory_core::logistics::BeltEndpoints::disconnected());
 
-        // Print group sizes after each addition
-        let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
-        println!("  Group sizes after {} items: {:?}", i + 1, group_sizes);
-
         // Check the invariant: HEAD and TAIL must be correct (intermediate items can be stale)
+        let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
         let expected_group_size = (i + 1) as u32;
         let head_group_size = group_sizes[0];
         let tail_group_size = group_sizes[group_sizes.len() - 1];
@@ -103,9 +81,10 @@ fn test_potential_underflow_with_stale_group_size() {
         belt.run_with_endpoints(1, BeltEndpoints::disconnected());
     }
 
-    println!("Built group of 30 items");
     let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
-    println!("Group sizes: {:?}", group_sizes);
+    assert_eq!(group_sizes.len(), 30, "Should have 30 items");
+    assert_eq!(group_sizes[0], 30, "Head should have group_size=30");
+    assert_eq!(group_sizes[29], 30, "Tail should have group_size=30");
 
     // Now try to use append_stack_from_connection which uses tail group_size
     // If group_size is stale, this might cause issues
@@ -116,7 +95,10 @@ fn test_potential_underflow_with_stale_group_size() {
     let endpoints = BeltEndpoints::new(Some(&mut output_conn), None);
     belt.run_with_endpoints(10, endpoints);
 
-    println!("After append_stack_from_connection:");
-    let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
-    println!("Group sizes: {:?}", group_sizes);
+    // Verify belt is still in a valid state
+    let final_group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
+    assert!(
+        !final_group_sizes.is_empty(),
+        "Belt should still have items"
+    );
 }

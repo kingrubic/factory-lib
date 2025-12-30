@@ -6,7 +6,6 @@
 //! Both segments share the same power network (with 2x capacity)
 //! to test parallel power distribution.
 
-use factory_core::execution::ParallelConfig;
 use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
@@ -257,7 +256,7 @@ fn create_power_network_2x() -> PowerNetwork {
 
 #[test]
 fn parallel_segments_produce_identical_results_per_tick() {
-    let mut world = World::new();
+    let mut world = World::new_with_threads(2);
 
     // Create shared power network with 2x capacity
     let network_id = world.add_power_network(create_power_network_2x());
@@ -268,9 +267,6 @@ fn parallel_segments_produce_identical_results_per_tick() {
 
     let seg_0_id = world.add_segment(segment_0);
     let seg_1_id = world.add_segment(segment_1);
-
-    // Enable parallel execution
-    world.set_parallel_config(ParallelConfig::with_threads(2));
 
     // Verify wave count - independent segments should be in wave 0
     assert_eq!(
@@ -308,11 +304,6 @@ fn parallel_segments_produce_identical_results_per_tick() {
         "Segments should have produced items, got {}",
         final_storage
     );
-
-    println!(
-        "Both segments produced {} items after 100 ticks (deterministic)",
-        final_storage
-    );
 }
 
 #[test]
@@ -320,11 +311,10 @@ fn parallel_execution_matches_sequential() {
     // Run the same scenario sequentially and in parallel, verify same results
 
     // Sequential run
-    let mut world_seq = World::new();
+    let mut world_seq = World::new_sequential();
     let network_id_seq = world_seq.add_power_network(create_power_network_2x());
     let seg_0_id_seq = world_seq.add_segment(build_production_segment(network_id_seq));
     let seg_1_id_seq = world_seq.add_segment(build_production_segment(network_id_seq));
-    world_seq.set_parallel_config(ParallelConfig::sequential());
 
     for _ in 0..100 {
         world_seq.run();
@@ -334,11 +324,10 @@ fn parallel_execution_matches_sequential() {
     let seq_storage_1 = world_seq.segment(seg_1_id_seq).unwrap().storages()[0].total_item_count();
 
     // Parallel run
-    let mut world_par = World::new();
+    let mut world_par = World::new_with_threads(2);
     let network_id_par = world_par.add_power_network(create_power_network_2x());
     let seg_0_id_par = world_par.add_segment(build_production_segment(network_id_par));
     let seg_1_id_par = world_par.add_segment(build_production_segment(network_id_par));
-    world_par.set_parallel_config(ParallelConfig::with_threads(2));
 
     for _ in 0..100 {
         world_par.run();
@@ -357,10 +346,5 @@ fn parallel_execution_matches_sequential() {
         seq_storage_1, par_storage_1,
         "Segment 1: sequential {} vs parallel {}",
         seq_storage_1, par_storage_1
-    );
-
-    println!(
-        "Sequential and parallel execution produced identical results: {} items each",
-        seq_storage_0
     );
 }

@@ -32,7 +32,8 @@ pub type DroneReturnBatch = Vec<(SegmentId, DroneReturn)>;
 /// in the same network. Each network tracks its own current tick for scheduling.
 ///
 /// The network maintains an authoritative supplier cache for matching demand
-/// requests to the closest suitable suppliers.
+/// requests to the closest suitable suppliers, and owns its own FlightArrays
+/// for tracking in-flight drones (enabling parallel network processing).
 #[derive(Debug)]
 pub struct DroneNetwork {
     /// Network identifier.
@@ -42,6 +43,8 @@ pub struct DroneNetwork {
     /// Authoritative supplier cache for this network.
     /// Updated at sync barrier from segment capacity broadcasts.
     supplier_cache: SupplierCache,
+    /// Network-local flight tracking (SoA storage for in-flight drones).
+    flight_arrays: FlightArrays,
 }
 
 impl DroneNetwork {
@@ -51,7 +54,18 @@ impl DroneNetwork {
             id,
             current_tick: 0,
             supplier_cache: SupplierCache::new(),
+            flight_arrays: FlightArrays::new(),
         }
+    }
+
+    /// Returns a reference to the flight arrays.
+    pub fn flight_arrays(&self) -> &FlightArrays {
+        &self.flight_arrays
+    }
+
+    /// Returns a mutable reference to the flight arrays.
+    pub fn flight_arrays_mut(&mut self) -> &mut FlightArrays {
+        &mut self.flight_arrays
     }
 
     /// Returns the network ID.
@@ -106,7 +120,6 @@ impl DroneNetwork {
     pub fn process_requests(
         &mut self,
         requests: &[LogisticsRequest],
-        flights: &mut FlightArrays,
     ) -> (Vec<(SegmentId, LogisticsResponse)>, CargoPickupBatch) {
         let mut responses = Vec::with_capacity(requests.len());
         let mut pickups = Vec::with_capacity(requests.len());
@@ -117,7 +130,7 @@ impl DroneNetwork {
                 continue;
             }
 
-            let (response, pickup) = self.process_single_request(request, flights);
+            let (response, pickup) = self.process_single_request(request);
 
             responses.push((request.demander.segment_id, response));
             if let Some(p) = pickup {
@@ -133,7 +146,6 @@ impl DroneNetwork {
     fn process_single_request(
         &mut self,
         request: &LogisticsRequest,
-        flights: &mut FlightArrays,
     ) -> (LogisticsResponse, Option<(SegmentId, CargoPickup)>) {
         // Find closest supplier with sufficient capacity
         let supplier_match = self.supplier_cache.find_supplier(
@@ -182,7 +194,7 @@ impl DroneNetwork {
         let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
 
         // Create flight record
-        let flight_id = flights.start_flight(
+        let flight_id = self.flight_arrays.start_flight(
             request.demander, // owner (drone returns here after delivery)
             supplier_id,      // from (pickup location)
             request.demander, // to (delivery destination)
@@ -232,7 +244,6 @@ impl DroneNetwork {
     /// Returns cargo deliveries and drone returns to route to destination segments.
     pub fn advance_flights(
         &mut self,
-        flights: &mut FlightArrays,
         current_tick: Ticks,
     ) -> (CargoDeliveryBatch, DroneReturnBatch) {
         use crate::drone::flight::DroneFlightState;
@@ -241,18 +252,18 @@ impl DroneNetwork {
         let mut drone_returns = Vec::new();
 
         // Process outbound arrivals (drones reaching destination)
-        let arrived = flights.process_outbound_arrivals(current_tick);
+        let arrived = self.flight_arrays.process_outbound_arrivals(current_tick);
         for flight_id in arrived {
-            let Some(dest_station) = flights.to_station(flight_id) else {
+            let Some(dest_station) = self.flight_arrays.to_station(flight_id) else {
                 continue;
             };
-            let Some(dest_slot) = flights.dest_slot(flight_id) else {
+            let Some(dest_slot) = self.flight_arrays.dest_slot(flight_id) else {
                 continue;
             };
-            let Some(item_type) = flights.item_type(flight_id) else {
+            let Some(item_type) = self.flight_arrays.item_type(flight_id) else {
                 continue;
             };
-            let Some(quantity) = flights.quantity(flight_id) else {
+            let Some(quantity) = self.flight_arrays.quantity(flight_id) else {
                 continue;
             };
 
@@ -268,16 +279,18 @@ impl DroneNetwork {
             ));
 
             // Use stored travel time for return journey (same as outbound)
-            let travel_ticks = flights.travel_ticks(flight_id).unwrap_or(1);
+            let travel_ticks = self.flight_arrays.travel_ticks(flight_id).unwrap_or(1);
             let return_arrival = current_tick.wrapping_add(travel_ticks);
 
             // Transition flight to returning state
-            flights.set_state(flight_id, DroneFlightState::Returning);
-            flights.set_arrival_tick(flight_id, return_arrival);
+            self.flight_arrays
+                .set_state(flight_id, DroneFlightState::Returning);
+            self.flight_arrays
+                .set_arrival_tick(flight_id, return_arrival);
         }
 
         // Process return arrivals (drones returning to owner)
-        let completed = flights.process_return_arrivals(current_tick);
+        let completed = self.flight_arrays.process_return_arrivals(current_tick);
         for flight in completed {
             // Create drone return notification for owner segment
             drone_returns.push((
@@ -288,7 +301,7 @@ impl DroneNetwork {
             ));
 
             // Complete the flight (free the slot)
-            flights.complete_flight(flight.flight_id);
+            self.flight_arrays.complete_flight(flight.flight_id);
         }
 
         (cargo_deliveries, drone_returns)
@@ -580,7 +593,6 @@ mod tests {
         use factory_types::{GlobalStationId, RequestId, SegmentLocalStationId};
 
         let mut network = DroneNetwork::new(DroneNetworkId(0));
-        let mut flights = FlightArrays::new();
 
         // Set up supplier cache with two suppliers at different distances
         let supplier_near = GlobalStationId {
@@ -633,7 +645,7 @@ mod tests {
             drone_speed: 10.0,
         };
 
-        let (responses, pickups) = network.process_requests(&[request], &mut flights);
+        let (responses, pickups) = network.process_requests(&[request]);
 
         assert_eq!(responses.len(), 1);
         let (segment_id, response) = &responses[0];
@@ -656,7 +668,7 @@ mod tests {
         }
 
         // Verify a flight was created
-        assert_eq!(flights.active_count(), 1);
+        assert_eq!(network.flight_arrays().active_count(), 1);
 
         // Verify a pickup was generated for the supplier
         assert_eq!(pickups.len(), 1);
@@ -671,7 +683,6 @@ mod tests {
         use factory_types::{GlobalStationId, RequestId, SegmentLocalStationId};
 
         let mut network = DroneNetwork::new(DroneNetworkId(0));
-        let mut flights = FlightArrays::new();
 
         // Empty cache - no suppliers
 
@@ -693,7 +704,7 @@ mod tests {
             drone_speed: 10.0,
         };
 
-        let (responses, pickups) = network.process_requests(&[request], &mut flights);
+        let (responses, pickups) = network.process_requests(&[request]);
 
         assert_eq!(responses.len(), 1);
         let (_, response) = &responses[0];
@@ -713,7 +724,7 @@ mod tests {
         }
 
         // No flight should be created
-        assert_eq!(flights.active_count(), 0);
+        assert_eq!(network.flight_arrays().active_count(), 0);
 
         // No pickups for rejected request
         assert_eq!(pickups.len(), 0);
@@ -725,7 +736,6 @@ mod tests {
         use factory_types::{GlobalStationId, RequestId, SegmentLocalStationId};
 
         let mut network = DroneNetwork::new(DroneNetworkId(0));
-        let mut flights = FlightArrays::new();
 
         // Set up a supplier with only 15 items
         let supplier = GlobalStationId {
@@ -783,7 +793,7 @@ mod tests {
             },
         ];
 
-        let (responses, pickups) = network.process_requests(&requests, &mut flights);
+        let (responses, pickups) = network.process_requests(&requests);
 
         // Should have 2 responses
         assert_eq!(responses.len(), 2);
@@ -810,7 +820,7 @@ mod tests {
         assert_eq!(pickups.len(), 1);
 
         // Only one flight should have been created
-        assert_eq!(flights.active_count(), 1);
+        assert_eq!(network.flight_arrays().active_count(), 1);
     }
 
     #[test]
@@ -820,7 +830,6 @@ mod tests {
         use factory_types::{GlobalStationId, RequestId, SegmentLocalStationId};
 
         let mut network = DroneNetwork::new(DroneNetworkId(0));
-        let mut flights = FlightArrays::new();
 
         // Set up supplier at distance 100 from origin
         // With drone_speed = 10, travel_ticks = ceil(100/10) = 10
@@ -861,7 +870,7 @@ mod tests {
 
         // Process request at tick 0
         network.set_tick(0);
-        let (responses, _) = network.process_requests(&[request], &mut flights);
+        let (responses, _) = network.process_requests(&[request]);
 
         // Verify request was fulfilled
         assert_eq!(responses.len(), 1);
@@ -879,27 +888,33 @@ mod tests {
         };
 
         // Verify flight is outbound with correct arrival_tick and travel_ticks
-        assert_eq!(flights.state(flight_id), Some(DroneFlightState::Outbound));
-        assert_eq!(flights.arrival_tick(flight_id), Some(10));
-        assert_eq!(flights.travel_ticks(flight_id), Some(10));
+        assert_eq!(
+            network.flight_arrays().state(flight_id),
+            Some(DroneFlightState::Outbound)
+        );
+        assert_eq!(network.flight_arrays().arrival_tick(flight_id), Some(10));
+        assert_eq!(network.flight_arrays().travel_ticks(flight_id), Some(10));
 
         // Advance to tick 10: outbound arrives, return journey starts
-        let (cargo_deliveries, drone_returns) = network.advance_flights(&mut flights, 10);
+        let (cargo_deliveries, drone_returns) = network.advance_flights(10);
 
         // Verify cargo was delivered
         assert_eq!(cargo_deliveries.len(), 1);
         assert_eq!(drone_returns.len(), 0); // Not returned yet
 
         // Verify flight is now returning with arrival at tick 20 (10 + 10)
-        assert_eq!(flights.state(flight_id), Some(DroneFlightState::Returning));
         assert_eq!(
-            flights.arrival_tick(flight_id),
+            network.flight_arrays().state(flight_id),
+            Some(DroneFlightState::Returning)
+        );
+        assert_eq!(
+            network.flight_arrays().arrival_tick(flight_id),
             Some(20),
             "Return arrival should be at tick 20 (10 + travel_ticks 10)"
         );
 
         // Advance to tick 20: drone returns
-        let (cargo_deliveries, drone_returns) = network.advance_flights(&mut flights, 20);
+        let (cargo_deliveries, drone_returns) = network.advance_flights(20);
 
         // Verify drone returned
         assert_eq!(cargo_deliveries.len(), 0);
@@ -907,6 +922,6 @@ mod tests {
         assert_eq!(drone_returns[0].1.owner_station, demander);
 
         // Flight should be completed
-        assert!(!flights.is_active(flight_id));
+        assert!(!network.flight_arrays().is_active(flight_id));
     }
 }

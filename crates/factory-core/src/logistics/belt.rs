@@ -732,8 +732,10 @@ impl Belt {
         }
     }
 
-    #[cfg(debug_assertions)]
-    /// Verifies the internal invariants of the belt, panicking in debug builds when something is inconsistent.
+    /// Verifies the internal invariants of the belt, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
         debug_assert!(self.empty_space_front <= self.length);
         debug_assert!(self.empty_space_back <= self.length);
@@ -764,6 +766,11 @@ impl Belt {
 
         debug_assert_eq!(cur_pos + self.empty_space_back, self.length);
     }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 #[cfg(test)]
@@ -1424,13 +1431,7 @@ mod tests {
         );
         // NOTE: The following assertion documents the BUG - tail has stale group_size
         // Once the bug is fixed, this should also be 2
-        let tail_group_size = belt.items[1].group_size;
-        println!(
-            "After drain: len={}, head.group_size={}, tail.group_size={}",
-            belt.items.len(),
-            belt.items[0].group_size,
-            tail_group_size
-        );
+        let _tail_group_size = belt.items[1].group_size;
 
         // Now feed items from an input connection - this triggers the bug!
         // append_stack_from_connection will read tail_group_size and compute:
@@ -1500,13 +1501,6 @@ mod tests {
                     );
                 }
             }
-
-            println!(
-                "Cycle {}: belt.len={}, output.count={}",
-                cycle,
-                belt.items.len(),
-                output.buffered_item_count()
-            );
         }
 
         #[cfg(debug_assertions)]

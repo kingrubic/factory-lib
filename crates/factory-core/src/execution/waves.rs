@@ -262,63 +262,6 @@ impl SegmentDependencyGraph {
         self.dirty = false;
     }
 }
-
-// =============================================================================
-// Parallel Configuration
-// =============================================================================
-
-/// Configuration for parallel segment execution.
-#[derive(Debug, Clone)]
-pub struct ParallelConfig {
-    /// Number of threads to use. 0 = auto-detect (use available parallelism).
-    pub thread_count: usize,
-    /// Whether parallel execution is enabled.
-    pub enabled: bool,
-}
-
-impl Default for ParallelConfig {
-    fn default() -> Self {
-        Self {
-            thread_count: 0,
-            enabled: true,
-        }
-    }
-}
-
-impl ParallelConfig {
-    /// Creates a new parallel config with default settings.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a config with parallel execution disabled (sequential only).
-    pub fn sequential() -> Self {
-        Self {
-            thread_count: 1,
-            enabled: false,
-        }
-    }
-
-    /// Creates a config with a specific thread count.
-    pub fn with_threads(thread_count: usize) -> Self {
-        Self {
-            thread_count,
-            enabled: true,
-        }
-    }
-
-    /// Returns the effective thread count (resolves 0 to available parallelism).
-    pub fn effective_thread_count(&self) -> usize {
-        if self.thread_count == 0 {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-        } else {
-            self.thread_count
-        }
-    }
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -444,18 +387,5 @@ mod tests {
         assert_eq!(items[1].item_type, 2);
 
         assert!(!edge.has_pending_items());
-    }
-
-    #[test]
-    fn parallel_config_defaults() {
-        let config = ParallelConfig::new();
-        assert!(config.enabled);
-        assert_eq!(config.thread_count, 0); // Auto-detect
-
-        let seq = ParallelConfig::sequential();
-        assert!(!seq.enabled);
-
-        let fixed = ParallelConfig::with_threads(4);
-        assert_eq!(fixed.effective_thread_count(), 4);
     }
 }

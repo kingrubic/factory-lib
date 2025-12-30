@@ -347,11 +347,6 @@ fn drone_transfers_items_between_segments() {
         POWER_SCALE,
         "Power network 1 should have 100% satisfaction"
     );
-
-    println!(
-        "Drone successfully transferred {} items to demander",
-        demander_items
-    );
 }
 
 #[test]
@@ -443,10 +438,5 @@ fn multi_segment_production_chain() {
         demander_f_items > 0,
         "Demander for F should have items, got {}",
         demander_f_items
-    );
-
-    println!(
-        "Multi-segment drone logistics working: C demander={}, F demander={}",
-        demander_c_items, demander_f_items
     );
 }

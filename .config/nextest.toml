@@ -1,0 +1,18 @@
+# Nextest configuration for factory-lib
+# https://nexte.st/book/configuration.html
+#
+# To run tests with sanity checks enabled:
+#   cargo nextest run --features sanity-check
+#
+# The CI and pre-commit hooks pass --features sanity-check automatically.
+
+[profile.default]
+# Fail fast on first test failure
+fail-fast = true
+# Number of retries for flaky tests (0 = no retries)
+retries = 0
+
+[profile.ci]
+# CI profile: don't fail fast so we see all failures
+fail-fast = false
+retries = 0

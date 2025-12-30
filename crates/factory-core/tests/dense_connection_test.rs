@@ -34,19 +34,12 @@ fn dense_connection_50_inputs() {
     let segment_id = world.add_segment(segment);
 
     // Run for many ticks to trigger potential bugs
-    for tick in 0..SIMULATION_TICKS {
-        if tick % 500 == 0 {
-            println!("Tick {}", tick);
-        }
+    for _ in 0..SIMULATION_TICKS {
         world.run();
     }
 
     // Check that we didn't crash and produced something
     let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
-    println!(
-        "Storage accumulated {} items after {} ticks",
-        storage_items, SIMULATION_TICKS
-    );
 
     // With 50 producers each producing 1 item per 10 ticks,
     // and a processor that consumes all 50 to make 1 output per 10 ticks,
@@ -68,19 +61,12 @@ fn dense_connection_various_belt_speeds() {
     let segment_id = world.add_segment(segment);
 
     // Run for many ticks
-    for tick in 0..SIMULATION_TICKS {
-        if tick % 500 == 0 {
-            println!("Tick {}", tick);
-        }
+    for _ in 0..SIMULATION_TICKS {
         world.run();
     }
 
     // Check that we didn't crash and produced something
     let storage_items = world.segment(segment_id).unwrap().storages()[0].total_item_count();
-    println!(
-        "Storage accumulated {} items after {} ticks with various belt speeds",
-        storage_items, SIMULATION_TICKS
-    );
 
     assert!(
         storage_items > 0,
