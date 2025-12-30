@@ -192,11 +192,24 @@ impl Belt {
     fn pop_front_entry(&mut self, update_back_space: bool) -> Option<BeltItem> {
         let item = self.items.pop_front()?;
 
-        if item.group_size > 1
-            && let Some(next_item) = self.items.front_mut()
-        {
-            // Promotion logic: the next physical item becomes the new group head and inherits the shrunk group size.
-            next_item.group_size = item.group_size - 1;
+        if item.group_size > 1 {
+            let new_group_size = item.group_size - 1;
+
+            // Update new head (now at index 0 after pop)
+            if let Some(new_head) = self.items.front_mut() {
+                new_head.group_size = new_group_size;
+            }
+
+            // Update tail (at index group_size - 2, since we popped one item)
+            // This maintains O(1) by only updating head and tail, not the entire group.
+            // Middle items may have stale values, but they get corrected when they
+            // become head or tail.
+            let tail_index = (item.group_size - 2) as usize;
+            if tail_index > 0
+                && let Some(tail) = self.items.get_mut(tail_index)
+            {
+                tail.group_size = new_group_size;
+            }
         }
 
         self.empty_space_front = match item.next_item_dist {
@@ -1354,6 +1367,205 @@ mod tests {
 
         #[cfg(debug_assertions)]
         belt.sanity_check();
+    }
+
+    /// Regression test: pop_front_entry only updates the new head's group_size,
+    /// leaving the tail's group_size stale. When append_stack_from_connection
+    /// reads tail.group_size, it can be larger than items.len(), causing underflow.
+    ///
+    /// Scenario:
+    /// 1. Create group of 3: [A(g=3), B(g=3), C(g=3)]
+    /// 2. Pop A via output → [B(g=2), C(g=3)] ← C has stale group_size!
+    /// 3. append_stack_from_connection reads tail_group_size=3, but len=2
+    /// 4. group_head_index = 2 - 3 → UNDERFLOW!
+    #[test]
+    fn group_size_consistency_after_partial_drain() {
+        let mut belt = belt_with_slots(6, ITEM_SIZE);
+
+        // Build a group of 3 items at the front
+        // Add items back-to-back so they form a contiguous group
+        assert!(belt.add_item(sample_stack(1)));
+        run_distance(&mut belt, slot_distance(1)); // Create space for next item
+        assert!(belt.add_item(sample_stack(2)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(3)));
+
+        // Run to compact them at the front
+        belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.items.len(), 3);
+
+        // Verify they're in a group
+        assert_eq!(belt.items[0].group_size, 3);
+        assert_eq!(belt.items[1].group_size, 3);
+        assert_eq!(belt.items[2].group_size, 3);
+
+        // Drain one item via output connection
+        let mut output = BufferedInputConnection::new(10, None);
+        belt.run_with_endpoints(
+            0, // zero ticks, just transfer
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        assert_eq!(output.buffered_item_count(), 1);
+        assert_eq!(belt.items.len(), 2);
+
+        // BUG: After pop_front_entry, head has group_size=2, but tail still has group_size=3!
+        // This is the inconsistency that causes the underflow.
+        // Verify the expected (buggy) state:
+        assert_eq!(
+            belt.items[0].group_size, 2,
+            "head should have updated group_size"
+        );
+        // NOTE: The following assertion documents the BUG - tail has stale group_size
+        // Once the bug is fixed, this should also be 2
+        let tail_group_size = belt.items[1].group_size;
+        println!(
+            "After drain: len={}, head.group_size={}, tail.group_size={}",
+            belt.items.len(),
+            belt.items[0].group_size,
+            tail_group_size
+        );
+
+        // Now feed items from an input connection - this triggers the bug!
+        // append_stack_from_connection will read tail_group_size and compute:
+        // group_head_index = items.len() - tail_group_size = 2 - 3 = UNDERFLOW!
+        let mut input = BufferedOutputConnection::new(10, 1, None);
+        assert!(Connection::accept_stack(&mut input, &Stack::new(99, 1)));
+
+        // This should not panic (but it does with the bug)
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    /// Test group_size consistency through multiple drain/fill cycles.
+    /// This catches issues where group_size divergence accumulates.
+    #[test]
+    fn group_size_consistency_multiple_cycles() {
+        use crate::logistics::buffer::Buffer;
+
+        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        let mut output = BufferedInputConnection::new(100, None);
+        let mut input = BufferedOutputConnection::new(100, 1, None);
+
+        // Fill input with items to feed (use buffer_push for BufferedOutputConnection)
+        for i in 0..20u16 {
+            input.buffer_push(i, 1);
+        }
+
+        // Repeatedly:
+        // 1. Feed items from input
+        // 2. Let them compact at front
+        // 3. Drain some from output
+        // 4. Feed more items
+        for cycle in 0..10 {
+            // Feed items
+            belt.run_with_endpoints(
+                1,
+                BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+            );
+
+            // Compact at front
+            belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
+
+            // Drain some items
+            if belt.peek_front_stack().is_some() {
+                belt.run_with_endpoints(
+                    0,
+                    BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+                );
+            }
+
+            // Verify group_size consistency
+            if !belt.items.is_empty() {
+                let len = belt.items.len();
+                for (idx, item) in belt.items.iter().enumerate() {
+                    assert!(
+                        item.group_size as usize <= len,
+                        "cycle {}: item[{}].group_size={} > len={}",
+                        cycle,
+                        idx,
+                        item.group_size,
+                        len
+                    );
+                }
+            }
+
+            println!(
+                "Cycle {}: belt.len={}, output.count={}",
+                cycle,
+                belt.items.len(),
+                output.buffered_item_count()
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    /// Test that verifies the invariant: for all items, group_size <= items.len().
+    /// This test verifies the invariant holds across various operations.
+    #[test]
+    fn group_size_invariant_check() {
+        let mut belt = belt_with_slots(8, ITEM_SIZE);
+
+        // Helper to check invariant
+        let check_invariant = |belt: &Belt, context: &str| {
+            let len = belt.items.len();
+            for (idx, item) in belt.items.iter().enumerate() {
+                assert!(
+                    item.group_size as usize <= len,
+                    "{}: item[{}].group_size={} > len={}",
+                    context,
+                    idx,
+                    item.group_size,
+                    len
+                );
+            }
+        };
+
+        // Add items back-to-back to form a group
+        assert!(belt.add_item(sample_stack(1)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(2)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(3)));
+
+        check_invariant(&belt, "after adding 3 items");
+
+        // Compact at front
+        belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
+        check_invariant(&belt, "after compaction");
+
+        // Drain one item
+        let mut output = BufferedInputConnection::new(10, None);
+        belt.run_with_endpoints(
+            0,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        check_invariant(&belt, "after draining 1 item");
+
+        // Drain another
+        belt.run_with_endpoints(slot_distance(1).into(), BeltEndpoints::disconnected());
+        belt.run_with_endpoints(
+            0,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        // This is where the invariant may be violated!
+        check_invariant(&belt, "after draining 2 items");
+
+        // Add item from connection (this would trigger the underflow if invariant broken)
+        let mut input = BufferedOutputConnection::new(10, 1, None);
+        assert!(Connection::accept_stack(&mut input, &Stack::new(99, 1)));
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+        check_invariant(&belt, "after adding from connection");
     }
 }
 
