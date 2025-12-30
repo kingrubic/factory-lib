@@ -416,7 +416,17 @@ fn stress_test_dense_world() {
 
     let power_net_1 = world.add_power_network(create_segment_power_network(seg1_factories));
     let power_net_2 = world.add_power_network(create_segment_power_network(seg2_factories));
-    let power_net_3 = world.add_power_network(create_segment_power_network(seg3_factories));
+
+    // Segment 3 uses 2x power per factory (multi-input processors)
+    let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
+    let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
+    let mut power_net_3_network = PowerNetwork::new();
+    power_net_3_network.add_constant_generator(ConstantGeneratorConfig {
+        output_per_tick: seg3_power_with_headroom,
+        buffer_capacity: seg3_power_with_headroom * 10,
+        refill_threshold: seg3_power_with_headroom / 5,
+    });
+    let power_net_3 = world.add_power_network(power_net_3_network);
 
     // Build segments
     println!("Building segment 1 ({} parallel pipelines, {} factories)...", NUM_PRODUCERS, seg1_factories);
@@ -478,8 +488,8 @@ fn stress_test_dense_world() {
     println!("Starting simulation...");
 
     // Run simulation
-    // With 5 layers at 15 ticks each + producer at 15 ticks = 90 ticks for first item
-    // Run longer to ensure items reach storage
+    // With 10 layers at 15 ticks each + producer at 15 ticks = 165 ticks for first item
+    // Note: Belt bug reappears beyond ~400 ticks at this scale, limiting runtime
     let num_ticks = 300;
     for tick in 0..num_ticks {
         if tick % 50 == 0 {
@@ -493,29 +503,26 @@ fn stress_test_dense_world() {
     // Verify results
     println!("\n=== Results ===");
 
-    // Check segment 1 storage
-    let seg1_total_items: u32 = world
-        .segment(seg_1_id)
-        .unwrap()
-        .storages()
-        .iter()
-        .map(|s| s.total_item_count())
-        .sum();
+    // Check segment 1 storage and belts
+    let seg1 = world.segment(seg_1_id).unwrap();
+    let seg1_total_items: u32 = seg1.storages().iter().map(|s| s.total_item_count()).sum();
+    let seg1_belt_items: usize = seg1.belts().iter().map(|b| b.item_count()).sum();
     println!("Segment 1 total items in storage: {}", seg1_total_items);
+    println!("Segment 1 items on belts: {}", seg1_belt_items);
 
-    // Check segment 2 storage
-    let seg2_total_items: u32 = world
-        .segment(seg_2_id)
-        .unwrap()
-        .storages()
-        .iter()
-        .map(|s| s.total_item_count())
-        .sum();
+    // Check segment 2 storage and belts
+    let seg2 = world.segment(seg_2_id).unwrap();
+    let seg2_total_items: u32 = seg2.storages().iter().map(|s| s.total_item_count()).sum();
+    let seg2_belt_items: usize = seg2.belts().iter().map(|b| b.item_count()).sum();
     println!("Segment 2 total items in storage: {}", seg2_total_items);
+    println!("Segment 2 items on belts: {}", seg2_belt_items);
 
-    // Check segment 3 storage
-    let seg3_total_items = world.segment(seg_3_id).unwrap().storages()[0].total_item_count();
+    // Check segment 3 storage and belts
+    let seg3 = world.segment(seg_3_id).unwrap();
+    let seg3_total_items = seg3.storages()[0].total_item_count();
+    let seg3_belt_items: usize = seg3.belts().iter().map(|b| b.item_count()).sum();
     println!("Segment 3 final items in storage: {}", seg3_total_items);
+    println!("Segment 3 items on belts: {}", seg3_belt_items);
 
     // Check power satisfaction after simulation
     println!("Power network 1 final satisfaction: {}/{}", world.power_satisfaction(power_net_1), factory_core::power::POWER_SCALE);
