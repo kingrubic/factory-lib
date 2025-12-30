@@ -2,15 +2,11 @@
 //!
 //! This test creates a complex multi-segment world to stress the runtime.
 //!
-//! **NOTE**: Originally designed for 50 producers × 10 layers, but scaled down
-//! to 20 × 5 due to a belt `group_size` overflow bug in high-throughput scenarios.
-//! See `factory_core::logistics::belt::Belt::append_stack_from_connection` line 526.
-//!
 //! ## Architecture
 //!
 //! **Segment 1**:
-//! - 20 parallel linear pipelines (120 factories total)
-//! - Each pipeline: Producer → Layer1 → Layer2 → ... → Layer5 → Storage
+//! - 50 parallel linear pipelines (550 factories total)
+//! - Each pipeline: Producer → Layer1 → Layer2 → ... → Layer10 → Storage
 //! - Different item types per pipeline
 //! - Powered by dedicated power network
 //!
@@ -20,7 +16,7 @@
 //!
 //! **Segment 3**:
 //! - Connected via cross-segment edges from segments 1 and 2
-//! - 20 merger factories (combine same items from both segments)
+//! - 50 merger factories (combine same items from both segments)
 //! - 5 reduction factories (10 inputs each, 10:1 ratio)
 //! - 1 final factory (combines 5 inputs)
 //! - Ends in storage
@@ -46,14 +42,14 @@ use factory_core::world::segment::{
 use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
 
 // Configuration constants
-// Note: Reduced from original 50x10 due to belt group_size bug in high-throughput scenarios
-const NUM_PRODUCERS: usize = 20; // Reduced to avoid belt bug
-const NUM_LAYERS: usize = 5; // Reduced to avoid belt bug
-const PRODUCER_CYCLE_TICKS: Ticks = 15; // Slower to avoid belt overflow bug
-const PROCESSOR_CYCLE_TICKS: Ticks = 15; // Slower to avoid belt overflow bug
+// Testing with original 50x10 scale to verify belt bug fix
+const NUM_PRODUCERS: usize = 50;
+const NUM_LAYERS: usize = 10;
+const PRODUCER_CYCLE_TICKS: Ticks = 15;
+const PROCESSOR_CYCLE_TICKS: Ticks = 15;
 const ENDGAME_CYCLE_TICKS: Ticks = 75;
 const ENERGY_PER_TICK: u64 = 100;
-const BELT_LENGTH: u32 = ITEM_SIZE * 30; // Longer belts to avoid overflow
+const BELT_LENGTH: u32 = ITEM_SIZE * 30;
 
 /// Creates a producer factory that requires no inputs and produces one output type.
 fn create_producer(
