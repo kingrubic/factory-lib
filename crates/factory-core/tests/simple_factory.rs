@@ -154,7 +154,7 @@ fn build_production_segment(network_id: factory_core::power::PowerNetworkId) -> 
         .map(|_| Belt::new(ITEM_SIZE * 4, ITEM_SIZE))
         .collect();
 
-    // Create storage
+    // Create storage (storage can accept multiple input edges)
     let storage = Storage::new(1000, u16::MAX);
 
     // Create edges
@@ -215,7 +215,7 @@ fn build_production_segment(network_id: factory_core::power::PowerNetworkId) -> 
                 index: 1,
             },
         ),
-        // C1 output → Storage
+        // C1 output → Storage 0
         Edge::new(
             BeltId(4),
             ConnectionHandle {
@@ -229,7 +229,7 @@ fn build_production_segment(network_id: factory_core::power::PowerNetworkId) -> 
                 index: 0,
             },
         ),
-        // C2 output → Storage
+        // C2 output → Storage (same storage - storage allows multiple inputs)
         Edge::new(
             BeltId(5),
             ConnectionHandle {

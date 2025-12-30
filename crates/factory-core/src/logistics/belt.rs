@@ -271,6 +271,11 @@ impl Belt {
         mut distance_to_move: u32,
         connection: &mut dyn BeltSink,
     ) -> (u32, bool) {
+        // Early exit for empty belts - no items to drain, no space changes needed.
+        if self.items.is_empty() {
+            return (0, false);
+        }
+
         let mut consumed = 0u32;
         let mut blocked = false;
 
@@ -526,9 +531,10 @@ impl Belt {
 
     fn append_stack_from_connection(&mut self, stack: Stack) {
         if self.items.is_empty() {
-            // Empty belt: drop the incoming stack directly at the head position.
-            let occupied = stack.multiplicity * ITEM_SIZE;
-            self.empty_space_front = self.empty_space_front.saturating_sub(occupied);
+            // Empty belt: drop the incoming stack directly at the head position (front of belt).
+            // Front is 0 because items are at the very front, no gap before them.
+            // Back will be set by apply_input_connection to (length - occupied_space).
+            self.empty_space_front = 0;
             self.items.push_back(BeltItem {
                 stack,
                 next_item_dist: None,
@@ -1566,6 +1572,43 @@ mod tests {
             BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
         );
         check_invariant(&belt, "after adding from connection");
+    }
+
+    /// Regression test: drain_to_output on an empty belt should not corrupt space invariants.
+    ///
+    /// Previously, drain_to_output would modify empty_space_front and empty_space_back even
+    /// when the belt was empty, causing front + back to exceed belt length.
+    #[test]
+    fn empty_belt_drain_preserves_invariants() {
+        let mut belt = belt_with_slots(30, ITEM_SIZE); // 30 slots at speed=ITEM_SIZE
+
+        // Verify initial state: empty belt has front = back = length
+        assert!(belt.is_empty());
+        assert_eq!(belt.empty_space_front(), belt.length());
+        assert_eq!(belt.empty_space_back(), belt.length());
+
+        // Run the belt with an output connection (simulating drain_to_output path)
+        let mut output = BufferedInputConnection::new(10, None);
+        belt.run_with_endpoints(
+            1, // 1 tick of movement
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+
+        // After running, empty belt should still have valid invariants
+        assert!(belt.is_empty(), "belt should still be empty");
+        assert_eq!(
+            belt.empty_space_front(),
+            belt.length(),
+            "empty_space_front should equal length for empty belt"
+        );
+        assert_eq!(
+            belt.empty_space_back(),
+            belt.length(),
+            "empty_space_back should equal length for empty belt"
+        );
+
+        // Also verify no items were transferred
+        assert_eq!(output.buffered_item_count(), 0);
     }
 }
 

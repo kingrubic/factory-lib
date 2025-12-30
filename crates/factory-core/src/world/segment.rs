@@ -56,6 +56,51 @@ impl Edge {
     }
 }
 
+/// Validates that edges don't create duplicate connections to factory buffered connections.
+///
+/// Each factory input/output connection can only be connected to one belt.
+/// Storage containers are exempt - they can have multiple input and output edges
+/// since they act as buffers that can accept items from many sources.
+///
+/// # Panics
+/// Panics if a factory connection is used by multiple edges.
+pub fn validate_edge_connections(edges: &[Edge]) {
+    let mut used_outputs: HashSet<(NodeId, usize)> = HashSet::new();
+    let mut used_inputs: HashSet<(NodeId, usize)> = HashSet::new();
+
+    for edge in edges {
+        // Validate output connections (skip storage - it can have multiple outputs)
+        if edge.from.kind == ConnectionKind::Output
+            && let NodeId::Factory(_) = edge.from.node
+        {
+            let output_key = (edge.from.node, edge.from.index);
+            assert!(
+                used_outputs.insert(output_key),
+                "Duplicate output connection: {:?} output index {} is connected to multiple belts. \
+                 Each factory output can only be connected to one belt.",
+                edge.from.node,
+                edge.from.index
+            );
+        }
+        // Storage outputs are allowed to have multiple edges (multiple belts can pull from storage)
+
+        // Validate input connections (skip storage - it can have multiple inputs)
+        if edge.to.kind == ConnectionKind::Input
+            && let NodeId::Factory(_) = edge.to.node
+        {
+            let input_key = (edge.to.node, edge.to.index);
+            assert!(
+                used_inputs.insert(input_key),
+                "Duplicate input connection: {:?} input index {} is connected to multiple belts. \
+                 Each factory input can only be connected to one belt.",
+                edge.to.node,
+                edge.to.index
+            );
+        }
+        // Storage inputs are allowed to have multiple edges (multiple belts can feed into storage)
+    }
+}
+
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     /// This segment's ID (for GlobalStationId construction).
@@ -133,6 +178,9 @@ impl Segment {
         for (idx, edge) in edges.iter().enumerate() {
             belt_to_edge.insert(edge.belt, idx);
         }
+
+        // Validate edge connections (factories can only have one belt per connection)
+        validate_edge_connections(&edges);
 
         // Power buffers are used for stations only (factories use network satisfaction directly)
         let power_buffers = StationPowerBuffers::new();
@@ -223,6 +271,38 @@ impl Segment {
     /// Returns a reference to the edges in this segment.
     pub fn edges(&self) -> &[Edge] {
         &self.edges
+    }
+
+    /// Adds an edge to the segment, connecting a belt between two nodes.
+    ///
+    /// Validates that the new edge doesn't create a duplicate connection to a factory
+    /// buffered connection (each factory input/output can only connect to one belt).
+    /// Storage connections are exempt and can have multiple edges.
+    ///
+    /// # Panics
+    /// Panics if the new edge would create a duplicate factory connection.
+    pub fn add_edge(&mut self, belt: Belt, edge: Edge) {
+        // Create a temporary vec with all edges including the new one to validate
+        let mut all_edges = self.edges.clone();
+        all_edges.push(edge.clone());
+        validate_edge_connections(&all_edges);
+
+        // Validation passed, add the belt and edge
+        let belt_id = edge.belt;
+        self.belts.push(belt);
+
+        // Add belt sleep state
+        let ss = self.belts.last().unwrap().sleep_state();
+        self.belt_sleep_arrays
+            .add_with_state(ss.is_awake, ss.wake_at_tick, ss.last_computed_tick);
+
+        // Add edge and update mapping
+        let edge_idx = self.edges.len();
+        self.edges.push(edge);
+        self.belt_to_edge.insert(belt_id, edge_idx);
+
+        // Mark execution order as dirty
+        self.order_dirty = true;
     }
 
     /// Returns this segment's ID.

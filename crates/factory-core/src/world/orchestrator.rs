@@ -15,7 +15,7 @@ use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
 use tracing::info_span;
 
-use super::segment::Segment;
+use super::segment::{ConnectionKind, Segment};
 
 /// Pending messages collected from segments before parallel execution.
 ///
@@ -257,6 +257,82 @@ impl World {
         to_node: factory_types::NodeId,
         to_input_idx: usize,
     ) -> CrossSegmentEdgeId {
+        // Skip validation for storage nodes - they can have multiple connections
+        let from_is_factory = matches!(from_node, factory_types::NodeId::Factory(_));
+        let to_is_factory = matches!(to_node, factory_types::NodeId::Factory(_));
+
+        // Validate: the output is not already used by an internal edge in the source segment
+        // (only for factory outputs - storage can have multiple outputs)
+        if from_is_factory && let Some(segment) = self.segments.get(from_segment.0) {
+            for edge in segment.edges() {
+                if edge.from.kind == ConnectionKind::Output
+                    && edge.from.node == from_node
+                    && edge.from.index == from_output_idx
+                {
+                    panic!(
+                        "Cannot create cross-segment edge: {:?} output index {} is already \
+                         connected to an internal belt in segment {:?}. Each factory output \
+                         can only be connected to one belt (internal or cross-segment).",
+                        from_node, from_output_idx, from_segment
+                    );
+                }
+            }
+        }
+
+        // Validate: the input is not already used by an internal edge in the destination segment
+        // (only for factory inputs - storage can have multiple inputs)
+        if to_is_factory && let Some(segment) = self.segments.get(to_segment.0) {
+            for edge in segment.edges() {
+                if edge.to.kind == ConnectionKind::Input
+                    && edge.to.node == to_node
+                    && edge.to.index == to_input_idx
+                {
+                    panic!(
+                        "Cannot create cross-segment edge: {:?} input index {} is already \
+                         connected to an internal belt in segment {:?}. Each factory input \
+                         can only be connected to one belt (internal or cross-segment).",
+                        to_node, to_input_idx, to_segment
+                    );
+                }
+            }
+        }
+
+        // Validate: the output is not already used by another cross-segment edge
+        // (only for factory outputs - storage can have multiple outputs)
+        if from_is_factory {
+            for existing_edge in self.dependency_graph.edges() {
+                if existing_edge.from_segment == from_segment
+                    && existing_edge.from_node == from_node
+                    && existing_edge.from_output_idx == from_output_idx
+                {
+                    panic!(
+                        "Cannot create cross-segment edge: {:?} output index {} in segment {:?} \
+                         is already connected to another cross-segment edge. Each factory output \
+                         can only be connected to one belt (internal or cross-segment).",
+                        from_node, from_output_idx, from_segment
+                    );
+                }
+            }
+        }
+
+        // Validate: the input is not already used by another cross-segment edge
+        // (only for factory inputs - storage can have multiple inputs)
+        if to_is_factory {
+            for existing_edge in self.dependency_graph.edges() {
+                if existing_edge.to_segment == to_segment
+                    && existing_edge.to_node == to_node
+                    && existing_edge.to_input_idx == to_input_idx
+                {
+                    panic!(
+                        "Cannot create cross-segment edge: {:?} input index {} in segment {:?} \
+                         is already connected to another cross-segment edge. Each factory input \
+                         can only be connected to one belt (internal or cross-segment).",
+                        to_node, to_input_idx, to_segment
+                    );
+                }
+            }
+        }
+
         let edge = CrossSegmentEdge::new(
             from_segment,
             to_segment,
