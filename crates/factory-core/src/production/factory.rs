@@ -1062,6 +1062,113 @@ impl FactoryArrays {
     pub fn last_computed_tick_slice(&self) -> &[Ticks] {
         &self.last_computed_tick
     }
+
+    // === Compiled-Mode Batch Execution API ===
+    //
+    // These methods are optimized for compiled segment execution where:
+    // - All factories share the same power satisfaction
+    // - No wake scheduling is needed (factories execute every tick)
+    // - Source factories don't emit outputs (absorbed by segment)
+    // - Dest factories don't check inputs (provided by segment)
+
+    /// Classify factories for compiled batch execution.
+    ///
+    /// Simpler than `classify_batch` - no blocked check, single satisfaction.
+    /// Fast-forwards elapsed time and classifies into mid_cycle vs cycle_complete.
+    pub fn classify_compiled_batch(
+        &mut self,
+        factory_ids: &[FactoryId],
+        current_tick: Ticks,
+        satisfaction: u64,
+    ) -> CompiledClassificationResult {
+        let mut result = CompiledClassificationResult::default();
+
+        // Skip all if no power
+        if satisfaction == 0 {
+            return result;
+        }
+
+        for &fid in factory_ids {
+            let mut remaining = self.remaining_ticks_in_cycle(fid);
+            let last_computed = self.last_computed_tick(fid);
+
+            // Fast-forward if we've been sleeping, scaled by power satisfaction
+            let elapsed = current_tick.saturating_sub(last_computed);
+            if elapsed > 0 && remaining > 0 {
+                let effective_ticks = (elapsed * satisfaction) >> POWER_SHIFT;
+                remaining = remaining.saturating_sub(effective_ticks);
+            }
+
+            // Update state
+            self.set_remaining_ticks_in_cycle(fid, remaining);
+            self.mark_computed(fid, current_tick);
+
+            // Classify
+            if remaining > 0 {
+                result.mid_cycle.push(fid);
+            } else {
+                result.cycle_complete.push(fid);
+            }
+        }
+
+        result
+    }
+
+    /// Batch consume inputs for source factories completing their cycle.
+    ///
+    /// Sources ignore output space (outputs absorbed by compiled segment).
+    /// Does not emit outputs - that's the key difference from dest factories.
+    pub fn run_compiled_source_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
+        for &fid in factories {
+            let ticks_per_cycle = self.ticks_per_cycle(fid);
+            if ticks_per_cycle == 0 {
+                continue;
+            }
+
+            if let Some(config) = self.config(fid).cloned() {
+                // Source: check inputs only, ignore output space
+                if self.can_start_cycle(fid, &config.input_requirements, &[]) {
+                    self.consume_inputs(fid, &config.input_requirements);
+                    // Start new cycle
+                    self.set_remaining_ticks_in_cycle(fid, ticks_per_cycle - 1);
+                }
+                // Note: we DON'T emit outputs for source factories
+            }
+
+            self.mark_computed(fid, current_tick);
+        }
+    }
+
+    /// Batch emit outputs for dest factories completing their cycle.
+    ///
+    /// Dests ignore input requirements (inputs provided by compiled segment).
+    /// Always starts a new cycle immediately.
+    pub fn run_compiled_dest_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
+        for &fid in factories {
+            let ticks_per_cycle = self.ticks_per_cycle(fid);
+            if ticks_per_cycle == 0 {
+                continue;
+            }
+
+            if let Some(config) = self.config(fid).cloned() {
+                // Emit outputs from completed cycle
+                self.emit_outputs(fid, &config.output_products);
+            }
+
+            // Start new cycle immediately (inputs assumed available)
+            self.set_remaining_ticks_in_cycle(fid, ticks_per_cycle - 1);
+            self.mark_computed(fid, current_tick);
+        }
+    }
+}
+
+/// Result of compiled-mode classification.
+#[derive(Debug, Default)]
+pub struct CompiledClassificationResult {
+    /// Factories still mid-cycle (remaining_ticks > 0).
+    pub mid_cycle: Vec<FactoryId>,
+    /// Factories that completed their cycle (remaining_ticks == 0).
+    pub cycle_complete: Vec<FactoryId>,
 }
 
 #[cfg(test)]

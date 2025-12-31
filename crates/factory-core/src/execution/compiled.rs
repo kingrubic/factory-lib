@@ -20,6 +20,7 @@
 //! - **Hard**: On interruption, sleep and wait for conditions to be met,
 //!   then resume compiled execution
 
+use crate::production::FactoryId;
 use factory_types::{Energy, ItemType, NodeId, PowerNetworkId, Ticks};
 
 // =============================================================================
@@ -111,6 +112,10 @@ pub struct CompiledSegmentState {
     /// The single power network ID for all factories in this compiled segment.
     /// None if no factories require power, or all factories have no network.
     pub network_id: Option<PowerNetworkId>,
+    /// Source factory IDs (pre-extracted for batch execution).
+    pub source_factory_ids: Vec<FactoryId>,
+    /// Dest factory IDs (pre-extracted for batch execution).
+    pub dest_factory_ids: Vec<FactoryId>,
 }
 
 impl CompiledSegmentState {
@@ -127,12 +132,37 @@ impl CompiledSegmentState {
         dest_nodes: Vec<NodeId>,
         network_id: Option<PowerNetworkId>,
     ) -> Self {
+        // Pre-extract factory IDs for batch execution
+        let source_factory_ids: Vec<FactoryId> = source_nodes
+            .iter()
+            .filter_map(|node| {
+                if let NodeId::Factory(fid) = node {
+                    Some(*fid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let dest_factory_ids: Vec<FactoryId> = dest_nodes
+            .iter()
+            .filter_map(|node| {
+                if let NodeId::Factory(fid) = node {
+                    Some(*fid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         Self {
             mode,
             source_nodes,
             dest_nodes,
             execution_state: CompiledExecutionState::Running,
             network_id,
+            source_factory_ids,
+            dest_factory_ids,
         }
     }
 

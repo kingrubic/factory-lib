@@ -17,9 +17,9 @@
 //! - [`world::segment`](super::segment) - Core Segment struct and interpreted execution
 
 use crate::logistics::buffered_connection::Connection;
-use crate::power::{POWER_SCALE, POWER_SHIFT, PowerConsumerId, PowerNetworkId};
+use crate::power::{POWER_SCALE, PowerConsumerId, PowerNetworkId};
 use crate::production::FactoryId;
-use factory_types::{Energy, Ticks};
+use factory_types::Energy;
 use std::collections::HashSet;
 
 use super::segment::{NodeId, Segment};
@@ -156,7 +156,7 @@ impl Segment {
     // Compiled Execution
     // =========================================================================
 
-    /// Compiled execution mode.
+    /// Compiled execution mode with batch processing.
     ///
     /// In compiled mode, only source and destination nodes execute:
     /// - Source nodes: run their production cycle, consume external inputs,
@@ -164,6 +164,8 @@ impl Segment {
     /// - Dest nodes: run their production cycle, emit to external outputs,
     ///   but skip checking internal inputs (they're "provided" by the segment)
     /// - Intermediate factories: don't execute (their power is accounted in network consumption)
+    ///
+    /// Uses batch execution for cache-efficient SoA access.
     pub(super) fn run_compiled(&mut self) {
         let _phase = tracing::trace_span!("run_compiled").entered();
         // Check network satisfaction - if 0, segment makes no progress
@@ -186,18 +188,36 @@ impl Segment {
         // Their power is accounted for in the network's total_consumption, and the
         // satisfaction ratio already reflects the overall power availability.
 
-        // Run source node factories (consume external inputs, skip internal outputs)
-        for source_node in &compiled.source_nodes {
-            if let NodeId::Factory(factory_id) = source_node {
-                self.run_factory_as_source(*factory_id, current_tick, satisfaction);
-            }
+        // === Batch Source Factory Execution ===
+        if !compiled.source_factory_ids.is_empty() {
+            let classified = self.factory_arrays.classify_compiled_batch(
+                &compiled.source_factory_ids,
+                current_tick,
+                satisfaction,
+            );
+
+            // Mid-cycle factories: classify_compiled_batch already applied fast-forward
+            // with satisfaction scaling and updated remaining_ticks. Nothing more to do.
+            // They'll be re-classified next tick.
+
+            // Cycle complete: consume inputs and start new cycle
+            self.factory_arrays
+                .run_compiled_source_batch(&classified.cycle_complete, current_tick);
         }
 
-        // Run dest node factories (skip internal inputs, emit external outputs)
-        for dest_node in &compiled.dest_nodes {
-            if let NodeId::Factory(factory_id) = dest_node {
-                self.run_factory_as_dest(*factory_id, current_tick, satisfaction);
-            }
+        // === Batch Dest Factory Execution ===
+        if !compiled.dest_factory_ids.is_empty() {
+            let classified = self.factory_arrays.classify_compiled_batch(
+                &compiled.dest_factory_ids,
+                current_tick,
+                satisfaction,
+            );
+
+            // Mid-cycle factories: already handled by classify_compiled_batch
+
+            // Cycle complete: emit outputs and start new cycle
+            self.factory_arrays
+                .run_compiled_dest_batch(&classified.cycle_complete, current_tick);
         }
 
         // Restore compiled state
@@ -308,117 +328,5 @@ impl Segment {
             .get(network_id.0)
             .copied()
             .unwrap_or(POWER_SCALE)
-    }
-
-    /// Runs a factory as a source node in compiled mode.
-    ///
-    /// Source nodes consume from their external input connections and run their
-    /// production cycle, but their outputs are ignored (absorbed by the compiled segment).
-    ///
-    /// Power satisfaction is checked at the compiled segment level before this is called.
-    fn run_factory_as_source(
-        &mut self,
-        factory_id: FactoryId,
-        current_tick: Ticks,
-        satisfaction: u64,
-    ) {
-        // Note: Power is handled at compiled segment level via satisfaction ratio.
-        // No per-factory buffer consumption needed.
-
-        // Get factory state
-        let mut remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
-        let last_computed = self.factory_arrays.last_computed_tick(factory_id);
-        let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(factory_id);
-
-        if ticks_per_cycle == 0 {
-            return;
-        }
-
-        // Fast-forward if we've been sleeping, scaled by power satisfaction
-        let elapsed = current_tick.saturating_sub(last_computed);
-        if elapsed > 0 && remaining > 0 {
-            let effective_ticks = (elapsed * satisfaction) >> POWER_SHIFT;
-            remaining = remaining.saturating_sub(effective_ticks);
-        }
-
-        self.factory_arrays.mark_computed(factory_id, current_tick);
-
-        // Get config for input requirements
-        let config = self.factory_arrays.config(factory_id).cloned();
-
-        // If cycle completed, try to start a new one
-        if remaining == 0 {
-            // Try to consume inputs for a new cycle (ignore output space for source nodes)
-            if let Some(ref cfg) = config
-                && self
-                    .factory_arrays
-                    .can_start_cycle(factory_id, &cfg.input_requirements, &[])
-            {
-                self.factory_arrays
-                    .consume_inputs(factory_id, &cfg.input_requirements);
-                // Start new cycle
-                self.factory_arrays
-                    .set_remaining_ticks_in_cycle(factory_id, ticks_per_cycle - 1);
-            }
-            // Note: we DON'T emit outputs for source nodes
-        } else {
-            // Still mid-cycle after fast-forward
-            self.factory_arrays
-                .set_remaining_ticks_in_cycle(factory_id, remaining);
-        }
-    }
-
-    /// Runs a factory as a dest node in compiled mode.
-    ///
-    /// Dest nodes run their production cycle assuming inputs are always available
-    /// (provided by the compiled segment), and emit to their external output connections.
-    ///
-    /// Power satisfaction is checked at the compiled segment level before this is called.
-    fn run_factory_as_dest(
-        &mut self,
-        factory_id: FactoryId,
-        current_tick: Ticks,
-        satisfaction: u64,
-    ) {
-        // Note: Power is handled at compiled segment level via satisfaction ratio.
-        // No per-factory buffer consumption needed.
-
-        // Get factory state
-        let mut remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
-        let last_computed = self.factory_arrays.last_computed_tick(factory_id);
-        let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(factory_id);
-
-        if ticks_per_cycle == 0 {
-            return;
-        }
-
-        // Fast-forward if we've been sleeping, scaled by power satisfaction
-        let elapsed = current_tick.saturating_sub(last_computed);
-        if elapsed > 0 && remaining > 0 {
-            let effective_ticks = (elapsed * satisfaction) >> POWER_SHIFT;
-            remaining = remaining.saturating_sub(effective_ticks);
-        }
-
-        self.factory_arrays.mark_computed(factory_id, current_tick);
-
-        // Get config for output emission
-        let config = self.factory_arrays.config(factory_id).cloned();
-
-        // If cycle completed, emit outputs and try to start a new one
-        if remaining == 0 {
-            // Emit outputs from completed cycle
-            if let Some(ref cfg) = config {
-                self.factory_arrays
-                    .emit_outputs(factory_id, &cfg.output_products);
-            }
-
-            // Start new cycle immediately (inputs are assumed available)
-            self.factory_arrays
-                .set_remaining_ticks_in_cycle(factory_id, ticks_per_cycle - 1);
-        } else {
-            // Still mid-cycle after fast-forward
-            self.factory_arrays
-                .set_remaining_ticks_in_cycle(factory_id, remaining);
-        }
     }
 }
