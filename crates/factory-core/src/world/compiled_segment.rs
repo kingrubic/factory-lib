@@ -105,6 +105,11 @@ impl Segment {
         &mut self,
         mode: crate::execution::CompilationMode,
     ) -> Result<(), crate::world::validation::ValidationResult> {
+        // Recompute execution order if topology changed (batch_schedule must be fresh)
+        if self.order_dirty {
+            self.recompute_execution_order();
+        }
+
         // Validate first
         let validation = self.validate();
         if !validation.is_valid {
@@ -180,11 +185,15 @@ impl Segment {
     /// An exit factory is ready if ANY of:
     /// - It's mid-cycle (`remaining_ticks_in_cycle > 0`), OR
     /// - It was active this tick (`last_computed_tick == current_tick`), OR
-    /// - All input connections have sufficient items for one cycle
+    /// - All input requirements are satisfied (aggregated by item type)
     ///
     /// The `last_computed_tick` check is critical because factories consume inputs
     /// immediately when starting a cycle, so `buffered_item_count()` is unreliable
     /// for actively producing factories.
+    ///
+    /// Uses the same per-item-type aggregation as `can_start_cycle`: requirements
+    /// for the same item type are summed, and available items are counted from
+    /// connections whose `current_item_type()` matches.
     ///
     /// Returns a list of (factory_id, missing_inputs) for factories that aren't ready.
     /// `missing_inputs` is a vec of (item_type, needed, available).
@@ -194,6 +203,7 @@ impl Segment {
         exit_factory_ids: &[FactoryId],
     ) -> Vec<(FactoryId, Vec<(factory_types::ItemType, u32, u32)>)> {
         use factory_types::ItemType;
+        use std::collections::HashMap;
 
         let mut unready = Vec::new();
 
@@ -216,22 +226,29 @@ impl Segment {
             // At this point remaining == 0 and factory wasn't just computed.
             // Check if inputs are available to start a new cycle.
 
-            // Check if all input requirements are satisfied
             let Some(config) = self.factory_arrays.config(fid) else {
                 continue;
             };
 
+            // Aggregate requirements by item type (same logic as can_start_cycle)
+            let mut required_by_type: HashMap<ItemType, u32> = HashMap::new();
+            for req in &config.input_requirements {
+                *required_by_type.entry(req.item_type).or_insert(0) += req.quantity;
+            }
+
+            // Check available items by type (filtering by current_item_type)
             let input_conns = self.factory_arrays.input_connections(fid);
             let mut missing_inputs: Vec<(ItemType, u32, u32)> = Vec::new();
 
-            for (i, req) in config.input_requirements.iter().enumerate() {
-                let available = input_conns
-                    .get(i)
+            for (&item_type, &needed) in &required_by_type {
+                let available: u32 = input_conns
+                    .iter()
+                    .filter(|c| c.current_item_type() == Some(item_type))
                     .map(|c| c.buffered_item_count() as u32)
-                    .unwrap_or(0);
+                    .sum();
 
-                if available < req.quantity {
-                    missing_inputs.push((req.item_type, req.quantity, available));
+                if available < needed {
+                    missing_inputs.push((item_type, needed, available));
                 }
             }
 

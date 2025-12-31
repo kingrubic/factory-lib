@@ -138,7 +138,7 @@ pub struct Segment {
     /// Uses packed u64 words for cache-efficient clearing and popcount.
     pub(super) wake_bitmap: PackedBitmap,
     /// If true, execution_order needs to be recomputed (topology changed).
-    order_dirty: bool,
+    pub(super) order_dirty: bool,
     /// Maps BeltId.0 to index in execution_order for O(1) lookup.
     belt_to_order_index: Vec<usize>,
     /// Maps RouterId.0 to index in execution_order for O(1) lookup.
@@ -1167,8 +1167,24 @@ impl Segment {
         self.factory_arrays.clear_awake_batch(&classified.no_power);
 
         // 2. Mid-cycle unblocked → batch decrement via FactoryArrays::run_mid_cycle_batch()
-        self.factory_arrays
+        let mid_cycle_result = self
+            .factory_arrays
             .run_mid_cycle_batch(&classified.mid_cycle, current_tick);
+
+        // Record SIMD path metrics
+        if mid_cycle_result.simd_uniform {
+            self.batch_metrics.simd_uniform_batches += 1;
+            self.batch_metrics.simd_factories_processed +=
+                mid_cycle_result.factories_processed as u64;
+        } else if mid_cycle_result.simd_variable {
+            self.batch_metrics.simd_variable_batches += 1;
+            self.batch_metrics.simd_factories_processed +=
+                mid_cycle_result.factories_processed as u64;
+        } else if mid_cycle_result.factories_processed > 0 {
+            self.batch_metrics.scalar_small_batches += 1;
+            self.batch_metrics.scalar_factories_processed +=
+                mid_cycle_result.factories_processed as u64;
+        }
 
         // 3. Cycle completing → batch output emission via FactoryArrays::run_completing_batch()
         let completing_factories = self
@@ -1894,7 +1910,7 @@ impl Segment {
 
     /// Recomputes the execution order based on the current topology.
     /// Uses Tarjan's SCC algorithm to handle cycles, then topologically sorts.
-    fn recompute_execution_order(&mut self) {
+    pub(super) fn recompute_execution_order(&mut self) {
         let _span = tracing::trace_span!("recompute_execution_order").entered();
         // Refresh router belt membership (topology may have changed)
         self.compute_router_belt_membership();

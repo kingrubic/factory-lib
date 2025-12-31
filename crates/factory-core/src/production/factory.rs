@@ -586,51 +586,77 @@ impl FactoryArrays {
 
     /// Checks if a factory can start a new production cycle.
     /// Returns true if inputs are available and outputs have space.
+    ///
+    /// Uses inline arrays instead of HashMap for aggregation to avoid
+    /// allocation overhead on this hot path.
     pub fn can_start_cycle(
         &self,
         id: FactoryId,
         input_requirements: &[ItemBatch],
         output_products: &[ItemBatch],
     ) -> bool {
-        use std::collections::HashMap;
-
         let input_conns = self.input_connections(id);
         let output_conns = self.output_connections(id);
 
-        // Sum up total requirements by item type (multiple reqs of same type need total)
-        let mut required_by_type: HashMap<ItemType, u32> = HashMap::new();
+        // Aggregate requirements by item type using inline storage.
+        // Most factories have 1-4 distinct input types, so 8 slots is plenty.
+        let mut required_by_type: [(ItemType, u32); 8] = [(0, 0); 8];
+        let mut required_count = 0usize;
+
         for req in input_requirements {
-            *required_by_type.entry(req.item_type).or_insert(0) += req.quantity;
+            // Find existing entry or add new one
+            if let Some(entry) = required_by_type[..required_count]
+                .iter_mut()
+                .find(|(t, _)| *t == req.item_type)
+            {
+                entry.1 += req.quantity;
+            } else if required_count < 8 {
+                required_by_type[required_count] = (req.item_type, req.quantity);
+                required_count += 1;
+            }
         }
 
         // Check that total available >= total required for each item type
-        let inputs_satisfied = required_by_type.iter().all(|(&item_type, &needed)| {
+        for &(item_type, needed) in &required_by_type[..required_count] {
             let available: u32 = input_conns
                 .iter()
                 .filter(|c| c.current_item_type() == Some(item_type))
                 .map(|c| c.buffered_item_count() as u32)
                 .sum();
-            available >= needed
-        });
-        if !inputs_satisfied {
-            return false;
+            if available < needed {
+                return false;
+            }
         }
 
-        // Sum up total output products by item type
-        let mut produced_by_type: HashMap<ItemType, u32> = HashMap::new();
+        // Aggregate output products by item type
+        let mut produced_by_type: [(ItemType, u32); 8] = [(0, 0); 8];
+        let mut produced_count = 0usize;
+
         for product in output_products {
-            *produced_by_type.entry(product.item_type).or_insert(0) += product.quantity;
+            if let Some(entry) = produced_by_type[..produced_count]
+                .iter_mut()
+                .find(|(t, _)| *t == product.item_type)
+            {
+                entry.1 += product.quantity;
+            } else if produced_count < 8 {
+                produced_by_type[produced_count] = (product.item_type, product.quantity);
+                produced_count += 1;
+            }
         }
 
         // Ensure there is room to place all outputs when the cycle completes.
-        produced_by_type.iter().all(|(&item_type, &quantity)| {
+        for &(item_type, quantity) in &produced_by_type[..produced_count] {
             let capacity: u32 = output_conns
                 .iter()
                 .filter(|c| c.can_take_item_type(item_type))
                 .map(|c| c.max_acceptable_item_count() as u32)
                 .sum();
-            capacity >= quantity
-        })
+            if capacity < quantity {
+                return false;
+            }
+        }
+
+        true
     }
 
     /// Consumes input items from the factory's input connections.
@@ -840,6 +866,17 @@ pub struct StartingBatchResult {
     pub started: Vec<FactoryId>,
     /// Factories that produced output immediately (1-tick cycles).
     pub produced_immediate: Vec<FactoryId>,
+}
+
+/// Result of mid-cycle batch execution (for metrics tracking).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MidCycleBatchResult {
+    /// Whether SIMD uniform path was taken (>= 8, same satisfaction).
+    pub simd_uniform: bool,
+    /// Whether SIMD variable path was taken (>= 8, different satisfactions).
+    pub simd_variable: bool,
+    /// Number of factories processed.
+    pub factories_processed: usize,
 }
 
 /// Gathered state for bulk classification.
@@ -1111,15 +1148,16 @@ impl FactoryArrays {
     /// If remaining becomes 0, the factory will need to be re-classified as completing.
     ///
     /// Uses SIMD acceleration when beneficial (batch >= 8 elements).
+    /// Returns information about which execution path was taken for metrics tracking.
     pub fn run_mid_cycle_batch(
         &mut self,
         factories: &[(FactoryId, u64)], // (id, satisfaction)
         current_tick: Ticks,
-    ) {
+    ) -> MidCycleBatchResult {
         let _span = tracing::trace_span!("run_mid_cycle_batch").entered();
 
         if factories.is_empty() {
-            return;
+            return MidCycleBatchResult::default();
         }
 
         // Check if satisfaction is uniform (common case - all factories on same power network)
@@ -1131,21 +1169,33 @@ impl FactoryArrays {
             let tick_progress = (first_satisfaction >> POWER_SHIFT) as Ticks;
             let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.0).collect();
 
-            crate::utils::simd::batch_decrement_u64(
-                &mut self.remaining_ticks_in_cycle,
-                &indices,
-                tick_progress,
-            );
+            {
+                let _simd_span = tracing::trace_span!("simd_decrement_uniform").entered();
+                crate::utils::simd::batch_decrement_u64(
+                    &mut self.remaining_ticks_in_cycle,
+                    &indices,
+                    tick_progress,
+                );
+            }
 
             // Update wake scheduling (still scalar - wake state is per-factory)
-            for &(fid, _) in factories {
-                self.clear_awake(fid);
-                self.mark_computed(fid, current_tick);
+            {
+                let _wake_span = tracing::trace_span!("post_simd_wake_scheduling").entered();
+                for &(fid, _) in factories {
+                    self.clear_awake(fid);
+                    self.mark_computed(fid, current_tick);
 
-                let new_remaining = self.remaining_ticks_in_cycle(fid);
-                if new_remaining > 0 {
-                    self.schedule_wake(fid, current_tick + new_remaining);
+                    let new_remaining = self.remaining_ticks_in_cycle(fid);
+                    if new_remaining > 0 {
+                        self.schedule_wake(fid, current_tick + new_remaining);
+                    }
                 }
+            }
+
+            MidCycleBatchResult {
+                simd_uniform: true,
+                simd_variable: false,
+                factories_processed: factories.len(),
             }
         } else if factories.len() >= 8 {
             // SIMD path with variable decrements
@@ -1155,24 +1205,37 @@ impl FactoryArrays {
                 .map(|(_, sat)| *sat >> POWER_SHIFT)
                 .collect();
 
-            crate::utils::simd::batch_decrement_u64_variable(
-                &mut self.remaining_ticks_in_cycle,
-                &indices,
-                &decrements,
-            );
+            {
+                let _simd_span = tracing::trace_span!("simd_decrement_variable").entered();
+                crate::utils::simd::batch_decrement_u64_variable(
+                    &mut self.remaining_ticks_in_cycle,
+                    &indices,
+                    &decrements,
+                );
+            }
 
             // Update wake scheduling
-            for &(fid, _) in factories {
-                self.clear_awake(fid);
-                self.mark_computed(fid, current_tick);
+            {
+                let _wake_span = tracing::trace_span!("post_simd_wake_scheduling").entered();
+                for &(fid, _) in factories {
+                    self.clear_awake(fid);
+                    self.mark_computed(fid, current_tick);
 
-                let new_remaining = self.remaining_ticks_in_cycle(fid);
-                if new_remaining > 0 {
-                    self.schedule_wake(fid, current_tick + new_remaining);
+                    let new_remaining = self.remaining_ticks_in_cycle(fid);
+                    if new_remaining > 0 {
+                        self.schedule_wake(fid, current_tick + new_remaining);
+                    }
                 }
+            }
+
+            MidCycleBatchResult {
+                simd_uniform: false,
+                simd_variable: true,
+                factories_processed: factories.len(),
             }
         } else {
             // Scalar path for small batches
+            let _scalar_span = tracing::trace_span!("scalar_mid_cycle").entered();
             for &(fid, satisfaction) in factories {
                 let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
 
@@ -1189,6 +1252,12 @@ impl FactoryArrays {
                     // Schedule wake when cycle will complete
                     self.schedule_wake(fid, current_tick + new_remaining);
                 }
+            }
+
+            MidCycleBatchResult {
+                simd_uniform: false,
+                simd_variable: false,
+                factories_processed: factories.len(),
             }
         }
     }
