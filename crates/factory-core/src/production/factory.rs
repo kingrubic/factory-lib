@@ -875,7 +875,8 @@ impl FactoryArrays {
     /// Classify a set of factories for batch execution.
     /// Returns grouped factory IDs by their execution state.
     ///
-    /// Only classifies factories that are currently awake.
+    /// Caller is responsible for filtering to only awake factories (e.g., via wake_bitmap).
+    /// This method does not check is_awake since it may have been cleared by drain_awake_factories.
     pub fn classify_batch(
         &self,
         factory_ids: &[FactoryId],
@@ -885,11 +886,6 @@ impl FactoryArrays {
         let mut result = FactoryClassificationResult::default();
 
         for &fid in factory_ids {
-            // Skip if not awake
-            if !self.is_awake(fid) {
-                continue;
-            }
-
             let satisfaction = satisfaction_fn(fid);
             match self.classify_single(fid, current_tick, satisfaction) {
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
@@ -930,15 +926,13 @@ impl FactoryArrays {
 
     /// Execute mid-cycle factories in batch (just decrement remaining_ticks_in_cycle).
     ///
-    /// Returns a list of (factory_id, wake_tick) for factories that need timed wakes.
-    /// The caller should schedule these wakes appropriately.
+    /// Schedules timed wakes for factories that haven't completed yet.
+    /// If remaining becomes 0, the factory will need to be re-classified as completing.
     pub fn run_mid_cycle_batch(
         &mut self,
         factories: &[(FactoryId, u64)], // (id, satisfaction)
         current_tick: Ticks,
-    ) -> Vec<(FactoryId, Ticks)> {
-        let mut wake_schedule = Vec::with_capacity(factories.len());
-
+    ) {
         for &(fid, satisfaction) in factories {
             let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
 
@@ -953,13 +947,10 @@ impl FactoryArrays {
 
             if new_remaining > 0 {
                 // Schedule wake when cycle will complete
-                let wake_tick = current_tick + new_remaining;
-                wake_schedule.push((fid, wake_tick));
+                self.schedule_wake(fid, current_tick + new_remaining);
             }
-            // If new_remaining == 0, cycle completed - caller will handle output emission
+            // If new_remaining == 0, caller should re-classify as completing
         }
-
-        wake_schedule
     }
 
     /// Execute completing factories in batch (emit outputs).
@@ -2018,13 +2009,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_classification_skips_sleeping_factories() {
+    fn batch_classification_ignores_is_awake_flag() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory(&mut arrays, 10);
 
         // Set up mid-cycle state but factory is asleep
+        // classify_batch doesn't check is_awake - caller is responsible for pre-filtering
+        // (drain_awake_factories clears is_awake before classify_batch is called)
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99);
         arrays.clear_awake(fid);
@@ -2032,8 +2025,10 @@ mod tests {
         let factory_ids = vec![fid];
         let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE);
 
-        // Sleeping factory should not be classified
-        assert!(result.mid_cycle.is_empty());
+        // Factory is classified based on state, regardless of is_awake flag
+        // With remaining=5 and full power, it's mid-cycle unblocked
+        assert_eq!(result.mid_cycle.len(), 1);
+        assert_eq!(result.mid_cycle[0].0, fid);
         assert!(result.completing.is_empty());
         assert!(result.starting.is_empty());
         assert!(result.blocked.is_empty());
@@ -2057,7 +2052,7 @@ mod tests {
         arrays.wake(fid1);
 
         let factories = vec![(fid0, POWER_SCALE), (fid1, POWER_SCALE)];
-        let wake_schedule = arrays.run_mid_cycle_batch(&factories, 100);
+        arrays.run_mid_cycle_batch(&factories, 100);
 
         // Remaining should be decremented by 1 (tick_progress at 100% power)
         assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 4);
@@ -2067,18 +2062,9 @@ mod tests {
         assert!(!arrays.is_awake(fid0));
         assert!(!arrays.is_awake(fid1));
 
-        // Wake schedule should contain both factories
-        assert_eq!(wake_schedule.len(), 2);
-        assert!(
-            wake_schedule
-                .iter()
-                .any(|(id, tick)| *id == fid0 && *tick == 104)
-        );
-        assert!(
-            wake_schedule
-                .iter()
-                .any(|(id, tick)| *id == fid1 && *tick == 102)
-        );
+        // Wake should be scheduled directly on the factories
+        assert_eq!(arrays.wake_at_tick(fid0), Some(104));
+        assert_eq!(arrays.wake_at_tick(fid1), Some(102));
     }
 
     #[test]

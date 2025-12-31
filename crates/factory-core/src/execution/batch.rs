@@ -194,6 +194,79 @@ pub fn partition_into_batches<T: Eq + std::hash::Hash + Copy + Ord>(
     batches.into_iter().map(BatchGroup::new).collect()
 }
 
+/// Metrics collected during batch execution for performance analysis.
+#[derive(Debug, Default, Clone)]
+pub struct BatchExecutionMetrics {
+    // Execution counts
+    pub ticks_executed: u64,
+    pub components_executed: u64,
+    pub batches_executed: u64,
+    pub scalar_fallbacks: u64,
+
+    // Batch size distribution
+    pub total_batch_size: u64, // Sum of all batch sizes (for avg calculation)
+    pub max_batch_size: usize,
+    pub single_element_batches: u64, // Batches of size 1 (overhead > benefit)
+
+    // Classification breakdown (factories)
+    pub factories_mid_cycle: u64,
+    pub factories_completing: u64,
+    pub factories_starting: u64,
+    pub factories_blocked: u64,
+    pub factories_no_power: u64,
+
+    // Classification breakdown (belts)
+    pub belts_can_advance: u64,
+    pub belts_endpoint_run: u64,
+    pub belts_needs_output: u64,
+    pub belts_empty: u64,
+    pub belts_stalled: u64,
+
+    // SCC handling
+    pub scc_components_total: u64,
+    pub scc_components_batched: u64,
+    pub scc_components_scalar: u64,
+
+    // Wake events
+    pub wake_events_emitted: u64,
+    pub wake_events_same_tick: u64, // Wakes that fired in same tick (good)
+    pub wake_events_deferred: u64,  // Wakes scheduled for future tick
+}
+
+impl BatchExecutionMetrics {
+    /// Average batch size across all batches executed.
+    pub fn avg_batch_size(&self) -> f64 {
+        if self.batches_executed == 0 {
+            0.0
+        } else {
+            self.total_batch_size as f64 / self.batches_executed as f64
+        }
+    }
+
+    /// Fraction of components that fell back to scalar execution.
+    pub fn scalar_fallback_rate(&self) -> f64 {
+        if self.components_executed == 0 {
+            0.0
+        } else {
+            self.scalar_fallbacks as f64 / self.components_executed as f64
+        }
+    }
+
+    /// Fraction of SCC components that were batched (vs scalar).
+    pub fn scc_batch_rate(&self) -> f64 {
+        if self.scc_components_total == 0 {
+            0.0
+        } else {
+            self.scc_components_batched as f64 / self.scc_components_total as f64
+        }
+    }
+
+    /// Resets all metrics to zero.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

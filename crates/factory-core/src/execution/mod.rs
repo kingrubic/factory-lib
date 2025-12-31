@@ -18,8 +18,9 @@ mod waves;
 
 // Batch execution infrastructure
 pub use batch::{
-    BatchClassification, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
-    BatchType, ConnectionIdentity, LayerStep, SccBlock, partition_into_batches,
+    BatchClassification, BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation,
+    BatchSchedule, BatchStep, BatchType, ConnectionIdentity, LayerStep, SccBlock,
+    partition_into_batches,
 };
 
 // Compiled segment execution
