@@ -433,57 +433,6 @@ pub fn find_closest_demander(
     best_match
 }
 
-/// Finds a backhaul opportunity: a supply slot at the destination that matches
-/// a demand slot at the drone's owner station.
-///
-/// Returns (item_type, quantity, source_slot, dest_slot) if a backhaul is possible.
-pub fn find_backhaul_opportunity(
-    at_station: StationId,
-    owner_station: StationId,
-    stations: &StationArrays,
-) -> Option<(ItemType, u32, StationSlotId, StationSlotId)> {
-    let at_config = stations.config(at_station)?;
-    let owner_config = stations.config(owner_station)?;
-
-    // For each supply slot at the current station
-    for (i, slot_config) in at_config.slots.iter().enumerate() {
-        if !slot_config.is_supply() {
-            continue;
-        }
-
-        let at_slot_id = StationSlotId(i);
-        let at_state = stations.slot_state(at_station, at_slot_id)?;
-        let available = at_state.available_to_supply();
-
-        // Need at least min_batch_size to ship
-        if available < slot_config.min_batch_size {
-            continue;
-        }
-
-        // Check if owner has a demand slot for this item type with space
-        for (j, owner_slot_config) in owner_config.slots.iter().enumerate() {
-            if !owner_slot_config.is_demand() {
-                continue;
-            }
-            if owner_slot_config.item_type != slot_config.item_type {
-                continue;
-            }
-
-            let owner_slot_id = StationSlotId(j);
-            let owner_state = stations.slot_state(owner_station, owner_slot_id)?;
-            let space = owner_state.available_to_receive(owner_slot_config.capacity);
-
-            if space > 0 {
-                // Found a backhaul opportunity
-                let quantity = available.min(space).min(slot_config.min_batch_size.max(1));
-                return Some((slot_config.item_type, quantity, at_slot_id, owner_slot_id));
-            }
-        }
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

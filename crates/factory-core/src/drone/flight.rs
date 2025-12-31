@@ -1,7 +1,6 @@
 //! In-flight drone tracking and cargo management.
 //!
-//! Tracks drones currently in transit between stations, including their cargo
-//! and optional backhaul loads.
+//! Tracks drones currently in transit between stations, including their cargo.
 
 use factory_types::{DroneNetworkId, FlightId, GlobalStationId, ItemType, StationSlotId, Ticks};
 
@@ -52,12 +51,6 @@ pub struct CompletedFlight {
     pub quantity: u32,
     /// Destination slot.
     pub dest_slot: StationSlotId,
-    /// Backhaul item type (if any).
-    pub backhaul_item_type: Option<ItemType>,
-    /// Backhaul quantity.
-    pub backhaul_quantity: u32,
-    /// Backhaul destination slot at owner station.
-    pub backhaul_dest_slot: Option<StationSlotId>,
     /// Network this flight belongs to.
     pub network_id: DroneNetworkId,
 }
@@ -97,14 +90,6 @@ pub struct FlightArrays {
     dest_slots: Vec<StationSlotId>,
     /// Network this flight belongs to.
     network_ids: Vec<DroneNetworkId>,
-
-    // === BACKHAUL CARGO ===
-    /// Backhaul item type (None if no backhaul).
-    backhaul_item_types: Vec<Option<ItemType>>,
-    /// Backhaul quantity.
-    backhaul_quantities: Vec<u32>,
-    /// Backhaul destination slot at owner station.
-    backhaul_dest_slots: Vec<Option<StationSlotId>>,
 
     // === FREE LIST ===
     /// Reusable flight slot indices.
@@ -157,9 +142,6 @@ impl FlightArrays {
             self.source_slots[idx] = source_slot;
             self.dest_slots[idx] = dest_slot;
             self.network_ids[idx] = network_id;
-            self.backhaul_item_types[idx] = None;
-            self.backhaul_quantities[idx] = 0;
-            self.backhaul_dest_slots[idx] = None;
             return id;
         }
 
@@ -177,9 +159,6 @@ impl FlightArrays {
         self.source_slots.push(source_slot);
         self.dest_slots.push(dest_slot);
         self.network_ids.push(network_id);
-        self.backhaul_item_types.push(None);
-        self.backhaul_quantities.push(0);
-        self.backhaul_dest_slots.push(None);
         id
     }
 
@@ -266,35 +245,6 @@ impl FlightArrays {
         self.quantities.get(id.0).copied()
     }
 
-    /// Sets backhaul cargo for a flight.
-    pub fn set_backhaul(
-        &mut self,
-        id: FlightId,
-        item_type: ItemType,
-        quantity: u32,
-        dest_slot: StationSlotId,
-    ) {
-        let idx = id.0;
-        if idx >= self.backhaul_item_types.len() {
-            return;
-        }
-        self.backhaul_item_types[idx] = Some(item_type);
-        self.backhaul_quantities[idx] = quantity;
-        self.backhaul_dest_slots[idx] = Some(dest_slot);
-    }
-
-    /// Returns backhaul info for a flight.
-    pub fn backhaul(&self, id: FlightId) -> Option<(ItemType, u32, StationSlotId)> {
-        let idx = id.0;
-        if idx >= self.backhaul_item_types.len() {
-            return None;
-        }
-        let item_type = self.backhaul_item_types[idx]?;
-        let quantity = self.backhaul_quantities[idx];
-        let dest_slot = self.backhaul_dest_slots[idx]?;
-        Some((item_type, quantity, dest_slot))
-    }
-
     /// Processes arrivals for the current tick.
     /// Returns a list of flights that have arrived at their destination (outbound).
     pub fn process_outbound_arrivals(&mut self, current_tick: Ticks) -> Vec<FlightId> {
@@ -335,9 +285,6 @@ impl FlightArrays {
                     item_type: self.item_types[i],
                     quantity: self.quantities[i],
                     dest_slot: self.dest_slots[i],
-                    backhaul_item_type: self.backhaul_item_types[i],
-                    backhaul_quantity: self.backhaul_quantities[i],
-                    backhaul_dest_slot: self.backhaul_dest_slots[i],
                     network_id: self.network_ids[i],
                 });
             }
@@ -454,33 +401,6 @@ mod tests {
 
         assert_eq!(id1.0, id2.0); // Same slot reused
         assert_eq!(flights.capacity(), 1); // No new allocation
-    }
-
-    #[test]
-    fn backhaul_cargo() {
-        let mut flights = FlightArrays::new();
-
-        let id = flights.start_flight(
-            station(0, 0),
-            station(0, 1),
-            station(0, 0),
-            1,
-            100,
-            StationSlotId(0),
-            StationSlotId(1),
-            10,
-            1,
-            DroneNetworkId(0),
-        );
-
-        assert!(flights.backhaul(id).is_none());
-
-        flights.set_backhaul(id, 2, 50, StationSlotId(2));
-
-        let backhaul = flights.backhaul(id).unwrap();
-        assert_eq!(backhaul.0, 2); // item_type
-        assert_eq!(backhaul.1, 50); // quantity
-        assert_eq!(backhaul.2, StationSlotId(2)); // dest_slot
     }
 
     #[test]

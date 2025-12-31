@@ -776,7 +776,8 @@ impl FactoryArrays {
 /// requirements, enabling batch processing for cache-efficient execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryBatchClassification {
-    /// Zero power satisfaction → skip entirely.
+    /// No effective progress this tick (zero satisfaction OR brownout).
+    /// Covers both `satisfaction == 0` and `tick_progress == 0`.
     NoPower,
 
     /// Mid-cycle, unblocked → can batch decrement remaining_ticks_in_cycle.
@@ -791,15 +792,20 @@ pub enum FactoryBatchClassification {
     /// Conditions: remaining == 0, can_start_cycle() == true.
     CycleStarting,
 
-    /// Blocked on I/O or needs scalar handling.
-    /// Conditions: fast-forward case, brownout, or I/O blocked.
-    Blocked,
+    /// Needs fast-forward: multiple ticks elapsed since last computation.
+    /// Must run scalar to correctly apply accumulated time with satisfaction scaling.
+    /// NOT blocked on I/O - just needs catch-up computation.
+    Runnable,
+
+    /// Blocked on I/O: waiting for inputs or output space.
+    /// Conditions: remaining == 0, can_start_cycle() == false.
+    IOBlocked,
 }
 
 /// Result of batch factory classification.
 #[derive(Debug, Default)]
 pub struct FactoryClassificationResult {
-    /// Factories with no power (skip).
+    /// Factories with no power or in brownout (skip).
     pub no_power: Vec<FactoryId>,
     /// Mid-cycle factories with their satisfaction values.
     pub mid_cycle: Vec<(FactoryId, u64)>,
@@ -807,8 +813,10 @@ pub struct FactoryClassificationResult {
     pub completing: Vec<FactoryId>,
     /// Factories ready to start a new cycle.
     pub starting: Vec<FactoryId>,
-    /// Factories needing scalar execution.
-    pub blocked: Vec<FactoryId>,
+    /// Factories needing fast-forward (scalar path for time accumulation).
+    pub runnable: Vec<FactoryId>,
+    /// Factories blocked on I/O (waiting for inputs/outputs).
+    pub io_blocked: Vec<FactoryId>,
 }
 
 /// Result of starting a batch of factories.
@@ -818,6 +826,51 @@ pub struct StartingBatchResult {
     pub started: Vec<FactoryId>,
     /// Factories that produced output immediately (1-tick cycles).
     pub produced_immediate: Vec<FactoryId>,
+}
+
+/// Gathered state for bulk classification.
+///
+/// Packs factory state contiguously for cache-friendly iteration during
+/// classification. This is beneficial for large batches (>= 64 factories)
+/// where the gather overhead is amortized across many classifications.
+#[derive(Debug, Default)]
+pub struct BulkClassificationState {
+    /// Factory IDs being classified
+    pub factory_ids: Vec<FactoryId>,
+    /// Satisfaction values (parallel to factory_ids)
+    pub satisfactions: Vec<u64>,
+    /// Last computed tick values (parallel to factory_ids)
+    pub last_computed: Vec<Ticks>,
+    /// Remaining ticks in cycle (parallel to factory_ids)
+    pub remaining: Vec<Ticks>,
+    /// Tick progress values (satisfaction >> POWER_SHIFT)
+    pub tick_progress: Vec<Ticks>,
+    /// Can start cycle flags (parallel to factory_ids)
+    pub can_start: Vec<bool>,
+}
+
+impl BulkClassificationState {
+    /// Creates a new bulk state with the given capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            factory_ids: Vec::with_capacity(capacity),
+            satisfactions: Vec::with_capacity(capacity),
+            last_computed: Vec::with_capacity(capacity),
+            remaining: Vec::with_capacity(capacity),
+            tick_progress: Vec::with_capacity(capacity),
+            can_start: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Clears all vectors for reuse.
+    pub fn clear(&mut self) {
+        self.factory_ids.clear();
+        self.satisfactions.clear();
+        self.last_computed.clear();
+        self.remaining.clear();
+        self.tick_progress.clear();
+        self.can_start.clear();
+    }
 }
 
 impl FactoryArrays {
@@ -835,21 +888,17 @@ impl FactoryArrays {
     ) -> FactoryBatchClassification {
         use FactoryBatchClassification::*;
 
-        // 1. Check power
-        if satisfaction == 0 {
-            return NoPower;
-        }
-
+        // 1. Check power - covers both zero satisfaction AND brownout
         let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
         if tick_progress == 0 {
-            return Blocked; // Brownout: no effective progress this tick
+            return NoPower; // No progress possible (zero power or brownout)
         }
 
         // 2. Check for fast-forward case (multiple ticks elapsed since last run)
         let last_computed = self.last_computed_tick(fid);
         if current_tick.saturating_sub(last_computed) > 1 {
             // Need scalar path to handle accumulated time correctly
-            return Blocked;
+            return Runnable;
         }
 
         // 3. Check remaining ticks
@@ -860,7 +909,7 @@ impl FactoryArrays {
             if self.can_start_cycle_from_config(fid) {
                 return CycleStarting;
             }
-            return Blocked; // Waiting for inputs or output space
+            return IOBlocked; // Waiting for inputs or output space
         }
 
         // 4. Check if cycle completes this tick
@@ -894,11 +943,128 @@ impl FactoryArrays {
                 }
                 FactoryBatchClassification::CycleCompleting => result.completing.push(fid),
                 FactoryBatchClassification::CycleStarting => result.starting.push(fid),
-                FactoryBatchClassification::Blocked => result.blocked.push(fid),
+                FactoryBatchClassification::Runnable => result.runnable.push(fid),
+                FactoryBatchClassification::IOBlocked => result.io_blocked.push(fid),
             }
         }
 
         result
+    }
+
+    /// Gather state for bulk classification.
+    ///
+    /// Phase 1: Gather all state arrays into contiguous buffers.
+    /// This improves cache locality for the classification phase.
+    pub fn gather_bulk_state(
+        &self,
+        factory_ids: &[FactoryId],
+        satisfaction_fn: impl Fn(FactoryId) -> u64,
+        state: &mut BulkClassificationState,
+    ) {
+        state.clear();
+
+        let count = factory_ids.len();
+
+        // Pre-size for efficiency
+        state.factory_ids.reserve(count);
+        state.satisfactions.reserve(count);
+        state.last_computed.reserve(count);
+        state.remaining.reserve(count);
+        state.tick_progress.reserve(count);
+        state.can_start.reserve(count);
+
+        // Gather pass: collect all hot-path state into contiguous buffers
+        for &fid in factory_ids {
+            state.factory_ids.push(fid);
+
+            let satisfaction = satisfaction_fn(fid);
+            state.satisfactions.push(satisfaction);
+
+            let last_computed = self.last_computed_tick(fid);
+            state.last_computed.push(last_computed);
+
+            let remaining = self.remaining_ticks_in_cycle(fid);
+            state.remaining.push(remaining);
+
+            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+            state.tick_progress.push(tick_progress);
+
+            // Only check can_start if remaining == 0 (otherwise it's irrelevant)
+            let can_start = if remaining == 0 {
+                self.can_start_cycle_from_config(fid)
+            } else {
+                false
+            };
+            state.can_start.push(can_start);
+        }
+    }
+
+    /// Classify factories from bulk-gathered state.
+    ///
+    /// Phase 2: Classify from contiguous buffers (cache-friendly).
+    pub fn classify_from_bulk_state(
+        state: &BulkClassificationState,
+        current_tick: Ticks,
+    ) -> FactoryClassificationResult {
+        let mut result = FactoryClassificationResult::default();
+
+        // Pre-allocate result vectors based on expected distribution
+        let count = state.factory_ids.len();
+        result.mid_cycle.reserve(count / 2);
+        result.completing.reserve(count / 4);
+        result.starting.reserve(count / 4);
+
+        for i in 0..state.factory_ids.len() {
+            let fid = state.factory_ids[i];
+            let satisfaction = state.satisfactions[i];
+            let last_computed = state.last_computed[i];
+            let remaining = state.remaining[i];
+            let tick_progress = state.tick_progress[i];
+            let can_start = state.can_start[i];
+
+            // Classification logic (inlined for cache efficiency)
+            if tick_progress == 0 {
+                result.no_power.push(fid);
+                continue;
+            }
+
+            if current_tick.saturating_sub(last_computed) > 1 {
+                result.runnable.push(fid);
+                continue;
+            }
+
+            if remaining == 0 {
+                if can_start {
+                    result.starting.push(fid);
+                } else {
+                    result.io_blocked.push(fid);
+                }
+                continue;
+            }
+
+            if remaining <= tick_progress {
+                result.completing.push(fid);
+            } else {
+                result.mid_cycle.push((fid, satisfaction));
+            }
+        }
+
+        result
+    }
+
+    /// Classify factories using bulk gathering for better cache locality.
+    ///
+    /// This is the recommended method for large batches (>= 64 factories).
+    /// For smaller batches, `classify_batch` may be faster due to less overhead.
+    pub fn classify_batch_bulk(
+        &self,
+        factory_ids: &[FactoryId],
+        current_tick: Ticks,
+        satisfaction_fn: impl Fn(FactoryId) -> u64,
+        state: &mut BulkClassificationState,
+    ) -> FactoryClassificationResult {
+        self.gather_bulk_state(factory_ids, satisfaction_fn, state);
+        Self::classify_from_bulk_state(state, current_tick)
     }
 
     /// Check if factory can start a new cycle by reading config internally.
@@ -929,29 +1095,87 @@ impl FactoryArrays {
     ///
     /// Schedules timed wakes for factories that haven't completed yet.
     /// If remaining becomes 0, the factory will need to be re-classified as completing.
+    ///
+    /// Uses SIMD acceleration when beneficial (batch >= 8 elements).
     pub fn run_mid_cycle_batch(
         &mut self,
         factories: &[(FactoryId, u64)], // (id, satisfaction)
         current_tick: Ticks,
     ) {
         let _span = tracing::trace_span!("run_mid_cycle_batch").entered();
-        for &(fid, satisfaction) in factories {
-            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
 
-            // Decrement remaining
-            let remaining = self.remaining_ticks_in_cycle(fid);
-            let new_remaining = remaining.saturating_sub(tick_progress);
-            self.set_remaining_ticks_in_cycle(fid, new_remaining);
+        if factories.is_empty() {
+            return;
+        }
 
-            // Clear awake, update last_computed
-            self.clear_awake(fid);
-            self.mark_computed(fid, current_tick);
+        // Check if satisfaction is uniform (common case - all factories on same power network)
+        let first_satisfaction = factories[0].1;
+        let uniform = factories.iter().all(|(_, sat)| *sat == first_satisfaction);
 
-            if new_remaining > 0 {
-                // Schedule wake when cycle will complete
-                self.schedule_wake(fid, current_tick + new_remaining);
+        // Use SIMD for large uniform batches
+        if uniform && factories.len() >= 8 {
+            let tick_progress = (first_satisfaction >> POWER_SHIFT) as Ticks;
+            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.0).collect();
+
+            crate::utils::simd::batch_decrement_u64(
+                &mut self.remaining_ticks_in_cycle,
+                &indices,
+                tick_progress,
+            );
+
+            // Update wake scheduling (still scalar - wake state is per-factory)
+            for &(fid, _) in factories {
+                self.clear_awake(fid);
+                self.mark_computed(fid, current_tick);
+
+                let new_remaining = self.remaining_ticks_in_cycle(fid);
+                if new_remaining > 0 {
+                    self.schedule_wake(fid, current_tick + new_remaining);
+                }
             }
-            // If new_remaining == 0, caller should re-classify as completing
+        } else if factories.len() >= 8 {
+            // SIMD path with variable decrements
+            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.0).collect();
+            let decrements: Vec<u64> = factories
+                .iter()
+                .map(|(_, sat)| *sat >> POWER_SHIFT)
+                .collect();
+
+            crate::utils::simd::batch_decrement_u64_variable(
+                &mut self.remaining_ticks_in_cycle,
+                &indices,
+                &decrements,
+            );
+
+            // Update wake scheduling
+            for &(fid, _) in factories {
+                self.clear_awake(fid);
+                self.mark_computed(fid, current_tick);
+
+                let new_remaining = self.remaining_ticks_in_cycle(fid);
+                if new_remaining > 0 {
+                    self.schedule_wake(fid, current_tick + new_remaining);
+                }
+            }
+        } else {
+            // Scalar path for small batches
+            for &(fid, satisfaction) in factories {
+                let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+
+                // Decrement remaining
+                let remaining = self.remaining_ticks_in_cycle(fid);
+                let new_remaining = remaining.saturating_sub(tick_progress);
+                self.set_remaining_ticks_in_cycle(fid, new_remaining);
+
+                // Clear awake, update last_computed
+                self.clear_awake(fid);
+                self.mark_computed(fid, current_tick);
+
+                if new_remaining > 0 {
+                    // Schedule wake when cycle will complete
+                    self.schedule_wake(fid, current_tick + new_remaining);
+                }
+            }
         }
     }
 
@@ -1971,9 +2195,9 @@ mod tests {
         assert_eq!(classification, FactoryBatchClassification::NoPower);
 
         // Also test brownout (satisfaction > 0 but tick_progress == 0)
-        // Satisfaction of 512 (50%) >> 10 = 0, so no progress
+        // Satisfaction of 512 (50%) >> 10 = 0, so no progress - treated as NoPower
         let brownout_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2 - 1);
-        assert_eq!(brownout_classification, FactoryBatchClassification::Blocked);
+        assert_eq!(brownout_classification, FactoryBatchClassification::NoPower);
     }
 
     #[test]
@@ -2036,22 +2260,22 @@ mod tests {
     }
 
     #[test]
-    fn classify_blocked_no_inputs() {
+    fn classify_io_blocked_no_inputs() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory(&mut arrays, 10);
 
-        // Set up blocked state: remaining = 0, no inputs
+        // Set up I/O blocked state: remaining = 0, no inputs
         arrays.set_remaining_ticks_in_cycle(fid, 0);
         arrays.mark_computed(fid, 99);
 
         let classification = arrays.classify_single(fid, 100, POWER_SCALE);
-        assert_eq!(classification, FactoryBatchClassification::Blocked);
+        assert_eq!(classification, FactoryBatchClassification::IOBlocked);
     }
 
     #[test]
-    fn classify_blocked_fast_forward() {
+    fn classify_runnable_fast_forward() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
@@ -2062,7 +2286,7 @@ mod tests {
         arrays.mark_computed(fid, 95); // Current tick is 100, so elapsed = 5 > 1
 
         let classification = arrays.classify_single(fid, 100, POWER_SCALE);
-        assert_eq!(classification, FactoryBatchClassification::Blocked);
+        assert_eq!(classification, FactoryBatchClassification::Runnable);
     }
 
     #[test]
@@ -2075,7 +2299,7 @@ mod tests {
         let fid0 = sample_factory(&mut arrays, 10); // Will be mid-cycle
         let fid1 = sample_factory(&mut arrays, 10); // Will be completing
         let fid2 = sample_factory(&mut arrays, 10); // Will be starting
-        let fid3 = sample_factory(&mut arrays, 10); // Will be blocked
+        let fid3 = sample_factory(&mut arrays, 10); // Will be I/O blocked
 
         // Set up fid0: mid-cycle
         arrays.set_remaining_ticks_in_cycle(fid0, 5);
@@ -2096,7 +2320,7 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        // Set up fid3: blocked (no inputs)
+        // Set up fid3: I/O blocked (no inputs)
         arrays.set_remaining_ticks_in_cycle(fid3, 0);
         arrays.mark_computed(fid3, 99);
         arrays.wake(fid3);
@@ -2113,10 +2337,11 @@ mod tests {
         assert_eq!(result.starting.len(), 1);
         assert_eq!(result.starting[0], fid2);
 
-        assert_eq!(result.blocked.len(), 1);
-        assert_eq!(result.blocked[0], fid3);
+        assert_eq!(result.io_blocked.len(), 1);
+        assert_eq!(result.io_blocked[0], fid3);
 
         assert!(result.no_power.is_empty());
+        assert!(result.runnable.is_empty());
     }
 
     #[test]
@@ -2142,7 +2367,8 @@ mod tests {
         assert_eq!(result.mid_cycle[0].0, fid);
         assert!(result.completing.is_empty());
         assert!(result.starting.is_empty());
-        assert!(result.blocked.is_empty());
+        assert!(result.runnable.is_empty());
+        assert!(result.io_blocked.is_empty());
         assert!(result.no_power.is_empty());
     }
 

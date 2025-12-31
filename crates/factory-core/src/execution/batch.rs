@@ -212,7 +212,8 @@ pub struct BatchExecutionMetrics {
     pub factories_mid_cycle: u64,
     pub factories_completing: u64,
     pub factories_starting: u64,
-    pub factories_blocked: u64,
+    pub factories_runnable: u64,
+    pub factories_io_blocked: u64,
     pub factories_no_power: u64,
 
     // Classification breakdown (belts)

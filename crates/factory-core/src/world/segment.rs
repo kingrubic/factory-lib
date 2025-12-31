@@ -1134,9 +1134,11 @@ impl Segment {
         self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
         self.batch_metrics.factories_completing += classified.completing.len() as u64;
         self.batch_metrics.factories_starting += classified.starting.len() as u64;
-        self.batch_metrics.factories_blocked += classified.blocked.len() as u64;
+        self.batch_metrics.factories_runnable += classified.runnable.len() as u64;
+        self.batch_metrics.factories_io_blocked += classified.io_blocked.len() as u64;
         self.batch_metrics.factories_no_power += classified.no_power.len() as u64;
-        self.batch_metrics.scalar_fallbacks += classified.blocked.len() as u64;
+        self.batch_metrics.scalar_fallbacks +=
+            (classified.runnable.len() + classified.io_blocked.len()) as u64;
 
         let batch_size =
             classified.mid_cycle.len() + classified.completing.len() + classified.starting.len();
@@ -1169,8 +1171,15 @@ impl Segment {
             .factory_arrays
             .run_starting_batch(&classified.starting, current_tick);
 
-        // 5. Blocked → run scalar (fall back to run_node_scalar)
-        for &fid in &classified.blocked {
+        // 5. Runnable (fast-forward) → run scalar
+        for &fid in &classified.runnable {
+            if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx);
+            }
+        }
+
+        // 6. I/O blocked → run scalar (may become unblocked mid-tick)
+        for &fid in &classified.io_blocked {
             if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
                 self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx);
             }

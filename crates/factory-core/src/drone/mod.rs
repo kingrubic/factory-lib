@@ -18,7 +18,6 @@
 //! - Stations are world-level entities bound to segments for belt integration
 //! - Hybrid pull/push scheduling: demanders pull first, suppliers push as fallback
 //! - Distance-based matching: closest station is preferred
-//! - Opportunistic backhaul: drones check for return cargo at destination
 
 pub mod cache;
 pub mod flight;

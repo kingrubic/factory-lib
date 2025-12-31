@@ -5,9 +5,7 @@
 //! 2. PUSH phase: Suppliers with push-enabled slots and available drones find closest demanders
 
 use crate::drone::flight::{DroneFlightState, FlightArrays};
-use crate::drone::network::{
-    find_backhaul_opportunity, find_closest_demander, find_closest_supplier,
-};
+use crate::drone::network::{find_closest_demander, find_closest_supplier};
 use crate::drone::station::StationArrays;
 use crate::world::segment::Segment;
 use factory_types::{
@@ -377,7 +375,7 @@ fn initiate_trip(
     true
 }
 
-/// Processes arrived flights: delivers cargo, checks for backhaul, starts return journey.
+/// Processes arrived flights: delivers cargo and starts return journey.
 pub fn process_arrived_flights(
     current_tick: Ticks,
     stations: &mut StationArrays,
@@ -410,25 +408,6 @@ pub fn process_arrived_flights(
             state.clear_incoming_reservation(quantity);
         }
 
-        // Check for backhaul opportunity
-        if let Some((bh_item_type, bh_quantity, bh_source_slot, bh_dest_slot)) =
-            find_backhaul_opportunity(dest_station, owner_station, stations)
-        {
-            // Reserve and remove items at current location
-            if let Some(state) = stations.slot_state_mut(dest_station, bh_source_slot) {
-                state.reserve_outgoing(bh_quantity);
-                state.remove_items(bh_quantity);
-            }
-
-            // Reserve space at owner station
-            if let Some(state) = stations.slot_state_mut(owner_station, bh_dest_slot) {
-                state.reserve_incoming(bh_quantity);
-            }
-
-            // Set backhaul cargo on flight
-            flights.set_backhaul(flight_id, bh_item_type, bh_quantity, bh_dest_slot);
-        }
-
         // Calculate return journey time
         let travel_ticks = stations.travel_ticks(dest_station, owner_station);
         let return_arrival = current_tick.wrapping_add(travel_ticks);
@@ -439,7 +418,7 @@ pub fn process_arrived_flights(
     }
 }
 
-/// Processes completed return flights: delivers backhaul, returns drone to owner.
+/// Processes completed return flights: returns drone to owner.
 pub fn process_return_arrivals(
     current_tick: Ticks,
     stations: &mut StationArrays,
@@ -450,15 +429,6 @@ pub fn process_return_arrivals(
     for flight in completed {
         // Convert GlobalStationId to StationId for use with world-level StationArrays
         let owner_station = from_global(flight.owner_station);
-
-        // Deliver backhaul cargo if any
-        if let Some(bh_dest_slot) = flight.backhaul_dest_slot
-            && flight.backhaul_item_type.is_some()
-            && let Some(state) = stations.slot_state_mut(owner_station, bh_dest_slot)
-        {
-            state.add_items(flight.backhaul_quantity);
-            state.clear_incoming_reservation(flight.backhaul_quantity);
-        }
 
         // Return drone to owner station
         stations.return_drone(owner_station);
@@ -817,135 +787,6 @@ mod tests {
 
         // No trips - demander wants type 1, supplier has type 2
         assert_eq!(trips, 0);
-    }
-
-    #[test]
-    fn backhaul_loads_cargo_on_return_push_mode() {
-        // Backhaul only works in push mode: supplier sends drone to demander,
-        // and on return, the drone can pick up cargo from the demander
-        // to bring back to the supplier.
-        let mut stations = StationArrays::new();
-
-        // Create an empty segment for power buffer management
-        let segment = Segment::new(
-            vec![],
-            FactoryArrays::new(),
-            RouterArrays::new(),
-            vec![],
-            vec![],
-        );
-        let mut segments = vec![segment];
-        let segment_id = SegmentId(0);
-
-        // Station 0: Demander for type 1, AND supplier for type 2 (backhaul cargo)
-        // No drones - relies on station 1 to push
-        let config0 = StationConfig::new(vec![
-            StationSlotConfig::demand(1, 100),
-            StationSlotConfig::supply(2, 100, false), // Backhaul: will be picked up on return
-        ])
-        .with_drones(0) // No drones here
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000);
-        let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
-        stations.bind_to_segment(id0, segment_id);
-        let consumer_id0 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id0);
-        stations.set_power_consumer_id(id0, consumer_id0);
-
-        // Station 1: Supplier for type 1 (primary cargo)
-        // Has drones and push enabled to initiate trips
-        // Demand slot for type 2 added AFTER initial scheduling to avoid pull interference
-        let config1 = StationConfig::new(vec![
-            StationSlotConfig::supply(1, 100, true), // push enabled!
-            StationSlotConfig::demand(2, 100),       // Will receive backhaul cargo
-        ])
-        .with_drones(1)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000);
-        let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
-        stations.bind_to_segment(id1, segment_id);
-        let consumer_id1 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id1);
-        stations.set_power_consumer_id(id1, consumer_id1);
-        segments[0]
-            .power_buffers_mut()
-            .add_energy(consumer_id1, 500);
-
-        // Add items: station 1 has type 1 to push
-        // Don't add type 2 items to station 0 YET - add after scheduling to avoid pull
-        if let Some(state) = stations.slot_state_mut(StationId(1), factory_types::StationSlotId(0))
-        {
-            state.item_count = 50; // Station 1 has type 1 to push
-        }
-
-        let mut flights = FlightArrays::new();
-
-        // Schedule trips: station 1 pushes type 1 to station 0
-        // Pull phase will find nothing because station 0's type 2 slot is empty
-        schedule_trips_for_network(
-            DroneNetworkId(0),
-            0,
-            &mut stations,
-            &mut flights,
-            &mut segments,
-        );
-        assert_eq!(flights.active_count(), 1, "Push should have created 1 trip");
-
-        // NOW add type 2 items to station 0 for backhaul (after scheduling)
-        if let Some(state) = stations.slot_state_mut(StationId(0), factory_types::StationSlotId(1))
-        {
-            state.item_count = 30; // Station 0 has type 2 for backhaul
-        }
-
-        // Check initial state: station 0 has 30 of type 2
-        let initial_type2 = stations
-            .slot_state(StationId(0), factory_types::StationSlotId(1))
-            .unwrap()
-            .item_count;
-        assert_eq!(initial_type2, 30);
-
-        // Process arrival at destination (station 0)
-        // Drone delivers type 1 cargo to station 0
-        // Then looks for backhaul: station 0 has supply of type 2, station 1 has demand for type 2
-        // So backhaul should be loaded!
-        process_arrived_flights(10, &mut stations, &mut flights);
-
-        // Type 2 items should have been picked up from station 0
-        let remaining_type2 = stations
-            .slot_state(StationId(0), factory_types::StationSlotId(1))
-            .unwrap()
-            .item_count;
-        assert!(
-            remaining_type2 < initial_type2,
-            "Backhaul cargo should have been picked up"
-        );
-
-        // The flight should be returning (with backhaul cargo)
-        let flight_id = factory_types::FlightId(0);
-        assert!(matches!(
-            flights.state(flight_id),
-            Some(DroneFlightState::Returning)
-        ));
-
-        // Process return to station 1
-        process_return_arrivals(20, &mut stations, &mut flights);
-
-        // Station 1 should have received backhaul items (type 2)
-        let supplier_type2 = stations
-            .slot_state(StationId(1), factory_types::StationSlotId(1))
-            .unwrap()
-            .item_count;
-        assert!(
-            supplier_type2 > 0,
-            "Backhaul cargo should have been delivered to supplier"
-        );
-
-        // Drone should be back at station 1
-        assert_eq!(stations.available_drones(StationId(1)), 1);
     }
 
     #[test]
