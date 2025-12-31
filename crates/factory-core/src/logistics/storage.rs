@@ -26,10 +26,13 @@ pub struct Storage {
     default_stack_limit: u16,
     /// Whether to pull from front (FIFO) or back (LIFO).
     mode: StorageMode,
+    /// Output stack size limit for extraction operations.
+    output_stack_size: u16,
 }
 
 impl Storage {
     /// Creates a new empty storage with the given capacity and default stack limit.
+    /// Output stack size defaults to 1 for compatibility with router round-robin distribution.
     pub fn new(capacity: u32, default_stack_limit: u16) -> Self {
         Self {
             capacity,
@@ -37,6 +40,7 @@ impl Storage {
             item_stack_limits: HashMap::new(),
             default_stack_limit,
             mode: StorageMode::Fifo,
+            output_stack_size: 1,
         }
     }
 
@@ -53,6 +57,17 @@ impl Storage {
             }
         }
         storage
+    }
+
+    /// Sets the output stack size for extraction operations.
+    /// This controls how many items are bundled into each stack when pulling from storage.
+    pub fn set_output_stack_size(&mut self, size: u16) {
+        self.output_stack_size = size;
+    }
+
+    /// Returns the output stack size.
+    pub fn output_stack_size(&self) -> u16 {
+        self.output_stack_size
     }
 
     /// Sets the storage mode (FIFO or LIFO).
@@ -293,7 +308,9 @@ impl BeltSource for Storage {
     }
 
     fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
-        self.pull(max_stacks, u16::MAX)
+        // Use the configured output_stack_size to control how items are batched.
+        // Default of 1 allows routers to distribute items evenly across outputs.
+        self.pull(max_stacks, self.output_stack_size)
     }
 }
 

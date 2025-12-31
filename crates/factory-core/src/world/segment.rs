@@ -3324,16 +3324,60 @@ fn endpoints_for_edge<'a>(
     let source = classify_source(&edge.from, segment_id);
     let sink = classify_sink(&edge.to, segment_id);
 
-    let (source, sink) = match (source, sink) {
-        (Some(s), Some(k)) => (s, k),
-        _ => {
-            return BeltEndpoints {
-                input: None,
-                output: None,
+    // Handle partial edges (router-managed endpoints)
+    match (source, sink) {
+        (None, None) => BeltEndpoints {
+            input: None,
+            output: None,
+        },
+        (Some(src), None) => {
+            // Only source is valid - create input endpoint only
+            let input = match src {
+                SourceKind::Factory(id, idx) => factory_arrays
+                    .output_connection_mut(id, idx)
+                    .map(|c| c as &mut dyn BeltSource),
+                SourceKind::Storage(id) => storages.get_mut(id.0).map(|s| s as &mut dyn BeltSource),
+                SourceKind::StationSlot(station, slot) => station_arrays
+                    .slot_output_connection_mut(station, slot)
+                    .map(|c| c as &mut dyn BeltSource),
             };
+            BeltEndpoints {
+                input,
+                output: None,
+            }
         }
-    };
+        (None, Some(snk)) => {
+            // Only sink is valid - create output endpoint only
+            let output = match snk {
+                SinkKind::Factory(id, idx) => factory_arrays
+                    .input_connection_mut(id, idx)
+                    .map(|c| c as &mut dyn BeltSink),
+                SinkKind::Storage(id) => storages.get_mut(id.0).map(|s| s as &mut dyn BeltSink),
+                SinkKind::StationSlot(station, slot) => station_arrays
+                    .slot_input_connection_mut(station, slot)
+                    .map(|c| c as &mut dyn BeltSink),
+            };
+            BeltEndpoints {
+                input: None,
+                output,
+            }
+        }
+        (Some(source), Some(sink)) => {
+            // Both valid - use existing logic
+            endpoints_for_edge_both(source, sink, factory_arrays, storages, station_arrays)
+        }
+    }
+}
 
+/// Helper for edges with both source and sink valid.
+/// Handles same-type pairs with specialized borrowing.
+fn endpoints_for_edge_both<'a>(
+    source: SourceKind,
+    sink: SinkKind,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+    station_arrays: &'a mut SegmentStationArrays,
+) -> BeltEndpoints<'a> {
     // Handle each pair type explicitly for safe borrowing
     match (source, sink) {
         // === Same-type pairs: use specialized *_pair_mut methods ===
