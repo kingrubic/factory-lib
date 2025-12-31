@@ -176,6 +176,12 @@ pub struct Segment {
     output_belt_to_router: HashMap<BeltId, RouterId>,
     /// Accumulated metrics for batch execution (reset manually or per-run).
     batch_metrics: BatchExecutionMetrics,
+    /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
+    /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
+    factory_to_upstream_belts: Vec<Vec<BeltId>>,
+    /// Pre-computed downstream belts for each factory (edges where from.node == Factory(id)).
+    /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
+    factory_to_downstream_belts: Vec<Vec<BeltId>>,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -248,6 +254,9 @@ impl Segment {
             input_belt_to_router: HashMap::new(),
             output_belt_to_router: HashMap::new(),
             batch_metrics: BatchExecutionMetrics::default(),
+            // Factory-to-belt indices (will be computed below)
+            factory_to_upstream_belts: Vec::new(),
+            factory_to_downstream_belts: Vec::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
         };
@@ -1192,43 +1201,71 @@ impl Segment {
         let queue_wake_downstream_belts_span =
             tracing::trace_span!("queue_wake_downstream_belts").entered();
         for fid in completing_factories {
-            for downstream_belt in self.factory_downstream_belts(fid) {
+            // Collect belt IDs first to avoid borrow conflict
+            let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
+            for downstream_belt in downstream_belts {
+                // Always wake the belt's is_awake flag (preserves behavior for belts
+                // without order_index during topology mutations)
+                self.belt_sleep_arrays.wake(downstream_belt);
+
                 let target = ComponentId::Belt(downstream_belt);
-                if let Some(order_idx) = self.component_order_index(target) {
+                // O(k) dedup via bitmap: only add if not already woken this tick
+                if let Some(order_idx) = self.component_order_index(target)
+                    && !self.wake_bitmap.get(order_idx)
+                {
                     wake_targets.push((target, order_idx));
                 }
+                self.batch_metrics.wake_events_emitted += 1;
             }
-            self.batch_metrics.wake_events_emitted += 1;
         }
 
         // Wake downstream belts for immediate outputs from 1-tick starts
         for fid in starting_result.produced_immediate {
-            for downstream_belt in self.factory_downstream_belts(fid) {
+            let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
+            for downstream_belt in downstream_belts {
+                self.belt_sleep_arrays.wake(downstream_belt);
+
                 let target = ComponentId::Belt(downstream_belt);
-                if let Some(order_idx) = self.component_order_index(target) {
+                if let Some(order_idx) = self.component_order_index(target)
+                    && !self.wake_bitmap.get(order_idx)
+                {
                     wake_targets.push((target, order_idx));
                 }
+                self.batch_metrics.wake_events_emitted += 1;
             }
-            self.batch_metrics.wake_events_emitted += 1;
         }
         queue_wake_downstream_belts_span.exit();
 
-        // Emit SpaceAvailable events to upstream (consumed inputs)
+        // Wake upstream belts directly (skip queue - same tick processing)
         let queue_wake_upstream_belts_span =
             tracing::trace_span!("queue_wake_upstream_belts").entered();
         for fid in &starting_result.started {
-            for upstream_belt in self.factory_upstream_belts(*fid) {
-                self.wake_queue.push(WakeEvent::SpaceAvailable {
-                    target: ComponentId::Belt(upstream_belt),
-                });
+            // Collect belt IDs first to avoid borrow conflict
+            let upstream_belts: Vec<BeltId> = self.factory_upstream_belts(*fid).to_vec();
+            for upstream_belt in upstream_belts {
+                // Always wake the belt's is_awake flag (preserves behavior for belts
+                // without order_index during topology mutations)
+                self.belt_sleep_arrays.wake(upstream_belt);
+
+                // Add to bitmap-based wake_targets if order_idx exists
+                // O(k) dedup via bitmap: only add if not already woken this tick
+                let target = ComponentId::Belt(upstream_belt);
+                if let Some(order_idx) = self.component_order_index(target)
+                    && !self.wake_bitmap.get(order_idx)
+                {
+                    wake_targets.push((target, order_idx));
+                }
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
         queue_wake_upstream_belts_span.exit();
 
         let do_wake_span = tracing::trace_span!("do_wake").entered();
-        for (target, _order_idx) in wake_targets {
+        for (target, order_idx) in wake_targets {
+            // Set bitmap bit (is_awake already set for upstream belts above,
+            // but wake_component_with_flag handles downstream belts too)
             self.wake_component_with_flag(target);
+            debug_assert!(self.wake_bitmap.get(order_idx));
             self.batch_metrics.wake_events_same_tick += 1;
         }
         do_wake_span.exit();
@@ -1393,24 +1430,20 @@ impl Segment {
         }
     }
 
-    /// Get downstream belts from a factory.
-    fn factory_downstream_belts(&self, factory_id: FactoryId) -> Vec<BeltId> {
-        let node = NodeId::Factory(factory_id);
-        self.edges
-            .iter()
-            .filter(|e| e.from.node == node)
-            .map(|e| e.belt)
-            .collect()
+    /// Get downstream belts from a factory (O(1) lookup via precomputed index).
+    fn factory_downstream_belts(&self, factory_id: FactoryId) -> &[BeltId] {
+        self.factory_to_downstream_belts
+            .get(factory_id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
-    /// Get upstream belts to a factory.
-    fn factory_upstream_belts(&self, factory_id: FactoryId) -> Vec<BeltId> {
-        let node = NodeId::Factory(factory_id);
-        self.edges
-            .iter()
-            .filter(|e| e.to.node == node)
-            .map(|e| e.belt)
-            .collect()
+    /// Get upstream belts to a factory (O(1) lookup via precomputed index).
+    fn factory_upstream_belts(&self, factory_id: FactoryId) -> &[BeltId] {
+        self.factory_to_upstream_belts
+            .get(factory_id.0)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     // =========================================================================
@@ -1866,6 +1899,9 @@ impl Segment {
         // Refresh router belt membership (topology may have changed)
         self.compute_router_belt_membership();
 
+        // Refresh factory-to-belt indices (topology may have changed)
+        self.compute_factory_belt_indices();
+
         // Build adjacency list for the dependency graph
         // Vertices: all components (nodes, belts, routers)
         // Edges: dependency relationships (A -> B means A must run before B)
@@ -2035,6 +2071,38 @@ impl Segment {
                         self.node_to_order_index[flat_idx] = idx;
                     }
                 }
+            }
+        }
+    }
+
+    /// Computes factory-to-belt indices for O(1) upstream/downstream belt lookup.
+    ///
+    /// Builds `factory_to_upstream_belts` and `factory_to_downstream_belts` from edges.
+    /// Called during segment construction and when topology changes.
+    fn compute_factory_belt_indices(&mut self) {
+        let factory_count = self.factory_arrays.len();
+
+        // Clear and resize
+        self.factory_to_upstream_belts.clear();
+        self.factory_to_upstream_belts
+            .resize(factory_count, Vec::new());
+        self.factory_to_downstream_belts.clear();
+        self.factory_to_downstream_belts
+            .resize(factory_count, Vec::new());
+
+        // Populate from edges
+        for edge in &self.edges {
+            // Upstream: edge.to is the factory's input
+            if let NodeId::Factory(fid) = edge.to.node
+                && fid.0 < factory_count
+            {
+                self.factory_to_upstream_belts[fid.0].push(edge.belt);
+            }
+            // Downstream: edge.from is the factory's output
+            if let NodeId::Factory(fid) = edge.from.node
+                && fid.0 < factory_count
+            {
+                self.factory_to_downstream_belts[fid.0].push(edge.belt);
             }
         }
     }
