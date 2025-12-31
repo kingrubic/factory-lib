@@ -173,8 +173,9 @@ pub struct FactoryId(pub usize);
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
-    /// Station slot for drone logistics (world-level, belt transfers handled by World).
-    StationSlot(StationId, StationSlotId),
+    /// Station slot for drone logistics.
+    /// Uses GlobalStationId (segment_id + local_id) so segments can handle belt transfers locally.
+    StationSlot(GlobalStationId, StationSlotId),
 }
 
 // =============================================================================

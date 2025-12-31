@@ -918,6 +918,7 @@ impl FactoryArrays {
     /// Clear awake flag and scheduled wake for a batch of factories.
     /// Used for NoPower factories that should skip execution entirely.
     pub fn clear_awake_batch(&mut self, factory_ids: &[FactoryId]) {
+        let _span = tracing::trace_span!("FactoryArrays::clear_awake_batch").entered();
         for &fid in factory_ids {
             self.clear_awake(fid);
             self.clear_scheduled_wake(fid);
@@ -933,6 +934,7 @@ impl FactoryArrays {
         factories: &[(FactoryId, u64)], // (id, satisfaction)
         current_tick: Ticks,
     ) {
+        let _span = tracing::trace_span!("run_mid_cycle_batch").entered();
         for &(fid, satisfaction) in factories {
             let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
 
@@ -961,6 +963,7 @@ impl FactoryArrays {
         factories: &[FactoryId],
         current_tick: Ticks,
     ) -> Vec<FactoryId> {
+        let _span = tracing::trace_span!("run_completing_batch").entered();
         let mut produced = Vec::with_capacity(factories.len());
 
         for &fid in factories {
@@ -989,6 +992,7 @@ impl FactoryArrays {
         factories: &[FactoryId],
         current_tick: Ticks,
     ) -> StartingBatchResult {
+        let _span = tracing::trace_span!("run_starting_batch").entered();
         let mut result = StartingBatchResult::default();
 
         for &fid in factories {

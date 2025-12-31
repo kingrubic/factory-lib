@@ -1034,7 +1034,10 @@ impl SegmentSchema {
                 NodeId::Factory(FactoryId(i)) => factory_names.get(*i).cloned().unwrap_or_default(),
                 NodeId::Storage(StorageId(i)) => storage_names.get(*i).cloned().unwrap_or_default(),
                 NodeId::StationSlot(station_id, slot_id) => {
-                    format!("station_{}_slot_{}", station_id.0, slot_id.0)
+                    format!(
+                        "station_s{}_l{}_slot_{}",
+                        station_id.segment_id.0, station_id.local_id.0, slot_id.0
+                    )
                 }
             }
         };
@@ -1100,17 +1103,26 @@ impl SegmentSchema {
             if let Some(&i) = storage_indices.get(name) {
                 return Ok(NodeId::Storage(StorageId(i)));
             }
-            // Try parsing station slot format: "station_{station_id}_slot_{slot_id}"
-            if name.starts_with("station_") {
+            // Try parsing station slot format: "station_s{segment_id}_l{local_id}_slot_{slot_id}"
+            if name.starts_with("station_s") {
                 let parts: Vec<&str> = name.split('_').collect();
-                if parts.len() == 4
+                // Format: ["station", "s{segment}", "l{local}", "slot", "{slot_id}"]
+                if parts.len() == 5
                     && parts[0] == "station"
-                    && parts[2] == "slot"
-                    && let (Ok(station_id), Ok(slot_id)) =
-                        (parts[1].parse::<usize>(), parts[3].parse::<usize>())
+                    && parts[3] == "slot"
+                    && parts[1].starts_with('s')
+                    && parts[2].starts_with('l')
+                    && let (Ok(segment_id), Ok(local_id), Ok(slot_id)) = (
+                        parts[1][1..].parse::<usize>(),
+                        parts[2][1..].parse::<u32>(),
+                        parts[4].parse::<usize>(),
+                    )
                 {
                     return Ok(NodeId::StationSlot(
-                        factory_types::StationId(station_id),
+                        factory_types::GlobalStationId {
+                            segment_id: factory_types::SegmentId(segment_id),
+                            local_id: factory_types::SegmentLocalStationId(local_id),
+                        },
                         factory_types::StationSlotId(slot_id),
                     ));
                 }

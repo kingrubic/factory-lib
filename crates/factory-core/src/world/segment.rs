@@ -20,7 +20,7 @@ use factory_types::{
     SegmentLocalStationId, StationSlotId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
-use tracing::info_span;
+use tracing::trace_span;
 
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -795,7 +795,7 @@ impl Segment {
     /// 7. Execute components in topological layers with batching
     /// 8. Clear wake_bitmap
     pub fn run(&mut self) {
-        let _span = info_span!("segment_run", segment_id = self.id.0).entered();
+        let _span = trace_span!("segment_run", segment_id = self.id.0).entered();
 
         // Check compilation state and dispatch accordingly
         if let Some(ref compiled) = self.compiled_state {
@@ -830,6 +830,7 @@ impl Segment {
     /// This is the original run() implementation, used when the segment
     /// is not compiled or has been decompiled.
     fn run_interpreted(&mut self) {
+        let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
 
@@ -845,10 +846,12 @@ impl Segment {
         self.wake_queue.process_deferred(self.current_tick);
 
         // 5. Process pending wake events → set bits in wake_bitmap
+        let pending_wake_phase = tracing::trace_span!("process_pending_wakes").entered();
         let pending_events = self.wake_queue.drain_pending();
         for event in pending_events {
             self.handle_wake_event_to_bitmap(event);
         }
+        pending_wake_phase.exit();
 
         // 6. Process timed wakes for current_tick → set bits in wake_bitmap
         self.wake_timed_components_to_bitmap();
@@ -873,6 +876,7 @@ impl Segment {
     /// by run_interpreted() before this is called. This method only does layer execution
     /// with inter-layer wake event flushing.
     fn run_batched(&mut self) {
+        let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
 
         // Increment tick counter for metrics
@@ -892,6 +896,7 @@ impl Segment {
 
     /// Flush pending wake events to bitmap (preserve queue order).
     fn flush_pending_wake_events_to_bitmap(&mut self) {
+        let _span = tracing::trace_span!("flush_pending_wake_events_to_bitmap").entered();
         for event in self.wake_queue.drain_pending() {
             self.handle_wake_event_to_bitmap(event);
         }
@@ -899,6 +904,7 @@ impl Segment {
 
     /// Execute all components in a single layer using stable step order.
     fn execute_layer(&mut self, layer_idx: usize, current_tick: Ticks) {
+        let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
         // Clone the layer to avoid borrow issues
         let layer = match self.batch_schedule.layers.get(layer_idx) {
             Some(l) => l.clone(),
@@ -913,6 +919,7 @@ impl Segment {
 
     /// Execute a single batch step.
     fn execute_batch_step(&mut self, step: &BatchStep, current_tick: Ticks, layer: &BatchLayer) {
+        let _span = tracing::trace_span!("execute_batch_step").entered();
         match *step {
             BatchStep::BeltBatch(idx) => {
                 if let Some(batch) = layer.belt_batches.get(idx) {
@@ -941,6 +948,7 @@ impl Segment {
 
     /// Execute an SCC block (cycle in dependency graph).
     fn execute_scc_block(&mut self, block: &SccBlock, current_tick: Ticks) {
+        let _span = tracing::trace_span!("execute_scc_block").entered();
         for step in &block.steps {
             match *step {
                 BatchStep::BeltBatch(idx) => {
@@ -972,6 +980,7 @@ impl Segment {
 
     /// Execute a belt batch with runtime classification.
     fn execute_belt_batch_full(&mut self, batch: &BatchGroup<BeltId>, current_tick: Ticks) {
+        let _span = tracing::trace_span!("execute_belt_batch_full").entered();
         // Filter to only awake belts (check bitmap)
         let awake_belts: Vec<BeltId> = batch
             .ids
@@ -1096,6 +1105,7 @@ impl Segment {
 
     /// Execute a factory batch with runtime classification.
     fn execute_factory_batch_full(&mut self, batch: &BatchGroup<FactoryId>, current_tick: Ticks) {
+        let _span = tracing::trace_span!("execute_factory_batch_full").entered();
         // Filter to only awake factories (check bitmap)
         let awake_factories: Vec<FactoryId> = batch
             .ids
@@ -1112,11 +1122,13 @@ impl Segment {
         }
 
         // === Phase 1: Classify using FactoryArrays::classify_batch() ===
+        let classify_factories_span = tracing::trace_span!("classify_factories").entered();
         let classified =
             self.factory_arrays
                 .classify_batch(&awake_factories, current_tick, |fid| {
                     self.factory_satisfaction(fid)
                 });
+        classify_factories_span.exit();
 
         // Record metrics
         self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
@@ -1168,6 +1180,8 @@ impl Segment {
         let mut wake_targets: Vec<(ComponentId, usize)> = Vec::new();
 
         // Wake downstream belts for completing factories
+        let queue_wake_downstream_belts_span =
+            tracing::trace_span!("queue_wake_downstream_belts").entered();
         for fid in completing_factories {
             for downstream_belt in self.factory_downstream_belts(fid) {
                 let target = ComponentId::Belt(downstream_belt);
@@ -1188,8 +1202,11 @@ impl Segment {
             }
             self.batch_metrics.wake_events_emitted += 1;
         }
+        queue_wake_downstream_belts_span.exit();
 
         // Emit SpaceAvailable events to upstream (consumed inputs)
+        let queue_wake_upstream_belts_span =
+            tracing::trace_span!("queue_wake_upstream_belts").entered();
         for fid in &starting_result.started {
             for upstream_belt in self.factory_upstream_belts(*fid) {
                 self.wake_queue.push(WakeEvent::SpaceAvailable {
@@ -1198,13 +1215,14 @@ impl Segment {
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
+        queue_wake_upstream_belts_span.exit();
 
-        // Sort wake targets for determinism, then apply
-        wake_targets.sort_by_key(|(_, idx)| *idx);
+        let do_wake_span = tracing::trace_span!("do_wake").entered();
         for (target, _order_idx) in wake_targets {
             self.wake_component_with_flag(target);
             self.batch_metrics.wake_events_same_tick += 1;
         }
+        do_wake_span.exit();
     }
 
     /// Execute a router batch with runtime classification.
@@ -1231,6 +1249,7 @@ impl Segment {
     ///    in `RouterArrays` and only accessed by that router, so batch execution
     ///    order doesn't affect RR fairness within a router.
     fn execute_router_batch_full(&mut self, batch: &BatchGroup<RouterId>, _current_tick: Ticks) {
+        let _span = tracing::trace_span!("execute_router_batch_full").entered();
         // Filter to only awake routers (check bitmap)
         let awake_routers: Vec<RouterId> = batch
             .ids
@@ -1318,29 +1337,6 @@ impl Segment {
         }
     }
 
-    /// Execute a router (scalar fallback, kept for compatibility).
-    #[allow(dead_code)]
-    fn execute_router(&mut self, router_id: RouterId, _current_tick: Ticks) {
-        // Check if awake
-        if !self.router_arrays.is_awake(router_id) {
-            return;
-        }
-
-        // Get order index and check bitmap
-        let order_idx = match self.router_order_index(router_id) {
-            Some(idx) => idx,
-            None => return,
-        };
-
-        if !self.wake_bitmap.get(order_idx) {
-            return;
-        }
-
-        // Run router using existing scalar logic
-        self.run_router_scalar(router_id, order_idx);
-        self.batch_metrics.components_executed += 1;
-    }
-
     /// Execute a storage (passive, no action needed).
     fn execute_storage(&mut self, _storage_id: StorageId, _current_tick: Ticks) {
         // Storages are passive containers, no action needed
@@ -1349,6 +1345,7 @@ impl Segment {
 
     /// Scalar fallback for a single execution step.
     fn run_step_scalar(&mut self, step: ExecutionStep, current_tick: Ticks) {
+        let _span = tracing::trace_span!("run_step_scalar").entered();
         let idx = match step {
             ExecutionStep::Node(node_id) => self.node_order_index(node_id),
             ExecutionStep::Belt(belt_id) => self.belt_order_index(belt_id),
@@ -1413,8 +1410,10 @@ impl Segment {
 
     /// Runs a single node (factory or storage) for scalar fallback.
     fn run_node_scalar(&mut self, node_id: NodeId, current_tick: Ticks, _order_idx: usize) {
+        let _span = tracing::trace_span!("run_node_scalar").entered();
         match node_id {
             NodeId::Factory(factory_id) => {
+                let _factory_span = tracing::trace_span!("run_factory_scalar").entered();
                 // Check power satisfaction
                 let satisfaction = self.factory_satisfaction(factory_id);
                 if satisfaction == 0 {
@@ -1449,9 +1448,11 @@ impl Segment {
                 }
             }
             NodeId::Storage(_) => {
+                let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
                 // Storages are passive containers, no action needed
             }
             NodeId::StationSlot(_, _) => {
+                let _station_slot_span = tracing::trace_span!("run_station_slot_scalar").entered();
                 // Station slots are handled at World level, not in segment execution
             }
         }
@@ -1459,12 +1460,19 @@ impl Segment {
 
     /// Runs a single belt for scalar fallback.
     fn run_belt_scalar(&mut self, belt_id: BeltId, current_tick: Ticks, _order_idx: usize) {
+        let _span = tracing::trace_span!("run_belt_scalar").entered();
         // Find the edge for this belt to get endpoints
         let edge_idx = self.belt_to_edge.get(&belt_id).copied();
         let edge = edge_idx.and_then(|idx| self.edges.get(idx).cloned());
 
         let endpoints = if let Some(ref edge) = edge {
-            endpoints_for_edge(edge, &mut self.factory_arrays, &mut self.storages)
+            endpoints_for_edge(
+                edge,
+                self.id,
+                &mut self.factory_arrays,
+                &mut self.storages,
+                &mut self.station_arrays,
+            )
         } else {
             BeltEndpoints {
                 input: None,
@@ -1520,6 +1528,7 @@ impl Segment {
 
     /// Runs a single router for scalar fallback.
     fn run_router_scalar(&mut self, router_id: RouterId, _order_idx: usize) {
+        let _span = tracing::trace_span!("run_router_scalar").entered();
         // Clear awake flag before running
         self.router_arrays.clear_awake(router_id);
 
@@ -1661,6 +1670,7 @@ impl Segment {
     /// - n ≤ WAKE_LIST_THRESHOLD: O(n) SoA scan (better cache locality)
     /// - n > WAKE_LIST_THRESHOLD: O(k) wake wheel (k = awake factories)
     fn wake_timed_components_to_bitmap(&mut self) {
+        let _span = trace_span!("wake_timed_components_to_bitmap").entered();
         let current_tick = self.current_tick;
 
         // Wake factories based on lazy evaluation conditions
@@ -1843,6 +1853,7 @@ impl Segment {
     /// Recomputes the execution order based on the current topology.
     /// Uses Tarjan's SCC algorithm to handle cycles, then topologically sorts.
     fn recompute_execution_order(&mut self) {
+        let _span = tracing::trace_span!("recompute_execution_order").entered();
         // Refresh router belt membership (topology may have changed)
         self.compute_router_belt_membership();
 
@@ -3064,114 +3075,530 @@ fn run_router_with_arrays(router_arrays: &mut RouterArrays, id: RouterId, belts:
     router_arrays.set_rr_indices(id, input_idx, output_idx);
 }
 
-/// Helper to build endpoints for a belt based on connected nodes inside this segment.
-/// Handles all combinations of factory/storage for from/to nodes.
-fn endpoints_for_edge<'a>(
-    edge: &Edge,
-    factory_arrays: &'a mut FactoryArrays,
+/// Represents a source endpoint (outputs items to belt).
+enum SourceKind {
+    Factory(FactoryId, usize),
+    Storage(StorageId),
+    StationSlot(SegmentLocalStationId, StationSlotId),
+}
+
+/// Represents a sink endpoint (receives items from belt).
+enum SinkKind {
+    Factory(FactoryId, usize),
+    Storage(StorageId),
+    StationSlot(SegmentLocalStationId, StationSlotId),
+}
+
+/// Classifies an edge's source connection into a SourceKind.
+/// Returns None if the connection is from a different segment's station slot.
+fn classify_source(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<SourceKind> {
+    if conn.kind != ConnectionKind::Output {
+        return None;
+    }
+    match &conn.node {
+        NodeId::Factory(id) => Some(SourceKind::Factory(*id, conn.index)),
+        NodeId::Storage(id) => Some(SourceKind::Storage(*id)),
+        NodeId::StationSlot(global_id, slot_id) => {
+            // Only handle station slots from this segment
+            if global_id.segment_id == segment_id {
+                Some(SourceKind::StationSlot(global_id.local_id, *slot_id))
+            } else {
+                None // Cross-segment station slot, handled at World level
+            }
+        }
+    }
+}
+
+/// Classifies an edge's sink connection into a SinkKind.
+/// Returns None if the connection is to a different segment's station slot.
+fn classify_sink(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<SinkKind> {
+    if conn.kind != ConnectionKind::Input {
+        return None;
+    }
+    match &conn.node {
+        NodeId::Factory(id) => Some(SinkKind::Factory(*id, conn.index)),
+        NodeId::Storage(id) => Some(SinkKind::Storage(*id)),
+        NodeId::StationSlot(global_id, slot_id) => {
+            // Only handle station slots from this segment
+            if global_id.segment_id == segment_id {
+                Some(SinkKind::StationSlot(global_id.local_id, *slot_id))
+            } else {
+                None // Cross-segment station slot, handled at World level
+            }
+        }
+    }
+}
+
+/// Gets endpoints for Storage -> Storage edge using split_at_mut.
+fn storage_pair_endpoints<'a>(
     storages: &'a mut [Storage],
+    from_id: StorageId,
+    to_id: StorageId,
 ) -> BeltEndpoints<'a> {
-    match (&edge.from.node, &edge.to.node) {
-        // Factory -> Factory: use connection_pair_mut to safely borrow both
-        (NodeId::Factory(from_id), NodeId::Factory(to_id)) => {
-            // Only get connections if the edge kinds match expected directions
-            if edge.from.kind == ConnectionKind::Output && edge.to.kind == ConnectionKind::Input {
-                let (output_conn, input_conn) = factory_arrays.connection_pair_mut(
-                    *from_id,
-                    edge.from.index,
-                    *to_id,
-                    edge.to.index,
-                );
-                BeltEndpoints {
-                    input: output_conn.map(|c| c as &mut dyn BeltSource),
-                    output: input_conn.map(|c| c as &mut dyn BeltSink),
-                }
-            } else {
-                BeltEndpoints {
-                    input: None,
-                    output: None,
-                }
-            }
-        }
-        // Factory -> Storage
-        (NodeId::Factory(from_id), NodeId::Storage(to_id)) => {
-            let input = if edge.from.kind == ConnectionKind::Output {
-                factory_arrays
-                    .output_connection_mut(*from_id, edge.from.index)
-                    .map(|c| c as &mut dyn BeltSource)
-            } else {
-                None
-            };
-            let output = if edge.to.kind == ConnectionKind::Input {
-                storages.get_mut(to_id.0).map(|s| s as &mut dyn BeltSink)
-            } else {
-                None
-            };
-            BeltEndpoints { input, output }
-        }
-        // Storage -> Factory
-        (NodeId::Storage(from_id), NodeId::Factory(to_id)) => {
-            let input = if edge.from.kind == ConnectionKind::Output {
-                storages
-                    .get_mut(from_id.0)
-                    .map(|s| s as &mut dyn BeltSource)
-            } else {
-                None
-            };
-            let output = if edge.to.kind == ConnectionKind::Input {
-                factory_arrays
-                    .input_connection_mut(*to_id, edge.to.index)
-                    .map(|c| c as &mut dyn BeltSink)
-            } else {
-                None
-            };
-            BeltEndpoints { input, output }
-        }
-        // Storage -> Storage: need to borrow different parts of storages
-        (NodeId::Storage(from_id), NodeId::Storage(to_id)) => {
-            if from_id.0 == to_id.0 {
-                // Same storage, can't borrow twice
-                BeltEndpoints {
-                    input: None,
-                    output: None,
-                }
-            } else {
-                // Use split_at_mut to safely get two mutable references
-                let (from_idx, to_idx) = (from_id.0, to_id.0);
-                if from_idx < to_idx {
-                    let (left, right) = storages.split_at_mut(to_idx);
-                    let input = if edge.from.kind == ConnectionKind::Output {
-                        left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource)
-                    } else {
-                        None
-                    };
-                    let output = if edge.to.kind == ConnectionKind::Input {
-                        right.first_mut().map(|s| s as &mut dyn BeltSink)
-                    } else {
-                        None
-                    };
-                    BeltEndpoints { input, output }
-                } else {
-                    let (left, right) = storages.split_at_mut(from_idx);
-                    let output = if edge.to.kind == ConnectionKind::Input {
-                        left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink)
-                    } else {
-                        None
-                    };
-                    let input = if edge.from.kind == ConnectionKind::Output {
-                        right.first_mut().map(|s| s as &mut dyn BeltSource)
-                    } else {
-                        None
-                    };
-                    BeltEndpoints { input, output }
-                }
-            }
-        }
-        // Station slots: belt transfers handled at World level, not in segment
-        // Return None endpoints so the belt just moves items internally
-        (NodeId::StationSlot(_, _), _) | (_, NodeId::StationSlot(_, _)) => BeltEndpoints {
+    if from_id.0 == to_id.0 {
+        // Same storage, can't borrow twice
+        return BeltEndpoints {
             input: None,
             output: None,
+        };
+    }
+
+    let (from_idx, to_idx) = (from_id.0, to_id.0);
+    if from_idx < to_idx {
+        let (left, right) = storages.split_at_mut(to_idx);
+        BeltEndpoints {
+            input: left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource),
+            output: right.first_mut().map(|s| s as &mut dyn BeltSink),
+        }
+    } else {
+        let (left, right) = storages.split_at_mut(from_idx);
+        BeltEndpoints {
+            input: right.first_mut().map(|s| s as &mut dyn BeltSource),
+            output: left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink),
+        }
+    }
+}
+
+/// Helper to build endpoints for a belt based on connected nodes inside this segment.
+///
+/// Uses N×N explicit match (9 cases for 3 source types × 3 sink types).
+/// We classify source/sink first, then match on all pairs. Same-type pairs
+/// (Factory-Factory, Storage-Storage, Station-Station) use specialized
+/// `*_pair_mut` methods for safe borrowing from the same collection.
+fn endpoints_for_edge<'a>(
+    edge: &Edge,
+    segment_id: SegmentId,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+    station_arrays: &'a mut SegmentStationArrays,
+) -> BeltEndpoints<'a> {
+    // Classify source and sink
+    let source = classify_source(&edge.from, segment_id);
+    let sink = classify_sink(&edge.to, segment_id);
+
+    let (source, sink) = match (source, sink) {
+        (Some(s), Some(k)) => (s, k),
+        _ => {
+            return BeltEndpoints {
+                input: None,
+                output: None,
+            };
+        }
+    };
+
+    // Handle each pair type explicitly for safe borrowing
+    match (source, sink) {
+        // === Same-type pairs: use specialized *_pair_mut methods ===
+
+        // Factory -> Factory
+        (SourceKind::Factory(from_id, from_idx), SinkKind::Factory(to_id, to_idx)) => {
+            let (output_conn, input_conn) =
+                factory_arrays.connection_pair_mut(from_id, from_idx, to_id, to_idx);
+            BeltEndpoints {
+                input: output_conn.map(|c| c as &mut dyn BeltSource),
+                output: input_conn.map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // Storage -> Storage
+        (SourceKind::Storage(from_id), SinkKind::Storage(to_id)) => {
+            storage_pair_endpoints(storages, from_id, to_id)
+        }
+        // StationSlot -> StationSlot
+        (
+            SourceKind::StationSlot(from_station, from_slot),
+            SinkKind::StationSlot(to_station, to_slot),
+        ) => {
+            let (output_conn, input_conn) = station_arrays.slot_connection_pair_mut(
+                from_station,
+                from_slot,
+                to_station,
+                to_slot,
+            );
+            BeltEndpoints {
+                input: output_conn.map(|c| c as &mut dyn BeltSource),
+                output: input_conn.map(|c| c as &mut dyn BeltSink),
+            }
+        }
+
+        // === Cross-type pairs: borrows are disjoint by construction ===
+
+        // Factory -> Storage
+        (SourceKind::Factory(from_id, from_idx), SinkKind::Storage(to_id)) => BeltEndpoints {
+            input: factory_arrays
+                .output_connection_mut(from_id, from_idx)
+                .map(|c| c as &mut dyn BeltSource),
+            output: storages.get_mut(to_id.0).map(|s| s as &mut dyn BeltSink),
         },
+        // Factory -> StationSlot
+        (SourceKind::Factory(from_id, from_idx), SinkKind::StationSlot(to_station, to_slot)) => {
+            BeltEndpoints {
+                input: factory_arrays
+                    .output_connection_mut(from_id, from_idx)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: station_arrays
+                    .slot_input_connection_mut(to_station, to_slot)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // Storage -> Factory
+        (SourceKind::Storage(from_id), SinkKind::Factory(to_id, to_idx)) => BeltEndpoints {
+            input: storages
+                .get_mut(from_id.0)
+                .map(|s| s as &mut dyn BeltSource),
+            output: factory_arrays
+                .input_connection_mut(to_id, to_idx)
+                .map(|c| c as &mut dyn BeltSink),
+        },
+        // Storage -> StationSlot
+        (SourceKind::Storage(from_id), SinkKind::StationSlot(to_station, to_slot)) => {
+            BeltEndpoints {
+                input: storages
+                    .get_mut(from_id.0)
+                    .map(|s| s as &mut dyn BeltSource),
+                output: station_arrays
+                    .slot_input_connection_mut(to_station, to_slot)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // StationSlot -> Factory
+        (SourceKind::StationSlot(from_station, from_slot), SinkKind::Factory(to_id, to_idx)) => {
+            BeltEndpoints {
+                input: station_arrays
+                    .slot_output_connection_mut(from_station, from_slot)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: factory_arrays
+                    .input_connection_mut(to_id, to_idx)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // StationSlot -> Storage
+        (SourceKind::StationSlot(from_station, from_slot), SinkKind::Storage(to_id)) => {
+            BeltEndpoints {
+                input: station_arrays
+                    .slot_output_connection_mut(from_station, from_slot)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: storages.get_mut(to_id.0).map(|s| s as &mut dyn BeltSink),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod station_slot_belt_tests {
+    use super::*;
+    use crate::drone::station::{StationConfig, StationSlotConfig};
+    use crate::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection};
+    use crate::production::{FactoryArrays, FactoryCoreParams};
+    use factory_types::ItemBatch;
+
+    /// Helper to create a station slot config with input connection.
+    fn demand_slot_with_input(item_type: ItemType, capacity: u32) -> StationSlotConfig {
+        StationSlotConfig::demand(item_type, capacity)
+            .with_input_connection(BufferedInputConnection::new(10, None))
+    }
+
+    /// Helper to create a station slot config with output connection.
+    fn supply_slot_with_output(item_type: ItemType, capacity: u32) -> StationSlotConfig {
+        StationSlotConfig::supply(item_type, capacity, false)
+            .with_output_connection(BufferedOutputConnection::new(10, 1, None))
+    }
+
+    #[test]
+    fn test_factory_to_station_slot_endpoints() {
+        // Create a segment with a factory and a station
+        let mut factory_arrays = FactoryArrays::new();
+        let factory_id = factory_arrays.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 10,
+        });
+
+        let station_config = StationConfig::new(vec![
+            demand_slot_with_input(1, 100), // Slot 0: receives item type 1
+        ]);
+
+        let segment_id = SegmentId(0);
+        let mut segment = Segment::with_id(
+            segment_id,
+            vec![Belt::new(1000, 128)],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            vec![], // edges added below
+        );
+
+        // Add station
+        let global_station_id = segment.add_station(
+            station_config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            None,
+        );
+
+        // Create edge from factory output to station slot input
+        let edge = Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::Factory(factory_id),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::StationSlot(global_station_id, StationSlotId(0)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        );
+
+        // Test that endpoints are correctly resolved
+        let endpoints = endpoints_for_edge(
+            &edge,
+            segment_id,
+            &mut segment.factory_arrays,
+            &mut segment.storages,
+            &mut segment.station_arrays,
+        );
+
+        // Both endpoints should be Some (factory has output, station has input connection)
+        assert!(endpoints.input.is_some(), "factory output should be Some");
+        assert!(
+            endpoints.output.is_some(),
+            "station slot input should be Some"
+        );
+    }
+
+    #[test]
+    fn test_station_slot_to_storage_endpoints() {
+        // Create a segment with a station and storage
+        let station_config = StationConfig::new(vec![
+            supply_slot_with_output(1, 100), // Slot 0: supplies item type 1
+        ]);
+
+        let segment_id = SegmentId(0);
+        let mut segment = Segment::with_id(
+            segment_id,
+            vec![Belt::new(1000, 128)],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![Storage::new(1000, 64)], // Storage 0
+            vec![],
+        );
+
+        // Add station
+        let global_station_id = segment.add_station(
+            station_config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            None,
+        );
+
+        // Create edge from station slot output to storage input
+        let edge = Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::StationSlot(global_station_id, StationSlotId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::Storage(StorageId(0)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        );
+
+        // Test that endpoints are correctly resolved
+        let endpoints = endpoints_for_edge(
+            &edge,
+            segment_id,
+            &mut segment.factory_arrays,
+            &mut segment.storages,
+            &mut segment.station_arrays,
+        );
+
+        assert!(
+            endpoints.input.is_some(),
+            "station slot output should be Some"
+        );
+        assert!(endpoints.output.is_some(), "storage input should be Some");
+    }
+
+    #[test]
+    fn test_station_slot_to_station_slot_same_station() {
+        // Create a station with two slots connected by a belt
+        let station_config = StationConfig::new(vec![
+            supply_slot_with_output(1, 100), // Slot 0: supplies item type 1
+            demand_slot_with_input(1, 100),  // Slot 1: receives item type 1
+        ]);
+
+        let segment_id = SegmentId(0);
+        let mut segment = Segment::with_id(
+            segment_id,
+            vec![Belt::new(1000, 128)],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+
+        // Add station
+        let global_station_id = segment.add_station(
+            station_config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            None,
+        );
+
+        // Create edge from slot 0 output to slot 1 input (same station)
+        let edge = Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::StationSlot(global_station_id, StationSlotId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::StationSlot(global_station_id, StationSlotId(1)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        );
+
+        // Test that endpoints are correctly resolved (uses split_at_mut internally)
+        let endpoints = endpoints_for_edge(
+            &edge,
+            segment_id,
+            &mut segment.factory_arrays,
+            &mut segment.storages,
+            &mut segment.station_arrays,
+        );
+
+        assert!(endpoints.input.is_some(), "slot 0 output should be Some");
+        assert!(endpoints.output.is_some(), "slot 1 input should be Some");
+    }
+
+    #[test]
+    fn test_station_slot_to_station_slot_different_stations() {
+        // Create two stations connected by a belt
+        let station_config_0 = StationConfig::new(vec![
+            supply_slot_with_output(1, 100), // Slot 0: supplies item type 1
+        ]);
+        let station_config_1 = StationConfig::new(vec![
+            demand_slot_with_input(1, 100), // Slot 0: receives item type 1
+        ]);
+
+        let segment_id = SegmentId(0);
+        let mut segment = Segment::with_id(
+            segment_id,
+            vec![Belt::new(1000, 128)],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+
+        // Add stations
+        let station_0 = segment.add_station(
+            station_config_0,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            None,
+        );
+        let station_1 = segment.add_station(
+            station_config_1,
+            Coordinates::new(10.0, 0.0),
+            DroneNetworkId(0),
+            None,
+        );
+
+        // Create edge from station 0 slot 0 to station 1 slot 0
+        let edge = Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::StationSlot(station_0, StationSlotId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::StationSlot(station_1, StationSlotId(0)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        );
+
+        // Test that endpoints are correctly resolved (uses split_at_mut on configs)
+        let endpoints = endpoints_for_edge(
+            &edge,
+            segment_id,
+            &mut segment.factory_arrays,
+            &mut segment.storages,
+            &mut segment.station_arrays,
+        );
+
+        assert!(
+            endpoints.input.is_some(),
+            "station 0 slot output should be Some"
+        );
+        assert!(
+            endpoints.output.is_some(),
+            "station 1 slot input should be Some"
+        );
+    }
+
+    #[test]
+    fn test_cross_segment_station_slot_returns_none() {
+        // Create a segment, but edge references a different segment's station
+        let segment_id = SegmentId(0);
+        let other_segment_id = SegmentId(1);
+
+        let mut segment = Segment::with_id(
+            segment_id,
+            vec![Belt::new(1000, 128)],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![Storage::new(1000, 64)],
+            vec![],
+        );
+
+        // Create a GlobalStationId from a different segment
+        let foreign_station_id = GlobalStationId {
+            segment_id: other_segment_id,
+            local_id: SegmentLocalStationId(0),
+        };
+
+        // Edge from foreign station slot to local storage
+        let edge = Edge::new(
+            BeltId(0),
+            ConnectionHandle {
+                node: NodeId::StationSlot(foreign_station_id, StationSlotId(0)),
+                kind: ConnectionKind::Output,
+                index: 0,
+            },
+            ConnectionHandle {
+                node: NodeId::Storage(StorageId(0)),
+                kind: ConnectionKind::Input,
+                index: 0,
+            },
+        );
+
+        // Should return None for the station slot (from different segment)
+        let endpoints = endpoints_for_edge(
+            &edge,
+            segment_id,
+            &mut segment.factory_arrays,
+            &mut segment.storages,
+            &mut segment.station_arrays,
+        );
+
+        // Input should be None (cross-segment station), output doesn't matter
+        assert!(
+            endpoints.input.is_none(),
+            "cross-segment station slot should return None"
+        );
     }
 }

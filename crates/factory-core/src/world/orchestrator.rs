@@ -449,14 +449,8 @@ impl World {
         //   - Segments run in wave order (parallel within waves, serial across waves)
         //   - Station slots are NOT in segment execution_order; drone IPC uses queues
         //
-        // Sequential mode: Segment phase runs first, then drone network phase.
         // =====================================================================
-        let outputs = if self.is_parallel() {
-            self.run_phase2_parallel()
-        } else {
-            self.run_segments_phase();
-            self.run_drone_networks_phase()
-        };
+        let outputs = self.run_phase2_parallel();
 
         // =====================================================================
         // PHASE 3: Sync Barrier
@@ -464,96 +458,6 @@ impl World {
         self.sync_drone_queues(outputs);
 
         self.current_tick = self.current_tick.wrapping_add(1);
-    }
-
-    /// Runs the segment phase of execution.
-    ///
-    /// This includes:
-    /// 1. Draining incoming drone logistics messages (from previous tick's network processing)
-    /// 2. Running all segments in wave order
-    /// 3. Generating outgoing requests and capacity broadcasts
-    fn run_segments_phase(&mut self) {
-        let _span = info_span!("segments_phase").entered();
-
-        // 1. Drain incoming messages from drone networks (results of N-1 processing)
-        for segment_arc in &self.segments {
-            let mut segment = segment_arc.lock().unwrap();
-            segment.drain_incoming_pickups();
-            segment.drain_incoming_cargo();
-            segment.drain_drone_returns();
-            segment.drain_incoming_responses();
-        }
-
-        // 2. Run segment logic in wave order
-        self.run_segments_in_waves();
-
-        // 3. Generate outgoing messages (for N+1 processing)
-        for segment_arc in &self.segments {
-            let mut segment = segment_arc.lock().unwrap();
-            segment.generate_logistics_requests();
-            segment.maybe_broadcast_capacity_updates();
-        }
-    }
-
-    /// Runs the drone networks phase of execution.
-    ///
-    /// Processes PENDING messages (from tick N-1, not current tick's outgoing).
-    /// Returns collected outputs to be pushed at the sync barrier.
-    /// This allows parallel execution with segments.
-    fn run_drone_networks_phase(&mut self) -> NetworkOutputs {
-        let _span = info_span!("drone_networks_phase").entered();
-
-        let mut outputs = NetworkOutputs::default();
-
-        // Collect pending messages from all segments
-        for segment_arc in &self.segments {
-            let mut segment = segment_arc.lock().unwrap();
-            outputs
-                .pending_requests
-                .extend(segment.drone_queues_mut().drain_pending_requests());
-            outputs
-                .pending_capacity
-                .extend(segment.drone_queues_mut().drain_pending_capacity());
-        }
-
-        // Process each drone network
-        for (network_idx, network_arc) in self.drone_networks.iter().enumerate() {
-            let _network_span = info_span!("drone_network_run", network_id = network_idx).entered();
-
-            let network_id = DroneNetworkId(network_idx);
-
-            // Filter messages for this network
-            let network_capacity: Vec<_> = outputs
-                .pending_capacity
-                .iter()
-                .filter(|u| u.network_id == network_id)
-                .cloned()
-                .collect();
-            let network_requests: Vec<_> = outputs
-                .pending_requests
-                .iter()
-                .filter(|r| r.network_id == network_id)
-                .cloned()
-                .collect();
-
-            let mut network = network_arc.lock().unwrap();
-
-            // Ingest capacity updates
-            network.ingest_capacity_updates(&network_capacity);
-
-            // Process requests and collect responses/pickups
-            let (responses, pickups) = network.process_requests(&network_requests);
-            outputs.responses.extend(responses);
-            outputs.pickups.extend(pickups);
-
-            // Advance flights and collect deliveries/returns
-            let (cargo_deliveries, drone_returns) = network.advance_flights(self.current_tick);
-
-            outputs.cargo.extend(cargo_deliveries);
-            outputs.returns.extend(drone_returns);
-        }
-
-        outputs
     }
 
     /// Collects pending messages from all segments' drone queues.
@@ -665,12 +569,13 @@ impl World {
         let drone_result_clone = Arc::clone(&drone_result);
 
         // Start drone network processing
+        let drone_network_span = info_span!("drone_networks_phase").entered();
         self.pool.execute_batch(std::iter::once(move || {
-            let _span = info_span!("drone_networks_phase").entered();
             let result =
                 Self::run_drone_networks_with_pending(&drone_networks, collected, current_tick);
             *drone_result_clone.lock().unwrap() = Some(result);
         }));
+        drone_network_span.exit();
 
         // Run segment phase (this uses the pool internally for wave parallelism)
         self.run_segments_phase_parallel(&satisfactions);
@@ -686,7 +591,7 @@ impl World {
 
     /// Runs the segment phase with parallel wave execution.
     fn run_segments_phase_parallel(&mut self, satisfactions: &[u64]) {
-        let _span = info_span!("segments_phase").entered();
+        let _span = tracing::info_span!("segments_phase_parallel").entered();
 
         // 1. Drain incoming messages from drone networks
         for segment_arc in &self.segments {
@@ -833,6 +738,7 @@ impl World {
     /// Each wave is a set of segments that can run in parallel (no dependencies
     /// between them). Between waves, items are transferred from source segments
     /// to destination segments via cross-segment edges.
+    #[allow(dead_code)]
     fn run_segments_in_waves(&mut self) {
         // Ensure wave computation is up to date
         self.dependency_graph.ensure_computed(self.segments.len());
@@ -893,6 +799,7 @@ impl World {
     }
 
     /// Runs a wave of segments sequentially.
+    #[allow(dead_code)]
     fn run_wave_sequential(&self, wave: &[SegmentId], satisfactions: &[u64]) {
         for seg_id in wave {
             if let Some(segment_arc) = self.segments.get(seg_id.0) {

@@ -15,8 +15,8 @@ pub enum ComponentId {
     Belt(BeltId),
     Router(RouterId),
     Storage(StorageId),
-    /// Station slot for drone logistics (handled at World level).
-    StationSlot(factory_types::StationId, factory_types::StationSlotId),
+    /// Station slot for drone logistics.
+    StationSlot(factory_types::GlobalStationId, factory_types::StationSlotId),
 }
 
 /// A step in the linear execution order.
@@ -43,7 +43,7 @@ impl ExecutionStep {
             ExecutionStep::Node(NodeId::Storage(id)) => (3, id.0),
             ExecutionStep::Node(NodeId::StationSlot(station_id, slot_id)) => {
                 // Combine station and slot for unique ordering
-                (4, station_id.0 * 1000 + slot_id.0)
+                (4, station_id.local_id.0 as usize * 1000 + slot_id.0)
             }
         }
     }

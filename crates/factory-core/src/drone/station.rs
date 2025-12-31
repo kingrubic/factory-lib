@@ -90,6 +90,18 @@ impl StationSlotConfig {
     pub fn is_push_enabled(&self) -> bool {
         matches!(self.mode, SlotMode::Supply { push_enabled: true })
     }
+
+    /// Sets the belt input connection for this slot.
+    pub fn with_input_connection(mut self, connection: BufferedInputConnection) -> Self {
+        self.input_connection = Some(connection);
+        self
+    }
+
+    /// Sets the belt output connection for this slot.
+    pub fn with_output_connection(mut self, connection: BufferedOutputConnection) -> Self {
+        self.output_connection = Some(connection);
+        self
+    }
 }
 
 /// Mutable runtime state for a station slot.
@@ -949,6 +961,108 @@ impl SegmentStationArrays {
         self.slot_states
             .get_mut(station_id.0 as usize)?
             .get_mut(slot_id.0)
+    }
+
+    /// Returns a mutable reference to a slot's input connection (for belt transfers).
+    pub fn slot_input_connection_mut(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+    ) -> Option<&mut BufferedInputConnection> {
+        self.configs
+            .get_mut(station_id.0 as usize)?
+            .slots
+            .get_mut(slot_id.0)?
+            .input_connection
+            .as_mut()
+    }
+
+    /// Returns a mutable reference to a slot's output connection (for belt transfers).
+    pub fn slot_output_connection_mut(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+    ) -> Option<&mut BufferedOutputConnection> {
+        self.configs
+            .get_mut(station_id.0 as usize)?
+            .slots
+            .get_mut(slot_id.0)?
+            .output_connection
+            .as_mut()
+    }
+
+    /// Returns mutable references to two different slot connections safely.
+    ///
+    /// Used for station-to-station belt transfers within the same segment.
+    /// Returns None for both if the same slot is referenced twice.
+    pub fn slot_connection_pair_mut(
+        &mut self,
+        from_station: SegmentLocalStationId,
+        from_slot: StationSlotId,
+        to_station: SegmentLocalStationId,
+        to_slot: StationSlotId,
+    ) -> (
+        Option<&mut BufferedOutputConnection>,
+        Option<&mut BufferedInputConnection>,
+    ) {
+        let from_idx = from_station.0 as usize;
+        let to_idx = to_station.0 as usize;
+
+        if from_idx == to_idx {
+            // Same station - need to split borrow the slots within the same config
+            let config = match self.configs.get_mut(from_idx) {
+                Some(c) => c,
+                None => return (None, None),
+            };
+
+            if from_slot.0 == to_slot.0 {
+                // Same slot - cannot borrow both
+                return (None, None);
+            }
+
+            // Use split_at_mut for safe borrowing of different slots
+            let (from_slot_idx, to_slot_idx) = (from_slot.0, to_slot.0);
+            if from_slot_idx < to_slot_idx {
+                let (left, right) = config.slots.split_at_mut(to_slot_idx);
+                let output = left
+                    .get_mut(from_slot_idx)
+                    .and_then(|s| s.output_connection.as_mut());
+                let input = right.first_mut().and_then(|s| s.input_connection.as_mut());
+                (output, input)
+            } else {
+                let (left, right) = config.slots.split_at_mut(from_slot_idx);
+                let input = left
+                    .get_mut(to_slot_idx)
+                    .and_then(|s| s.input_connection.as_mut());
+                let output = right.first_mut().and_then(|s| s.output_connection.as_mut());
+                (output, input)
+            }
+        } else {
+            // Different stations - use split_at_mut on configs array
+            if from_idx < to_idx {
+                let (left, right) = self.configs.split_at_mut(to_idx);
+                let output = left
+                    .get_mut(from_idx)
+                    .and_then(|c| c.slots.get_mut(from_slot.0))
+                    .and_then(|s| s.output_connection.as_mut());
+                let input = right
+                    .first_mut()
+                    .and_then(|c| c.slots.get_mut(to_slot.0))
+                    .and_then(|s| s.input_connection.as_mut());
+                (output, input)
+            } else {
+                let (left, right) = self.configs.split_at_mut(from_idx);
+                let input = left
+                    .get_mut(to_idx)
+                    .and_then(|c| c.slots.get_mut(to_slot.0))
+                    .and_then(|s| s.input_connection.as_mut());
+                let output = right
+                    .first_mut()
+                    .and_then(|c| c.slots.get_mut(from_slot.0))
+                    .and_then(|s| s.output_connection.as_mut());
+                (output, input)
+            }
+        }
     }
 
     /// Adds items to a station slot.

@@ -165,6 +165,7 @@ impl Segment {
     ///   but skip checking internal inputs (they're "provided" by the segment)
     /// - Intermediate factories: don't execute (their power is accounted in network consumption)
     pub(super) fn run_compiled(&mut self) {
+        let _phase = tracing::trace_span!("run_compiled").entered();
         // Check network satisfaction - if 0, segment makes no progress
         // Wake will come via NetworkPowerRestored event when satisfaction > 0
         let satisfaction = self.compiled_satisfaction();
