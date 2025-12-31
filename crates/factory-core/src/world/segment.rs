@@ -20,7 +20,7 @@ use factory_types::{
     SegmentLocalStationId, StationSlotId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
-use tracing::{info_span, trace_span};
+use tracing::info_span;
 
 /// Points at a specific connection slot on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,8 +130,9 @@ pub struct Segment {
     /// Wake event queue for lazy evaluation.
     wake_queue: WakeQueue,
 
-    // === Linear Execution Order ===
+    // === Execution Order and Wake Tracking ===
     /// Pre-computed topological execution order (sources first, sinks last).
+    /// Used for building batch schedule and indexing into wake_bitmap.
     execution_order: Vec<ExecutionStep>,
     /// Wake bitmap indexed by position in execution_order.
     /// Uses packed u64 words for cache-efficient clearing and popcount.
@@ -175,9 +176,6 @@ pub struct Segment {
     output_belt_to_router: HashMap<BeltId, RouterId>,
     /// Accumulated metrics for batch execution (reset manually or per-run).
     batch_metrics: BatchExecutionMetrics,
-    /// Whether to use batched execution (true) or linear execution (false).
-    /// Default is true for batch execution mode.
-    use_batched_execution: bool,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -230,7 +228,7 @@ impl Segment {
             belt_sleep_arrays,
             current_tick: 0,
             wake_queue: WakeQueue::new(),
-            // Linear execution order (will be computed below)
+            // Execution order (will be computed below)
             execution_order: Vec::new(),
             wake_bitmap: PackedBitmap::default(),
             order_dirty: true,
@@ -250,7 +248,6 @@ impl Segment {
             input_belt_to_router: HashMap::new(),
             output_belt_to_router: HashMap::new(),
             batch_metrics: BatchExecutionMetrics::default(),
-            use_batched_execution: true, // Default to batched execution
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
         };
@@ -315,20 +312,6 @@ impl Segment {
     /// Resets the batch execution metrics to zero.
     pub fn reset_batch_metrics(&mut self) {
         self.batch_metrics.reset();
-    }
-
-    /// Returns whether batched execution is enabled.
-    pub fn use_batched_execution(&self) -> bool {
-        self.use_batched_execution
-    }
-
-    /// Sets whether to use batched execution (true) or linear execution (false).
-    ///
-    /// Batched execution groups independent components within each topological layer
-    /// for cache-efficient batch processing. Linear execution processes components
-    /// one-by-one in topological order.
-    pub fn set_batched_execution(&mut self, use_batched: bool) {
-        self.use_batched_execution = use_batched;
     }
 
     /// Adds an edge to the segment, connecting a belt between two nodes.
@@ -800,7 +783,7 @@ impl Segment {
         }
     }
 
-    /// Runs this segment for a single tick using linear execution order.
+    /// Runs this segment for a single tick using batched execution.
     ///
     /// Execution order:
     /// 1. Check if segment should run (O(1) skip check)
@@ -809,7 +792,7 @@ impl Segment {
     /// 4. Process deferred wake events → set bits in wake_bitmap
     /// 5. Process pending wake events → set bits in wake_bitmap
     /// 6. Process timed wakes for current_tick → set bits
-    /// 7. Linear walk through execution_order, running awake components
+    /// 7. Execute components in topological layers with batching
     /// 8. Clear wake_bitmap
     pub fn run(&mut self) {
         let _span = info_span!("segment_run", segment_id = self.id.0).entered();
@@ -870,49 +853,18 @@ impl Segment {
         // 6. Process timed wakes for current_tick → set bits in wake_bitmap
         self.wake_timed_components_to_bitmap();
 
-        // 7. Execute components (batched or linear based on configuration)
-        if self.use_batched_execution {
-            self.run_batched();
-        } else {
-            self.run_linear();
-        }
+        // 7. Execute components using batched execution
+        self.run_batched();
 
         // 8. Clear wake_bitmap (fast packed clear)
         self.wake_bitmap.clear();
     }
 
-    /// Linear walk through execution_order, running each awake component.
-    /// Components wake their downstream when they produce/transfer items.
-    fn run_linear(&mut self) {
-        let current_tick = self.current_tick;
-
-        for idx in 0..self.execution_order.len() {
-            if !self.wake_bitmap.get(idx) {
-                continue;
-            }
-
-            match self.execution_order[idx] {
-                ExecutionStep::Node(node_id) => {
-                    let _span = trace_span!("factory_run").entered();
-                    self.run_node_linear(node_id, current_tick, idx);
-                }
-                ExecutionStep::Belt(belt_id) => {
-                    let _span = trace_span!("belt_run").entered();
-                    self.run_belt_linear(belt_id, current_tick, idx);
-                }
-                ExecutionStep::Router(router_id) => {
-                    let _span = trace_span!("router_run").entered();
-                    self.run_router_linear(router_id, idx);
-                }
-            }
-        }
-    }
-
     // =========================================================================
-    // Batched Execution (Phase 4)
+    // Batched Execution
     // =========================================================================
 
-    /// Batched execution - replaces run_linear() with layer-based batching.
+    /// Batched execution using layer-based batching.
     ///
     /// Executes components in topological layers, grouping independent components
     /// within each layer for cache-efficient batch processing.
@@ -1098,28 +1050,28 @@ impl Segment {
         // 4. Empty belts with input → run full endpoint path for same-tick intake
         for &bid in &classified.empty_with_input {
             if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_linear(bid, current_tick, order_idx);
+                self.run_belt_scalar(bid, current_tick, order_idx);
             }
         }
 
         // 5. Belts that need full endpoint runs
         for &bid in &classified.needs_endpoint_run {
             if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_linear(bid, current_tick, order_idx);
+                self.run_belt_scalar(bid, current_tick, order_idx);
             }
         }
 
         // 6. Belts needing output drain
         for &bid in &classified.needs_output {
             if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_linear(bid, current_tick, order_idx);
+                self.run_belt_scalar(bid, current_tick, order_idx);
             }
         }
 
         // 7. Scalar belts → run individually
         for &bid in &classified.scalar {
             if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_linear(bid, current_tick, order_idx);
+                self.run_belt_scalar(bid, current_tick, order_idx);
             }
         }
     }
@@ -1205,10 +1157,10 @@ impl Segment {
             .factory_arrays
             .run_starting_batch(&classified.starting, current_tick);
 
-        // 5. Blocked → run scalar (fall back to run_node_linear)
+        // 5. Blocked → run scalar (fall back to run_node_scalar)
         for &fid in &classified.blocked {
             if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.run_node_linear(NodeId::Factory(fid), current_tick, order_idx);
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx);
             }
         }
 
@@ -1347,7 +1299,7 @@ impl Segment {
         // 3. Needs scalar → run scalar (shouldn't happen for non-SCC routers)
         for &rid in &classified.needs_scalar {
             if let Some(order_idx) = self.router_order_index(rid) {
-                self.run_router_linear(rid, order_idx);
+                self.run_router_scalar(rid, order_idx);
             }
             self.batch_metrics.scalar_fallbacks += 1;
         }
@@ -1385,7 +1337,7 @@ impl Segment {
         }
 
         // Run router using existing scalar logic
-        self.run_router_linear(router_id, order_idx);
+        self.run_router_scalar(router_id, order_idx);
         self.batch_metrics.components_executed += 1;
     }
 
@@ -1416,9 +1368,9 @@ impl Segment {
         self.batch_metrics.scalar_fallbacks += 1;
 
         match step {
-            ExecutionStep::Node(node_id) => self.run_node_linear(node_id, current_tick, idx),
-            ExecutionStep::Belt(belt_id) => self.run_belt_linear(belt_id, current_tick, idx),
-            ExecutionStep::Router(router_id) => self.run_router_linear(router_id, idx),
+            ExecutionStep::Node(node_id) => self.run_node_scalar(node_id, current_tick, idx),
+            ExecutionStep::Belt(belt_id) => self.run_belt_scalar(belt_id, current_tick, idx),
+            ExecutionStep::Router(router_id) => self.run_router_scalar(router_id, idx),
         }
     }
 
@@ -1456,11 +1408,11 @@ impl Segment {
     }
 
     // =========================================================================
-    // End of Batched Execution (Phase 4)
+    // Scalar Execution (fallback for batched execution)
     // =========================================================================
 
-    /// Runs a node (factory or storage) in the linear walk.
-    fn run_node_linear(&mut self, node_id: NodeId, current_tick: Ticks, _order_idx: usize) {
+    /// Runs a single node (factory or storage) for scalar fallback.
+    fn run_node_scalar(&mut self, node_id: NodeId, current_tick: Ticks, _order_idx: usize) {
         match node_id {
             NodeId::Factory(factory_id) => {
                 // Check power satisfaction
@@ -1505,8 +1457,8 @@ impl Segment {
         }
     }
 
-    /// Runs a belt in the linear walk.
-    fn run_belt_linear(&mut self, belt_id: BeltId, current_tick: Ticks, _order_idx: usize) {
+    /// Runs a single belt for scalar fallback.
+    fn run_belt_scalar(&mut self, belt_id: BeltId, current_tick: Ticks, _order_idx: usize) {
         // Find the edge for this belt to get endpoints
         let edge_idx = self.belt_to_edge.get(&belt_id).copied();
         let edge = edge_idx.and_then(|idx| self.edges.get(idx).cloned());
@@ -1566,8 +1518,8 @@ impl Segment {
         }
     }
 
-    /// Runs a router in the linear walk.
-    fn run_router_linear(&mut self, router_id: RouterId, _order_idx: usize) {
+    /// Runs a single router for scalar fallback.
+    fn run_router_scalar(&mut self, router_id: RouterId, _order_idx: usize) {
         // Clear awake flag before running
         self.router_arrays.clear_awake(router_id);
 
@@ -1886,7 +1838,7 @@ impl Segment {
         self.belt_is_router_input(belt_id)
     }
 
-    // === Linear Execution Order Methods ===
+    // === Execution Order and Batch Schedule Methods ===
 
     /// Recomputes the execution order based on the current topology.
     /// Uses Tarjan's SCC algorithm to handle cycles, then topologically sorts.

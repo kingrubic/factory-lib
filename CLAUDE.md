@@ -142,7 +142,8 @@ Sleep conditions:
   - `edges: Vec<Edge>` (belt connections between nodes)
   - `power_buffers: StationPowerBuffers` (station energy buffers)
   - `wake_queue: WakeQueue`, `current_tick: Ticks`
-  - `execution_order: Vec<ExecutionStep>`, `wake_bitmap: Vec<bool>` (linear execution scheduling)
+  - `execution_order: Vec<ExecutionStep>`, `wake_bitmap: PackedBitmap` (batched execution scheduling)
+  - `batch_schedule: BatchSchedule` (pre-computed batch groups for layer-based execution)
 
 - **`NodeId`**: Either `Factory(FactoryId)` or `Storage(StorageId)`
 - **`Edge`**: Connects a belt between two node connections, with pre-computed wake targets
