@@ -226,16 +226,15 @@ fn build_dense_segment_with_speeds() -> Segment {
     });
 
     // Create belts with DIFFERENT SPEEDS - this tests various timing scenarios
+    // Note: Belt speed cannot exceed ITEM_SIZE due to router throughput limits
     let mut belts: Vec<Belt> = Vec::new();
     for i in 0..NUM_PRODUCERS {
-        // Vary the belt speeds: some slower, some medium, some fast
-        // Minimum speed of ITEM_SIZE/4 ensures items can traverse in reasonable time
-        let speed = match i % 5 {
+        // Vary the belt speeds within valid range (1 to ITEM_SIZE)
+        let speed = match i % 4 {
             0 => ITEM_SIZE / 4, // Slow (takes 4 ticks per item)
             1 => ITEM_SIZE / 2, // Medium-slow
-            2 => ITEM_SIZE,     // Normal
-            3 => ITEM_SIZE * 2, // Fast
-            4 => ITEM_SIZE * 4, // Very fast
+            2 => ITEM_SIZE,     // Normal (max speed)
+            3 => ITEM_SIZE / 8, // Very slow
             _ => ITEM_SIZE,
         };
         belts.push(Belt::new(ITEM_SIZE * 10, speed));

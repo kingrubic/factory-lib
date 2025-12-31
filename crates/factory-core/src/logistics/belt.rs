@@ -162,7 +162,17 @@ impl<'a> BeltEndpoints<'a> {
 impl Belt {
     /// Creates a belt with the provided physical `length` and movement `speed`.
     /// Initially the belt is empty, so the entire length is available as empty space.
+    ///
+    /// # Panics
+    /// - If `speed` is 0 (would cause divide-by-zero in wake calculations)
+    /// - If `speed` exceeds `ITEM_SIZE` (routers can only process one item per input belt per tick)
     pub fn new(length: u32, speed: u32) -> Self {
+        assert!(speed > 0, "Belt speed must be greater than 0");
+        assert!(
+            speed <= ITEM_SIZE,
+            "Belt speed ({speed}) cannot exceed ITEM_SIZE ({ITEM_SIZE}). \
+             Routers can only process one item per input belt per tick."
+        );
         Self {
             length,
             speed,
@@ -952,6 +962,18 @@ mod tests {
         if ticks > 0 {
             belt.run_with_endpoints(ticks, BeltEndpoints::disconnected());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Belt speed must be greater than 0")]
+    fn belt_speed_zero_panics() {
+        Belt::new(256, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot exceed ITEM_SIZE")]
+    fn belt_speed_over_item_size_panics() {
+        Belt::new(256, ITEM_SIZE + 1);
     }
 
     #[test]
