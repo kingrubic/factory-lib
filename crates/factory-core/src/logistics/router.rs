@@ -1,3 +1,121 @@
+//! Router system for merging and splitting item flows between belts.
+//!
+//! Routers operate on belts directly by borrowing mutable references during execution,
+//! enabling efficient item distribution without requiring routers to be nodes in the
+//! edge graph. This design allows routers to sit "between" belts, routing items based
+//! on configurable priority and round-robin rules.
+//!
+//! # Architecture
+//!
+//! - **RouterArrays**: SoA storage for router configuration and state (segment-local)
+//! - **Router**: Temporary execution type that borrows belts during routing
+//! - Routers are event-driven (no timed wakes) and sleep when inputs are empty or outputs are full
+//!
+//! # Priority System
+//!
+//! Routers process items in three phases per tick:
+//!
+//! 1. **Priority inputs → Priority outputs (then RR outputs)**: Process priority input belts
+//!    in order, routing items to priority outputs first, then round-robin outputs
+//! 2. **RR inputs → Priority outputs**: Fill any remaining space in priority outputs using
+//!    round-robin inputs
+//! 3. **RR inputs → RR outputs**: Distribute remaining items from RR inputs to RR outputs
+//!    using round-robin for both
+//!
+//! Round-robin indices persist between ticks to ensure fairness.
+//!
+//! # Common Patterns
+//!
+//! ## 1:N Splitter
+//! ```
+//! use factory_core::logistics::{RouterArrays, BeltId};
+//!
+//! let mut router_arrays = RouterArrays::new();
+//!
+//! // Split input Belt 0 to outputs Belt 1 and Belt 2 (round-robin)
+//! let router_id = router_arrays.add(
+//!     vec![BeltId(0)],           // priority_inputs
+//!     vec![],                    // rr_inputs (empty)
+//!     vec![],                    // priority_outputs (empty)
+//!     vec![BeltId(1), BeltId(2)] // rr_outputs (round-robin split)
+//! );
+//! router_arrays.wake(router_id);
+//! ```
+//!
+//! ## N:1 Merger
+//! ```
+//! use factory_core::logistics::{RouterArrays, BeltId};
+//!
+//! let mut router_arrays = RouterArrays::new();
+//!
+//! // Merge Belt 0, 1, 2 into Belt 3 (round-robin inputs)
+//! let router_id = router_arrays.add(
+//!     vec![],                             // priority_inputs (empty)
+//!     vec![BeltId(0), BeltId(1), BeltId(2)], // rr_inputs (round-robin)
+//!     vec![BeltId(3)],                    // priority_outputs
+//!     vec![]                              // rr_outputs (empty)
+//! );
+//! router_arrays.wake(router_id);
+//! ```
+//!
+//! ## M:N Balancer
+//! ```
+//! use factory_core::logistics::{RouterArrays, BeltId};
+//!
+//! let mut router_arrays = RouterArrays::new();
+//!
+//! // Balance 2 inputs to 3 outputs (all round-robin)
+//! let router_id = router_arrays.add(
+//!     vec![],                             // priority_inputs (empty)
+//!     vec![BeltId(0), BeltId(1)],         // rr_inputs
+//!     vec![],                             // priority_outputs (empty)
+//!     vec![BeltId(2), BeltId(3), BeltId(4)] // rr_outputs
+//! );
+//! router_arrays.wake(router_id);
+//! ```
+//!
+//! ## Priority Merger (Main + Overflow)
+//! ```
+//! use factory_core::logistics::{RouterArrays, BeltId};
+//!
+//! let mut router_arrays = RouterArrays::new();
+//!
+//! // Main input Belt 0 gets priority, Belt 1 is overflow, output to Belt 2
+//! let router_id = router_arrays.add(
+//!     vec![BeltId(0)],  // priority_inputs (processed first)
+//!     vec![BeltId(1)],  // rr_inputs (processed after priority)
+//!     vec![BeltId(2)],  // priority_outputs
+//!     vec![]            // rr_outputs (empty)
+//! );
+//! router_arrays.wake(router_id);
+//! ```
+//!
+//! # Sleep/Wake Behavior
+//!
+//! Routers sleep when:
+//! - All input belts are empty (no items to route)
+//! - All output belts are full (nowhere to route items)
+//!
+//! Routers wake on:
+//! - `WakeEvent::ItemAtFront` - An input belt received items at its front
+//! - `WakeEvent::SpaceAtBack` - An output belt has space at its back
+//!
+//! # Round-Robin Fairness
+//!
+//! Round-robin indices are stored in `RouterArrays` and persist between ticks, ensuring
+//! fair distribution even when routers process items across multiple ticks. This prevents
+//! starvation of later belts in the round-robin order.
+//!
+//! # Integration with Segment Execution
+//!
+//! Routers are executed during the segment's execution phase:
+//! - `Segment::run()` calls router execution for awake routers
+//! - Routers borrow belts temporarily (safe via split_at_mut)
+//! - After execution, RR indices are updated in RouterArrays
+//! - Wake events are dispatched to downstream components
+//!
+//! See `factory-core/tests/router_tests.rs` for integration test examples.
+
 use crate::logistics::{Belt, BeltId, Stack};
 use factory_types::{ITEM_SIZE, RouterId};
 
@@ -28,6 +146,43 @@ pub struct RouterClassificationResult {
 ///
 /// Routers only wake on events (no timed wakes), so we don't need
 /// `wake_at_tick` or `last_computed_tick` like factories.
+///
+/// # Usage
+///
+/// RouterArrays stores configuration and state for all routers in a segment:
+/// - **Configuration**: Belt IDs for priority/RR inputs and outputs (immutable)
+/// - **State**: Wake flags and round-robin indices (mutable per tick)
+///
+/// During execution, the segment temporarily borrows belts and creates `Router` instances
+/// to perform the actual routing. After execution, updated RR indices are stored back
+/// in RouterArrays for persistence between ticks.
+///
+/// # Example
+///
+/// ```
+/// use factory_core::logistics::{RouterArrays, BeltId};
+///
+/// let mut router_arrays = RouterArrays::new();
+///
+/// // Create a splitter: Belt 0 → Belt 1, Belt 2 (round-robin)
+/// let splitter = router_arrays.add(
+///     vec![BeltId(0)], vec![], vec![], vec![BeltId(1), BeltId(2)]
+/// );
+///
+/// // Create a merger: Belt 3, Belt 4 → Belt 5 (round-robin inputs)
+/// let merger = router_arrays.add(
+///     vec![], vec![BeltId(3), BeltId(4)], vec![BeltId(5)], vec![]
+/// );
+///
+/// // Wake both routers for initial execution
+/// router_arrays.wake(splitter);
+/// router_arrays.wake(merger);
+///
+/// // Check round-robin state
+/// let (input_idx, output_idx) = router_arrays.rr_indices(splitter);
+/// assert_eq!(input_idx, 0);
+/// assert_eq!(output_idx, 0);
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct RouterArrays {
     // === HOT PATH (every tick) ===
@@ -282,6 +437,61 @@ impl RouterArrays {
 /// to maintain round-robin fairness between ticks.
 ///
 /// The router holds mutable references to belts and is tied to their lifetime.
+///
+/// # Execution Model
+///
+/// Each call to `run()` executes one tick of routing in three phases:
+///
+/// 1. **Drain priority inputs**: Take items from priority input belts (in order) and route
+///    to priority outputs first, then RR outputs if priority outputs are full
+/// 2. **RR inputs → Priority outputs**: Fill any remaining space in priority outputs using
+///    items from RR input belts (round-robin order)
+/// 3. **RR inputs → RR outputs**: Distribute remaining items from RR inputs to RR outputs,
+///    both using round-robin for fairness
+///
+/// Only belt ends are touched - items are read from input belt fronts and written to output
+/// belt backs. The belts themselves must be advanced separately (by calling `belt.run()`).
+///
+/// # Round-Robin Behavior
+///
+/// Round-robin indices advance as items are successfully routed. If an output belt is full,
+/// the router tries the next output in the round-robin sequence. Indices persist in the
+/// `Router` instance and should be saved back to `RouterArrays` after execution for
+/// inter-tick fairness.
+///
+/// # Example
+///
+/// ```
+/// use factory_core::logistics::{Belt, Router, Stack};
+/// use factory_types::ITEM_SIZE;
+///
+/// // Create belts
+/// let mut input_belt = Belt::new(ITEM_SIZE * 4, ITEM_SIZE);
+/// let mut output_a = Belt::new(ITEM_SIZE * 4, ITEM_SIZE);
+/// let mut output_b = Belt::new(ITEM_SIZE * 4, ITEM_SIZE);
+///
+/// // Add an item to the input
+/// input_belt.add_item(Stack::new(1, 10));
+///
+/// // Create a splitter router
+/// let mut router = Router::new(
+///     vec![&mut input_belt],  // priority_inputs
+///     vec![],                 // rr_inputs
+///     vec![],                 // priority_outputs
+///     vec![&mut output_a, &mut output_b]  // rr_outputs (round-robin)
+/// );
+///
+/// // Route items (need to advance input belt first to move item to front)
+/// for _ in 0..10 {
+///     input_belt.run();
+/// }
+/// router.run();
+///
+/// // First item goes to output_a (round-robin starts at index 0)
+/// // Indices now updated: output_rr_index = 1 (next will go to output_b)
+/// let (input_idx, output_idx) = router.rr_indices();
+/// assert_eq!(output_idx, 1);  // Ready for next output
+/// ```
 #[derive(Debug)]
 pub struct Router<'a> {
     priority_inputs: Vec<&'a mut Belt>,
