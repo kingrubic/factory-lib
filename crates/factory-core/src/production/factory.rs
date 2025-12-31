@@ -106,8 +106,9 @@ pub struct FactoryArrays {
     last_computed_tick: Vec<Ticks>,
 
     // === WARM PATH (cycle start/complete) ===
-    /// Ticks per production cycle
-    ticks_per_cycle: Vec<Ticks>,
+    /// Ticks to wait after starting a cycle (= user-facing ticks_per_cycle - 1).
+    /// Stored adjusted so cycle start doesn't need subtraction.
+    cycle_wait_ticks: Vec<Ticks>,
     /// Input belt connections providing items to factories.
     input_connections: Vec<Vec<BufferedInputConnection>>,
     /// Output belt connections receiving items from factories.
@@ -146,6 +147,9 @@ impl FactoryArrays {
 
     /// Adds a factory's execution state to the arrays.
     /// Returns the FactoryId for the new entry.
+    ///
+    /// # Panics
+    /// Panics if `ticks_per_cycle` is 0.
     pub fn add(
         &mut self,
         config: FactoryConfig,
@@ -153,12 +157,16 @@ impl FactoryArrays {
         input_connections: Vec<BufferedInputConnection>,
         output_connections: Vec<BufferedOutputConnection>,
     ) -> FactoryId {
+        assert!(
+            ticks_per_cycle >= 1,
+            "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
+        );
         let id = FactoryId(self.is_awake.len());
         self.is_awake.push(true); // Start awake
         self.wake_at_tick.push(None);
         self.remaining_ticks_in_cycle.push(0);
         self.last_computed_tick.push(0);
-        self.ticks_per_cycle.push(ticks_per_cycle);
+        self.cycle_wait_ticks.push(ticks_per_cycle - 1);
         self.input_connections.push(input_connections);
         self.output_connections.push(output_connections);
         self.configs.push(config);
@@ -167,6 +175,9 @@ impl FactoryArrays {
 
     /// Adds a factory with initial runtime state (for deserialization).
     /// Populates wake wheel if there's a scheduled wake.
+    ///
+    /// # Panics
+    /// Panics if `ticks_per_cycle` is 0.
     pub fn add_with_state(
         &mut self,
         config: FactoryConfig,
@@ -176,12 +187,16 @@ impl FactoryArrays {
         remaining_ticks_in_cycle: Ticks,
         sleep_state: &SleepState,
     ) -> FactoryId {
+        assert!(
+            ticks_per_cycle >= 1,
+            "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
+        );
         let id = FactoryId(self.is_awake.len());
         self.is_awake.push(sleep_state.is_awake);
         self.wake_at_tick.push(sleep_state.wake_at_tick);
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
         self.last_computed_tick.push(sleep_state.last_computed_tick);
-        self.ticks_per_cycle.push(ticks_per_cycle);
+        self.cycle_wait_ticks.push(ticks_per_cycle - 1);
         self.input_connections.push(input_connections);
         self.output_connections.push(output_connections);
         self.configs.push(config);
@@ -307,10 +322,17 @@ impl FactoryArrays {
         }
     }
 
-    /// Returns the ticks per cycle for a factory.
+    /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
-        self.ticks_per_cycle.get(id.0).copied().unwrap_or(0)
+        self.cycle_wait_ticks.get(id.0).copied().unwrap_or(0) + 1
+    }
+
+    /// Returns the internal cycle wait ticks (ticks_per_cycle - 1).
+    /// This is the value used directly for `remaining_ticks_in_cycle` at cycle start.
+    #[inline]
+    fn cycle_wait_ticks(&self, id: FactoryId) -> Ticks {
+        self.cycle_wait_ticks.get(id.0).copied().unwrap_or(0)
     }
 
     /// Returns the configuration for a factory.
@@ -472,7 +494,6 @@ impl FactoryArrays {
         let wake_at_tick = self.wake_at_tick(id);
         let mut remaining = self.remaining_ticks_in_cycle(id);
         let last_computed = self.last_computed_tick(id);
-        let ticks_per_cycle = self.ticks_per_cycle(id);
 
         // Fast path 1: mid-cycle sleeping until a specific tick
         if !is_awake
@@ -500,11 +521,6 @@ impl FactoryArrays {
         // Clear awake flag (we're processing now)
         self.clear_awake(id);
         self.mark_computed(id, current_tick);
-
-        if ticks_per_cycle == 0 {
-            self.set_remaining_ticks_in_cycle(id, remaining);
-            return false;
-        }
 
         // Get config for cycle operations
         let config = match self.config(id) {
@@ -566,7 +582,7 @@ impl FactoryArrays {
             wake_queue.push(WakeEvent::SpaceAvailable { target });
         }
 
-        remaining = ticks_per_cycle - 1;
+        remaining = self.cycle_wait_ticks(id);
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately
@@ -1313,9 +1329,8 @@ impl FactoryArrays {
                 // Consume inputs
                 self.consume_inputs(fid, &config.input_requirements);
 
-                // Start cycle: remaining = ticks_per_cycle - 1
-                let ticks_per_cycle = self.ticks_per_cycle(fid);
-                let remaining = ticks_per_cycle.saturating_sub(1);
+                // Start cycle
+                let remaining = self.cycle_wait_ticks(fid);
                 self.set_remaining_ticks_in_cycle(fid, remaining);
                 result.started.push(fid);
 
@@ -1449,17 +1464,12 @@ impl FactoryArrays {
     /// Consumes inputs if available, ignores output space (absorbed).
     pub fn start_compiled_source_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
         for &fid in factories {
-            let ticks_per_cycle = self.ticks_per_cycle(fid);
-            if ticks_per_cycle == 0 {
-                continue;
-            }
-
             if let Some(config) = self.config(fid).cloned() {
                 // Source: check inputs only, ignore output space
                 if self.can_start_cycle(fid, &config.input_requirements, &[]) {
                     self.consume_inputs(fid, &config.input_requirements);
                     // Start new cycle
-                    self.set_remaining_ticks_in_cycle(fid, ticks_per_cycle - 1);
+                    self.set_remaining_ticks_in_cycle(fid, self.cycle_wait_ticks(fid));
                 }
             }
 
@@ -1475,11 +1485,6 @@ impl FactoryArrays {
     /// cycle completion and new cycle start.
     pub fn run_compiled_dest_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
         for &fid in factories {
-            let ticks_per_cycle = self.ticks_per_cycle(fid);
-            if ticks_per_cycle == 0 {
-                continue;
-            }
-
             if let Some(config) = self.config(fid).cloned() {
                 // Emit outputs from completed cycle
                 self.emit_outputs(fid, &config.output_products);
@@ -1498,13 +1503,8 @@ impl FactoryArrays {
     /// Inputs are assumed available per throughput validation.
     pub fn start_compiled_dest_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
         for &fid in factories {
-            let ticks_per_cycle = self.ticks_per_cycle(fid);
-            if ticks_per_cycle == 0 {
-                continue;
-            }
-
             // Start new cycle immediately (inputs assumed available, no emit)
-            self.set_remaining_ticks_in_cycle(fid, ticks_per_cycle - 1);
+            self.set_remaining_ticks_in_cycle(fid, self.cycle_wait_ticks(fid));
             self.mark_computed(fid, current_tick);
         }
     }
@@ -1600,7 +1600,7 @@ mod tests {
             run_tick(fid, &mut arrays, tick);
         }
         // With lazy evaluation, remaining stays at 2 while sleeping (only updates when run)
-        // The factory started cycle on tick 0, set remaining = ticks_per_cycle - 1 = 2
+        // The factory started cycle on tick 0, set remaining = cycle_wait_ticks = 2
         // It sleeps through tick 1 waiting for wake at tick 2
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 2);
         assert!(arrays.output_connections(fid)[0].is_empty());
@@ -2581,7 +2581,7 @@ mod tests {
         // Input buffer should be empty
         assert_eq!(arrays.input_connections(fid)[0].buffered_item_count(), 0);
 
-        // Remaining should be ticks_per_cycle - 1 = 4
+        // Remaining should be cycle_wait_ticks = 4
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 4);
 
         // Factory should be asleep with wake scheduled for completion
