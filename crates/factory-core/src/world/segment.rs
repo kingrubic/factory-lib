@@ -13,6 +13,7 @@ use crate::logistics::{
 };
 use crate::power::{PowerNetworkId, StationPowerBuffers};
 use crate::production::{FactoryArrays, FactoryId};
+use crate::utils::PackedBitmap;
 pub use factory_types::NodeId;
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, RequestId, SegmentId,
@@ -133,7 +134,8 @@ pub struct Segment {
     /// Pre-computed topological execution order (sources first, sinks last).
     execution_order: Vec<ExecutionStep>,
     /// Wake bitmap indexed by position in execution_order.
-    wake_bitmap: Vec<bool>,
+    /// Uses packed u64 words for cache-efficient clearing and popcount.
+    wake_bitmap: PackedBitmap,
     /// If true, execution_order needs to be recomputed (topology changed).
     order_dirty: bool,
     /// Maps BeltId.0 to index in execution_order for O(1) lookup.
@@ -224,7 +226,7 @@ impl Segment {
             wake_queue: WakeQueue::new(),
             // Linear execution order (will be computed below)
             execution_order: Vec::new(),
-            wake_bitmap: Vec::new(),
+            wake_bitmap: PackedBitmap::default(),
             order_dirty: true,
             belt_to_order_index: Vec::new(),
             router_to_order_index: Vec::new(),
@@ -867,8 +869,8 @@ impl Segment {
             self.run_linear();
         }
 
-        // 8. Clear wake_bitmap
-        self.wake_bitmap.fill(false);
+        // 8. Clear wake_bitmap (fast packed clear)
+        self.wake_bitmap.clear();
     }
 
     /// Linear walk through execution_order, running each awake component.
@@ -877,7 +879,7 @@ impl Segment {
         let current_tick = self.current_tick;
 
         for idx in 0..self.execution_order.len() {
-            if !self.wake_bitmap[idx] {
+            if !self.wake_bitmap.get(idx) {
                 continue;
             }
 
@@ -1009,7 +1011,7 @@ impl Segment {
             .copied()
             .filter(|&bid| {
                 self.belt_order_index(bid)
-                    .is_some_and(|idx| self.wake_bitmap[idx])
+                    .is_some_and(|idx| self.wake_bitmap.get(idx))
             })
             .collect();
 
@@ -1133,7 +1135,7 @@ impl Segment {
             .copied()
             .filter(|&fid| {
                 self.node_order_index(NodeId::Factory(fid))
-                    .is_some_and(|idx| self.wake_bitmap[idx])
+                    .is_some_and(|idx| self.wake_bitmap.get(idx))
             })
             .collect();
 
@@ -1250,7 +1252,7 @@ impl Segment {
             None => return,
         };
 
-        if !self.wake_bitmap[order_idx] {
+        if !self.wake_bitmap.get(order_idx) {
             return;
         }
 
@@ -1278,7 +1280,7 @@ impl Segment {
             None => return,
         };
 
-        if !self.wake_bitmap[idx] {
+        if !self.wake_bitmap.get(idx) {
             return;
         }
 
@@ -1773,9 +1775,9 @@ impl Segment {
         // Rebuild index tables for O(1) lookup
         self.rebuild_index_tables();
 
-        // Resize wake bitmap
-        self.wake_bitmap.clear();
-        self.wake_bitmap.resize(self.execution_order.len(), false);
+        // Resize wake bitmap (clear and resize in one operation)
+        self.wake_bitmap
+            .clear_and_resize(self.execution_order.len());
 
         // Build batch schedule using the same SCCs
         self.batch_schedule = self.build_batch_schedule(&graph, &sccs, &step_to_vertex);
@@ -2534,8 +2536,8 @@ impl Segment {
     /// Wakes a component in the wake bitmap by its execution order index.
     #[inline]
     fn wake_in_bitmap(&mut self, idx: usize) {
-        if let Some(bit) = self.wake_bitmap.get_mut(idx) {
-            *bit = true;
+        if idx < self.wake_bitmap.len() {
+            self.wake_bitmap.set(idx);
         }
     }
 

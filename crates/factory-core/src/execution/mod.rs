@@ -9,8 +9,10 @@
 //!   simplified edge-node execution for optimized segments.
 //! - **Batch execution**: Group independent components for cache-efficient
 //!   execution via `BatchSchedule` and topological layers.
+//! - **Batch operations**: Scalar batch operations for array manipulation.
 
 mod batch;
+mod batch_ops;
 mod compiled;
 mod lazy;
 mod thread_pool;
@@ -21,6 +23,12 @@ pub use batch::{
     BatchClassification, BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation,
     BatchSchedule, BatchStep, BatchType, ConnectionIdentity, LayerStep, SccBlock,
     partition_into_batches,
+};
+
+// Batch array operations (scalar, SIMD-ready)
+pub use batch_ops::{
+    batch_check_zero, batch_clear_awake, batch_clear_scheduled_wake, batch_decrement_remaining,
+    batch_mark_computed, batch_schedule_wake, batch_set_awake,
 };
 
 // Compiled segment execution
