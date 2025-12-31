@@ -223,6 +223,18 @@ pub struct BatchExecutionMetrics {
     pub belts_empty: u64,
     pub belts_stalled: u64,
 
+    // Belt batch size tracking (for SIMD viability analysis)
+    /// Sum of can_advance batch sizes across all invocations (for avg calculation)
+    pub belts_can_advance_batch_size_sum: u64,
+    /// Number of times execute_can_advance_batch was called with non-empty batch
+    pub belts_can_advance_batch_invocations: u64,
+    /// Maximum observed can_advance batch size in a single invocation
+    pub belts_can_advance_max_batch: u64,
+    /// Number of timed belt wakes processed this tick
+    pub belts_timed_wakes: u64,
+    /// Number of event-based belt wakes processed this tick
+    pub belts_event_wakes: u64,
+
     // Classification breakdown (routers)
     pub routers_has_work: u64,
     pub routers_no_work: u64,
@@ -271,6 +283,17 @@ impl BatchExecutionMetrics {
             0.0
         } else {
             self.scc_components_batched as f64 / self.scc_components_total as f64
+        }
+    }
+
+    /// Average belt can_advance batch size across all invocations.
+    /// Returns 0.0 if no batches were executed.
+    pub fn avg_belt_can_advance_batch_size(&self) -> f64 {
+        if self.belts_can_advance_batch_invocations == 0 {
+            0.0
+        } else {
+            self.belts_can_advance_batch_size_sum as f64
+                / self.belts_can_advance_batch_invocations as f64
         }
     }
 

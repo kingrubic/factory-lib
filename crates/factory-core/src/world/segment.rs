@@ -1024,6 +1024,17 @@ impl Segment {
         self.batch_metrics.belts_stalled += classified.stalled.len() as u64;
         self.batch_metrics.scalar_fallbacks += classified.scalar.len() as u64;
 
+        // Track belt can_advance batch size (for SIMD viability analysis)
+        let can_advance_len = classified.can_advance.len();
+        if can_advance_len > 0 {
+            self.batch_metrics.belts_can_advance_batch_size_sum += can_advance_len as u64;
+            self.batch_metrics.belts_can_advance_batch_invocations += 1;
+            self.batch_metrics.belts_can_advance_max_batch = self
+                .batch_metrics
+                .belts_can_advance_max_batch
+                .max(can_advance_len as u64);
+        }
+
         let batch_size = classified.can_advance.len()
             + classified.needs_endpoint_run.len()
             + classified.needs_output.len()
@@ -1745,10 +1756,17 @@ impl Segment {
             let is_awake = self.belt_sleep_arrays.is_awake(bid);
             let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(bid);
 
-            let should_wake = is_awake || wake_at_tick.is_some_and(|t| t <= current_tick);
+            let timed_wake = wake_at_tick.is_some_and(|t| t <= current_tick);
+            let should_wake = is_awake || timed_wake;
 
             if should_wake && let Some(idx) = self.belt_order_index(bid) {
                 self.wake_in_bitmap(idx);
+                // Track wake source for metrics
+                if timed_wake {
+                    self.batch_metrics.belts_timed_wakes += 1;
+                } else if is_awake {
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
             }
         }
 
