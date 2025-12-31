@@ -389,7 +389,15 @@ fn test_layer_steps_preserve_order() {
                         block_idx
                     );
                 }
-                BatchStep::Router(_) | BatchStep::Storage(_) | BatchStep::Scalar(_) => {
+                BatchStep::RouterBatch(batch_idx) => {
+                    assert!(
+                        *batch_idx < layer.router_batches.len(),
+                        "Layer {} has invalid router batch index {}",
+                        layer_idx,
+                        batch_idx
+                    );
+                }
+                BatchStep::Storage(_) | BatchStep::Scalar(_) => {
                     // Individual steps are always valid
                 }
             }
@@ -432,7 +440,9 @@ fn test_batch_schedule_has_consistent_lengths() {
         for batch in &layer.factory_batches {
             total_components += batch.ids.len();
         }
-        total_components += layer.routers.len();
+        for batch in &layer.router_batches {
+            total_components += batch.ids.len();
+        }
         total_components += layer.storages.len();
     }
 
@@ -468,11 +478,11 @@ fn test_batched_vs_linear_execution_parity() {
     );
     for (i, layer) in schedule.layers.iter().enumerate() {
         println!(
-            "  Layer {}: {} belt batches, {} factory batches, {} routers, {} storages, {} steps",
+            "  Layer {}: {} belt batches, {} factory batches, {} router batches, {} storages, {} steps",
             i,
             layer.belt_batches.len(),
             layer.factory_batches.len(),
-            layer.routers.len(),
+            layer.router_batches.len(),
             layer.storages.len(),
             layer.steps.len(),
         );
@@ -593,7 +603,7 @@ fn test_batch_locations_are_valid() {
                 );
                 let layer = &schedule.layers[loc.layer_idx];
                 assert!(
-                    loc.batch_idx < layer.routers.len(),
+                    loc.batch_idx < layer.router_batches.len(),
                     "Component {} has invalid router batch_idx {}",
                     idx,
                     loc.batch_idx

@@ -99,6 +99,8 @@ pub struct BeltId(pub usize);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     Default,
     Serialize,

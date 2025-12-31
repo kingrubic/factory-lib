@@ -16,7 +16,7 @@ pub use buffer::{BeltSink, BeltSource, Buffer};
 pub use buffered_connection::{
     BufferedInputConnection, BufferedOutputConnection, Connection, OutputBatch,
 };
-pub use router::{Router, RouterArrays};
+pub use router::{Router, RouterArrays, RouterBatchClassification, RouterClassificationResult};
 pub use stack::Stack;
 pub use storage::{Storage, StorageMode};
 

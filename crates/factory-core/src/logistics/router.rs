@@ -1,6 +1,28 @@
 use crate::logistics::{Belt, BeltId, Stack};
 use factory_types::{ITEM_SIZE, RouterId};
 
+/// Router execution state for batch classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouterBatchClassification {
+    /// Has work to do - inputs have items AND outputs have space.
+    HasWork,
+    /// No work - either no inputs with items, or no outputs with space.
+    NoWork,
+    /// Needs scalar execution (e.g., in SCC block).
+    NeedsScalar,
+}
+
+/// Result of classifying a batch of routers.
+#[derive(Debug, Default)]
+pub struct RouterClassificationResult {
+    /// Routers that have work to do and can be batched.
+    pub has_work: Vec<RouterId>,
+    /// Routers with no work (skip execution).
+    pub no_work: Vec<RouterId>,
+    /// Routers that need scalar execution.
+    pub needs_scalar: Vec<RouterId>,
+}
+
 /// SoA layout for router execution data.
 /// Indexed by RouterId (dense indices within segment).
 ///
@@ -201,6 +223,56 @@ impl RouterArrays {
 
         self.priority_output_belts(id).iter().any(check_belt)
             || self.rr_output_belts(id).iter().any(check_belt)
+    }
+
+    // === Batch Classification Methods ===
+
+    /// Classify a single router for batch execution.
+    pub fn classify_single(
+        &self,
+        id: RouterId,
+        belts: &[Belt],
+        is_batchable: bool,
+    ) -> RouterBatchClassification {
+        if !is_batchable {
+            return RouterBatchClassification::NeedsScalar;
+        }
+
+        let has_input = self.any_input_has_front_item(id, belts);
+        let has_output_space = self.any_output_has_back_space(id, belts);
+
+        if has_input && has_output_space {
+            RouterBatchClassification::HasWork
+        } else {
+            RouterBatchClassification::NoWork
+        }
+    }
+
+    /// Classify a batch of routers for execution.
+    pub fn classify_batch(
+        &self,
+        router_ids: &[RouterId],
+        belts: &[Belt],
+        is_batchable_fn: impl Fn(RouterId) -> bool,
+    ) -> RouterClassificationResult {
+        let mut result = RouterClassificationResult::default();
+
+        for &rid in router_ids {
+            match self.classify_single(rid, belts, is_batchable_fn(rid)) {
+                RouterBatchClassification::HasWork => result.has_work.push(rid),
+                RouterBatchClassification::NoWork => result.no_work.push(rid),
+                RouterBatchClassification::NeedsScalar => result.needs_scalar.push(rid),
+            }
+        }
+
+        result
+    }
+
+    /// Clear awake flag for a batch of routers.
+    pub fn clear_awake_batch(&mut self, router_ids: &[RouterId]) {
+        for &rid in router_ids {
+            self.clear_awake(rid);
+        }
     }
 }
 

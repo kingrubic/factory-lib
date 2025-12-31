@@ -68,8 +68,8 @@ impl<T: Ord + Copy> BatchGroup<T> {
 pub struct BatchLayer {
     /// Belt batches in this layer (independent belts grouped together)
     pub belt_batches: Vec<BatchGroup<BeltId>>,
-    /// Routers in this layer (run after their input belts)
-    pub routers: Vec<RouterId>,
+    /// Router batches in this layer (independent routers grouped together)
+    pub router_batches: Vec<BatchGroup<RouterId>>,
     /// Factory batches in this layer (independent factories grouped together)
     pub factory_batches: Vec<BatchGroup<FactoryId>>,
     /// Storage IDs in this layer
@@ -87,8 +87,8 @@ pub enum BatchStep {
     BeltBatch(usize),
     /// Execute a precomputed factory batch by index.
     FactoryBatch(usize),
-    /// Execute a router.
-    Router(RouterId),
+    /// Execute a precomputed router batch by index.
+    RouterBatch(usize),
     /// Execute a storage (passive, but tracked for completeness).
     Storage(StorageId),
     /// Execute an SCC block by index.
@@ -113,7 +113,7 @@ pub struct SccBlock {
     pub steps: Vec<BatchStep>,
     pub belt_batches: Vec<BatchGroup<BeltId>>,
     pub factory_batches: Vec<BatchGroup<FactoryId>>,
-    pub routers: Vec<RouterId>,
+    pub router_batches: Vec<BatchGroup<RouterId>>,
     pub storages: Vec<StorageId>,
 }
 
@@ -221,6 +221,11 @@ pub struct BatchExecutionMetrics {
     pub belts_needs_output: u64,
     pub belts_empty: u64,
     pub belts_stalled: u64,
+
+    // Classification breakdown (routers)
+    pub routers_has_work: u64,
+    pub routers_no_work: u64,
+    pub routers_scalar: u64,
 
     // SCC handling
     pub scc_components_total: u64,

@@ -167,6 +167,12 @@ pub struct Segment {
     router_input_belts: HashSet<BeltId>,
     /// Belts that are outputs of routers (pre-computed for O(1) lookup).
     router_output_belts: HashSet<BeltId>,
+    /// Mapping from input belt to the router that reads from it.
+    /// Used for wake routing: when items arrive at front, wake the router.
+    input_belt_to_router: HashMap<BeltId, RouterId>,
+    /// Mapping from output belt to the router that writes to it.
+    /// Used for wake routing: when space opens at back, wake the router.
+    output_belt_to_router: HashMap<BeltId, RouterId>,
     /// Accumulated metrics for batch execution (reset manually or per-run).
     batch_metrics: BatchExecutionMetrics,
     /// Whether to use batched execution (true) or linear execution (false).
@@ -241,8 +247,10 @@ impl Segment {
             batch_schedule: BatchSchedule::default(),
             router_input_belts: HashSet::new(),
             router_output_belts: HashSet::new(),
+            input_belt_to_router: HashMap::new(),
+            output_belt_to_router: HashMap::new(),
             batch_metrics: BatchExecutionMetrics::default(),
-            use_batched_execution: false, // Default to linear execution until batched is fully tested
+            use_batched_execution: true, // Default to batched execution
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
         };
@@ -964,7 +972,11 @@ impl Segment {
                     self.execute_factory_batch_full(batch, current_tick);
                 }
             }
-            BatchStep::Router(rid) => self.execute_router(rid, current_tick),
+            BatchStep::RouterBatch(idx) => {
+                if let Some(batch) = layer.router_batches.get(idx) {
+                    self.execute_router_batch_full(batch, current_tick);
+                }
+            }
             BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
             BatchStep::Scalar(step) => self.run_step_scalar(step, current_tick),
             BatchStep::SccBlock(idx) => {
@@ -989,7 +1001,11 @@ impl Segment {
                         self.execute_factory_batch_full(batch, current_tick);
                     }
                 }
-                BatchStep::Router(rid) => self.execute_router(rid, current_tick),
+                BatchStep::RouterBatch(idx) => {
+                    if let Some(batch) = block.router_batches.get(idx) {
+                        self.execute_router_batch_full(batch, current_tick);
+                    }
+                }
                 BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
                 BatchStep::Scalar(step) => {
                     self.batch_metrics.scc_components_total += 1;
@@ -1239,7 +1255,119 @@ impl Segment {
         }
     }
 
-    /// Execute a router (scalar, not batched due to ordering constraints).
+    /// Execute a router batch with runtime classification.
+    ///
+    /// # Determinism Guarantees
+    ///
+    /// Router batching maintains determinism through several mechanisms:
+    ///
+    /// 1. **Conflict-free batching**: Routers in the same batch share no belts
+    ///    (see `build_router_conflict_graph`). This means they can execute in
+    ///    any order without affecting each other's belt state.
+    ///
+    /// 2. **Sorted batch IDs**: `BatchGroup::new()` sorts router IDs, ensuring
+    ///    consistent iteration order across runs.
+    ///
+    /// 3. **Sorted wake targets**: Output belt wake events are sorted by belt ID
+    ///    before application, ensuring consistent wake ordering.
+    ///
+    /// 4. **Contiguous-only batching**: Only contiguous runs of batch members
+    ///    in `execution_order` are batched together (see `build_layer_steps`).
+    ///    Non-contiguous members emit as scalars to preserve stable order.
+    ///
+    /// 5. **Round-robin state isolation**: Each router's RR indices are stored
+    ///    in `RouterArrays` and only accessed by that router, so batch execution
+    ///    order doesn't affect RR fairness within a router.
+    fn execute_router_batch_full(&mut self, batch: &BatchGroup<RouterId>, _current_tick: Ticks) {
+        // Filter to only awake routers (check bitmap)
+        let awake_routers: Vec<RouterId> = batch
+            .ids
+            .iter()
+            .copied()
+            .filter(|&rid| {
+                self.router_order_index(rid)
+                    .is_some_and(|idx| self.wake_bitmap.get(idx))
+            })
+            .collect();
+
+        if awake_routers.is_empty() {
+            return;
+        }
+
+        // === Phase 1: Classify using RouterArrays::classify_batch() ===
+        let classified = self.router_arrays.classify_batch(
+            &awake_routers,
+            &self.belts,
+            |_rid| true, // All routers in a batch are batchable by definition
+        );
+
+        // Record metrics
+        self.batch_metrics.routers_has_work += classified.has_work.len() as u64;
+        self.batch_metrics.routers_no_work += classified.no_work.len() as u64;
+        self.batch_metrics.routers_scalar += classified.needs_scalar.len() as u64;
+
+        let batch_size = classified.has_work.len();
+        if batch_size > 0 {
+            self.batch_metrics.batches_executed += 1;
+            self.batch_metrics.total_batch_size += batch_size as u64;
+            self.batch_metrics.max_batch_size = self.batch_metrics.max_batch_size.max(batch_size);
+            if batch_size == 1 {
+                self.batch_metrics.single_element_batches += 1;
+            }
+        }
+        self.batch_metrics.components_executed += awake_routers.len() as u64;
+
+        // === Phase 2: Execute by classification ===
+
+        // 1. No work → batch clear awake flags
+        self.router_arrays.clear_awake_batch(&classified.no_work);
+
+        // 2. Has work → execute routers and collect wake targets
+        let mut wake_targets: Vec<ComponentId> = Vec::new();
+
+        for &rid in &classified.has_work {
+            // Clear awake flag before running
+            self.router_arrays.clear_awake(rid);
+
+            // Collect output belt IDs for wake events
+            let priority_output_belts: Vec<BeltId> =
+                self.router_arrays.priority_output_belts(rid).to_vec();
+            let rr_output_belts: Vec<BeltId> = self.router_arrays.rr_output_belts(rid).to_vec();
+
+            // Run the router
+            run_router_with_arrays(&mut self.router_arrays, rid, &mut self.belts);
+
+            // Queue wake targets for output belts
+            for belt_id in priority_output_belts.into_iter().chain(rr_output_belts) {
+                wake_targets.push(ComponentId::Belt(belt_id));
+            }
+            self.batch_metrics.wake_events_emitted += 1;
+        }
+
+        // 3. Needs scalar → run scalar (shouldn't happen for non-SCC routers)
+        for &rid in &classified.needs_scalar {
+            if let Some(order_idx) = self.router_order_index(rid) {
+                self.run_router_linear(rid, order_idx);
+            }
+            self.batch_metrics.scalar_fallbacks += 1;
+        }
+
+        // === Phase 3: Wake downstream belts ===
+        // Deduplicate wake targets
+        wake_targets.sort_by_key(|c| match c {
+            ComponentId::Belt(bid) => bid.0,
+            _ => usize::MAX,
+        });
+        wake_targets.dedup();
+
+        for target in wake_targets {
+            self.wake_component_with_flag(target);
+            self.batch_metrics.wake_events_same_tick += 1;
+        }
+    }
+
+    /// Execute a router (scalar fallback, kept for compatibility).
+    #[allow(dead_code)]
     fn execute_router(&mut self, router_id: RouterId, _current_tick: Ticks) {
         // Check if awake
         if !self.router_arrays.is_awake(router_id) {
@@ -1501,15 +1629,25 @@ impl Segment {
                 self.wake_component_with_flag(target);
             }
             WakeEvent::ItemAtFront { belt } => {
+                // Wake the node at the front of this belt (via edge)
                 if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
                     let target = self.edges[edge_idx].wake_on_front_item;
                     self.wake_component_with_flag(target);
                 }
+                // Also wake any router that reads from this belt as input
+                if let Some(&router_id) = self.input_belt_to_router.get(&belt) {
+                    self.wake_component_with_flag(ComponentId::Router(router_id));
+                }
             }
             WakeEvent::SpaceAtBack { belt } => {
+                // Wake the node at the back of this belt (via edge)
                 if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
                     let target = self.edges[edge_idx].wake_on_back_space;
                     self.wake_component_with_flag(target);
+                }
+                // Also wake any router that writes to this belt as output
+                if let Some(&router_id) = self.output_belt_to_router.get(&belt) {
+                    self.wake_component_with_flag(ComponentId::Router(router_id));
                 }
             }
             WakeEvent::NetworkPowerRestored { network } => {
@@ -1692,14 +1830,18 @@ impl Segment {
     fn compute_router_belt_membership(&mut self) {
         self.router_input_belts.clear();
         self.router_output_belts.clear();
+        self.input_belt_to_router.clear();
+        self.output_belt_to_router.clear();
 
         for router_idx in 0..self.router_arrays.len() {
             let rid = RouterId(router_idx);
             for bid in self.router_arrays.all_input_belts(rid) {
                 self.router_input_belts.insert(bid);
+                self.input_belt_to_router.insert(bid, rid);
             }
             for bid in self.router_arrays.all_output_belts(rid) {
                 self.router_output_belts.insert(bid);
+                self.output_belt_to_router.insert(bid, rid);
             }
         }
     }
@@ -1986,8 +2128,8 @@ impl Segment {
                     ExecutionStep::Belt(_) => {
                         // Will attempt batching later
                     }
-                    ExecutionStep::Router(rid) => {
-                        scc_blocks[block_idx].routers.push(*rid);
+                    ExecutionStep::Router(_) => {
+                        // Routers in SCCs execute as scalars (no separate tracking needed)
                     }
                     ExecutionStep::Node(NodeId::Factory(_)) => {
                         // Will attempt batching later
@@ -2025,6 +2167,11 @@ impl Segment {
             let belt_conflicts = self.build_belt_conflict_graph(&layer_belts[layer_idx]);
             let belt_batches = partition_into_batches(&layer_belts[layer_idx], &belt_conflicts);
 
+            // Build conflict graph for routers in this layer
+            let router_conflicts = self.build_router_conflict_graph(&layer_routers[layer_idx]);
+            let router_batches =
+                partition_into_batches(&layer_routers[layer_idx], &router_conflicts);
+
             // Factories: assume all independent (no shared connections within a layer)
             let factory_batches = if layer_factories[layer_idx].is_empty() {
                 vec![]
@@ -2037,13 +2184,13 @@ impl Segment {
                 &layer_step_order[layer_idx],
                 &belt_batches,
                 &factory_batches,
-                &layer_routers[layer_idx],
+                &router_batches,
                 &layer_storages[layer_idx],
             );
 
             batch_layers.push(BatchLayer {
                 belt_batches,
-                routers: layer_routers[layer_idx].clone(),
+                router_batches,
                 factory_batches,
                 storages: layer_storages[layer_idx].clone(),
                 steps,
@@ -2240,6 +2387,61 @@ impl Segment {
         conflicts
     }
 
+    /// Builds conflict graph for routers within a layer.
+    ///
+    /// Two routers conflict if they share ANY belt (input or output). This ensures
+    /// that routers in the same batch never contend for the same belt, which is
+    /// critical for determinism: if two routers could read from/write to the same
+    /// belt, their execution order would affect the final state.
+    ///
+    /// The conflict graph is used by `partition_into_batches` to group routers
+    /// into conflict-free batches via greedy graph coloring.
+    fn build_router_conflict_graph(
+        &self,
+        router_ids: &[RouterId],
+    ) -> HashMap<RouterId, HashSet<RouterId>> {
+        let mut conflicts: HashMap<RouterId, HashSet<RouterId>> = HashMap::new();
+
+        // Initialize empty conflict sets
+        for &rid in router_ids {
+            conflicts.insert(rid, HashSet::new());
+        }
+
+        if router_ids.len() <= 1 {
+            return conflicts;
+        }
+
+        // Build belt -> routers mapping
+        let mut belt_to_routers: HashMap<BeltId, Vec<RouterId>> = HashMap::new();
+
+        for &rid in router_ids {
+            // Add all input belts
+            for belt_id in self.router_arrays.all_input_belts(rid) {
+                belt_to_routers.entry(belt_id).or_default().push(rid);
+            }
+            // Add all output belts
+            for belt_id in self.router_arrays.all_output_belts(rid) {
+                belt_to_routers.entry(belt_id).or_default().push(rid);
+            }
+        }
+
+        // Routers sharing a belt conflict
+        for routers in belt_to_routers.values() {
+            for i in 0..routers.len() {
+                for j in (i + 1)..routers.len() {
+                    if let Some(set) = conflicts.get_mut(&routers[i]) {
+                        set.insert(routers[j]);
+                    }
+                    if let Some(set) = conflicts.get_mut(&routers[j]) {
+                        set.insert(routers[i]);
+                    }
+                }
+            }
+        }
+
+        conflicts
+    }
+
     /// Converts LayerStep sequence into BatchStep sequence.
     ///
     /// Only batches **contiguous** runs of the same component type that belong
@@ -2250,7 +2452,7 @@ impl Segment {
         order: &[LayerStep],
         belt_batches: &[BatchGroup<BeltId>],
         factory_batches: &[BatchGroup<FactoryId>],
-        _routers: &[RouterId],
+        router_batches: &[BatchGroup<RouterId>],
         _storages: &[StorageId],
     ) -> Vec<BatchStep> {
         // Build lookup maps for batch membership
@@ -2268,12 +2470,19 @@ impl Segment {
             }
         }
 
+        let mut router_to_batch: HashMap<RouterId, usize> = HashMap::new();
+        for (batch_idx, batch) in router_batches.iter().enumerate() {
+            for &rid in &batch.ids {
+                router_to_batch.insert(rid, batch_idx);
+            }
+        }
+
         // First pass: identify contiguous runs and their batch membership
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum StepKind {
             Belt(BeltId, Option<usize>),       // (id, batch_idx)
             Factory(FactoryId, Option<usize>), // (id, batch_idx)
-            Router(RouterId),
+            Router(RouterId, Option<usize>),   // (id, batch_idx)
             Storage(StorageId),
             SccBlock(usize),
             Other,
@@ -2286,7 +2495,9 @@ impl Segment {
                     ExecutionStep::Belt(bid) => {
                         StepKind::Belt(*bid, belt_to_batch.get(bid).copied())
                     }
-                    ExecutionStep::Router(rid) => StepKind::Router(*rid),
+                    ExecutionStep::Router(rid) => {
+                        StepKind::Router(*rid, router_to_batch.get(rid).copied())
+                    }
                     ExecutionStep::Node(NodeId::Factory(fid)) => {
                         StepKind::Factory(*fid, factory_to_batch.get(fid).copied())
                     }
@@ -2371,8 +2582,37 @@ impl Segment {
                     steps.push(BatchStep::Scalar(ExecutionStep::Node(NodeId::Factory(fid))));
                     i += 1;
                 }
-                StepKind::Router(rid) => {
-                    steps.push(BatchStep::Router(rid));
+                StepKind::Router(rid, Some(batch_idx)) => {
+                    // Look for contiguous router steps in the same batch
+                    let run_start = i;
+                    let mut run_ids = vec![rid];
+                    i += 1;
+                    while i < classified.len() {
+                        if let StepKind::Router(next_rid, Some(next_batch)) = classified[i]
+                            && next_batch == batch_idx
+                        {
+                            run_ids.push(next_rid);
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    // Only emit as batch if we captured the entire batch contiguously
+                    let batch = &router_batches[batch_idx];
+                    if run_ids.len() == batch.ids.len() {
+                        steps.push(BatchStep::RouterBatch(batch_idx));
+                    } else {
+                        // Emit as individual scalars to preserve order
+                        for step in classified.iter().take(i).skip(run_start) {
+                            if let StepKind::Router(rid, _) = step {
+                                steps.push(BatchStep::Scalar(ExecutionStep::Router(*rid)));
+                            }
+                        }
+                    }
+                }
+                StepKind::Router(rid, None) => {
+                    steps.push(BatchStep::Scalar(ExecutionStep::Router(rid)));
                     i += 1;
                 }
                 StepKind::Storage(sid) => {
@@ -2440,16 +2680,18 @@ impl Segment {
                 }
             }
 
-            // Routers
-            for (idx, &rid) in layer.routers.iter().enumerate() {
-                let step = ExecutionStep::Router(rid);
-                if let Some(&order_idx) = step_to_order.get(&step) {
-                    order_to_batch[order_idx] = BatchLocation {
-                        layer_idx,
-                        batch_type: BatchType::Router,
-                        batch_idx: idx,
-                        idx_in_batch: 0,
-                    };
+            // Router batches
+            for (batch_idx, batch) in layer.router_batches.iter().enumerate() {
+                for (idx_in_batch, &rid) in batch.ids.iter().enumerate() {
+                    let step = ExecutionStep::Router(rid);
+                    if let Some(&order_idx) = step_to_order.get(&step) {
+                        order_to_batch[order_idx] = BatchLocation {
+                            layer_idx,
+                            batch_type: BatchType::Router,
+                            batch_idx,
+                            idx_in_batch,
+                        };
+                    }
                 }
             }
 
