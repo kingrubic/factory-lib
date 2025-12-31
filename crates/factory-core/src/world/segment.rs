@@ -1410,10 +1410,28 @@ impl Segment {
         }
     }
 
-    /// Execute a storage (passive, no action needed).
-    fn execute_storage(&mut self, _storage_id: StorageId, _current_tick: Ticks) {
-        // Storages are passive containers, no action needed
+    /// Execute a storage.
+    /// Storages are passive containers, but when they receive items,
+    /// we need to wake downstream belts that pull from this storage.
+    fn execute_storage(&mut self, storage_id: StorageId, _current_tick: Ticks) {
         self.batch_metrics.components_executed += 1;
+
+        // Collect belt IDs that pull FROM this storage
+        let node_id = NodeId::Storage(storage_id);
+        let downstream_belts: Vec<BeltId> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.from.node == node_id && edge.from.kind == ConnectionKind::Output)
+            .map(|edge| edge.belt)
+            .collect();
+
+        // Wake all downstream belts
+        for belt_id in downstream_belts {
+            if let Some(belt_idx) = self.belt_order_index(belt_id) {
+                self.wake_in_bitmap(belt_idx);
+            }
+            self.belt_sleep_arrays.wake(belt_id);
+        }
     }
 
     /// Scalar fallback for a single execution step.
@@ -1518,7 +1536,26 @@ impl Segment {
             }
             NodeId::Storage(_) => {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
-                // Storages are passive containers, no action needed
+                // Storages are passive containers, but when they receive items,
+                // we need to wake downstream belts that pull from this storage.
+                // This is triggered when the storage was woken (items arrived via a belt).
+                // Collect belt IDs first to avoid borrow issues
+                let downstream_belts: Vec<BeltId> = self
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.from.node == node_id && edge.from.kind == ConnectionKind::Output
+                    })
+                    .map(|edge| edge.belt)
+                    .collect();
+
+                // Wake all downstream belts
+                for belt_id in downstream_belts {
+                    if let Some(belt_idx) = self.belt_order_index(belt_id) {
+                        self.wake_in_bitmap(belt_idx);
+                    }
+                    self.belt_sleep_arrays.wake(belt_id);
+                }
             }
             NodeId::StationSlot(_, _) => {
                 let _station_slot_span = tracing::trace_span!("run_station_slot_scalar").entered();

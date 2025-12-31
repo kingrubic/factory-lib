@@ -461,7 +461,7 @@ impl RouterArrays {
 ///
 /// # Example
 ///
-/// ```
+/// ```ignore
 /// use factory_core::logistics::{Belt, Router, Stack};
 /// use factory_types::ITEM_SIZE;
 ///

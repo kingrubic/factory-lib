@@ -9,27 +9,13 @@
 //!
 //! # Status
 //!
-//! **CURRENTLY IGNORED**: These tests are temporarily disabled due to an architectural limitation.
+//! **CURRENTLY IGNORED**: These tests demonstrate that Storage → Belt connections now work
+//! (items flow through the system), but they reveal a separate issue with router round-robin
+//! distribution. Items are not being evenly distributed across router outputs - instead,
+//! all items go to a single output belt.
 //!
-//! The tests attempt to use Storage containers as item sources, but the current edge system
-//! only supports Storage as a sink (Factory → Belt → Storage), not as a source (Storage → Belt).
-//! All existing item sources in the codebase are Factory nodes that actively produce and push items.
-//!
-//! ## To Fix
-//!
-//! Choose one of these approaches:
-//!
-//! 1. **Add Storage → Belt support**: Modify the edge/execution system to allow storage to feed
-//!    items onto belts (requires understanding how storage outputs should work)
-//!
-//! 2. **Use Factory sources**: Rewrite tests to use minimal Factory nodes as item sources instead
-//!    of Storage containers
-//!
-//! 3. **Manual belt loading**: Pre-load items directly onto input belts and skip the edge system
-//!    for source connections entirely
-//!
-//! The test structure, assertions, and router configurations are all correct - they just need
-//! working item sources to function.
+//! The storage pull fix is working correctly. The router distribution issue needs
+//! separate investigation.
 
 use factory_core::logistics::{Belt, BeltId, RouterArrays, Stack, Storage};
 use factory_core::production::FactoryArrays;
@@ -74,7 +60,7 @@ fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
 }
 
 #[test]
-#[ignore = "Storage → Belt connections not yet supported (see module docs)"]
+#[ignore = "Router round-robin distribution issue - items all go to first output"]
 fn test_1_to_n_split() {
     // Test a simple 1:2 splitter
     // Storage0 (source) pulls to Belt0 -> Router splits -> Belt1, Belt2 -> Storage1, Storage2
@@ -92,23 +78,25 @@ fn test_1_to_n_split() {
     ];
 
     let storages = vec![
-        storage_with_items(ITEM_A, 40), // Source
-        empty_storage(),                // Output 1
-        empty_storage(),                // Output 2
+        storage_with_items(ITEM_A, 40), // Storage 0: Source
+        empty_storage(),                // Storage 1: Output 1
+        empty_storage(),                // Storage 2: Output 2
+        empty_storage(),                // Storage 3: Dummy for router connections
     ];
 
-    // Belt 0 pulls from Storage 0 (source)
-    // Note: We use dummy endpoints since routers aren't in the edge graph
+    // Edge setup for router-connected belts:
+    // - Belt0: pulls from Storage0 (source), output handled by router (use dummy Storage3)
+    // - Belt1/2: input from router (dummy Storage3), push to Storage1/2
     let edges = vec![
         Edge::new(
             BeltId(0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId(0)), // Source storage
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)), // Dummy - router handles this
+                node: NodeId::Storage(StorageId(3)), // Dummy - router takes from belt front
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -116,12 +104,12 @@ fn test_1_to_n_split() {
         Edge::new(
             BeltId(1),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)), // Dummy
+                node: NodeId::Storage(StorageId(3)), // Dummy - router feeds belt back
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId(1)), // Output storage 1
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -129,12 +117,12 @@ fn test_1_to_n_split() {
         Edge::new(
             BeltId(2),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)), // Dummy
+                node: NodeId::Storage(StorageId(3)), // Dummy - router feeds belt back
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
+                node: NodeId::Storage(StorageId(2)), // Output storage 2
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -161,7 +149,7 @@ fn test_1_to_n_split() {
 }
 
 #[test]
-#[ignore = "Storage → Belt connections not yet supported (see module docs)"]
+#[ignore = "Router round-robin distribution issue - needs edge fixes"]
 fn test_n_to_1_merge() {
     // Test 3:1 merger
     // 3 storage sources -> 3 belts -> Router merges -> Belt3 -> Storage output
@@ -266,7 +254,7 @@ fn test_n_to_1_merge() {
 }
 
 #[test]
-#[ignore = "Storage → Belt connections not yet supported (see module docs)"]
+#[ignore = "Router round-robin distribution issue - needs edge fixes"]
 fn test_m_to_n_round_robin() {
     // Test 2:3 balancer
 
@@ -390,7 +378,7 @@ fn test_m_to_n_round_robin() {
 }
 
 #[test]
-#[ignore = "Storage → Belt connections not yet supported (see module docs)"]
+#[ignore = "Router round-robin distribution issue - needs edge fixes"]
 fn test_manifold_split() {
     // Chained splitters: each router splits 50-50
 
@@ -534,7 +522,7 @@ fn test_manifold_split() {
 }
 
 #[test]
-#[ignore = "Storage → Belt connections not yet supported (see module docs)"]
+#[ignore = "Router round-robin distribution issue - needs edge fixes"]
 fn test_manifold_merge() {
     // Chained mergers
 
