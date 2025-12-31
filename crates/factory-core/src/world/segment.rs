@@ -115,7 +115,7 @@ pub struct Segment {
     /// Storages in this segment.
     storages: Vec<Storage>,
     /// SoA router execution state (parallel arrays for hot-path performance).
-    router_arrays: RouterArrays,
+    pub(super) router_arrays: RouterArrays,
     edges: Vec<Edge>,
     /// Maps belt IDs to edge indices for O(1) wake event routing.
     belt_to_edge: HashMap<BeltId, usize>,
@@ -124,7 +124,7 @@ pub struct Segment {
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
     /// SoA belt sleep/wake state (parallel arrays for hot-path performance).
-    belt_sleep_arrays: BeltSleepArrays,
+    pub(super) belt_sleep_arrays: BeltSleepArrays,
     /// Current simulation tick (for lazy evaluation scheduling).
     pub(super) current_tick: Ticks,
     /// Wake event queue for lazy evaluation.
@@ -136,7 +136,7 @@ pub struct Segment {
     execution_order: Vec<ExecutionStep>,
     /// Wake bitmap indexed by position in execution_order.
     /// Uses packed u64 words for cache-efficient clearing and popcount.
-    wake_bitmap: PackedBitmap,
+    pub(super) wake_bitmap: PackedBitmap,
     /// If true, execution_order needs to be recomputed (topology changed).
     order_dirty: bool,
     /// Maps BeltId.0 to index in execution_order for O(1) lookup.
@@ -904,7 +904,7 @@ impl Segment {
     }
 
     /// Flush pending wake events to bitmap (preserve queue order).
-    fn flush_pending_wake_events_to_bitmap(&mut self) {
+    pub(super) fn flush_pending_wake_events_to_bitmap(&mut self) {
         let _span = tracing::trace_span!("flush_pending_wake_events_to_bitmap").entered();
         for event in self.wake_queue.drain_pending() {
             self.handle_wake_event_to_bitmap(event);
@@ -912,7 +912,7 @@ impl Segment {
     }
 
     /// Execute all components in a single layer using stable step order.
-    fn execute_layer(&mut self, layer_idx: usize, current_tick: Ticks) {
+    pub(super) fn execute_layer(&mut self, layer_idx: usize, current_tick: Ticks) {
         let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
         // Clone the layer to avoid borrow issues
         let layer = match self.batch_schedule.layers.get(layer_idx) {
@@ -2783,7 +2783,7 @@ impl Segment {
 
     /// Returns the execution order index for a belt.
     #[inline]
-    fn belt_order_index(&self, belt_id: BeltId) -> Option<usize> {
+    pub(super) fn belt_order_index(&self, belt_id: BeltId) -> Option<usize> {
         self.belt_to_order_index
             .get(belt_id.0)
             .copied()
@@ -2792,7 +2792,7 @@ impl Segment {
 
     /// Returns the execution order index for a router.
     #[inline]
-    fn router_order_index(&self, router_id: RouterId) -> Option<usize> {
+    pub(super) fn router_order_index(&self, router_id: RouterId) -> Option<usize> {
         self.router_to_order_index
             .get(router_id.0)
             .copied()
@@ -2801,7 +2801,7 @@ impl Segment {
 
     /// Returns the execution order index for a node.
     #[inline]
-    fn node_order_index(&self, node_id: NodeId) -> Option<usize> {
+    pub(super) fn node_order_index(&self, node_id: NodeId) -> Option<usize> {
         let flat_idx = match node_id {
             NodeId::Factory(fid) => Some(fid.0),
             NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.0),

@@ -1,7 +1,7 @@
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
 use crate::power::{POWER_SHIFT, PowerNetworkId};
-use factory_types::{Energy, FactoryId, ItemBatch, Ticks};
+use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Ticks};
 
 // === Wake Wheel Constants ===
 const WHEEL_SIZE: usize = 4096; // Power of 2 for fast modulo
@@ -592,30 +592,44 @@ impl FactoryArrays {
         input_requirements: &[ItemBatch],
         output_products: &[ItemBatch],
     ) -> bool {
+        use std::collections::HashMap;
+
         let input_conns = self.input_connections(id);
         let output_conns = self.output_connections(id);
 
-        // Check that all input requirements are buffered across the available inputs.
-        let inputs_satisfied = input_requirements.iter().all(|req| {
+        // Sum up total requirements by item type (multiple reqs of same type need total)
+        let mut required_by_type: HashMap<ItemType, u32> = HashMap::new();
+        for req in input_requirements {
+            *required_by_type.entry(req.item_type).or_insert(0) += req.quantity;
+        }
+
+        // Check that total available >= total required for each item type
+        let inputs_satisfied = required_by_type.iter().all(|(&item_type, &needed)| {
             let available: u32 = input_conns
                 .iter()
-                .filter(|c| c.current_item_type() == Some(req.item_type))
+                .filter(|c| c.current_item_type() == Some(item_type))
                 .map(|c| c.buffered_item_count() as u32)
                 .sum();
-            available >= req.quantity
+            available >= needed
         });
         if !inputs_satisfied {
             return false;
         }
 
+        // Sum up total output products by item type
+        let mut produced_by_type: HashMap<ItemType, u32> = HashMap::new();
+        for product in output_products {
+            *produced_by_type.entry(product.item_type).or_insert(0) += product.quantity;
+        }
+
         // Ensure there is room to place all outputs when the cycle completes.
-        output_products.iter().all(|product| {
+        produced_by_type.iter().all(|(&item_type, &quantity)| {
             let capacity: u32 = output_conns
                 .iter()
-                .filter(|c| c.can_take_item_type(product.item_type))
+                .filter(|c| c.can_take_item_type(item_type))
                 .map(|c| c.max_acceptable_item_count() as u32)
                 .sum();
-            capacity >= product.quantity
+            capacity >= quantity
         })
     }
 
@@ -1299,6 +1313,10 @@ impl FactoryArrays {
     ///
     /// Simpler than `classify_batch` - no blocked check, single satisfaction.
     /// Fast-forwards elapsed time and classifies into mid_cycle vs cycle_complete.
+    ///
+    /// IMPORTANT: Only classifies as `cycle_complete` if the factory was mid-cycle
+    /// and reached 0 after fast-forward. Factories that start at remaining=0
+    /// go to `idle` (need to start a new cycle, not emit outputs).
     pub fn classify_compiled_batch(
         &mut self,
         factory_ids: &[FactoryId],
@@ -1315,6 +1333,7 @@ impl FactoryArrays {
         for &fid in factory_ids {
             let mut remaining = self.remaining_ticks_in_cycle(fid);
             let last_computed = self.last_computed_tick(fid);
+            let was_mid_cycle = remaining > 0;
 
             // Fast-forward if we've been sleeping, scaled by power satisfaction
             let elapsed = current_tick.saturating_sub(last_computed);
@@ -1327,22 +1346,39 @@ impl FactoryArrays {
             self.set_remaining_ticks_in_cycle(fid, remaining);
             self.mark_computed(fid, current_tick);
 
-            // Classify
+            // Classify based on whether cycle completed THIS tick
             if remaining > 0 {
                 result.mid_cycle.push(fid);
-            } else {
+            } else if was_mid_cycle {
+                // Factory was mid-cycle and just completed → emit outputs
                 result.cycle_complete.push(fid);
+            } else {
+                // Factory was already at remaining=0 → needs to start new cycle (no emit)
+                result.idle.push(fid);
             }
         }
 
         result
     }
 
-    /// Batch consume inputs for source factories completing their cycle.
+    /// Mark source factories as completing their cycle.
     ///
     /// Sources ignore output space (outputs absorbed by compiled segment).
-    /// Does not emit outputs - that's the key difference from dest factories.
-    pub fn run_compiled_source_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
+    /// Does NOT emit outputs - that's the key difference from dest factories.
+    /// Does NOT start a new cycle - leaves remaining = 0 so factory is "idle" next tick,
+    /// matching interpreted mode's 1-tick gap.
+    pub fn complete_compiled_source_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
+        for &fid in factories {
+            // Leave remaining = 0 so factory is "idle" next tick
+            self.set_remaining_ticks_in_cycle(fid, 0);
+            self.mark_computed(fid, current_tick);
+        }
+    }
+
+    /// Start new cycle for idle source factories.
+    ///
+    /// Consumes inputs if available, ignores output space (absorbed).
+    pub fn start_compiled_source_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
         for &fid in factories {
             let ticks_per_cycle = self.ticks_per_cycle(fid);
             if ticks_per_cycle == 0 {
@@ -1356,7 +1392,6 @@ impl FactoryArrays {
                     // Start new cycle
                     self.set_remaining_ticks_in_cycle(fid, ticks_per_cycle - 1);
                 }
-                // Note: we DON'T emit outputs for source factories
             }
 
             self.mark_computed(fid, current_tick);
@@ -1365,8 +1400,10 @@ impl FactoryArrays {
 
     /// Batch emit outputs for dest factories completing their cycle.
     ///
-    /// Dests ignore input requirements (inputs provided by compiled segment).
-    /// Always starts a new cycle immediately.
+    /// In compiled mode, inputs are assumed available (validated at compile time).
+    /// Does NOT start a new cycle - leaves remaining = 0 so the factory is classified
+    /// as "idle" on the next tick, matching interpreted mode's 1-tick gap between
+    /// cycle completion and new cycle start.
     pub fn run_compiled_dest_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
         for &fid in factories {
             let ticks_per_cycle = self.ticks_per_cycle(fid);
@@ -1379,7 +1416,25 @@ impl FactoryArrays {
                 self.emit_outputs(fid, &config.output_products);
             }
 
-            // Start new cycle immediately (inputs assumed available)
+            // Leave remaining = 0 so factory is "idle" next tick (matches interpreted mode)
+            self.set_remaining_ticks_in_cycle(fid, 0);
+            self.mark_computed(fid, current_tick);
+        }
+    }
+
+    /// Start new cycle for idle dest factories (without emitting outputs).
+    ///
+    /// Used for factories that were already at remaining=0 when entering compiled mode.
+    /// They already emitted their outputs in interpreted mode, so we just start a new cycle.
+    /// Inputs are assumed available per throughput validation.
+    pub fn start_compiled_dest_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
+        for &fid in factories {
+            let ticks_per_cycle = self.ticks_per_cycle(fid);
+            if ticks_per_cycle == 0 {
+                continue;
+            }
+
+            // Start new cycle immediately (inputs assumed available, no emit)
             self.set_remaining_ticks_in_cycle(fid, ticks_per_cycle - 1);
             self.mark_computed(fid, current_tick);
         }
@@ -1391,8 +1446,12 @@ impl FactoryArrays {
 pub struct CompiledClassificationResult {
     /// Factories still mid-cycle (remaining_ticks > 0).
     pub mid_cycle: Vec<FactoryId>,
-    /// Factories that completed their cycle (remaining_ticks == 0).
+    /// Factories that completed their cycle this tick (was mid-cycle, now remaining=0).
+    /// These should emit outputs and start a new cycle.
     pub cycle_complete: Vec<FactoryId>,
+    /// Factories that were already idle (remaining=0 before fast-forward).
+    /// These should just start a new cycle without emitting outputs.
+    pub idle: Vec<FactoryId>,
 }
 
 #[cfg(test)]

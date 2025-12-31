@@ -97,6 +97,13 @@ pub enum CompiledExecutionState {
 /// **Constraint:** All factories in a compiled segment must be on the same power network.
 /// This is validated during compilation. The single network ID is stored here for
 /// efficient satisfaction lookup during execution.
+///
+/// ## Zone-Based Execution
+///
+/// The segment is partitioned into three zones:
+/// - **Entry Zone**: Layers before the first factory (feed source factories)
+/// - **Factory Zone**: Layers containing factories (only source/exit factories run)
+/// - **Exit Zone**: Layers after the last factory (drain to storage)
 #[derive(Debug, Clone)]
 pub struct CompiledSegmentState {
     /// Compilation mode (soft or hard).
@@ -116,6 +123,15 @@ pub struct CompiledSegmentState {
     pub source_factory_ids: Vec<FactoryId>,
     /// Dest factory IDs (pre-extracted for batch execution).
     pub dest_factory_ids: Vec<FactoryId>,
+    /// Exit factory IDs (factories with no downstream factories).
+    /// These emit outputs to non-factory nodes (storage, etc.).
+    pub exit_factory_ids: Vec<FactoryId>,
+    /// Layer index where entry zone ends (first layer with a factory).
+    /// Entry zone = layers [0, entry_zone_end)
+    pub entry_zone_end: usize,
+    /// Layer index where exit zone starts (last factory layer + 1).
+    /// Exit zone = layers [exit_zone_start, num_layers)
+    pub exit_zone_start: usize,
 }
 
 impl CompiledSegmentState {
@@ -126,11 +142,17 @@ impl CompiledSegmentState {
     /// - `source_nodes`: Nodes with no internal inputs
     /// - `dest_nodes`: Nodes with no internal outputs
     /// - `network_id`: The single power network for all factories (None if unpowered)
+    /// - `exit_factory_ids`: Factories with no downstream factories
+    /// - `entry_zone_end`: Layer index where entry zone ends
+    /// - `exit_zone_start`: Layer index where exit zone starts
     pub fn new(
         mode: CompilationMode,
         source_nodes: Vec<NodeId>,
         dest_nodes: Vec<NodeId>,
         network_id: Option<PowerNetworkId>,
+        exit_factory_ids: Vec<FactoryId>,
+        entry_zone_end: usize,
+        exit_zone_start: usize,
     ) -> Self {
         // Pre-extract factory IDs for batch execution
         let source_factory_ids: Vec<FactoryId> = source_nodes
@@ -163,6 +185,9 @@ impl CompiledSegmentState {
             network_id,
             source_factory_ids,
             dest_factory_ids,
+            exit_factory_ids,
+            entry_zone_end,
+            exit_zone_start,
         }
     }
 
@@ -228,18 +253,28 @@ mod tests {
     fn compiled_state_basic() {
         let source_nodes = vec![NodeId::Factory(FactoryId(0))];
         let dest_nodes = vec![NodeId::Factory(FactoryId(1))];
+        let exit_factory_ids = vec![FactoryId(1)];
 
-        let state =
-            CompiledSegmentState::new(CompilationMode::Soft, source_nodes, dest_nodes, None);
+        let state = CompiledSegmentState::new(
+            CompilationMode::Soft,
+            source_nodes,
+            dest_nodes,
+            None,
+            exit_factory_ids,
+            0, // entry_zone_end
+            1, // exit_zone_start
+        );
 
         assert!(state.is_running());
         assert_eq!(state.source_nodes.len(), 1);
         assert_eq!(state.dest_nodes.len(), 1);
+        assert_eq!(state.exit_factory_ids.len(), 1);
     }
 
     #[test]
     fn compiled_state_interruption_soft() {
-        let mut state = CompiledSegmentState::new(CompilationMode::Soft, vec![], vec![], None);
+        let mut state =
+            CompiledSegmentState::new(CompilationMode::Soft, vec![], vec![], None, vec![], 0, 0);
 
         assert!(state.is_running());
 
@@ -261,7 +296,8 @@ mod tests {
 
     #[test]
     fn compiled_state_interruption_hard() {
-        let mut state = CompiledSegmentState::new(CompilationMode::Hard, vec![], vec![], None);
+        let mut state =
+            CompiledSegmentState::new(CompilationMode::Hard, vec![], vec![], None, vec![], 0, 0);
 
         assert!(state.is_running());
 

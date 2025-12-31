@@ -59,6 +59,10 @@ const MF_ASSEMBLERS_PER_SEGMENT: usize = 30;
 
 // === Configuration ===
 
+/// Warmup ticks before compilation (run interpreted first to fill pipelines).
+/// Pipeline has 6 stages × 30 tick belt transit = 180 ticks minimum for full fill.
+const COMPILE_WARMUP_TICKS: u64 = 200;
+
 struct BenchmarkConfig {
     scale_divisor: usize,
     num_ticks: u64,
@@ -138,6 +142,10 @@ fn print_help() {
     eprintln!("    -t, --ticks <N>    Simulation duration in ticks (default: 1000)");
     eprintln!("    -j, --threads <N>  Worker threads (default: 4)");
     eprintln!("    -c, --compile      Use compiled segment execution (mega-factory mode)");
+    eprintln!(
+        "                       Runs {} tick warmup first to fill pipelines",
+        COMPILE_WARMUP_TICKS
+    );
     eprintln!("    -h, --help         Print help");
     eprintln!();
     eprintln!("PRODUCTION CHAIN:");
@@ -778,9 +786,9 @@ fn main() {
     let total_factories = factories_per_segment * NUM_SEGMENTS;
 
     let mode_str = if config.compile_segments {
-        "compiled"
+        format!("compiled ({} tick warmup)", COMPILE_WARMUP_TICKS)
     } else {
-        "interpreted"
+        "interpreted".to_string()
     };
 
     eprintln!("Modular Frame Benchmark");
@@ -811,27 +819,70 @@ fn main() {
     // Create power network
     let network_id = world.add_power_network(create_power_network(total_factories));
 
-    // Build and add segments
+    // Build and add segments (compile after warmup if needed)
     let mut segment_ids = Vec::new();
+
     for i in 0..NUM_SEGMENTS {
-        let mut segment = build_segment(SegmentId(i), network_id, config.scale_divisor);
-
-        // Compile segment if requested
-        if config.compile_segments
-            && let Err(e) = segment.compile(CompilationMode::Soft)
-        {
-            eprintln!("Failed to compile segment {}: {:?}", i, e);
-            std::process::exit(1);
-        }
-
+        let segment = build_segment(SegmentId(i), network_id, config.scale_divisor);
         let seg_id = world.add_segment(segment);
         segment_ids.push(seg_id);
     }
 
-    eprintln!("World built. Running {} ticks...", config.num_ticks);
     let start = Instant::now();
 
-    for _ in 0..config.num_ticks {
+    // Warmup phase: run interpreted to fill pipelines, then compile
+    if config.compile_segments {
+        eprintln!(
+            "World built. Warming up for {} ticks (interpreted)...",
+            COMPILE_WARMUP_TICKS
+        );
+        for _ in 0..COMPILE_WARMUP_TICKS {
+            world.run();
+        }
+
+        // Now compile segments
+        eprintln!("Compiling segments...");
+        for (i, &seg_id) in segment_ids.iter().enumerate() {
+            if let Some(seg) = world.segment(seg_id) {
+                let mut guard = seg.lock().unwrap();
+                if let Err(e) = guard.compile(CompilationMode::Soft) {
+                    eprintln!("Failed to compile segment {} after warmup: {:?}", i, e);
+                    std::process::exit(1);
+                }
+
+                // Debug: print compiled state info for first segment
+                if i == 0
+                    && let Some(compiled) = guard.compiled_state()
+                {
+                    eprintln!("Compiled segment 0:");
+                    eprintln!("  Source factories: {}", compiled.source_factory_ids.len());
+                    eprintln!("  Exit factories: {}", compiled.exit_factory_ids.len());
+                    eprintln!(
+                        "  Entry zone layers: 0..{} ({} layers)",
+                        compiled.entry_zone_end, compiled.entry_zone_end
+                    );
+                    eprintln!(
+                        "  Exit zone layers: {}..{} ({} layers)",
+                        compiled.exit_zone_start,
+                        guard.batch_schedule().layers.len(),
+                        guard.batch_schedule().layers.len() - compiled.exit_zone_start
+                    );
+                    eprintln!("  Total layers: {}", guard.batch_schedule().layers.len());
+                }
+            }
+        }
+    } else {
+        eprintln!("World built.");
+    }
+
+    let remaining_ticks = if config.compile_segments {
+        config.num_ticks.saturating_sub(COMPILE_WARMUP_TICKS)
+    } else {
+        config.num_ticks
+    };
+
+    eprintln!("Running {} ticks...", remaining_ticks);
+    for _ in 0..remaining_ticks {
         world.run();
     }
 

@@ -91,6 +91,10 @@ impl Segment {
     /// - Dest nodes run normally but their internal input requirements are waived
     /// - Everything in between (belts, routers, intermediate factories) is skipped
     ///
+    /// Additionally, entry and exit zone layers are executed:
+    /// - Entry zone: layers before first factory (feed source factories)
+    /// - Exit zone: layers after last factory (drain to storage)
+    ///
     /// # Arguments
     /// - `mode`: Compilation mode (Soft or Hard) for interruption handling
     ///
@@ -133,16 +137,173 @@ impl Segment {
         // Get the single network ID (if any)
         let network_id = network_ids.into_iter().next();
 
+        // Compute exit factories (factories with no downstream factories)
+        let exit_factory_ids = self.compute_exit_factories();
+
+        // Validate that exit factories are ready (either mid-cycle or have inputs)
+        // This prevents compiled mode from "creating items from nothing"
+        let unready_factories = self.check_exit_factories_ready(&exit_factory_ids);
+        if !unready_factories.is_empty() {
+            let mut invalid_result = validation.clone();
+            invalid_result.is_valid = false;
+            for (factory, missing_inputs) in unready_factories {
+                invalid_result.errors.push(
+                    crate::world::validation::ValidationError::ExitFactoryNotReady {
+                        factory,
+                        missing_inputs,
+                    },
+                );
+            }
+            return Err(invalid_result);
+        }
+
+        // Compute zone boundaries
+        let (entry_zone_end, exit_zone_start) = self.compute_zone_boundaries();
+
         // Create compiled state with source and dest nodes from validation
         let compiled = crate::execution::CompiledSegmentState::new(
             mode,
             validation.source_nodes,
             validation.dest_nodes,
             network_id,
+            exit_factory_ids,
+            entry_zone_end,
+            exit_zone_start,
         );
 
         self.compiled_state = Some(compiled);
         Ok(())
+    }
+
+    /// Checks if exit factories are ready for compilation.
+    ///
+    /// An exit factory is ready if ANY of:
+    /// - It's mid-cycle (`remaining_ticks_in_cycle > 0`), OR
+    /// - It was active this tick (`last_computed_tick == current_tick`), OR
+    /// - All input connections have sufficient items for one cycle
+    ///
+    /// The `last_computed_tick` check is critical because factories consume inputs
+    /// immediately when starting a cycle, so `buffered_item_count()` is unreliable
+    /// for actively producing factories.
+    ///
+    /// Returns a list of (factory_id, missing_inputs) for factories that aren't ready.
+    /// `missing_inputs` is a vec of (item_type, needed, available).
+    #[allow(clippy::type_complexity)]
+    fn check_exit_factories_ready(
+        &self,
+        exit_factory_ids: &[FactoryId],
+    ) -> Vec<(FactoryId, Vec<(factory_types::ItemType, u32, u32)>)> {
+        use factory_types::ItemType;
+
+        let mut unready = Vec::new();
+
+        for &fid in exit_factory_ids {
+            // If mid-cycle, the factory is ready (will complete current cycle)
+            if self.factory_arrays.remaining_ticks_in_cycle(fid) > 0 {
+                continue;
+            }
+
+            // If factory was active this tick (and we've run at least one tick),
+            // it's in the production flow. This handles the case where a factory
+            // just completed a cycle and consumed its inputs for the next cycle.
+            // We require current_tick > 0 to avoid accepting factories at tick 0
+            // where last_computed_tick == 0 is just the initial value.
+            let current_tick = self.current_tick;
+            if current_tick > 0 && self.factory_arrays.last_computed_tick(fid) == current_tick {
+                continue;
+            }
+
+            // At this point remaining == 0 and factory wasn't just computed.
+            // Check if inputs are available to start a new cycle.
+
+            // Check if all input requirements are satisfied
+            let Some(config) = self.factory_arrays.config(fid) else {
+                continue;
+            };
+
+            let input_conns = self.factory_arrays.input_connections(fid);
+            let mut missing_inputs: Vec<(ItemType, u32, u32)> = Vec::new();
+
+            for (i, req) in config.input_requirements.iter().enumerate() {
+                let available = input_conns
+                    .get(i)
+                    .map(|c| c.buffered_item_count() as u32)
+                    .unwrap_or(0);
+
+                if available < req.quantity {
+                    missing_inputs.push((req.item_type, req.quantity, available));
+                }
+            }
+
+            if !missing_inputs.is_empty() {
+                unready.push((fid, missing_inputs));
+            }
+        }
+
+        unready
+    }
+
+    /// Computes factories that have no downstream factories.
+    ///
+    /// These are "exit factories" - the last layer of factories that produce
+    /// items destined for non-factory nodes (storage, station slots, etc.).
+    fn compute_exit_factories(&self) -> Vec<FactoryId> {
+        let factory_set: HashSet<NodeId> = (0..self.factory_arrays.len())
+            .map(|i| NodeId::Factory(FactoryId(i)))
+            .collect();
+
+        (0..self.factory_arrays.len())
+            .map(FactoryId)
+            .filter(|&fid| {
+                // A factory is an exit factory if all its downstream edges go to non-factories
+                // (or if it has no downstream edges at all)
+                self.edges()
+                    .iter()
+                    .filter(|e| e.from.node == NodeId::Factory(fid))
+                    .all(|e| !factory_set.contains(&e.to.node))
+            })
+            .collect()
+    }
+
+    /// Finds first and last factory layers in the batch schedule.
+    ///
+    /// Returns (entry_zone_end, exit_zone_start) where:
+    /// - Entry zone = layers [0, entry_zone_end)
+    /// - Exit zone = layers [exit_zone_start, num_layers)
+    fn compute_zone_boundaries(&self) -> (usize, usize) {
+        use crate::execution::{BatchStep, ExecutionStep};
+
+        let num_layers = self.batch_schedule().layers.len();
+        let mut first_factory_layer = num_layers;
+        let mut last_factory_layer = 0;
+        let mut found_factory = false;
+
+        for (layer_idx, layer) in self.batch_schedule().layers.iter().enumerate() {
+            // Check if this layer contains any factories
+            let has_factory = !layer.factory_batches.is_empty()
+                || layer.steps.iter().any(|s| {
+                    matches!(
+                        s,
+                        BatchStep::FactoryBatch(_)
+                            | BatchStep::Scalar(ExecutionStep::Node(NodeId::Factory(_)))
+                    )
+                });
+
+            if has_factory {
+                first_factory_layer = first_factory_layer.min(layer_idx);
+                last_factory_layer = last_factory_layer.max(layer_idx);
+                found_factory = true;
+            }
+        }
+
+        let entry_zone_end = first_factory_layer;
+        let exit_zone_start = if found_factory && last_factory_layer + 1 < num_layers {
+            last_factory_layer + 1
+        } else {
+            num_layers
+        };
+
+        (entry_zone_end, exit_zone_start)
     }
 
     /// Decompiles this segment back to interpreted execution mode.
@@ -156,14 +317,16 @@ impl Segment {
     // Compiled Execution
     // =========================================================================
 
-    /// Compiled execution mode with batch processing.
+    /// Compiled execution mode with zone-based processing.
     ///
-    /// In compiled mode, only source and destination nodes execute:
-    /// - Source nodes: run their production cycle, consume external inputs,
-    ///   but skip emitting to internal outputs (they're "absorbed" by the segment)
-    /// - Dest nodes: run their production cycle, emit to external outputs,
-    ///   but skip checking internal inputs (they're "provided" by the segment)
-    /// - Intermediate factories: don't execute (their power is accounted in network consumption)
+    /// In compiled mode, the segment is partitioned into zones:
+    /// 1. **Entry Zone**: Layers before first factory (feed source factories)
+    /// 2. **Source Factories**: Consume from entry zone, outputs absorbed
+    /// 3. **Exit Factories**: Inputs assumed available, emit outputs
+    /// 4. **Exit Zone**: Layers after last factory (drain to storage)
+    ///
+    /// Intermediate factories don't execute (their power is accounted in network consumption
+    /// and throughput is validated at compile time).
     ///
     /// Uses batch execution for cache-efficient SoA access.
     pub(super) fn run_compiled(&mut self) {
@@ -184,12 +347,21 @@ impl Segment {
         self.current_tick = self.current_tick.wrapping_add(1);
         let current_tick = self.current_tick;
 
-        // Note: Intermediate factories don't need per-tick power consumption anymore.
-        // Their power is accounted for in the network's total_consumption, and the
-        // satisfaction ratio already reflects the overall power availability.
+        // === 1. Run Entry Zone Layers ===
+        // These layers feed source factories from external inputs
+        {
+            let _entry_span = tracing::trace_span!("entry_zone").entered();
+            for layer_idx in 0..compiled.entry_zone_end {
+                self.wake_layer_components(layer_idx);
+                self.execute_layer(layer_idx, current_tick);
+                self.flush_pending_wake_events_to_bitmap();
+            }
+        }
 
-        // === Batch Source Factory Execution ===
+        // === 2. Run Source Factories ===
+        // Consume from entry zone, outputs absorbed
         if !compiled.source_factory_ids.is_empty() {
+            let _source_span = tracing::trace_span!("source_factories").entered();
             let classified = self.factory_arrays.classify_compiled_batch(
                 &compiled.source_factory_ids,
                 current_tick,
@@ -200,28 +372,100 @@ impl Segment {
             // with satisfaction scaling and updated remaining_ticks. Nothing more to do.
             // They'll be re-classified next tick.
 
-            // Cycle complete: consume inputs and start new cycle
+            // Cycle complete: mark complete, don't start new cycle (1-tick gap like interpreted mode)
             self.factory_arrays
-                .run_compiled_source_batch(&classified.cycle_complete, current_tick);
+                .complete_compiled_source_batch(&classified.cycle_complete, current_tick);
+
+            // Idle factories: try to start new cycle (consume inputs if available)
+            self.factory_arrays
+                .start_compiled_source_batch(&classified.idle, current_tick);
         }
 
-        // === Batch Dest Factory Execution ===
-        if !compiled.dest_factory_ids.is_empty() {
+        // === 3. Run Exit Factories ===
+        // Inputs assumed available (throughput validated), emit outputs
+        if !compiled.exit_factory_ids.is_empty() {
+            let _exit_span = tracing::trace_span!("exit_factories").entered();
             let classified = self.factory_arrays.classify_compiled_batch(
-                &compiled.dest_factory_ids,
+                &compiled.exit_factory_ids,
                 current_tick,
                 satisfaction,
             );
 
-            // Mid-cycle factories: already handled by classify_compiled_batch
-
-            // Cycle complete: emit outputs and start new cycle
+            // Cycle complete: emit outputs, don't start new cycle (1-tick gap like interpreted mode)
             self.factory_arrays
                 .run_compiled_dest_batch(&classified.cycle_complete, current_tick);
+
+            // Idle factories: just start new cycle (no emit - they already emitted before)
+            self.factory_arrays
+                .start_compiled_dest_batch(&classified.idle, current_tick);
         }
+
+        // === 4. Run Exit Zone Layers ===
+        // These layers drain from exit factories to storage
+        {
+            let _exit_zone_span = tracing::trace_span!("exit_zone").entered();
+            let num_layers = self.batch_schedule().layers.len();
+            for layer_idx in compiled.exit_zone_start..num_layers {
+                self.wake_layer_components(layer_idx);
+                self.execute_layer(layer_idx, current_tick);
+                self.flush_pending_wake_events_to_bitmap();
+            }
+        }
+
+        // Clear wake bitmap (we set bits for zone layers)
+        self.wake_bitmap.clear();
 
         // Restore compiled state
         self.compiled_state = Some(compiled);
+    }
+
+    /// Sets wake bits for all components in a layer (for unconditional execution).
+    ///
+    /// This is used in compiled mode to force execution of entry/exit zone layers
+    /// regardless of the normal wake-based scheduling.
+    fn wake_layer_components(&mut self, layer_idx: usize) {
+        let Some(layer) = self.batch_schedule().layers.get(layer_idx).cloned() else {
+            return;
+        };
+
+        // Wake all belts in this layer
+        // Must set BOTH wake_bitmap (for execute_belt_batch_full filter)
+        // AND belt_sleep_arrays.is_awake (for classify_batch check)
+        for batch in &layer.belt_batches {
+            for &bid in &batch.ids {
+                if let Some(idx) = self.belt_order_index(bid) {
+                    self.wake_bitmap.set(idx);
+                }
+                self.belt_sleep_arrays.set_awake(bid, true);
+            }
+        }
+
+        // Wake all routers in this layer
+        for batch in &layer.router_batches {
+            for &rid in &batch.ids {
+                if let Some(idx) = self.router_order_index(rid) {
+                    self.wake_bitmap.set(idx);
+                }
+                self.router_arrays.wake(rid);
+            }
+        }
+
+        // Wake all factories in this layer (for zone layers, should be empty)
+        for batch in &layer.factory_batches {
+            for &fid in &batch.ids {
+                if let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
+                    self.wake_bitmap.set(idx);
+                }
+                self.factory_arrays.set_awake(fid, true);
+            }
+        }
+
+        // Wake all storages in this layer
+        for &sid in &layer.storages {
+            if let Some(idx) = self.node_order_index(NodeId::Storage(sid)) {
+                self.wake_bitmap.set(idx);
+            }
+        }
     }
 
     /// Checks if the interruption conditions have been resolved.

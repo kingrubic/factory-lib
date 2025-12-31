@@ -64,6 +64,7 @@ impl ThroughputRate {
     }
 
     /// Adds two rates, finding a common denominator.
+    /// Uses saturating arithmetic to avoid overflow for large rates.
     pub fn add(&self, other: &Self) -> Self {
         if self.items == 0 {
             return *other;
@@ -71,13 +72,38 @@ impl ThroughputRate {
         if other.items == 0 {
             return *self;
         }
+        // Simplify both rates first to reduce overflow risk
+        let a = self.simplify();
+        let b = other.simplify();
+
         // a/b + c/d = (a*d + c*b) / (b*d)
-        let new_per_ticks = self.per_ticks * other.per_ticks;
-        let new_items = self.items * other.per_ticks + other.items * self.per_ticks;
+        // Use checked arithmetic and fall back to simplified approximation
+        let new_per_ticks = match a.per_ticks.checked_mul(b.per_ticks) {
+            Some(v) => v,
+            None => {
+                // Overflow: use approximation by keeping per_ticks reasonable
+                let scale = (a.per_ticks.max(b.per_ticks) / 1000).max(1);
+                let scaled_a = Self {
+                    items: a.items,
+                    per_ticks: a.per_ticks / scale,
+                };
+                let scaled_b = Self {
+                    items: b.items,
+                    per_ticks: b.per_ticks / scale,
+                };
+                return scaled_a.add(&scaled_b);
+            }
+        };
+
+        let term1 = a.items.saturating_mul(b.per_ticks);
+        let term2 = b.items.saturating_mul(a.per_ticks);
+        let new_items = term1.saturating_add(term2);
+
         Self {
             items: new_items,
             per_ticks: new_per_ticks,
         }
+        .simplify()
     }
 
     /// Returns the minimum of two rates.
@@ -226,6 +252,15 @@ pub enum ValidationError {
     MultipleNetworksInCompiledSegment {
         /// The distinct network IDs found in the segment.
         network_ids: Vec<crate::power::PowerNetworkId>,
+    },
+    /// Exit factory is not ready for compilation.
+    /// Exit factories must either be mid-cycle OR have sufficient input items buffered.
+    /// This prevents compiled mode from "creating items from nothing".
+    ExitFactoryNotReady {
+        /// The factory that isn't ready.
+        factory: crate::production::FactoryId,
+        /// Input requirements that aren't satisfied (item_type, needed, available).
+        missing_inputs: Vec<(ItemType, u32, u32)>,
     },
 }
 
