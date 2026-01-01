@@ -34,7 +34,9 @@ use crate::power::PowerNetworkId;
 use crate::production::FactoryConfig;
 use crate::world::Segment;
 use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge};
-use factory_types::{BeltId, Energy, FactoryId, ItemBatch, NodeId, RouterId, StorageId, Ticks};
+use factory_types::{
+    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, RouterId, StorageId, Ticks,
+};
 use std::collections::HashMap;
 
 // =============================================================================
@@ -330,6 +332,32 @@ pub struct FactorySpec {
     pub num_inputs: usize,
     /// Number of output connection slots.
     pub num_outputs: usize,
+    /// Input buffer capacity per connection (default: 100).
+    pub input_buffer_capacity: u32,
+    /// Output buffer capacity per connection (default: 100).
+    pub output_buffer_capacity: u32,
+    /// Output stack size (default: 1).
+    pub output_stack_size: u32,
+    /// Per-input filters. If None, no filter. If Some, length must match num_inputs.
+    pub input_filters: Option<Vec<Option<Vec<ItemType>>>>,
+}
+
+impl Default for FactorySpec {
+    fn default() -> Self {
+        Self {
+            input_requirements: vec![],
+            output_products: vec![],
+            energy_per_tick: 0,
+            network_id: None,
+            ticks_per_cycle: 1,
+            num_inputs: 0,
+            num_outputs: 0,
+            input_buffer_capacity: 100,
+            output_buffer_capacity: 100,
+            output_stack_size: 1,
+            input_filters: None,
+        }
+    }
 }
 
 impl FactorySpec {
@@ -344,12 +372,35 @@ impl FactorySpec {
         Self {
             input_requirements,
             output_products,
-            energy_per_tick: 0,
-            network_id: None,
             ticks_per_cycle,
             num_inputs,
             num_outputs,
+            ..Default::default()
         }
+    }
+
+    /// Sets input buffer capacity for all input connections.
+    pub fn with_input_buffer_capacity(mut self, capacity: u32) -> Self {
+        self.input_buffer_capacity = capacity;
+        self
+    }
+
+    /// Sets output buffer capacity for all output connections.
+    pub fn with_output_buffer_capacity(mut self, capacity: u32) -> Self {
+        self.output_buffer_capacity = capacity;
+        self
+    }
+
+    /// Sets output stack size for all output connections.
+    pub fn with_output_stack_size(mut self, size: u32) -> Self {
+        self.output_stack_size = size;
+        self
+    }
+
+    /// Sets per-input filters.
+    pub fn with_input_filters(mut self, filters: Vec<Option<Vec<ItemType>>>) -> Self {
+        self.input_filters = Some(filters);
+        self
     }
 
     /// Converts to FactoryConfig for internal use.
@@ -370,14 +421,26 @@ pub struct StorageSpec {
     pub capacity: u32,
     /// Maximum size of each stack (for output grouping).
     pub stack_size: u32,
+    /// Initial contents (default: empty).
+    pub initial_contents: Vec<Stack>,
 }
 
 impl StorageSpec {
-    /// Creates a new storage specification.
+    /// Creates a new storage specification with no initial contents.
     pub fn new(capacity: u32, stack_size: u32) -> Self {
         Self {
             capacity,
             stack_size,
+            initial_contents: vec![],
+        }
+    }
+
+    /// Creates a storage specification with initial contents.
+    pub fn with_contents(capacity: u32, stack_size: u32, contents: Vec<Stack>) -> Self {
+        Self {
+            capacity,
+            stack_size,
+            initial_contents: contents,
         }
     }
 }
@@ -683,13 +746,23 @@ impl<'a> SegmentMutation<'a> {
 
         // Step 1: Add factories
         for (pending_id, spec) in factory_adds {
-            // Default item limit of 100, no filter
             let input_connections = (0..spec.num_inputs)
-                .map(|_| BufferedInputConnection::new(100, None))
+                .map(|i| {
+                    let filter = spec
+                        .input_filters
+                        .as_ref()
+                        .and_then(|filters| filters.get(i).cloned().flatten());
+                    BufferedInputConnection::new(spec.input_buffer_capacity as u16, filter)
+                })
                 .collect();
-            // Default item limit of 100, output stack size of 1, no filter
             let output_connections = (0..spec.num_outputs)
-                .map(|_| BufferedOutputConnection::new(100, 1, None))
+                .map(|_| {
+                    BufferedOutputConnection::new(
+                        spec.output_buffer_capacity as u16,
+                        spec.output_stack_size as u16,
+                        None,
+                    )
+                })
                 .collect();
 
             let factory_id = segment.factory_arrays_mut().add(
@@ -703,7 +776,11 @@ impl<'a> SegmentMutation<'a> {
 
         // Step 2: Add storages
         for (pending_id, spec) in storage_adds {
-            let storage = Storage::new(spec.capacity, spec.stack_size as u16);
+            let mut storage = Storage::new(spec.capacity, spec.stack_size as u16);
+            for stack in spec.initial_contents {
+                // Push item_count items (not multiplicity - multiplicity is for batch representation)
+                storage.push(stack.item_type, stack.item_count);
+            }
             let storage_id = segment.add_storage(storage);
             result.storage_id_map.insert(pending_id, storage_id);
         }

@@ -528,6 +528,10 @@ impl Segment {
                         true
                     }
                     NodeId::StationSlot(_, _) => true,
+                    NodeId::Router(_) => {
+                        // Routers use buffer-based connections, assume satisfied for now
+                        true
+                    }
                 }
             }
             crate::execution::InterruptionReason::BlockedOutput {
@@ -554,6 +558,10 @@ impl Segment {
                         true
                     }
                     NodeId::StationSlot(_, _) => true,
+                    NodeId::Router(_) => {
+                        // Routers use buffer-based connections, assume satisfied for now
+                        true
+                    }
                 }
             }
             crate::execution::InterruptionReason::InsufficientPower {

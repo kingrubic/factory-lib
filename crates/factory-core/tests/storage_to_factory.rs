@@ -5,7 +5,7 @@
 //! when items arrived in storage.
 
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
-use factory_core::utils::builders::{FactorySpec, SegmentBuilder};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::ItemType;
 
@@ -26,8 +26,8 @@ fn storage_to_factory_flow() {
 
     // Build segment: source -> storage -> sink
     let segment = SegmentBuilder::new()
-        .factory(FactorySpec::source(ITEM_A, 1, 5).with_power(100, network_id))
-        .factory(FactorySpec::sink(vec![(ITEM_A, 1)], 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power(100, network_id))
+        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power(100, network_id))
         .storage(100)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
@@ -88,11 +88,11 @@ fn storage_buffers_between_factories() {
     // Build segment: fast source -> storage -> slow sink
     let segment = SegmentBuilder::new()
         .factory(
-            FactorySpec::source(ITEM_A, 2, 5) // Produces 2 items every 5 ticks
+            FactoryBuilder::source(ITEM_A, 2, 5) // Produces 2 items every 5 ticks
                 .with_power(100, network_id),
         )
         .factory(
-            FactorySpec::sink(vec![(ITEM_A, 1)], 10) // Consumes 1 item every 10 ticks
+            FactoryBuilder::sink(vec![(ITEM_A, 1)], 10) // Consumes 1 item every 10 ticks
                 .with_power(100, network_id),
         )
         .storage(1000) // Large buffer

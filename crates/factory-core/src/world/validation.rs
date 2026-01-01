@@ -398,14 +398,8 @@ impl FlowGraph {
         let has_input = self.nodes_with_inputs();
         self.nodes
             .iter()
-            .filter_map(|&node| {
-                // Only return non-router nodes that have no inputs
-                if !has_input.contains(&node) {
-                    node.to_node_id()
-                } else {
-                    None
-                }
-            })
+            .filter(|&&node| !node.is_router() && !has_input.contains(&node))
+            .map(|&node| node.to_node_id())
             .collect()
     }
 
@@ -415,14 +409,8 @@ impl FlowGraph {
         let has_output = self.nodes_with_outputs();
         self.nodes
             .iter()
-            .filter_map(|&node| {
-                // Only return non-router nodes that have no outputs
-                if !has_output.contains(&node) {
-                    node.to_node_id()
-                } else {
-                    None
-                }
-            })
+            .filter(|&&node| !node.is_router() && !has_output.contains(&node))
+            .map(|&node| node.to_node_id())
             .collect()
     }
 
@@ -476,7 +464,8 @@ impl FlowGraph {
             })
             .map(|scc| {
                 scc.into_iter()
-                    .filter_map(|idx| self.nodes[idx].to_node_id())
+                    .filter(|&idx| !self.nodes[idx].is_router())
+                    .map(|idx| self.nodes[idx].to_node_id())
                     .collect()
             })
             .filter(|scc: &Vec<NodeId>| !scc.is_empty())
@@ -836,9 +825,10 @@ impl FlowGraph {
         // For each node that consumes items
         for &node in &self.nodes {
             // Only check non-router nodes for production deficits
-            if let Some(node_id) = node.to_node_id()
+            if !node.is_router()
                 && let Some(consumption) = self.node_consumption.get(&node)
             {
+                let node_id = node.to_node_id();
                 for (&item_type, &required_rate) in consumption {
                     // Trace upstream to find total production of this item type
                     let available = self.trace_upstream_production(node, item_type);

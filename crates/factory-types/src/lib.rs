@@ -248,7 +248,7 @@ impl FactoryId {
 // =============================================================================
 
 /// Identifies a node in a segment's topology graph.
-/// Nodes are either factories or storages that connect via belts.
+/// Nodes are factories, storages, routers, or station slots that connect via belts.
 #[derive(
     Debug,
     Clone,
@@ -268,6 +268,8 @@ pub enum NodeId {
     /// Station slot for drone logistics.
     /// Uses GlobalStationId (segment_id + local_id) so segments can handle belt transfers locally.
     StationSlot(GlobalStationId, StationSlotId),
+    /// Router for item distribution between belts.
+    Router(RouterId),
 }
 
 // =============================================================================

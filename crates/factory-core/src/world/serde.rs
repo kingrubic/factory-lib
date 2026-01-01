@@ -1043,6 +1043,7 @@ impl SegmentSchema {
                         station_id.segment_id.0, station_id.local_id.0, slot_id.0
                     )
                 }
+                NodeId::Router(rid) => format!("router_{}", rid.idx()),
             }
         };
 

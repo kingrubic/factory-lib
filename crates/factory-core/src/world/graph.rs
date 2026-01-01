@@ -32,6 +32,7 @@ impl From<NodeId> for GraphNode {
             NodeId::Factory(id) => GraphNode::Factory(id),
             NodeId::Storage(id) => GraphNode::Storage(id),
             NodeId::StationSlot(global_id, slot_id) => GraphNode::StationSlot(global_id, slot_id),
+            NodeId::Router(id) => GraphNode::Router(id),
         }
     }
 }
@@ -54,21 +55,25 @@ impl From<RouterId> for GraphNode {
     }
 }
 
+impl From<GraphNode> for NodeId {
+    fn from(node: GraphNode) -> Self {
+        node.to_node_id()
+    }
+}
+
 impl GraphNode {
     /// Returns true if this is a router node.
     pub fn is_router(&self) -> bool {
         matches!(self, GraphNode::Router(_))
     }
 
-    /// Attempts to convert to a NodeId (fails for routers).
-    pub fn to_node_id(&self) -> Option<NodeId> {
+    /// Converts to a NodeId (infallible now that NodeId includes Router).
+    pub fn to_node_id(&self) -> NodeId {
         match self {
-            GraphNode::Factory(id) => Some(NodeId::Factory(*id)),
-            GraphNode::Storage(id) => Some(NodeId::Storage(*id)),
-            GraphNode::StationSlot(global_id, slot_id) => {
-                Some(NodeId::StationSlot(*global_id, *slot_id))
-            }
-            GraphNode::Router(_) => None,
+            GraphNode::Factory(id) => NodeId::Factory(*id),
+            GraphNode::Storage(id) => NodeId::Storage(*id),
+            GraphNode::StationSlot(global_id, slot_id) => NodeId::StationSlot(*global_id, *slot_id),
+            GraphNode::Router(id) => NodeId::Router(*id),
         }
     }
 }
@@ -215,10 +220,16 @@ mod tests {
     #[test]
     fn graph_node_to_node_id() {
         let graph_node = GraphNode::Factory(FactoryId::new(0, 0));
-        assert!(graph_node.to_node_id().is_some());
+        assert_eq!(
+            graph_node.to_node_id(),
+            NodeId::Factory(FactoryId::new(0, 0))
+        );
 
         let router_node = GraphNode::Router(RouterId::new(0, 0));
-        assert!(router_node.to_node_id().is_none());
+        assert_eq!(
+            router_node.to_node_id(),
+            NodeId::Router(RouterId::new(0, 0))
+        );
     }
 
     #[test]

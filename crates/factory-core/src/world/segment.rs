@@ -453,6 +453,47 @@ impl Segment {
         self.order_dirty = true;
     }
 
+    /// Adds a standalone belt (for router use, without a connecting edge).
+    /// Returns the belt ID.
+    pub fn add_belt(&mut self, belt: Belt) -> BeltId {
+        let belt_id = BeltId::new(self.belts.len() as u32, 0);
+        // Extract sleep state before moving belt
+        let is_awake = belt.sleep_state().is_awake;
+        let wake_at_tick = belt.sleep_state().wake_at_tick;
+        let last_computed_tick = belt.sleep_state().last_computed_tick;
+        self.belts.push(belt);
+        self.belt_sleep_arrays
+            .add_with_state(is_awake, wake_at_tick, last_computed_tick);
+        self.order_dirty = true;
+        belt_id
+    }
+
+    /// Adds an edge for a belt that already exists in the segment.
+    pub fn add_edge_for_existing_belt(&mut self, edge: Edge) {
+        // Validate against existing edges
+        let mut all_edges = self.edges.clone();
+        all_edges.push(edge.clone());
+        validate_edge_connections(&all_edges);
+
+        let belt_id = edge.belt;
+        let edge_idx = self.edges.len();
+        self.edges.push(edge);
+        self.belt_to_edge.insert(belt_id, edge_idx);
+        self.order_dirty = true;
+    }
+
+    /// Returns a mutable reference to the belts vector.
+    /// Use with caution - prefer add_belt/add_edge for proper bookkeeping.
+    pub fn belts_mut(&mut self) -> &mut Vec<Belt> {
+        &mut self.belts
+    }
+
+    /// Returns a mutable reference to the edges vector.
+    /// Use with caution - prefer add_edge for proper bookkeeping.
+    pub fn edges_mut(&mut self) -> &mut Vec<Edge> {
+        &mut self.edges
+    }
+
     /// Returns this segment's ID.
     pub fn id(&self) -> SegmentId {
         self.id
@@ -1658,6 +1699,9 @@ impl Segment {
                 let _station_slot_span = tracing::trace_span!("run_station_slot_scalar").entered();
                 // Station slots are handled at World level, not in segment execution
             }
+            NodeId::Router(_) => {
+                // Routers are executed separately via run_routers, not through run_node_scalar
+            }
         }
     }
 
@@ -1722,6 +1766,7 @@ impl Segment {
                 NodeId::Factory(fid) => Some(ComponentId::Node(GraphNode::Factory(fid))),
                 NodeId::Storage(sid) => Some(ComponentId::Node(GraphNode::Storage(sid))),
                 NodeId::StationSlot(_, _) => None, // Handled at World level
+                NodeId::Router(rid) => Some(ComponentId::Node(GraphNode::Router(rid))),
             };
             if let Some(comp) = component {
                 self.wake_component_with_flag(comp);
@@ -3303,6 +3348,7 @@ impl Segment {
             NodeId::Factory(fid) => Some(fid.idx()),
             NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.idx()),
             NodeId::StationSlot(_, _) => None, // Not indexed segment-locally
+            NodeId::Router(rid) => return self.router_order_index(rid),
         };
         flat_idx.and_then(|idx| {
             self.node_to_order_index
@@ -3364,6 +3410,8 @@ impl Segment {
             }
             // Station slots use drone logistics, not belt cross-segment connections
             NodeId::StationSlot(_, _) => {}
+            // Routers use buffer-based connections (to be implemented in Phase 2)
+            NodeId::Router(_) => {}
         }
     }
 
@@ -3405,6 +3453,8 @@ impl Segment {
             }
             // Station slots use drone logistics, not belt cross-segment connections
             NodeId::StationSlot(_, _) => None,
+            // Routers use buffer-based connections (to be implemented in Phase 2)
+            NodeId::Router(_) => None,
         }
     }
 }
@@ -3653,17 +3703,21 @@ fn run_router_with_arrays(router_arrays: &mut RouterArrays, id: RouterId, belts:
 }
 
 /// Represents a source endpoint (outputs items to belt).
+#[allow(dead_code)] // Router variant will be used when buffer infrastructure is added
 enum SourceKind {
     Factory(FactoryId, usize),
     Storage(StorageId),
     StationSlot(SegmentLocalStationId, StationSlotId),
+    Router(RouterId, usize),
 }
 
 /// Represents a sink endpoint (receives items from belt).
+#[allow(dead_code)] // Router variant will be used when buffer infrastructure is added
 enum SinkKind {
     Factory(FactoryId, usize),
     Storage(StorageId),
     StationSlot(SegmentLocalStationId, StationSlotId),
+    Router(RouterId, usize),
 }
 
 /// Classifies an edge's source connection into a SourceKind.
@@ -3683,6 +3737,7 @@ fn classify_source(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<Sou
                 None // Cross-segment station slot, handled at World level
             }
         }
+        NodeId::Router(id) => Some(SourceKind::Router(*id, conn.index)),
     }
 }
 
@@ -3703,6 +3758,7 @@ fn classify_sink(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<SinkK
                 None // Cross-segment station slot, handled at World level
             }
         }
+        NodeId::Router(id) => Some(SinkKind::Router(*id, conn.index)),
     }
 }
 
@@ -3771,6 +3827,8 @@ fn endpoints_for_edge<'a>(
                 SourceKind::StationSlot(station, slot) => station_arrays
                     .slot_output_connection_mut(station, slot)
                     .map(|c| c as &mut dyn BeltSource),
+                // Router buffers will be added in Phase 2
+                SourceKind::Router(_, _) => None,
             };
             BeltEndpoints {
                 input,
@@ -3787,6 +3845,8 @@ fn endpoints_for_edge<'a>(
                 SinkKind::StationSlot(station, slot) => station_arrays
                     .slot_input_connection_mut(station, slot)
                     .map(|c| c as &mut dyn BeltSink),
+                // Router buffers will be added in Phase 2
+                SinkKind::Router(_, _) => None,
             };
             BeltEndpoints {
                 input: None,
@@ -3907,6 +3967,13 @@ fn endpoints_for_edge_both<'a>(
                     .map(|s| s as &mut dyn BeltSink),
             }
         }
+
+        // === Router pairs: buffer infrastructure to be added in Phase 2 ===
+        // For now, return None endpoints since router buffers don't exist yet
+        (SourceKind::Router(_, _), _) | (_, SinkKind::Router(_, _)) => BeltEndpoints {
+            input: None,
+            output: None,
+        },
     }
 }
 
