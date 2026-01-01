@@ -771,19 +771,132 @@ impl<'a> SegmentMutation<'a> {
         }
 
         // Phase 2: Apply removals
-        // TODO: Implement when tombstone infrastructure is added to SoA arrays.
-        // For now, removals are queued but not applied.
-        if !removals.is_empty() {
-            // Log warning about unimplemented removals
-            // The removal operations are stored but will need tombstone infrastructure
-            // to properly mark entities as dead and track generations.
-            let _ = removals; // Silence unused warning
+        for removal_op in removals {
+            match removal_op {
+                RemovalOp::Factory(id, cascade) => {
+                    if !segment.factory_arrays().is_valid(id) {
+                        continue; // Already removed or invalid
+                    }
+
+                    if cascade {
+                        // Find and remove all edges connected to this factory
+                        let edges_to_remove: Vec<BeltId> = segment
+                            .edges()
+                            .iter()
+                            .filter(|e| {
+                                matches!(e.from.node, NodeId::Factory(fid) if fid == id)
+                                    || matches!(e.to.node, NodeId::Factory(fid) if fid == id)
+                            })
+                            .map(|e| e.belt)
+                            .collect();
+
+                        for belt_id in edges_to_remove {
+                            // Collect items from belt before removal (read-only snapshot)
+                            if let Some(belt) = segment.belts().get(belt_id.idx()) {
+                                let items: Vec<Stack> =
+                                    belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                                if !items.is_empty() {
+                                    result.item_loss.belt_items.push((belt_id, items));
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().remove(belt_id);
+                        }
+                    }
+
+                    // TODO: Extract items from factory input/output connection buffers
+
+                    segment.factory_arrays_mut().remove(id);
+                }
+                RemovalOp::Storage(id, cascade) => {
+                    if id.idx() >= segment.storages().len() {
+                        continue; // Invalid
+                    }
+
+                    if cascade {
+                        // Find and remove all edges connected to this storage
+                        let edges_to_remove: Vec<BeltId> = segment
+                            .edges()
+                            .iter()
+                            .filter(|e| {
+                                matches!(e.from.node, NodeId::Storage(sid) if sid == id)
+                                    || matches!(e.to.node, NodeId::Storage(sid) if sid == id)
+                            })
+                            .map(|e| e.belt)
+                            .collect();
+
+                        for belt_id in edges_to_remove {
+                            if let Some(belt) = segment.belts().get(belt_id.idx()) {
+                                let items: Vec<Stack> =
+                                    belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                                if !items.is_empty() {
+                                    result.item_loss.belt_items.push((belt_id, items));
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().remove(belt_id);
+                        }
+                    }
+
+                    // Collect items from storage before removal
+                    if let Some(storage) = segment.storages().get(id.idx()) {
+                        let items: Vec<Stack> = storage.slots().iter().cloned().collect();
+                        if !items.is_empty() {
+                            result.item_loss.storage_items.push((id, items));
+                        }
+                    }
+
+                    // TODO: Add storage tombstone tracking (currently storages aren't tombstoned)
+                }
+                RemovalOp::Router(id, cascade) => {
+                    if !segment.router_arrays().is_valid(id) {
+                        continue; // Already removed or invalid
+                    }
+
+                    if cascade {
+                        // Remove all belts referenced by this router
+                        let router_belts: Vec<BeltId> = segment
+                            .router_arrays()
+                            .all_input_belts(id)
+                            .chain(segment.router_arrays().all_output_belts(id))
+                            .collect();
+
+                        for belt_id in router_belts {
+                            if let Some(belt) = segment.belts().get(belt_id.idx()) {
+                                let items: Vec<Stack> =
+                                    belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                                if !items.is_empty() {
+                                    result.item_loss.belt_items.push((belt_id, items));
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().remove(belt_id);
+                        }
+                    }
+
+                    segment.router_arrays_mut().remove(id);
+                }
+                RemovalOp::Belt(id) => {
+                    if !segment.belt_sleep_arrays().is_valid(id) {
+                        continue; // Already removed or invalid
+                    }
+
+                    // Collect items from belt before removal (read-only snapshot)
+                    if let Some(belt) = segment.belts().get(id.idx()) {
+                        let items: Vec<Stack> =
+                            belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                        if !items.is_empty() {
+                            result.item_loss.belt_items.push((id, items));
+                        }
+                    }
+
+                    segment.belt_sleep_arrays_mut().remove(id);
+                }
+            }
         }
 
-        // Phase 3: Apply reconnections (placeholder - full implementation would update edges)
+        // Phase 3: Apply reconnections
+        // TODO: Implement when edges_mut() is added to Segment
         if !reconnects.is_empty() {
-            // Reconnection requires updating the Edge struct and tombstone infrastructure
-            let _ = reconnects; // Silence unused warning
+            // Edge reconnection requires mutable access to segment.edges
+            let _ = reconnects;
         }
 
         // Mark execution order as dirty
