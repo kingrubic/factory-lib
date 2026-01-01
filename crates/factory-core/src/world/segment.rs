@@ -482,6 +482,18 @@ impl Segment {
         self.order_dirty = true;
     }
 
+    /// Adds a GraphEdge for a belt that already exists in the segment.
+    ///
+    /// This is the preferred method for the graph-unified model, as it directly
+    /// creates a GraphEdge without going through the legacy Edge type.
+    pub fn add_graph_edge(&mut self, graph_edge: GraphEdge) {
+        let belt_id = graph_edge.belt;
+        self.belt_to_graph_edge
+            .insert(belt_id, self.graph_edges.len());
+        self.graph_edges.push(graph_edge);
+        self.order_dirty = true;
+    }
+
     /// Returns a mutable reference to the belts vector.
     /// Use with caution - prefer add_belt/add_edge for proper bookkeeping.
     pub fn belts_mut(&mut self) -> &mut Vec<Belt> {
@@ -1462,6 +1474,7 @@ impl Segment {
     ///    order doesn't affect RR fairness within a router.
     fn execute_router_batch_full(&mut self, batch: &BatchGroup<RouterId>, _current_tick: Ticks) {
         let _span = tracing::trace_span!("execute_router_batch_full").entered();
+
         // Filter to only awake routers (check bitmap)
         let awake_routers: Vec<RouterId> = batch
             .ids
@@ -1708,17 +1721,18 @@ impl Segment {
     /// Runs a single belt for scalar fallback.
     fn run_belt_scalar(&mut self, belt_id: BeltId, current_tick: Ticks, _order_idx: usize) {
         let _span = tracing::trace_span!("run_belt_scalar").entered();
-        // Find the edge for this belt to get endpoints
-        let edge_idx = self.belt_to_edge.get(&belt_id).copied();
-        let edge = edge_idx.and_then(|idx| self.edges.get(idx).cloned());
+        // Find the graph edge for this belt to get endpoints (using unified graph model)
+        let graph_edge_idx = self.belt_to_graph_edge.get(&belt_id).copied();
+        let graph_edge = graph_edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
 
-        let endpoints = if let Some(ref edge) = edge {
-            endpoints_for_edge(
+        let endpoints = if let Some(ref edge) = graph_edge {
+            endpoints_for_graph_edge(
                 edge,
                 self.id,
                 &mut self.factory_arrays,
                 &mut self.storages,
                 &mut self.station_arrays,
+                &mut self.router_arrays,
             )
         } else {
             BeltEndpoints {
@@ -1758,15 +1772,15 @@ impl Segment {
 
         // If transferred items, wake downstream component (same tick)
         if result.transferred
-            && let Some(edge) = edge
+            && let Some(edge) = graph_edge
         {
             // Wake the destination node (set both is_awake flag and bitmap)
             // Station slots are handled at World level, so skip waking them here
             let component = match edge.to.node {
-                NodeId::Factory(fid) => Some(ComponentId::Node(GraphNode::Factory(fid))),
-                NodeId::Storage(sid) => Some(ComponentId::Node(GraphNode::Storage(sid))),
-                NodeId::StationSlot(_, _) => None, // Handled at World level
-                NodeId::Router(rid) => Some(ComponentId::Node(GraphNode::Router(rid))),
+                GraphNode::Factory(fid) => Some(ComponentId::Node(GraphNode::Factory(fid))),
+                GraphNode::Storage(sid) => Some(ComponentId::Node(GraphNode::Storage(sid))),
+                GraphNode::StationSlot(_, _) => None, // Handled at World level
+                GraphNode::Router(rid) => Some(ComponentId::Node(GraphNode::Router(rid))),
             };
             if let Some(comp) = component {
                 self.wake_component_with_flag(comp);
@@ -1780,6 +1794,50 @@ impl Segment {
         // Clear awake flag before running
         self.router_arrays.clear_awake(router_id);
 
+        // Check if router uses the buffer model (graph-unified)
+        if self.router_arrays.uses_buffer_model(router_id) {
+            self.run_router_buffer_scalar(router_id);
+        } else {
+            self.run_router_belt_scalar(router_id);
+        }
+    }
+
+    /// Runs a router using the buffer-based model (graph-unified).
+    fn run_router_buffer_scalar(&mut self, router_id: RouterId) {
+        // Check if there's any work to do
+        if !self.router_arrays.any_input_buffer_has_item(router_id)
+            || !self.router_arrays.any_output_buffer_has_space(router_id)
+        {
+            return;
+        }
+
+        // Collect downstream belt IDs before executing (to avoid borrow issues)
+        let downstream_belts: Vec<BeltId> = self
+            .graph_edges
+            .iter()
+            .filter_map(|edge| {
+                if let GraphNode::Router(rid) = edge.from.node
+                    && rid == router_id
+                {
+                    return Some(edge.belt);
+                }
+                None
+            })
+            .collect();
+
+        // Execute buffer-based routing
+        let routed = self.router_arrays.execute_buffer_routing(router_id);
+
+        // If items were routed, wake downstream belts
+        if routed {
+            for belt_id in downstream_belts {
+                self.wake_component_with_flag(ComponentId::Belt(belt_id));
+            }
+        }
+    }
+
+    /// Runs a router using the belt-borrowing model (legacy).
+    fn run_router_belt_scalar(&mut self, router_id: RouterId) {
         // Check if there's any work to do
         if !self
             .router_arrays
@@ -1855,23 +1913,31 @@ impl Segment {
                 self.wake_component_with_flag(target);
             }
             WakeEvent::ItemAtFront { belt } => {
-                // Wake the node at the front of this belt (via edge)
+                // Wake the node at the front of this belt (via edge or graph edge)
                 if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
                     let target = self.edges[edge_idx].wake_on_front_item;
                     self.wake_component_with_flag(target);
+                } else if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
+                    // Use GraphEdge for buffer-model routers
+                    let target = self.graph_edges[graph_edge_idx].wake_on_front_item;
+                    self.wake_component_with_flag(target.into());
                 }
-                // Also wake any router that reads from this belt as input
+                // Also wake any router that reads from this belt as input (legacy model)
                 if let Some(&router_id) = self.input_belt_to_router.get(&belt) {
                     self.wake_component_with_flag(ComponentId::Node(GraphNode::Router(router_id)));
                 }
             }
             WakeEvent::SpaceAtBack { belt } => {
-                // Wake the node at the back of this belt (via edge)
+                // Wake the node at the back of this belt (via edge or graph edge)
                 if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
                     let target = self.edges[edge_idx].wake_on_back_space;
                     self.wake_component_with_flag(target);
+                } else if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
+                    // Use GraphEdge for buffer-model routers
+                    let target = self.graph_edges[graph_edge_idx].wake_on_back_space;
+                    self.wake_component_with_flag(target.into());
                 }
-                // Also wake any router that writes to this belt as output
+                // Also wake any router that writes to this belt as output (legacy model)
                 if let Some(&router_id) = self.output_belt_to_router.get(&belt) {
                     self.wake_component_with_flag(ComponentId::Node(GraphNode::Router(router_id)));
                 }
@@ -2124,8 +2190,18 @@ impl Segment {
         {
             return true;
         }
-        // Also check if belt is a router output (router feeds into belt)
-        self.belt_is_router_output(belt_id)
+        // Check if belt is a router output (router feeds into belt) - legacy model
+        if self.belt_is_router_output(belt_id) {
+            return true;
+        }
+        // Check GraphEdge for buffer-model routers or unified graph
+        if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
+            && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
+            && graph_edge.from.kind.is_output()
+        {
+            return true;
+        }
+        false
     }
 
     /// Check if belt has an output sink (edge to node or router input).
@@ -2138,8 +2214,18 @@ impl Segment {
         {
             return true;
         }
-        // Also check if belt is a router input (belt feeds into router)
-        self.belt_is_router_input(belt_id)
+        // Check if belt is a router input (belt feeds into router) - legacy model
+        if self.belt_is_router_input(belt_id) {
+            return true;
+        }
+        // Check GraphEdge for buffer-model routers or unified graph
+        if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
+            && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
+            && graph_edge.to.kind.is_input()
+        {
+            return true;
+        }
+        false
     }
 
     // === Unified Graph Edge Methods ===
@@ -2148,7 +2234,26 @@ impl Segment {
     ///
     /// This is a one-time migration that converts the legacy Edge and RouterArrays
     /// representations into the unified GraphEdge format.
+    ///
+    /// If GraphEdges were explicitly added (via add_graph_edge) and there are no
+    /// legacy edges to convert, preserve the existing GraphEdges.
     fn build_graph_edges(&mut self) {
+        // Check if we should preserve existing GraphEdges:
+        // - GraphEdges exist (added via add_graph_edge)
+        // - No legacy edges to convert
+        // - All routers use buffer-only model (no belt lists to derive from)
+        let has_explicit_graph_edges = !self.graph_edges.is_empty();
+        let has_legacy_edges = !self.edges.is_empty();
+        let all_routers_buffer_only = (0..self.router_arrays.len()).all(|rid| {
+            let router_id = RouterId::new(rid as u32, 0);
+            self.router_arrays.uses_buffer_model(router_id)
+        });
+
+        if has_explicit_graph_edges && !has_legacy_edges && all_routers_buffer_only {
+            // Preserve existing GraphEdges - they were explicitly added for buffer-mode routers
+            return;
+        }
+
         self.graph_edges.clear();
         self.belt_to_graph_edge.clear();
 
@@ -3720,8 +3825,45 @@ enum SinkKind {
     Router(RouterId, usize),
 }
 
+// =============================================================================
+// GraphEdge-based endpoint types (for unified router support)
+// =============================================================================
+
+/// Represents a source endpoint in the graph-unified model.
+/// Includes router port type information for proper buffer access.
+#[allow(dead_code)] // Used in endpoints_for_graph_edge, wired up in Phase 3
+enum GraphSourceKind {
+    Factory(FactoryId, usize),
+    Storage(StorageId),
+    StationSlot(SegmentLocalStationId, StationSlotId),
+    /// Router output buffer source.
+    /// `is_priority`: true for priority output, false for round-robin output.
+    RouterOutput {
+        id: RouterId,
+        is_priority: bool,
+        index: usize,
+    },
+}
+
+/// Represents a sink endpoint in the graph-unified model.
+/// Includes router port type information for proper buffer access.
+#[allow(dead_code)] // Used in endpoints_for_graph_edge, wired up in Phase 3
+enum GraphSinkKind {
+    Factory(FactoryId, usize),
+    Storage(StorageId),
+    StationSlot(SegmentLocalStationId, StationSlotId),
+    /// Router input buffer sink.
+    /// `is_priority`: true for priority input, false for round-robin input.
+    RouterInput {
+        id: RouterId,
+        is_priority: bool,
+        index: usize,
+    },
+}
+
 /// Classifies an edge's source connection into a SourceKind.
 /// Returns None if the connection is from a different segment's station slot.
+#[allow(dead_code)] // Used in tests
 fn classify_source(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<SourceKind> {
     if conn.kind != ConnectionKind::Output {
         return None;
@@ -3743,6 +3885,7 @@ fn classify_source(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<Sou
 
 /// Classifies an edge's sink connection into a SinkKind.
 /// Returns None if the connection is to a different segment's station slot.
+#[allow(dead_code)] // Used in tests
 fn classify_sink(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<SinkKind> {
     if conn.kind != ConnectionKind::Input {
         return None;
@@ -3759,6 +3902,70 @@ fn classify_sink(conn: &ConnectionHandle, segment_id: SegmentId) -> Option<SinkK
             }
         }
         NodeId::Router(id) => Some(SinkKind::Router(*id, conn.index)),
+    }
+}
+
+/// Classifies a GraphEdge's source connection into a GraphSourceKind.
+/// Returns None if the connection is from a different segment's station slot.
+#[allow(dead_code)] // Used in endpoints_for_graph_edge, wired up in Phase 3
+fn classify_graph_source(
+    conn: &GraphConnectionHandle,
+    segment_id: SegmentId,
+) -> Option<GraphSourceKind> {
+    // Source must be an output-side connection
+    if !conn.kind.is_output() {
+        return None;
+    }
+    match &conn.node {
+        GraphNode::Factory(id) => Some(GraphSourceKind::Factory(*id, conn.index)),
+        GraphNode::Storage(id) => Some(GraphSourceKind::Storage(*id)),
+        GraphNode::StationSlot(global_id, slot_id) => {
+            if global_id.segment_id == segment_id {
+                Some(GraphSourceKind::StationSlot(global_id.local_id, *slot_id))
+            } else {
+                None // Cross-segment station slot, handled at World level
+            }
+        }
+        GraphNode::Router(id) => {
+            let is_priority = matches!(conn.kind, GraphConnectionKind::RouterPriorityOutput);
+            Some(GraphSourceKind::RouterOutput {
+                id: *id,
+                is_priority,
+                index: conn.index,
+            })
+        }
+    }
+}
+
+/// Classifies a GraphEdge's sink connection into a GraphSinkKind.
+/// Returns None if the connection is to a different segment's station slot.
+#[allow(dead_code)] // Used in endpoints_for_graph_edge, wired up in Phase 3
+fn classify_graph_sink(
+    conn: &GraphConnectionHandle,
+    segment_id: SegmentId,
+) -> Option<GraphSinkKind> {
+    // Sink must be an input-side connection
+    if !conn.kind.is_input() {
+        return None;
+    }
+    match &conn.node {
+        GraphNode::Factory(id) => Some(GraphSinkKind::Factory(*id, conn.index)),
+        GraphNode::Storage(id) => Some(GraphSinkKind::Storage(*id)),
+        GraphNode::StationSlot(global_id, slot_id) => {
+            if global_id.segment_id == segment_id {
+                Some(GraphSinkKind::StationSlot(global_id.local_id, *slot_id))
+            } else {
+                None // Cross-segment station slot, handled at World level
+            }
+        }
+        GraphNode::Router(id) => {
+            let is_priority = matches!(conn.kind, GraphConnectionKind::RouterPriorityInput);
+            Some(GraphSinkKind::RouterInput {
+                id: *id,
+                is_priority,
+                index: conn.index,
+            })
+        }
     }
 }
 
@@ -3798,6 +4005,7 @@ fn storage_pair_endpoints<'a>(
 /// We classify source/sink first, then match on all pairs. Same-type pairs
 /// (Factory-Factory, Storage-Storage, Station-Station) use specialized
 /// `*_pair_mut` methods for safe borrowing from the same collection.
+#[allow(dead_code)] // Legacy Edge-based API, being replaced by endpoints_for_graph_edge
 fn endpoints_for_edge<'a>(
     edge: &Edge,
     segment_id: SegmentId,
@@ -3862,6 +4070,7 @@ fn endpoints_for_edge<'a>(
 
 /// Helper for edges with both source and sink valid.
 /// Handles same-type pairs with specialized borrowing.
+#[allow(dead_code)] // Legacy Edge-based API, being replaced by endpoints_for_graph_edge
 fn endpoints_for_edge_both<'a>(
     source: SourceKind,
     sink: SinkKind,
@@ -3974,6 +4183,487 @@ fn endpoints_for_edge_both<'a>(
             input: None,
             output: None,
         },
+    }
+}
+
+// =============================================================================
+// GraphEdge-based endpoint resolution (unified router support)
+// =============================================================================
+
+/// Helper to build endpoints for a belt based on GraphEdge connections.
+///
+/// This function provides full router buffer support by using GraphConnectionHandle
+/// which includes router port type information (priority vs round-robin).
+///
+/// Unlike `endpoints_for_edge` which uses the legacy Edge type, this function
+/// works with the unified GraphEdge model where routers are first-class nodes.
+#[allow(dead_code)] // Will be wired into execution path in Phase 3
+fn endpoints_for_graph_edge<'a>(
+    edge: &GraphEdge,
+    segment_id: SegmentId,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+    station_arrays: &'a mut SegmentStationArrays,
+    router_arrays: &'a mut RouterArrays,
+) -> BeltEndpoints<'a> {
+    let source = classify_graph_source(&edge.from, segment_id);
+    let sink = classify_graph_sink(&edge.to, segment_id);
+
+    match (source, sink) {
+        (None, None) => BeltEndpoints {
+            input: None,
+            output: None,
+        },
+        (Some(src), None) => {
+            let input =
+                get_graph_source(src, factory_arrays, storages, station_arrays, router_arrays);
+            BeltEndpoints {
+                input,
+                output: None,
+            }
+        }
+        (None, Some(snk)) => {
+            let output =
+                get_graph_sink(snk, factory_arrays, storages, station_arrays, router_arrays);
+            BeltEndpoints {
+                input: None,
+                output,
+            }
+        }
+        (Some(source), Some(sink)) => endpoints_for_graph_edge_both(
+            source,
+            sink,
+            factory_arrays,
+            storages,
+            station_arrays,
+            router_arrays,
+        ),
+    }
+}
+
+/// Gets a BeltSource reference for a graph source kind.
+#[allow(dead_code)] // Helper for endpoints_for_graph_edge
+fn get_graph_source<'a>(
+    source: GraphSourceKind,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+    station_arrays: &'a mut SegmentStationArrays,
+    router_arrays: &'a mut RouterArrays,
+) -> Option<&'a mut dyn BeltSource> {
+    match source {
+        GraphSourceKind::Factory(id, idx) => factory_arrays
+            .output_connection_mut(id, idx)
+            .map(|c| c as &mut dyn BeltSource),
+        GraphSourceKind::Storage(id) => {
+            storages.get_mut(id.idx()).map(|s| s as &mut dyn BeltSource)
+        }
+        GraphSourceKind::StationSlot(station, slot) => station_arrays
+            .slot_output_connection_mut(station, slot)
+            .map(|c| c as &mut dyn BeltSource),
+        GraphSourceKind::RouterOutput {
+            id,
+            is_priority,
+            index,
+        } => {
+            // Get the connection ID from the router's output connection list
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_output_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_output_connections(id).get(index).copied()
+            };
+            conn_id.and_then(|cid| {
+                router_arrays
+                    .output_buffers_mut()
+                    .buffer_mut(cid)
+                    .map(|b| b as &mut dyn BeltSource)
+            })
+        }
+    }
+}
+
+/// Gets a BeltSink reference for a graph sink kind.
+#[allow(dead_code)] // Helper for endpoints_for_graph_edge
+fn get_graph_sink<'a>(
+    sink: GraphSinkKind,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+    station_arrays: &'a mut SegmentStationArrays,
+    router_arrays: &'a mut RouterArrays,
+) -> Option<&'a mut dyn BeltSink> {
+    match sink {
+        GraphSinkKind::Factory(id, idx) => factory_arrays
+            .input_connection_mut(id, idx)
+            .map(|c| c as &mut dyn BeltSink),
+        GraphSinkKind::Storage(id) => storages.get_mut(id.idx()).map(|s| s as &mut dyn BeltSink),
+        GraphSinkKind::StationSlot(station, slot) => station_arrays
+            .slot_input_connection_mut(station, slot)
+            .map(|c| c as &mut dyn BeltSink),
+        GraphSinkKind::RouterInput {
+            id,
+            is_priority,
+            index,
+        } => {
+            // Get the connection ID from the router's input connection list
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_input_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_input_connections(id).get(index).copied()
+            };
+            conn_id.and_then(|cid| {
+                router_arrays
+                    .input_buffers_mut()
+                    .buffer_mut(cid)
+                    .map(|b| b as &mut dyn BeltSink)
+            })
+        }
+    }
+}
+
+/// Helper for GraphEdge endpoints with both source and sink valid.
+#[allow(dead_code)] // Helper for endpoints_for_graph_edge
+fn endpoints_for_graph_edge_both<'a>(
+    source: GraphSourceKind,
+    sink: GraphSinkKind,
+    factory_arrays: &'a mut FactoryArrays,
+    storages: &'a mut [Storage],
+    station_arrays: &'a mut SegmentStationArrays,
+    router_arrays: &'a mut RouterArrays,
+) -> BeltEndpoints<'a> {
+    // Handle each pair type explicitly for safe borrowing
+    match (source, sink) {
+        // === Same-type pairs: use specialized methods ===
+
+        // Factory -> Factory
+        (GraphSourceKind::Factory(from_id, from_idx), GraphSinkKind::Factory(to_id, to_idx)) => {
+            let (output_conn, input_conn) =
+                factory_arrays.connection_pair_mut(from_id, from_idx, to_id, to_idx);
+            BeltEndpoints {
+                input: output_conn.map(|c| c as &mut dyn BeltSource),
+                output: input_conn.map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // Storage -> Storage
+        (GraphSourceKind::Storage(from_id), GraphSinkKind::Storage(to_id)) => {
+            storage_pair_endpoints(storages, from_id, to_id)
+        }
+        // StationSlot -> StationSlot
+        (
+            GraphSourceKind::StationSlot(from_station, from_slot),
+            GraphSinkKind::StationSlot(to_station, to_slot),
+        ) => {
+            let (output_conn, input_conn) = station_arrays.slot_connection_pair_mut(
+                from_station,
+                from_slot,
+                to_station,
+                to_slot,
+            );
+            BeltEndpoints {
+                input: output_conn.map(|c| c as &mut dyn BeltSource),
+                output: input_conn.map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // Router -> Router (output buffer -> input buffer, using buffers_mut for disjoint borrow)
+        (
+            GraphSourceKind::RouterOutput {
+                id: from_id,
+                is_priority: from_priority,
+                index: from_idx,
+            },
+            GraphSinkKind::RouterInput {
+                id: to_id,
+                is_priority: to_priority,
+                index: to_idx,
+            },
+        ) => {
+            // Get connection IDs first
+            let from_conn_id = if from_priority {
+                router_arrays
+                    .priority_output_connections(from_id)
+                    .get(from_idx)
+                    .copied()
+            } else {
+                router_arrays
+                    .rr_output_connections(from_id)
+                    .get(from_idx)
+                    .copied()
+            };
+            let to_conn_id = if to_priority {
+                router_arrays
+                    .priority_input_connections(to_id)
+                    .get(to_idx)
+                    .copied()
+            } else {
+                router_arrays
+                    .rr_input_connections(to_id)
+                    .get(to_idx)
+                    .copied()
+            };
+
+            // Use buffers_mut to get both buffer arrays at once
+            let (input_buffers, output_buffers) = router_arrays.buffers_mut();
+            let input = from_conn_id.and_then(|cid| {
+                output_buffers
+                    .buffer_mut(cid)
+                    .map(|b| b as &mut dyn BeltSource)
+            });
+            let output = to_conn_id.and_then(|cid| {
+                input_buffers
+                    .buffer_mut(cid)
+                    .map(|b| b as &mut dyn BeltSink)
+            });
+            BeltEndpoints { input, output }
+        }
+
+        // === Cross-type pairs: borrows are disjoint by construction ===
+
+        // Factory -> Storage
+        (GraphSourceKind::Factory(from_id, from_idx), GraphSinkKind::Storage(to_id)) => {
+            BeltEndpoints {
+                input: factory_arrays
+                    .output_connection_mut(from_id, from_idx)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: storages
+                    .get_mut(to_id.idx())
+                    .map(|s| s as &mut dyn BeltSink),
+            }
+        }
+        // Factory -> StationSlot
+        (
+            GraphSourceKind::Factory(from_id, from_idx),
+            GraphSinkKind::StationSlot(to_station, to_slot),
+        ) => BeltEndpoints {
+            input: factory_arrays
+                .output_connection_mut(from_id, from_idx)
+                .map(|c| c as &mut dyn BeltSource),
+            output: station_arrays
+                .slot_input_connection_mut(to_station, to_slot)
+                .map(|c| c as &mut dyn BeltSink),
+        },
+        // Factory -> RouterInput
+        (
+            GraphSourceKind::Factory(from_id, from_idx),
+            GraphSinkKind::RouterInput {
+                id,
+                is_priority,
+                index,
+            },
+        ) => {
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_input_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_input_connections(id).get(index).copied()
+            };
+            BeltEndpoints {
+                input: factory_arrays
+                    .output_connection_mut(from_id, from_idx)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: conn_id.and_then(|cid| {
+                    router_arrays
+                        .input_buffers_mut()
+                        .buffer_mut(cid)
+                        .map(|b| b as &mut dyn BeltSink)
+                }),
+            }
+        }
+        // Storage -> Factory
+        (GraphSourceKind::Storage(from_id), GraphSinkKind::Factory(to_id, to_idx)) => {
+            BeltEndpoints {
+                input: storages
+                    .get_mut(from_id.idx())
+                    .map(|s| s as &mut dyn BeltSource),
+                output: factory_arrays
+                    .input_connection_mut(to_id, to_idx)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // Storage -> StationSlot
+        (GraphSourceKind::Storage(from_id), GraphSinkKind::StationSlot(to_station, to_slot)) => {
+            BeltEndpoints {
+                input: storages
+                    .get_mut(from_id.idx())
+                    .map(|s| s as &mut dyn BeltSource),
+                output: station_arrays
+                    .slot_input_connection_mut(to_station, to_slot)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // Storage -> RouterInput
+        (
+            GraphSourceKind::Storage(from_id),
+            GraphSinkKind::RouterInput {
+                id,
+                is_priority,
+                index,
+            },
+        ) => {
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_input_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_input_connections(id).get(index).copied()
+            };
+            BeltEndpoints {
+                input: storages
+                    .get_mut(from_id.idx())
+                    .map(|s| s as &mut dyn BeltSource),
+                output: conn_id.and_then(|cid| {
+                    router_arrays
+                        .input_buffers_mut()
+                        .buffer_mut(cid)
+                        .map(|b| b as &mut dyn BeltSink)
+                }),
+            }
+        }
+        // StationSlot -> Factory
+        (
+            GraphSourceKind::StationSlot(from_station, from_slot),
+            GraphSinkKind::Factory(to_id, to_idx),
+        ) => BeltEndpoints {
+            input: station_arrays
+                .slot_output_connection_mut(from_station, from_slot)
+                .map(|c| c as &mut dyn BeltSource),
+            output: factory_arrays
+                .input_connection_mut(to_id, to_idx)
+                .map(|c| c as &mut dyn BeltSink),
+        },
+        // StationSlot -> Storage
+        (GraphSourceKind::StationSlot(from_station, from_slot), GraphSinkKind::Storage(to_id)) => {
+            BeltEndpoints {
+                input: station_arrays
+                    .slot_output_connection_mut(from_station, from_slot)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: storages
+                    .get_mut(to_id.idx())
+                    .map(|s| s as &mut dyn BeltSink),
+            }
+        }
+        // StationSlot -> RouterInput
+        (
+            GraphSourceKind::StationSlot(from_station, from_slot),
+            GraphSinkKind::RouterInput {
+                id,
+                is_priority,
+                index,
+            },
+        ) => {
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_input_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_input_connections(id).get(index).copied()
+            };
+            BeltEndpoints {
+                input: station_arrays
+                    .slot_output_connection_mut(from_station, from_slot)
+                    .map(|c| c as &mut dyn BeltSource),
+                output: conn_id.and_then(|cid| {
+                    router_arrays
+                        .input_buffers_mut()
+                        .buffer_mut(cid)
+                        .map(|b| b as &mut dyn BeltSink)
+                }),
+            }
+        }
+        // RouterOutput -> Factory
+        (
+            GraphSourceKind::RouterOutput {
+                id,
+                is_priority,
+                index,
+            },
+            GraphSinkKind::Factory(to_id, to_idx),
+        ) => {
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_output_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_output_connections(id).get(index).copied()
+            };
+            BeltEndpoints {
+                input: conn_id.and_then(|cid| {
+                    router_arrays
+                        .output_buffers_mut()
+                        .buffer_mut(cid)
+                        .map(|b| b as &mut dyn BeltSource)
+                }),
+                output: factory_arrays
+                    .input_connection_mut(to_id, to_idx)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
+        // RouterOutput -> Storage
+        (
+            GraphSourceKind::RouterOutput {
+                id,
+                is_priority,
+                index,
+            },
+            GraphSinkKind::Storage(to_id),
+        ) => {
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_output_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_output_connections(id).get(index).copied()
+            };
+            BeltEndpoints {
+                input: conn_id.and_then(|cid| {
+                    router_arrays
+                        .output_buffers_mut()
+                        .buffer_mut(cid)
+                        .map(|b| b as &mut dyn BeltSource)
+                }),
+                output: storages
+                    .get_mut(to_id.idx())
+                    .map(|s| s as &mut dyn BeltSink),
+            }
+        }
+        // RouterOutput -> StationSlot
+        (
+            GraphSourceKind::RouterOutput {
+                id,
+                is_priority,
+                index,
+            },
+            GraphSinkKind::StationSlot(to_station, to_slot),
+        ) => {
+            let conn_id = if is_priority {
+                router_arrays
+                    .priority_output_connections(id)
+                    .get(index)
+                    .copied()
+            } else {
+                router_arrays.rr_output_connections(id).get(index).copied()
+            };
+            BeltEndpoints {
+                input: conn_id.and_then(|cid| {
+                    router_arrays
+                        .output_buffers_mut()
+                        .buffer_mut(cid)
+                        .map(|b| b as &mut dyn BeltSource)
+                }),
+                output: station_arrays
+                    .slot_input_connection_mut(to_station, to_slot)
+                    .map(|c| c as &mut dyn BeltSink),
+            }
+        }
     }
 }
 

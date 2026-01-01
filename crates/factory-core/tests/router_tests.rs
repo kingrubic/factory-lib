@@ -82,10 +82,14 @@ fn test_1_to_n_split() {
         .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
         .build();
 
+    // Verify buffer model is being used
+    let rid = factory_core::logistics::RouterId::new(0, 0);
+    assert!(segment.router_arrays().uses_buffer_model(rid));
+    assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
+    assert_eq!(segment.edges().len(), 0); // No legacy edges
+
     // Wake the router to start processing
-    segment
-        .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId::new(0, 0));
+    segment.router_arrays_mut().wake(rid);
 
     // Run simulation
     for _ in 0..1000 {

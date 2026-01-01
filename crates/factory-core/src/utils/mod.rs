@@ -13,7 +13,10 @@ pub mod simd;
 #[cfg(test)]
 pub mod test;
 
-pub use builders::{EdgeSpec, FactoryBuilder, NodeSpec, RouterBuilder, SegmentBuilder};
+pub use builders::{
+    EdgeSpec, FactoryBuilder, NodeSpec, RouterBuilder, RouterConnectionKind, RouterEdgeSpec,
+    RouterPort, SegmentBuilder,
+};
 
 /// Deprecated alias for `FactoryBuilder`. Use `FactoryBuilder` instead.
 #[deprecated(since = "0.1.0", note = "Renamed to FactoryBuilder")]
