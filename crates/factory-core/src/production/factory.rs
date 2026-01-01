@@ -129,6 +129,11 @@ pub struct FactoryArrays {
     /// Factory configurations (input requirements, output production, energy config)
     configs: Vec<FactoryConfig>,
 
+    // === POWER ACCOUNTING ===
+    /// Power delivered by network when factory was last computed.
+    /// Used to compute exact power received during sleep via subtraction.
+    last_observed_power: Vec<u64>,
+
     // === WAKE WHEEL (secondary index for O(k) wake scanning) ===
     /// Timing wheel for efficient per-tick wake scanning.
     /// Only used when factory count > WAKE_LIST_THRESHOLD.
@@ -190,6 +195,7 @@ impl FactoryArrays {
             self.input_connections[idx] = input_connections;
             self.output_connections[idx] = output_connections;
             self.configs[idx] = config;
+            self.last_observed_power[idx] = 0;
             self.dead_count -= 1;
             FactoryId::new(reuse_idx, generation)
         } else {
@@ -207,6 +213,7 @@ impl FactoryArrays {
             self.input_connections.push(input_connections);
             self.output_connections.push(output_connections);
             self.configs.push(config);
+            self.last_observed_power.push(0);
             id
         }
     }
@@ -245,6 +252,7 @@ impl FactoryArrays {
         self.input_connections.push(input_connections);
         self.output_connections.push(output_connections);
         self.configs.push(config);
+        self.last_observed_power.push(0);
         // Populate wake wheel for deserialized state
         if let Some(wake_tick) = sleep_state.wake_at_tick {
             self.wake_wheel.insert(wake_tick, id);
@@ -408,6 +416,25 @@ impl FactoryArrays {
         }
     }
 
+    /// Returns the last observed power for a factory.
+    ///
+    /// This is the network's cumulative power_delivered when the factory was
+    /// last computed. Used to calculate exact power received during sleep.
+    #[inline]
+    pub fn last_observed_power(&self, id: FactoryId) -> u64 {
+        self.last_observed_power.get(id.idx()).copied().unwrap_or(0)
+    }
+
+    /// Updates the last observed power for a factory.
+    ///
+    /// Call this after factory execution with the network's current power_delivered.
+    #[inline]
+    pub fn set_last_observed_power(&mut self, id: FactoryId, power: u64) {
+        if let Some(slot) = self.last_observed_power.get_mut(id.idx()) {
+            *slot = power;
+        }
+    }
+
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
@@ -561,16 +588,20 @@ impl FactoryArrays {
     /// Returns true if the factory did meaningful work this tick.
     ///
     /// The `satisfaction` parameter (0-1024 scale, where 1024 = 100%) controls
-    /// brownout behavior: elapsed time is scaled by satisfaction to determine
-    /// effective progress. At < 100% satisfaction, factories make slower progress.
+    /// brownout behavior for the current tick. The `network_power_delivered`
+    /// parameter is the cumulative power units delivered by the network; combined
+    /// with the factory's last_observed_power, this provides exact power accounting
+    /// during sleep periods (accounting for satisfaction fluctuations).
     ///
     /// Wake targets are provided so the factory can emit wake events for
     /// upstream (when consuming inputs) and downstream (when emitting outputs).
+    #[allow(clippy::too_many_arguments)]
     pub fn run_lazy(
         &mut self,
         id: FactoryId,
         current_tick: Ticks,
         satisfaction: u64,
+        network_power_delivered: u64,
         wake_queue: &mut WakeQueue,
         upstream_targets: &[ComponentId],
         downstream_targets: &[ComponentId],
@@ -579,7 +610,6 @@ impl FactoryArrays {
         let is_awake = self.is_awake(id);
         let wake_at_tick = self.wake_at_tick(id);
         let mut remaining = self.remaining_ticks_in_cycle(id);
-        let last_computed = self.last_computed_tick(id);
 
         // Fast path 1: mid-cycle sleeping until a specific tick
         if !is_awake
@@ -595,18 +625,21 @@ impl FactoryArrays {
             return false; // Idle, waiting for wake event
         }
 
-        // Fast-forward remaining_ticks_in_cycle if we've been sleeping
-        // Scale elapsed time by satisfaction for brownout behavior
-        let elapsed = current_tick.saturating_sub(last_computed);
+        // Fast-forward remaining_ticks_in_cycle using exact power accounting.
+        // power_received = network_power_delivered - last_observed_power
+        // effective_elapsed = power_received >> POWER_SHIFT
         let was_mid_cycle = remaining > 0;
-        if elapsed > 0 && remaining > 0 {
-            let effective_elapsed = (elapsed * satisfaction) >> POWER_SHIFT;
+        if remaining > 0 {
+            let last_observed = self.last_observed_power(id);
+            let power_received = network_power_delivered.saturating_sub(last_observed);
+            let effective_elapsed = power_received >> POWER_SHIFT;
             remaining = remaining.saturating_sub(effective_elapsed);
         }
 
         // Clear awake flag (we're processing now)
         self.clear_awake(id);
         self.mark_computed(id, current_tick);
+        self.set_last_observed_power(id, network_power_delivered);
 
         // Get config for cycle operations
         let config = match self.config(id) {
@@ -1481,7 +1514,7 @@ impl FactoryArrays {
 
     /// Classify factories for compiled batch execution.
     ///
-    /// Simpler than `classify_batch` - no blocked check, single satisfaction.
+    /// Simpler than `classify_batch` - no blocked check, single satisfaction/power.
     /// Fast-forwards elapsed time and classifies into mid_cycle vs cycle_complete.
     ///
     /// IMPORTANT: Only classifies as `cycle_complete` if the factory was mid-cycle
@@ -1492,6 +1525,7 @@ impl FactoryArrays {
         factory_ids: &[FactoryId],
         current_tick: Ticks,
         satisfaction: u64,
+        network_power_delivered: u64,
     ) -> CompiledClassificationResult {
         let mut result = CompiledClassificationResult::default();
 
@@ -1502,19 +1536,22 @@ impl FactoryArrays {
 
         for &fid in factory_ids {
             let mut remaining = self.remaining_ticks_in_cycle(fid);
-            let last_computed = self.last_computed_tick(fid);
             let was_mid_cycle = remaining > 0;
 
-            // Fast-forward if we've been sleeping, scaled by power satisfaction
-            let elapsed = current_tick.saturating_sub(last_computed);
-            if elapsed > 0 && remaining > 0 {
-                let effective_ticks = (elapsed * satisfaction) >> POWER_SHIFT;
+            // Fast-forward using exact power accounting.
+            // power_received = network_power_delivered - last_observed_power
+            // effective_ticks = power_received >> POWER_SHIFT
+            if remaining > 0 {
+                let last_observed = self.last_observed_power(fid);
+                let power_received = network_power_delivered.saturating_sub(last_observed);
+                let effective_ticks = power_received >> POWER_SHIFT;
                 remaining = remaining.saturating_sub(effective_ticks);
             }
 
             // Update state
             self.set_remaining_ticks_in_cycle(fid, remaining);
             self.mark_computed(fid, current_tick);
+            self.set_last_observed_power(fid, network_power_delivered);
 
             // Classify based on whether cycle completed THIS tick
             if remaining > 0 {
@@ -1637,7 +1674,17 @@ mod tests {
     fn run_tick(id: FactoryId, arrays: &mut FactoryArrays, tick: Ticks) {
         use crate::power::POWER_SCALE;
         let mut wake_queue = WakeQueue::new();
-        arrays.run_lazy(id, tick, POWER_SCALE, &mut wake_queue, &[], &[]);
+        // Cumulative power at 100% = tick * POWER_SCALE
+        let power_delivered = tick * POWER_SCALE;
+        arrays.run_lazy(
+            id,
+            tick,
+            POWER_SCALE,
+            power_delivered,
+            &mut wake_queue,
+            &[],
+            &[],
+        );
     }
 
     #[test]
@@ -2331,8 +2378,17 @@ mod tests {
         arrays.wake(fid);
 
         // At 50% power, 20 elapsed ticks should give 10 effective ticks
-        // (20 * 512) >> 10 = 10
-        let _ = arrays.run_lazy(fid, 20, POWER_SCALE / 2, &mut wake_queue, &[], &[]);
+        // power_received = 20 * 512 = 10240, effective = 10240 >> 10 = 10
+        let power_delivered = 20 * (POWER_SCALE / 2);
+        let _ = arrays.run_lazy(
+            fid,
+            20,
+            POWER_SCALE / 2,
+            power_delivered,
+            &mut wake_queue,
+            &[],
+            &[],
+        );
 
         // remaining should be 80 - 10 = 70
         assert_eq!(
@@ -2356,8 +2412,17 @@ mod tests {
         arrays.wake(fid);
 
         // At 25% power (256/1024), 1 elapsed tick gives 0 effective ticks
-        // (1 * 256) >> 10 = 0
-        let _ = arrays.run_lazy(fid, 1, POWER_SCALE / 4, &mut wake_queue, &[], &[]);
+        // power_received = 256, effective = 256 >> 10 = 0
+        let power_delivered = POWER_SCALE / 4;
+        let _ = arrays.run_lazy(
+            fid,
+            1,
+            POWER_SCALE / 4,
+            power_delivered,
+            &mut wake_queue,
+            &[],
+            &[],
+        );
 
         // No progress made due to truncation (need 4 ticks to accumulate 1 effective)
         assert_eq!(
@@ -2381,14 +2446,85 @@ mod tests {
         arrays.wake(fid);
 
         // At 25% power (256/1024), 4 elapsed ticks gives 1 effective tick
-        // (4 * 256) >> 10 = 1
-        let _ = arrays.run_lazy(fid, 4, POWER_SCALE / 4, &mut wake_queue, &[], &[]);
+        // power_received = 4 * 256 = 1024, effective = 1024 >> 10 = 1
+        let power_delivered = 4 * (POWER_SCALE / 4);
+        let _ = arrays.run_lazy(
+            fid,
+            4,
+            POWER_SCALE / 4,
+            power_delivered,
+            &mut wake_queue,
+            &[],
+            &[],
+        );
 
         // 1 effective tick of progress: 80 - 1 = 79
         assert_eq!(
             arrays.remaining_ticks_in_cycle(fid),
             79,
             "At 25% power with 4 elapsed ticks, should make 1 effective tick of progress"
+        );
+    }
+
+    #[test]
+    fn power_fluctuation_during_sleep_uses_accumulated_power() {
+        use crate::power::POWER_SCALE;
+
+        // This test verifies the key benefit of accumulator-based power accounting:
+        // A factory sleeping through a power fluctuation receives the EXACT accumulated
+        // power, not just (elapsed × current_satisfaction).
+        //
+        // Scenario: Factory sleeps for 100 ticks total
+        // - First 50 ticks: 100% power (satisfaction = 1024)
+        // - Next 50 ticks: 50% power (satisfaction = 512)
+        //
+        // With accumulator: power_received = (50 × 1024) + (50 × 512) = 76800
+        //                   effective_ticks = 76800 >> 10 = 75
+        //
+        // Old approach (current satisfaction only): would give 50 or 100 depending on timing
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory(&mut arrays, 200); // 200-tick cycle
+        let mut wake_queue = WakeQueue::new();
+
+        // Start mid-cycle with remaining=100
+        arrays.set_remaining_ticks_in_cycle(fid, 100);
+        arrays.mark_computed(fid, 0);
+        arrays.set_last_observed_power(fid, 0); // Start with 0 observed power
+        arrays.wake(fid);
+
+        // Simulate: 50 ticks at 100% + 50 ticks at 50%
+        // Accumulated power = (50 × 1024) + (50 × 512) = 51200 + 25600 = 76800
+        let power_delivered = 50 * POWER_SCALE + 50 * (POWER_SCALE / 2);
+        assert_eq!(power_delivered, 76800);
+
+        // Current satisfaction is 50% (what it is NOW, not what it was during sleep)
+        let current_satisfaction = POWER_SCALE / 2;
+
+        // Run at tick 100
+        let _ = arrays.run_lazy(
+            fid,
+            100,
+            current_satisfaction,
+            power_delivered,
+            &mut wake_queue,
+            &[],
+            &[],
+        );
+
+        // effective_ticks = 76800 >> 10 = 75
+        // remaining should be 100 - 75 = 25
+        assert_eq!(
+            arrays.remaining_ticks_in_cycle(fid),
+            25,
+            "Factory should receive 75 effective ticks (accumulated from fluctuating power), not 50 (current satisfaction only)"
+        );
+
+        // Also verify that last_observed_power was updated
+        assert_eq!(
+            arrays.last_observed_power(fid),
+            power_delivered,
+            "last_observed_power should be updated to current network power_delivered"
         );
     }
 

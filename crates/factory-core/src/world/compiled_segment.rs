@@ -354,6 +354,7 @@ impl Segment {
         if satisfaction == 0 {
             return;
         }
+        let power_delivered = self.compiled_power_delivered();
 
         // Must have compiled state
         let Some(compiled) = self.compiled_state.take() else {
@@ -383,6 +384,7 @@ impl Segment {
                 &compiled.source_factory_ids,
                 current_tick,
                 satisfaction,
+                power_delivered,
             );
 
             // Mid-cycle factories: classify_compiled_batch already applied fast-forward
@@ -406,6 +408,7 @@ impl Segment {
                 &compiled.exit_factory_ids,
                 current_tick,
                 satisfaction,
+                power_delivered,
             );
 
             // Cycle complete: emit outputs, don't start new cycle (1-tick gap like interpreted mode)
@@ -589,5 +592,23 @@ impl Segment {
             .get(network_id.0)
             .copied()
             .unwrap_or(POWER_SCALE)
+    }
+
+    /// Returns the cumulative power delivered for the compiled segment's power network.
+    ///
+    /// Returns 0 if no network is configured (unpowered segment).
+    /// Since all factories in a compiled segment must be on the same network,
+    /// we only need to look up one network's power_delivered.
+    fn compiled_power_delivered(&self) -> u64 {
+        let Some(ref compiled) = self.compiled_state else {
+            return 0;
+        };
+        let Some(network_id) = compiled.network_id else {
+            return 0; // No power requirement = no power tracking
+        };
+        self.network_power_delivered
+            .get(network_id.0)
+            .copied()
+            .unwrap_or(0)
     }
 }

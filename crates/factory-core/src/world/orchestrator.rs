@@ -672,9 +672,16 @@ impl World {
             .map(|n| n.lock().unwrap().satisfaction())
             .collect();
 
+        // Collect cumulative power delivered for exact power accounting
+        let current_tick = self.current_tick;
+        let power_delivered: Vec<u64> = self
+            .power_networks
+            .iter()
+            .map(|n| n.lock().unwrap().power_delivered(current_tick))
+            .collect();
+
         // Clone Arcs for parallel access
         let drone_networks: Vec<_> = self.drone_networks.to_vec();
-        let current_tick = self.current_tick;
 
         // Run drone networks in parallel with segments using thread pool
         // We submit drone network work as a single batch job
@@ -691,7 +698,7 @@ impl World {
         drone_network_span.exit();
 
         // Run segment phase (this uses the pool internally for wave parallelism)
-        self.run_segments_phase_parallel(&satisfactions);
+        self.run_segments_phase_parallel(&satisfactions, &power_delivered);
 
         // Return the drone network results
         Arc::try_unwrap(drone_result)
@@ -703,7 +710,7 @@ impl World {
     }
 
     /// Runs the segment phase with parallel wave execution.
-    fn run_segments_phase_parallel(&mut self, satisfactions: &[u64]) {
+    fn run_segments_phase_parallel(&mut self, satisfactions: &[u64], power_delivered: &[u64]) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
         // 1. Drain incoming messages from drone networks
@@ -725,12 +732,12 @@ impl World {
 
             // Run segments in wave using parallel execution
             if self.is_parallel() && wave.len() > 1 {
-                self.run_wave_with_pool(&wave, satisfactions);
+                self.run_wave_with_pool(&wave, satisfactions, power_delivered);
             } else {
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id.0) {
                         let mut segment = segment_arc.lock().unwrap();
-                        Self::prepare_and_run_segment(&mut segment, satisfactions);
+                        Self::prepare_and_run_segment(&mut segment, satisfactions, power_delivered);
                     }
                 }
             }
@@ -748,17 +755,24 @@ impl World {
     }
 
     /// Runs a wave of segments in parallel using the thread pool.
-    fn run_wave_with_pool(&self, wave: &[SegmentId], satisfactions: &[u64]) {
+    fn run_wave_with_pool(
+        &self,
+        wave: &[SegmentId],
+        satisfactions: &[u64],
+        power_delivered: &[u64],
+    ) {
         let satisfactions = satisfactions.to_vec();
+        let power_delivered = power_delivered.to_vec();
 
         let jobs: Vec<_> = wave
             .iter()
             .filter_map(|seg_id| self.segments.get(seg_id.0).cloned())
             .map(|segment_arc| {
                 let satisfactions = satisfactions.clone();
+                let power_delivered = power_delivered.clone();
                 move || {
                     let mut segment = segment_arc.lock().unwrap();
-                    Self::prepare_and_run_segment(&mut segment, &satisfactions);
+                    Self::prepare_and_run_segment(&mut segment, &satisfactions, &power_delivered);
                 }
             })
             .collect();
@@ -849,8 +863,13 @@ impl World {
     ///
     /// Sets network satisfactions, fills station power buffers, emits wake events,
     /// and runs the segment's execution step.
-    pub fn prepare_and_run_segment(segment: &mut Segment, satisfactions: &[u64]) {
+    pub fn prepare_and_run_segment(
+        segment: &mut Segment,
+        satisfactions: &[u64],
+        power_delivered: &[u64],
+    ) {
         segment.set_network_satisfactions(satisfactions);
+        segment.set_network_power_delivered(power_delivered);
 
         let woken = segment
             .power_buffers_mut()

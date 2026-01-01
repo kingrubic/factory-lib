@@ -188,6 +188,9 @@ pub struct Segment {
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
     /// Updated by World before each run() call.
     pub(super) network_satisfactions: Vec<u64>,
+    /// Cumulative power delivered per network at current tick.
+    /// Indexed by PowerNetworkId. Updated by World before each run() call.
+    pub(super) network_power_delivered: Vec<u64>,
 
     // === Unified Graph Representation ===
     /// Unified graph edges including router connections.
@@ -282,6 +285,7 @@ impl Segment {
             factory_to_downstream_belts: Vec::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
+            network_power_delivered: Vec::new(),
             // Unified graph representation (will be built below)
             graph_edges: Vec::new(),
             belt_to_graph_edge: HashMap::new(),
@@ -1604,11 +1608,15 @@ impl Segment {
                 let (upstream_targets, downstream_belt_ids) =
                     self.collect_factory_wake_targets_with_belt_ids(factory_id);
 
+                // Get power delivered for this factory's network
+                let power_delivered = self.factory_power_delivered(factory_id);
+
                 // Run the factory with satisfaction-based efficiency
                 let produced = self.factory_arrays.run_lazy(
                     factory_id,
                     current_tick,
                     satisfaction,
+                    power_delivered,
                     &mut self.wake_queue,
                     &upstream_targets,
                     &[], // We'll handle downstream wake via bitmap directly
@@ -1955,6 +1963,32 @@ impl Segment {
                 .unwrap_or(POWER_SCALE);
         }
         POWER_SCALE // No power requirement = 100% satisfied
+    }
+
+    /// Sets the network power_delivered values for this segment.
+    ///
+    /// Called by World before each run() to cache power accounting values.
+    /// Index corresponds to PowerNetworkId.
+    pub fn set_network_power_delivered(&mut self, power_delivered: &[u64]) {
+        self.network_power_delivered.clear();
+        self.network_power_delivered
+            .extend_from_slice(power_delivered);
+    }
+
+    /// Returns the cumulative power delivered for a factory's power network.
+    ///
+    /// Returns 0 if the factory has no power requirement.
+    pub fn factory_power_delivered(&self, factory_id: FactoryId) -> u64 {
+        if let Some(config) = self.factory_arrays.config(factory_id)
+            && let Some(network_id) = config.network_id
+        {
+            return self
+                .network_power_delivered
+                .get(network_id.0)
+                .copied()
+                .unwrap_or(0);
+        }
+        0 // No power requirement = no power tracking
     }
 
     /// Returns a reference to the segment's factory arrays (SoA execution state).

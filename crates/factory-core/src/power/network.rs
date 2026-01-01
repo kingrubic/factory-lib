@@ -47,6 +47,14 @@ pub struct PowerNetwork {
 
     /// Previous satisfaction (for detecting 0 -> >0 transitions).
     previous_satisfaction: u64,
+
+    // === Cumulative Power Tracking ===
+    /// Cumulative power units delivered: sum of (satisfaction × ticks) over time.
+    /// Factories compute their share via: current - last_observed.
+    power_delivered: u64,
+
+    /// Tick when power_delivered was last updated.
+    last_delivery_tick: Ticks,
 }
 
 impl PowerNetwork {
@@ -61,6 +69,8 @@ impl PowerNetwork {
             min_satisfaction_since: POWER_SCALE,
             last_satisfaction_tick: 0,
             previous_satisfaction: 0, // Start at 0 so first generation triggers wake broadcast
+            power_delivered: 0,
+            last_delivery_tick: 0,
         }
     }
 
@@ -175,6 +185,23 @@ impl PowerNetwork {
         self.previous_satisfaction == 0 && self.current_satisfaction > 0
     }
 
+    /// Returns cumulative power units delivered, flushing any pending accumulation.
+    ///
+    /// This is used for exact power accounting in lazy factory evaluation.
+    /// Factories snapshot this value when executed, then compute power received
+    /// during sleep via: `network.power_delivered() - factory.last_observed`.
+    ///
+    /// Units: satisfaction × ticks (so 1024 × 100 ticks = 102400 units = 100 effective ticks).
+    pub fn power_delivered(&mut self, current_tick: Ticks) -> u64 {
+        // Flush pending power at current rate
+        let elapsed = current_tick.saturating_sub(self.last_delivery_tick);
+        if elapsed > 0 {
+            self.power_delivered += self.current_satisfaction * elapsed;
+            self.last_delivery_tick = current_tick;
+        }
+        self.power_delivered
+    }
+
     /// Returns the total production capacity per tick.
     pub fn total_production(&self) -> Power {
         self.total_production
@@ -188,7 +215,17 @@ impl PowerNetwork {
     // === Internal ===
 
     /// Recalculates satisfaction ratio from production and consumption.
+    ///
+    /// Before changing satisfaction, flushes pending power at the old rate.
+    /// This ensures exact power accounting for lazy factory evaluation.
     fn recalculate_satisfaction(&mut self) {
+        // Flush pending power at OLD rate before changing satisfaction
+        let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
+        if elapsed > 0 {
+            self.power_delivered += self.current_satisfaction * elapsed;
+            self.last_delivery_tick = self.current_tick;
+        }
+
         self.previous_satisfaction = self.current_satisfaction;
 
         if self.total_consumption == 0 {
@@ -382,5 +419,61 @@ mod tests {
         network.generate(1);
         // Fuel generator contributes max_output_per_tick to total production capacity
         assert_eq!(network.total_production(), 500);
+    }
+
+    #[test]
+    fn power_delivered_accumulates_correctly() {
+        let mut network = PowerNetwork::new();
+        network.add_constant_generator(ConstantGeneratorConfig {
+            output_per_tick: 100,
+        });
+
+        // Generate first to establish production, then register consumer
+        network.generate(1); // tick 1: establishes 100 production
+        network.register_consumer(100); // 100% satisfaction (100 prod / 100 cons)
+
+        // Generate for 9 more ticks (ticks 2-10)
+        for _ in 0..9 {
+            network.generate(1);
+        }
+
+        // At 100% satisfaction for ticks 2-10 (9 ticks), plus tick 1 was 100% (no consumer yet)
+        // But tick 1 was flushed at 100% before we registered consumer
+        // Total: 10 × 1024 = 10240 power units
+        let power = network.power_delivered(10);
+        assert_eq!(power, 10 * POWER_SCALE);
+    }
+
+    #[test]
+    fn power_delivered_flushes_on_satisfaction_change() {
+        let mut network = PowerNetwork::new();
+        network.add_constant_generator(ConstantGeneratorConfig {
+            output_per_tick: 100,
+        });
+
+        // Generate first to establish production
+        network.generate(1); // tick 1
+        network.register_consumer(100); // 100% satisfaction
+
+        // Generate for 4 more ticks at 100% (ticks 2-5)
+        for _ in 0..4 {
+            network.generate(1);
+        }
+        // Power at tick 5: 5 × 1024 = 5120
+        assert_eq!(network.power_delivered(5), 5 * POWER_SCALE);
+
+        // Add another consumer → 50% satisfaction
+        // This should flush power at the OLD rate before changing
+        network.register_consumer(100);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+
+        // Generate for 5 more ticks at 50% (ticks 6-10)
+        for _ in 0..5 {
+            network.generate(1);
+        }
+
+        // Total power: 5 ticks × 1024 + 5 ticks × 512 = 5120 + 2560 = 7680
+        let power = network.power_delivered(10);
+        assert_eq!(power, 5 * POWER_SCALE + 5 * (POWER_SCALE / 2));
     }
 }
