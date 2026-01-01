@@ -1,0 +1,10 @@
+//! Integration tests for production chains and factory execution.
+
+#[path = "common/mod.rs"]
+mod common;
+
+mod production {
+    mod parallel_execution;
+    mod simple_chain;
+    mod stress_test;
+}

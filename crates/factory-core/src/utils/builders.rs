@@ -38,6 +38,8 @@ pub struct FactoryBuilder {
     pub output_buffer: u16,
     /// Output stack size (default: 1)
     pub output_stack_size: u16,
+    /// Number of output connections (default: 1 if has outputs, 0 otherwise)
+    pub output_connection_count: Option<usize>,
     /// Optional power requirements
     pub power: Option<FactoryPowerSpec>,
 }
@@ -52,6 +54,7 @@ impl FactoryBuilder {
             input_buffer: 10,
             output_buffer: 10,
             output_stack_size: 1,
+            output_connection_count: None,
             power: None,
         }
     }
@@ -69,6 +72,7 @@ impl FactoryBuilder {
             input_buffer: 10,
             output_buffer: 10,
             output_stack_size: 1,
+            output_connection_count: None,
             power: None,
         }
     }
@@ -82,6 +86,7 @@ impl FactoryBuilder {
             input_buffer: 10,
             output_buffer: 10,
             output_stack_size: 1,
+            output_connection_count: None,
             power: None,
         }
     }
@@ -105,6 +110,13 @@ impl FactoryBuilder {
     /// Sets output stack size.
     pub fn with_output_stack_size(mut self, stack_size: u16) -> Self {
         self.output_stack_size = stack_size;
+        self
+    }
+
+    /// Sets the number of output connections.
+    /// Use when a factory needs to output to multiple destinations.
+    pub fn with_output_connections(mut self, count: usize) -> Self {
+        self.output_connection_count = Some(count);
         self
     }
 
@@ -144,11 +156,12 @@ impl FactoryBuilder {
         let output_connections: Vec<BufferedOutputConnection> = if self.outputs.is_empty() {
             vec![]
         } else {
-            vec![BufferedOutputConnection::new(
-                self.output_buffer,
-                self.output_stack_size,
-                None,
-            )]
+            let count = self.output_connection_count.unwrap_or(1);
+            (0..count)
+                .map(|_| {
+                    BufferedOutputConnection::new(self.output_buffer, self.output_stack_size, None)
+                })
+                .collect()
         };
 
         FactoryCoreParams {
