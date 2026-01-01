@@ -13,9 +13,10 @@ use factory_core::logistics::{
 };
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId};
 use factory_core::world::World;
-use factory_core::world::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
+use factory_core::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
+use factory_core::world::segment::{Segment, StorageId};
 use factory_types::{ITEM_SIZE, ItemBatch, Ticks};
 
 const NUM_PRODUCERS: usize = 50;
@@ -142,36 +143,36 @@ fn build_dense_segment() -> Segment {
     let storage = Storage::new(LARGE_STORAGE_CAPACITY, u16::MAX);
 
     // Create edges: each producer -> processor
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut edges: Vec<GraphEdge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             BeltId::new(producer_idx as u32, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(producer_idx as u32, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
-                kind: ConnectionKind::Input,
-                index: producer_idx,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
+                GraphConnectionKind::Input,
+                producer_idx,
+            ),
         ));
     }
 
     // Add edge from processor to storage
-    edges.push(Edge::new(
+    edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u32, 0),
-        ConnectionHandle {
-            node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
-            kind: ConnectionKind::Output,
-            index: 0,
-        },
-        ConnectionHandle {
-            node: NodeId::Storage(StorageId::new(0, 0)),
-            kind: ConnectionKind::Input,
-            index: 0,
-        },
+        GraphConnectionHandle::new(
+            GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
+            GraphConnectionKind::Output,
+            0,
+        ),
+        GraphConnectionHandle::new(
+            GraphNode::Storage(StorageId::new(0, 0)),
+            GraphConnectionKind::Input,
+            0,
+        ),
     ));
 
     Segment::new(
@@ -247,36 +248,36 @@ fn build_dense_segment_with_speeds() -> Segment {
     let storage = Storage::new(LARGE_STORAGE_CAPACITY, u16::MAX);
 
     // Create edges: each producer -> processor
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut edges: Vec<GraphEdge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             BeltId::new(producer_idx as u32, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(producer_idx as u32, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
-                kind: ConnectionKind::Input,
-                index: producer_idx,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
+                GraphConnectionKind::Input,
+                producer_idx,
+            ),
         ));
     }
 
     // Add edge from processor to storage
-    edges.push(Edge::new(
+    edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u32, 0),
-        ConnectionHandle {
-            node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
-            kind: ConnectionKind::Output,
-            index: 0,
-        },
-        ConnectionHandle {
-            node: NodeId::Storage(StorageId::new(0, 0)),
-            kind: ConnectionKind::Input,
-            index: 0,
-        },
+        GraphConnectionHandle::new(
+            GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
+            GraphConnectionKind::Output,
+            0,
+        ),
+        GraphConnectionHandle::new(
+            GraphNode::Storage(StorageId::new(0, 0)),
+            GraphConnectionKind::Input,
+            0,
+        ),
     ));
 
     Segment::new(

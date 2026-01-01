@@ -18,5 +18,5 @@ pub use mutation::{
     RouterSpec, SegmentMutation, StorageSpec,
 };
 pub use orchestrator::World;
-pub use segment::{ConnectionHandle, ConnectionKind, Edge, Segment};
+pub use segment::Segment;
 pub use validation::{FlowGraph, ValidationError, ValidationResult, ValidationWarning};

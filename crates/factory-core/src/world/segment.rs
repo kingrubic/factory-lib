@@ -23,90 +23,6 @@ use factory_types::{
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
 
-/// Points at a specific connection slot on a node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConnectionKind {
-    Input,
-    Output,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ConnectionHandle {
-    pub node: NodeId,
-    pub kind: ConnectionKind,
-    pub index: usize,
-}
-
-/// An edge represents a belt connecting two node connections.
-#[derive(Debug, Clone)]
-pub struct Edge {
-    pub belt: BeltId,
-    pub from: ConnectionHandle,
-    pub to: ConnectionHandle,
-    /// Component to wake when items arrive at belt front (downstream consumer).
-    pub wake_on_front_item: ComponentId,
-    /// Component to wake when space opens at belt back (upstream producer).
-    pub wake_on_back_space: ComponentId,
-}
-
-impl Edge {
-    /// Creates a new edge with wake targets derived from connection handles.
-    pub fn new(belt: BeltId, from: ConnectionHandle, to: ConnectionHandle) -> Self {
-        Self {
-            belt,
-            from,
-            to,
-            wake_on_front_item: to.node.into(),
-            wake_on_back_space: from.node.into(),
-        }
-    }
-}
-
-/// Validates that edges don't create duplicate connections to factory buffered connections.
-///
-/// Each factory input/output connection can only be connected to one belt.
-/// Storage containers are exempt - they can have multiple input and output edges
-/// since they act as buffers that can accept items from many sources.
-///
-/// # Panics
-/// Panics if a factory connection is used by multiple edges.
-pub fn validate_edge_connections(edges: &[Edge]) {
-    let mut used_outputs: HashSet<(NodeId, usize)> = HashSet::new();
-    let mut used_inputs: HashSet<(NodeId, usize)> = HashSet::new();
-
-    for edge in edges {
-        // Validate output connections (skip storage - it can have multiple outputs)
-        if edge.from.kind == ConnectionKind::Output
-            && let NodeId::Factory(_) = edge.from.node
-        {
-            let output_key = (edge.from.node, edge.from.index);
-            assert!(
-                used_outputs.insert(output_key),
-                "Duplicate output connection: {:?} output index {} is connected to multiple belts. \
-                 Each factory output can only be connected to one belt.",
-                edge.from.node,
-                edge.from.index
-            );
-        }
-        // Storage outputs are allowed to have multiple edges (multiple belts can pull from storage)
-
-        // Validate input connections (skip storage - it can have multiple inputs)
-        if edge.to.kind == ConnectionKind::Input
-            && let NodeId::Factory(_) = edge.to.node
-        {
-            let input_key = (edge.to.node, edge.to.index);
-            assert!(
-                used_inputs.insert(input_key),
-                "Duplicate input connection: {:?} input index {} is connected to multiple belts. \
-                 Each factory input can only be connected to one belt.",
-                edge.to.node,
-                edge.to.index
-            );
-        }
-        // Storage inputs are allowed to have multiple edges (multiple belts can feed into storage)
-    }
-}
-
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     /// This segment's ID (for GlobalStationId construction).
@@ -117,9 +33,6 @@ pub struct Segment {
     storages: Vec<Storage>,
     /// SoA router execution state (parallel arrays for hot-path performance).
     pub(super) router_arrays: RouterArrays,
-    edges: Vec<Edge>,
-    /// Maps belt IDs to edge indices for O(1) wake event routing.
-    belt_to_edge: HashMap<BeltId, usize>,
     /// Segment-local power buffers for all power consumers.
     pub(super) power_buffers: StationPowerBuffers,
     /// SoA factory execution state (parallel arrays for hot-path performance).
@@ -218,15 +131,13 @@ impl Segment {
         factory_arrays: FactoryArrays,
         router_arrays: RouterArrays,
         storages: Vec<Storage>,
-        edges: Vec<Edge>,
+        graph_edges: Vec<GraphEdge>,
     ) -> Self {
-        let mut belt_to_edge: HashMap<BeltId, usize> = HashMap::new();
-        for (idx, edge) in edges.iter().enumerate() {
-            belt_to_edge.insert(edge.belt, idx);
+        // Build belt-to-graph-edge index
+        let mut belt_to_graph_edge: HashMap<BeltId, usize> = HashMap::new();
+        for (idx, edge) in graph_edges.iter().enumerate() {
+            belt_to_graph_edge.insert(edge.belt, idx);
         }
-
-        // Validate edge connections (factories can only have one belt per connection)
-        validate_edge_connections(&edges);
 
         // Power buffers are used for stations only (factories use network satisfaction directly)
         let power_buffers = StationPowerBuffers::new();
@@ -243,8 +154,6 @@ impl Segment {
             belts,
             storages,
             router_arrays,
-            edges,
-            belt_to_edge,
             power_buffers,
             factory_arrays,
             belt_sleep_arrays,
@@ -272,9 +181,9 @@ impl Segment {
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
-            // Unified graph representation (will be built below)
-            graph_edges: Vec::new(),
-            belt_to_graph_edge: HashMap::new(),
+            // Unified graph representation
+            graph_edges,
+            belt_to_graph_edge,
             station_slot_to_order_index: HashMap::new(),
             station_slot_input_belts: HashMap::new(),
             station_slot_output_belts: HashMap::new(),
@@ -282,9 +191,6 @@ impl Segment {
             router_belt_sources: HashMap::new(),
             router_belt_destinations: HashMap::new(),
         };
-
-        // Build unified graph edges from existing edges and router connections
-        segment.build_graph_edges();
 
         // Build the initial execution order (also computes router belt membership)
         segment.recompute_execution_order();
@@ -294,14 +200,13 @@ impl Segment {
 
     /// Creates a new segment with a default ID of 0.
     ///
-    /// This is a backward-compatible constructor for existing code.
     /// For explicit segment IDs (needed for GlobalStationId construction), use `with_id`.
     pub fn new(
         belts: Vec<Belt>,
         factory_arrays: FactoryArrays,
         router_arrays: RouterArrays,
         storages: Vec<Storage>,
-        edges: Vec<Edge>,
+        graph_edges: Vec<GraphEdge>,
     ) -> Self {
         Self::with_id(
             SegmentId(0),
@@ -309,7 +214,7 @@ impl Segment {
             factory_arrays,
             router_arrays,
             storages,
-            edges,
+            graph_edges,
         )
     }
 
@@ -392,11 +297,6 @@ impl Segment {
         &self.belts
     }
 
-    /// Returns a reference to the edges in this segment.
-    pub fn edges(&self) -> &[Edge] {
-        &self.edges
-    }
-
     /// Returns a reference to the batch execution metrics.
     pub fn batch_metrics(&self) -> &BatchExecutionMetrics {
         &self.batch_metrics
@@ -405,38 +305,6 @@ impl Segment {
     /// Resets the batch execution metrics to zero.
     pub fn reset_batch_metrics(&mut self) {
         self.batch_metrics.reset();
-    }
-
-    /// Adds an edge to the segment, connecting a belt between two nodes.
-    ///
-    /// Validates that the new edge doesn't create a duplicate connection to a factory
-    /// buffered connection (each factory input/output can only connect to one belt).
-    /// Storage connections are exempt and can have multiple edges.
-    ///
-    /// # Panics
-    /// Panics if the new edge would create a duplicate factory connection.
-    pub fn add_edge(&mut self, belt: Belt, edge: Edge) {
-        // Create a temporary vec with all edges including the new one to validate
-        let mut all_edges = self.edges.clone();
-        all_edges.push(edge.clone());
-        validate_edge_connections(&all_edges);
-
-        // Validation passed, add the belt and edge
-        let belt_id = edge.belt;
-        self.belts.push(belt);
-
-        // Add belt sleep state
-        let ss = self.belts.last().unwrap().sleep_state();
-        self.belt_sleep_arrays
-            .add_with_state(ss.is_awake, ss.wake_at_tick, ss.last_computed_tick);
-
-        // Add edge and update mapping
-        let edge_idx = self.edges.len();
-        self.edges.push(edge);
-        self.belt_to_edge.insert(belt_id, edge_idx);
-
-        // Mark execution order as dirty
-        self.order_dirty = true;
     }
 
     /// Adds a standalone belt (for router use, without a connecting edge).
@@ -452,20 +320,6 @@ impl Segment {
             .add_with_state(is_awake, wake_at_tick, last_computed_tick);
         self.order_dirty = true;
         belt_id
-    }
-
-    /// Adds an edge for a belt that already exists in the segment.
-    pub fn add_edge_for_existing_belt(&mut self, edge: Edge) {
-        // Validate against existing edges
-        let mut all_edges = self.edges.clone();
-        all_edges.push(edge.clone());
-        validate_edge_connections(&all_edges);
-
-        let belt_id = edge.belt;
-        let edge_idx = self.edges.len();
-        self.edges.push(edge);
-        self.belt_to_edge.insert(belt_id, edge_idx);
-        self.order_dirty = true;
     }
 
     /// Adds a GraphEdge for a belt that already exists in the segment.
@@ -484,12 +338,6 @@ impl Segment {
     /// Use with caution - prefer add_belt/add_edge for proper bookkeeping.
     pub fn belts_mut(&mut self) -> &mut Vec<Belt> {
         &mut self.belts
-    }
-
-    /// Returns a mutable reference to the edges vector.
-    /// Use with caution - prefer add_edge for proper bookkeeping.
-    pub fn edges_mut(&mut self) -> &mut Vec<Edge> {
-        &mut self.edges
     }
 
     /// Returns this segment's ID.
@@ -1524,11 +1372,11 @@ impl Segment {
         self.batch_metrics.components_executed += 1;
 
         // Collect belt IDs that pull FROM this storage
-        let node_id = NodeId::Storage(storage_id);
+        let graph_node = GraphNode::Storage(storage_id);
         let downstream_belts: Vec<BeltId> = self
-            .edges
+            .graph_edges
             .iter()
-            .filter(|edge| edge.from.node == node_id && edge.from.kind == ConnectionKind::Output)
+            .filter(|edge| edge.from.node == graph_node && edge.from.kind.is_output())
             .map(|edge| edge.belt)
             .collect();
 
@@ -1640,18 +1488,17 @@ impl Segment {
                     }
                 }
             }
-            NodeId::Storage(_) => {
+            NodeId::Storage(storage_id) => {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
                 // Storages are passive containers, but when they receive items,
                 // we need to wake downstream belts that pull from this storage.
                 // This is triggered when the storage was woken (items arrived via a belt).
                 // Collect belt IDs first to avoid borrow issues
+                let graph_node = GraphNode::Storage(storage_id);
                 let downstream_belts: Vec<BeltId> = self
-                    .edges
+                    .graph_edges
                     .iter()
-                    .filter(|edge| {
-                        edge.from.node == node_id && edge.from.kind == ConnectionKind::Output
-                    })
+                    .filter(|edge| edge.from.node == graph_node && edge.from.kind.is_output())
                     .map(|edge| edge.belt)
                     .collect();
 
@@ -1809,15 +1656,15 @@ impl Segment {
         &self,
         factory_id: FactoryId,
     ) -> (Vec<ComponentId>, Vec<BeltId>) {
-        let node = NodeId::Factory(factory_id);
+        let graph_node = GraphNode::Factory(factory_id);
         let mut upstream_targets = Vec::new();
         let mut downstream_belt_ids = Vec::new();
 
-        for edge in &self.edges {
-            if edge.to.node == node {
+        for edge in &self.graph_edges {
+            if edge.to.node == graph_node {
                 upstream_targets.push(ComponentId::Belt(edge.belt));
             }
-            if edge.from.node == node {
+            if edge.from.node == graph_node {
                 downstream_belt_ids.push(edge.belt);
             }
         }
@@ -1832,23 +1679,15 @@ impl Segment {
                 self.wake_component_with_flag(target);
             }
             WakeEvent::ItemAtFront { belt } => {
-                // Wake the node at the front of this belt (via edge or graph edge)
-                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
-                    let target = self.edges[edge_idx].wake_on_front_item;
-                    self.wake_component_with_flag(target);
-                } else if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
-                    // Use GraphEdge for buffer-model routers
+                // Wake the node at the front of this belt
+                if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
                     let target = self.graph_edges[graph_edge_idx].wake_on_front_item;
                     self.wake_component_with_flag(target.into());
                 }
             }
             WakeEvent::SpaceAtBack { belt } => {
-                // Wake the node at the back of this belt (via edge or graph edge)
-                if let Some(&edge_idx) = self.belt_to_edge.get(&belt) {
-                    let target = self.edges[edge_idx].wake_on_back_space;
-                    self.wake_component_with_flag(target);
-                } else if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
-                    // Use GraphEdge for buffer-model routers
+                // Wake the node at the back of this belt
+                if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
                     let target = self.graph_edges[graph_edge_idx].wake_on_back_space;
                     self.wake_component_with_flag(target.into());
                 }
@@ -2055,17 +1894,9 @@ impl Segment {
         &mut self.wake_queue
     }
 
-    /// Check if belt has an input source (edge from node or graph edge).
+    /// Check if belt has an input source (node outputs to belt).
     #[inline]
     pub fn belt_has_input(&self, belt_id: BeltId) -> bool {
-        // Check if belt has an edge with a "from" connection (node outputs to belt)
-        if let Some(&edge_idx) = self.belt_to_edge.get(&belt_id)
-            && let Some(edge) = self.edges.get(edge_idx)
-            && edge.from.kind == ConnectionKind::Output
-        {
-            return true;
-        }
-        // Check GraphEdge for buffer-model routers or unified graph
         if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
             && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
             && graph_edge.from.kind.is_output()
@@ -2075,17 +1906,9 @@ impl Segment {
         false
     }
 
-    /// Check if belt has an output sink (edge to node or graph edge).
+    /// Check if belt has an output sink (belt outputs to node).
     #[inline]
     pub fn belt_has_output(&self, belt_id: BeltId) -> bool {
-        // Check if belt has an edge with a "to" connection (belt outputs to node)
-        if let Some(&edge_idx) = self.belt_to_edge.get(&belt_id)
-            && let Some(edge) = self.edges.get(edge_idx)
-            && edge.to.kind == ConnectionKind::Input
-        {
-            return true;
-        }
-        // Check GraphEdge for buffer-model routers or unified graph
         if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
             && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
             && graph_edge.to.kind.is_input()
@@ -2097,47 +1920,23 @@ impl Segment {
 
     // === Unified Graph Edge Methods ===
 
-    /// Builds the unified graph edges from existing edges.
-    ///
-    /// If GraphEdges were explicitly added (via add_graph_edge), preserve them.
-    /// Otherwise, convert Edge structs to GraphEdge format.
+    /// Rebuilds the belt_to_graph_edge index from existing graph edges.
     fn build_graph_edges(&mut self) {
-        // If GraphEdges already exist (added via add_graph_edge), preserve them
-        if !self.graph_edges.is_empty() && self.edges.is_empty() {
-            return;
-        }
-
-        self.graph_edges.clear();
         self.belt_to_graph_edge.clear();
-
-        // Convert existing edges (node-to-node connections)
-        for edge in &self.edges {
-            let from = GraphConnectionHandle::new(
-                edge.from.node.into(),
-                match edge.from.kind {
-                    ConnectionKind::Input => GraphConnectionKind::Input,
-                    ConnectionKind::Output => GraphConnectionKind::Output,
-                },
-                edge.from.index,
-            );
-            let to = GraphConnectionHandle::new(
-                edge.to.node.into(),
-                match edge.to.kind {
-                    ConnectionKind::Input => GraphConnectionKind::Input,
-                    ConnectionKind::Output => GraphConnectionKind::Output,
-                },
-                edge.to.index,
-            );
-            let graph_edge = GraphEdge::new(edge.belt, from, to);
-            self.belt_to_graph_edge
-                .insert(edge.belt, self.graph_edges.len());
-            self.graph_edges.push(graph_edge);
+        for (idx, ge) in self.graph_edges.iter().enumerate() {
+            self.belt_to_graph_edge.insert(ge.belt, idx);
         }
     }
 
     /// Returns a reference to the graph edges.
     pub fn graph_edges(&self) -> &[GraphEdge] {
         &self.graph_edges
+    }
+
+    /// Returns a reference to the belt-to-graph-edge index map.
+    #[cfg(test)]
+    pub fn belt_to_graph_edge(&self) -> &HashMap<BeltId, usize> {
+        &self.belt_to_graph_edge
     }
 
     // === Execution Order and Batch Schedule Methods ===
@@ -2343,16 +2142,16 @@ impl Segment {
         self.factory_to_downstream_belts
             .resize(factory_count, Vec::new());
 
-        // Populate from edges
-        for edge in &self.edges {
+        // Populate from graph edges
+        for edge in &self.graph_edges {
             // Upstream: edge.to is the factory's input
-            if let NodeId::Factory(fid) = edge.to.node
+            if let GraphNode::Factory(fid) = edge.to.node
                 && fid.idx() < factory_count
             {
                 self.factory_to_upstream_belts[fid.idx()].push(edge.belt);
             }
             // Downstream: edge.from is the factory's output
-            if let NodeId::Factory(fid) = edge.from.node
+            if let GraphNode::Factory(fid) = edge.from.node
                 && fid.idx() < factory_count
             {
                 self.factory_to_downstream_belts[fid.idx()].push(edge.belt);
@@ -2625,13 +2424,13 @@ impl Segment {
         let mut connection_to_belts: HashMap<ConnectionIdentity, Vec<BeltId>> = HashMap::new();
 
         for &bid in belt_ids {
-            if let Some(&edge_idx) = self.belt_to_edge.get(&bid)
-                && let Some(edge) = self.edges.get(edge_idx)
+            if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&bid)
+                && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
             {
                 // Source connection
                 let source_conn = ConnectionIdentity {
-                    node: edge.from.node,
-                    connection_index: edge.from.index,
+                    node: graph_edge.from.node.to_node_id(),
+                    connection_index: graph_edge.from.index,
                     is_input: false,
                 };
                 connection_to_belts
@@ -2641,8 +2440,8 @@ impl Segment {
 
                 // Sink connection
                 let sink_conn = ConnectionIdentity {
-                    node: edge.to.node,
-                    connection_index: edge.to.index,
+                    node: graph_edge.to.node.to_node_id(),
+                    connection_index: graph_edge.to.index,
                     is_input: true,
                 };
                 connection_to_belts.entry(sink_conn).or_default().push(bid);

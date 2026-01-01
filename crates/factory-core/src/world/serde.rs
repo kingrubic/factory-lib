@@ -10,9 +10,11 @@ use crate::logistics::{
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, Ticks};
 
-use super::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId};
+use super::segment::{Segment, StorageId};
+use factory_types::NodeId;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -945,30 +947,80 @@ pub enum ConnectionKindSchema {
     Output,
 }
 
-impl From<ConnectionKind> for ConnectionKindSchema {
-    fn from(kind: ConnectionKind) -> Self {
-        match kind {
-            ConnectionKind::Input => ConnectionKindSchema::Input,
-            ConnectionKind::Output => ConnectionKindSchema::Output,
-        }
-    }
-}
-
-impl From<ConnectionKindSchema> for ConnectionKind {
-    fn from(schema: ConnectionKindSchema) -> Self {
-        match schema {
-            ConnectionKindSchema::Input => ConnectionKind::Input,
-            ConnectionKindSchema::Output => ConnectionKind::Output,
-        }
-    }
-}
-
 /// Serializable representation of an edge (belt connection).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EdgeSchema {
     pub belt: String,
     pub from: ConnectionHandleSchema,
     pub to: ConnectionHandleSchema,
+}
+
+// =============================================================================
+// GraphEdge Serialization (for router connections with port types)
+// =============================================================================
+
+/// Serializable representation of GraphConnectionKind.
+///
+/// Includes router-specific port types (priority/RR inputs/outputs).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphConnectionKindSchema {
+    Input,
+    Output,
+    RouterPriorityInput,
+    RouterRrInput,
+    RouterPriorityOutput,
+    RouterRrOutput,
+}
+
+impl From<GraphConnectionKind> for GraphConnectionKindSchema {
+    fn from(kind: GraphConnectionKind) -> Self {
+        match kind {
+            GraphConnectionKind::Input => GraphConnectionKindSchema::Input,
+            GraphConnectionKind::Output => GraphConnectionKindSchema::Output,
+            GraphConnectionKind::RouterPriorityInput => {
+                GraphConnectionKindSchema::RouterPriorityInput
+            }
+            GraphConnectionKind::RouterRrInput => GraphConnectionKindSchema::RouterRrInput,
+            GraphConnectionKind::RouterPriorityOutput => {
+                GraphConnectionKindSchema::RouterPriorityOutput
+            }
+            GraphConnectionKind::RouterRrOutput => GraphConnectionKindSchema::RouterRrOutput,
+        }
+    }
+}
+
+impl From<GraphConnectionKindSchema> for GraphConnectionKind {
+    fn from(schema: GraphConnectionKindSchema) -> Self {
+        match schema {
+            GraphConnectionKindSchema::Input => GraphConnectionKind::Input,
+            GraphConnectionKindSchema::Output => GraphConnectionKind::Output,
+            GraphConnectionKindSchema::RouterPriorityInput => {
+                GraphConnectionKind::RouterPriorityInput
+            }
+            GraphConnectionKindSchema::RouterRrInput => GraphConnectionKind::RouterRrInput,
+            GraphConnectionKindSchema::RouterPriorityOutput => {
+                GraphConnectionKind::RouterPriorityOutput
+            }
+            GraphConnectionKindSchema::RouterRrOutput => GraphConnectionKind::RouterRrOutput,
+        }
+    }
+}
+
+/// Serializable representation of a graph connection handle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphConnectionHandleSchema {
+    pub node: String,
+    pub kind: GraphConnectionKindSchema,
+    pub index: usize,
+}
+
+/// Serializable representation of a GraphEdge (unified edge with router port types).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphEdgeSchema {
+    pub belt: String,
+    pub from: GraphConnectionHandleSchema,
+    pub to: GraphConnectionHandleSchema,
 }
 
 /// The main segment schema containing all components and their connections.
@@ -982,8 +1034,13 @@ pub struct SegmentSchema {
     pub routers: Vec<RouterConfigSchema>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storages: Vec<StorageSchema>,
+    /// Legacy edges (factory/storage connections without router port types).
+    /// Deprecated - use graph_edges instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeSchema>,
+    /// Unified graph edges (includes router connections with port types).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_edges: Vec<GraphEdgeSchema>,
     /// Current simulation tick (for lazy evaluation scheduling).
     #[serde(default, skip_serializing_if = "is_zero_ticks")]
     pub current_tick: Ticks,
@@ -1078,35 +1135,45 @@ impl SegmentSchema {
                         station_id.segment_id.0, station_id.local_id.0, slot_id.0
                     )
                 }
-                NodeId::Router(rid) => format!("router_{}", rid.idx()),
+                NodeId::Router(rid) => router_names.get(rid.idx()).cloned().unwrap_or_default(),
             }
         };
 
-        // Create edge schemas
-        let edges: Vec<EdgeSchema> = segment
-            .edges()
-            .iter()
-            .map(|edge| EdgeSchema {
+        // Helper to convert GraphNode to string name
+        let graph_node_to_name = |node: &GraphNode| -> String { node_to_name(&node.to_node_id()) };
+
+        // Collect graph edges from both sources:
+        // 1. Existing GraphEdges (router connections with port types)
+        // 2. Legacy Edges converted to GraphEdge format
+        let mut graph_edges: Vec<GraphEdgeSchema> = Vec::new();
+        let mut serialized_belts: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+
+        // First, serialize existing GraphEdges (preserves router port types)
+        for edge in segment.graph_edges() {
+            serialized_belts.insert(edge.belt.idx());
+            graph_edges.push(GraphEdgeSchema {
                 belt: belt_names.get(edge.belt.idx()).cloned().unwrap_or_default(),
-                from: ConnectionHandleSchema {
-                    node: node_to_name(&edge.from.node),
+                from: GraphConnectionHandleSchema {
+                    node: graph_node_to_name(&edge.from.node),
                     kind: edge.from.kind.into(),
                     index: edge.from.index,
                 },
-                to: ConnectionHandleSchema {
-                    node: node_to_name(&edge.to.node),
+                to: GraphConnectionHandleSchema {
+                    node: graph_node_to_name(&edge.to.node),
                     kind: edge.to.kind.into(),
                     index: edge.to.index,
                 },
-            })
-            .collect();
+            });
+        }
 
         Self {
             belts,
             factories,
             routers,
             storages,
-            edges,
+            edges: vec![], // Legacy edges deprecated - use graph_edges
+            graph_edges,
             current_tick: segment.current_tick(),
         }
     }
@@ -1135,8 +1202,8 @@ impl SegmentSchema {
             .map(|(i, s)| (s.name.as_str(), i))
             .collect();
 
-        // Helper to resolve node name to NodeId
-        let resolve_node = |name: &str| -> Result<NodeId, SegmentSerdeError> {
+        // Helper to resolve node name to NodeId (unused but kept for backward compatibility)
+        let _resolve_node = |name: &str| -> Result<NodeId, SegmentSerdeError> {
             if let Some(&i) = factory_indices.get(name) {
                 return Ok(NodeId::Factory(FactoryId::new(i as u32, 0)));
             }
@@ -1231,8 +1298,55 @@ impl SegmentSchema {
                 Ok(())
             };
 
-        // Build edges with validation
-        let mut edges = Vec::new();
+        // Build router indices map for resolving graph nodes
+        let router_indices: HashMap<&str, usize> = self
+            .routers
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.name.as_str(), i))
+            .collect();
+
+        // Helper to resolve node name to GraphNode
+        let resolve_graph_node = |name: &str| -> Result<GraphNode, SegmentSerdeError> {
+            if let Some(&i) = factory_indices.get(name) {
+                return Ok(GraphNode::Factory(FactoryId::new(i as u32, 0)));
+            }
+            if let Some(&i) = storage_indices.get(name) {
+                return Ok(GraphNode::Storage(StorageId::new(i as u32, 0)));
+            }
+            if let Some(&i) = router_indices.get(name) {
+                return Ok(GraphNode::Router(RouterId::new(i as u32, 0)));
+            }
+            // Try parsing station slot format
+            if name.starts_with("station_s") {
+                let parts: Vec<&str> = name.split('_').collect();
+                if parts.len() == 5
+                    && parts[0] == "station"
+                    && parts[3] == "slot"
+                    && parts[1].starts_with('s')
+                    && parts[2].starts_with('l')
+                    && let (Ok(segment_id), Ok(local_id), Ok(slot_id)) = (
+                        parts[1][1..].parse::<usize>(),
+                        parts[2][1..].parse::<u32>(),
+                        parts[4].parse::<usize>(),
+                    )
+                {
+                    return Ok(GraphNode::StationSlot(
+                        factory_types::GlobalStationId {
+                            segment_id: factory_types::SegmentId(segment_id),
+                            local_id: factory_types::SegmentLocalStationId(local_id),
+                        },
+                        factory_types::StationSlotId(slot_id),
+                    ));
+                }
+            }
+            Err(SegmentSerdeError::NodeNotFound(name.to_string()))
+        };
+
+        // Create segment with empty graph_edges (we'll add them below)
+        let mut segment = Segment::new(belts, factory_arrays, router_arrays, storages, vec![]);
+
+        // Convert legacy edges to GraphEdge format (for backward compatibility)
         for edge_schema in &self.edges {
             let belt_idx = belt_indices
                 .get(edge_schema.belt.as_str())
@@ -1242,25 +1356,51 @@ impl SegmentSchema {
             validate_connection(&edge_schema.from)?;
             validate_connection(&edge_schema.to)?;
 
-            let from_node = resolve_node(&edge_schema.from.node)?;
-            let to_node = resolve_node(&edge_schema.to.node)?;
+            let from_node = resolve_graph_node(&edge_schema.from.node)?;
+            let to_node = resolve_graph_node(&edge_schema.to.node)?;
 
-            edges.push(Edge::new(
+            let from_kind = match edge_schema.from.kind {
+                ConnectionKindSchema::Input => GraphConnectionKind::Input,
+                ConnectionKindSchema::Output => GraphConnectionKind::Output,
+            };
+            let to_kind = match edge_schema.to.kind {
+                ConnectionKindSchema::Input => GraphConnectionKind::Input,
+                ConnectionKindSchema::Output => GraphConnectionKind::Output,
+            };
+
+            let graph_edge = GraphEdge::new(
                 BeltId::new(*belt_idx as u32, 0),
-                ConnectionHandle {
-                    node: from_node,
-                    kind: edge_schema.from.kind.into(),
-                    index: edge_schema.from.index,
-                },
-                ConnectionHandle {
-                    node: to_node,
-                    kind: edge_schema.to.kind.into(),
-                    index: edge_schema.to.index,
-                },
-            ));
+                GraphConnectionHandle::new(from_node, from_kind, edge_schema.from.index),
+                GraphConnectionHandle::new(to_node, to_kind, edge_schema.to.index),
+            );
+            segment.add_graph_edge(graph_edge);
         }
 
-        let mut segment = Segment::new(belts, factory_arrays, router_arrays, storages, edges);
+        // Deserialize graph edges (unified format with router port types)
+        for graph_edge_schema in &self.graph_edges {
+            let belt_idx = belt_indices
+                .get(graph_edge_schema.belt.as_str())
+                .ok_or_else(|| SegmentSerdeError::BeltNotFound(graph_edge_schema.belt.clone()))?;
+
+            let from_node = resolve_graph_node(&graph_edge_schema.from.node)?;
+            let to_node = resolve_graph_node(&graph_edge_schema.to.node)?;
+
+            let graph_edge = GraphEdge::new(
+                BeltId::new(*belt_idx as u32, 0),
+                GraphConnectionHandle::new(
+                    from_node,
+                    graph_edge_schema.from.kind.into(),
+                    graph_edge_schema.from.index,
+                ),
+                GraphConnectionHandle::new(
+                    to_node,
+                    graph_edge_schema.to.kind.into(),
+                    graph_edge_schema.to.index,
+                ),
+            );
+            segment.add_graph_edge(graph_edge);
+        }
+
         segment.set_current_tick(self.current_tick);
         Ok(segment)
     }
@@ -1308,32 +1448,32 @@ mod tests {
             Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output belt
         ];
 
-        let edges = vec![
-            Edge::new(
+        let graph_edges = vec![
+            GraphEdge::new(
                 BeltId::new(0, 0),
-                ConnectionHandle {
-                    node: NodeId::Storage(StorageId::new(0, 0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId::new(0, 0)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
             ),
-            Edge::new(
+            GraphEdge::new(
                 BeltId::new(1, 0),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId::new(0, 0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Storage(StorageId::new(1, 0)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(1, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
             ),
         ];
 
@@ -1342,7 +1482,7 @@ mod tests {
             factory_arrays,
             RouterArrays::new(),
             vec![input_storage, output_storage],
-            edges,
+            graph_edges,
         )
     }
 
@@ -1786,34 +1926,34 @@ sinks:
 
         let storage = Storage::new(10, 64);
 
-        let edges = vec![
+        let graph_edges = vec![
             // Source factory output -> belt 0 -> processing factory input
-            Edge::new(
+            GraphEdge::new(
                 BeltId::new(0, 0),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId::new(0, 0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId::new(1, 0)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
             ),
             // Processing factory output -> belt 1 -> storage input
-            Edge::new(
+            GraphEdge::new(
                 BeltId::new(1, 0),
-                ConnectionHandle {
-                    node: NodeId::Factory(FactoryId::new(1, 0)),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Storage(StorageId::new(0, 0)),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
             ),
         ];
 
@@ -1822,7 +1962,7 @@ sinks:
             factory_arrays,
             RouterArrays::new(), // no routers
             vec![storage],
-            edges,
+            graph_edges,
         );
 
         // Run the segment for several ticks to build up state

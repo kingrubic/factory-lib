@@ -26,10 +26,11 @@ use factory_core::logistics::{
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
-use factory_core::world::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
+use factory_core::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
-use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
+use factory_core::world::segment::Segment;
+use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, StorageId, Ticks};
 
 // === Item Types ===
 
@@ -405,7 +406,7 @@ fn build_segment(
     let mut factory_arrays = FactoryArrays::new();
     let router_arrays = RouterArrays::new();
     let mut belts: Vec<Belt> = Vec::new();
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut edges: Vec<GraphEdge> = Vec::new();
 
     // Calculate scaled counts
     let num_miners = scaled(MINERS_PER_SEGMENT, scale_divisor);
@@ -430,18 +431,18 @@ fn build_segment(
     for i in 0..num_miners.min(num_smelters) {
         let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             belt_id,
-            ConnectionHandle {
-                node: NodeId::Factory(miners[i]),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(smelters[i]),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(miners[i]),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(smelters[i]),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ));
     }
 
@@ -479,18 +480,18 @@ fn build_segment(
             }
             let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(Edge::new(
+            edges.push(GraphEdge::new(
                 belt_id,
-                ConnectionHandle {
-                    node: NodeId::Factory(smelters[smelter_idx]),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(plate_const_id),
-                    kind: ConnectionKind::Input,
-                    index: input_idx,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(smelters[smelter_idx]),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(plate_const_id),
+                    GraphConnectionKind::Input,
+                    input_idx,
+                ),
             ));
             smelter_idx += 1;
         }
@@ -501,18 +502,18 @@ fn build_segment(
         let smelter_idx = smelters_for_plates + (i % smelters_for_rods.max(1));
         let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             belt_id,
-            ConnectionHandle {
-                node: NodeId::Factory(smelters[smelter_idx.min(num_smelters - 1)]),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(rod_const_id),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(smelters[smelter_idx.min(num_smelters - 1)]),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(rod_const_id),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ));
     }
 
@@ -535,18 +536,18 @@ fn build_segment(
         let rod_idx = i % rod_const_for_screws.max(1);
         let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             belt_id,
-            ConnectionHandle {
-                node: NodeId::Factory(rod_constructors[rod_idx]),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(screw_const_id),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(rod_constructors[rod_idx]),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(screw_const_id),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ));
     }
 
@@ -566,18 +567,18 @@ fn build_segment(
             }
             let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(Edge::new(
+            edges.push(GraphEdge::new(
                 belt_id,
-                ConnectionHandle {
-                    node: NodeId::Factory(plate_constructors[plate_idx]),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(rip_id),
-                    kind: ConnectionKind::Input,
-                    index: input_idx,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(plate_constructors[plate_idx]),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(rip_id),
+                    GraphConnectionKind::Input,
+                    input_idx,
+                ),
             ));
             plate_idx += 1;
         }
@@ -592,18 +593,18 @@ fn build_segment(
             }
             let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(Edge::new(
+            edges.push(GraphEdge::new(
                 belt_id,
-                ConnectionHandle {
-                    node: NodeId::Factory(screw_constructors[screw_idx]),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(rip_id),
-                    kind: ConnectionKind::Input,
-                    index: 3 + input_offset, // inputs 3, 4, 5 for screws
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(screw_constructors[screw_idx]),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(rip_id),
+                    GraphConnectionKind::Input,
+                    3 + input_offset,
+                ),
             ));
             screw_idx += 1;
         }
@@ -624,18 +625,18 @@ fn build_segment(
             }
             let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(Edge::new(
+            edges.push(GraphEdge::new(
                 belt_id,
-                ConnectionHandle {
-                    node: NodeId::Factory(rip_assemblers[rip_idx]),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(mf_id),
-                    kind: ConnectionKind::Input,
-                    index: input_idx,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(rip_assemblers[rip_idx]),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(mf_id),
+                    GraphConnectionKind::Input,
+                    input_idx,
+                ),
             ));
             rip_idx += 1;
         }
@@ -651,18 +652,18 @@ fn build_segment(
             let rod_idx = rod_const_for_screws + rod_mf_idx;
             let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(Edge::new(
+            edges.push(GraphEdge::new(
                 belt_id,
-                ConnectionHandle {
-                    node: NodeId::Factory(rod_constructors[rod_idx.min(num_rod_const - 1)]),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(mf_id),
-                    kind: ConnectionKind::Input,
-                    index: 3 + input_offset, // inputs 3..15 for rods
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(rod_constructors[rod_idx.min(num_rod_const - 1)]),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(mf_id),
+                    GraphConnectionKind::Input,
+                    3 + input_offset,
+                ),
             ));
             rod_mf_idx += 1;
         }
@@ -675,18 +676,14 @@ fn build_segment(
     for (i, &mf_id) in mf_assemblers.iter().enumerate() {
         let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             belt_id,
-            ConnectionHandle {
-                node: NodeId::Factory(mf_id),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Input,
-                index: i,
-            },
+            GraphConnectionHandle::new(GraphNode::Factory(mf_id), GraphConnectionKind::Output, 0),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(0, 0)),
+                GraphConnectionKind::Input,
+                i,
+            ),
         ));
     }
 

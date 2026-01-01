@@ -7,8 +7,8 @@ use crate::logistics::{
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use crate::world::graph::GraphConnectionKind;
-use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId};
+use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+use crate::world::segment::{Segment, StorageId};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
 
 // =============================================================================
@@ -357,34 +357,23 @@ impl EdgeSpec {
         Belt::new(self.belt_length, self.belt_speed)
     }
 
-    /// Creates the Edge with the given belt ID.
-    ///
-    /// Note: This creates an Edge (not GraphEdge). For router edges,
-    /// use `to_graph_edge()` instead.
-    pub fn to_edge(&self, belt_id: BeltId) -> Edge {
+    /// Creates the GraphEdge with the given belt ID.
+    pub fn to_graph_edge(&self, belt_id: BeltId) -> GraphEdge {
         let from_node = match self.from {
-            NodeSpec::Factory(idx) => NodeId::Factory(FactoryId::new(idx as u32, 0)),
-            NodeSpec::Storage(idx) => NodeId::Storage(StorageId::new(idx as u32, 0)),
-            NodeSpec::Router(idx) => NodeId::Router(factory_types::RouterId::new(idx as u32, 0)),
+            NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId::new(idx as u32, 0)),
+            NodeSpec::Storage(idx) => GraphNode::Storage(StorageId::new(idx as u32, 0)),
+            NodeSpec::Router(idx) => GraphNode::Router(factory_types::RouterId::new(idx as u32, 0)),
         };
         let to_node = match self.to {
-            NodeSpec::Factory(idx) => NodeId::Factory(FactoryId::new(idx as u32, 0)),
-            NodeSpec::Storage(idx) => NodeId::Storage(StorageId::new(idx as u32, 0)),
-            NodeSpec::Router(idx) => NodeId::Router(factory_types::RouterId::new(idx as u32, 0)),
+            NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId::new(idx as u32, 0)),
+            NodeSpec::Storage(idx) => GraphNode::Storage(StorageId::new(idx as u32, 0)),
+            NodeSpec::Router(idx) => GraphNode::Router(factory_types::RouterId::new(idx as u32, 0)),
         };
 
-        Edge::new(
+        GraphEdge::new(
             belt_id,
-            ConnectionHandle {
-                node: from_node,
-                kind: ConnectionKind::Output,
-                index: self.from_index,
-            },
-            ConnectionHandle {
-                node: to_node,
-                kind: ConnectionKind::Input,
-                index: self.to_index,
-            },
+            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, self.from_index),
+            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, self.to_index),
         )
     }
 }
@@ -878,9 +867,6 @@ impl SegmentBuilder {
     /// Builds the Segment using the mutation API for factories and storages.
     pub fn build(self) -> Segment {
         use crate::logistics::Stack;
-        use crate::world::graph::{
-            GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
-        };
         use crate::world::mutation::StorageSpec;
 
         // Create empty segment to mutate
@@ -925,12 +911,12 @@ impl SegmentBuilder {
             segment.add_belt(belt_spec.create());
         }
 
-        // Add edges from EdgeSpec (each creates a belt + edge)
+        // Add edges from EdgeSpec (each creates a belt + graph edge)
         for edge_spec in &self.edges {
             let belt = edge_spec.create_belt();
-            let belt_id = BeltId::new(segment.belts().len() as u32, 0);
-            let edge = edge_spec.to_edge(belt_id);
-            segment.add_edge(belt, edge);
+            let belt_id = segment.add_belt(belt);
+            let graph_edge = edge_spec.to_graph_edge(belt_id);
+            segment.add_graph_edge(graph_edge);
         }
 
         // === ROUTER HANDLING ===

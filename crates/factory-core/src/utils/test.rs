@@ -8,7 +8,8 @@ use crate::logistics::{
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId};
+use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+use crate::world::segment::{Segment, StorageId};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
 
 // =============================================================================
@@ -294,65 +295,69 @@ pub fn powered_dual_input_processor_factory(
 // Edge/Belt Shortcuts
 // =============================================================================
 
-/// Creates an edge connecting a factory output to a storage input.
-pub fn edge_factory_to_storage(belt_id: BeltId, factory_idx: usize, storage_idx: usize) -> Edge {
-    Edge::new(
+/// Creates a graph edge connecting a factory output to a storage input.
+pub fn edge_factory_to_storage(
+    belt_id: BeltId,
+    factory_idx: usize,
+    storage_idx: usize,
+) -> GraphEdge {
+    GraphEdge::new(
         belt_id,
-        ConnectionHandle {
-            node: NodeId::Factory(FactoryId::new(factory_idx as u32, 0)),
-            kind: ConnectionKind::Output,
-            index: 0,
-        },
-        ConnectionHandle {
-            node: NodeId::Storage(StorageId::new(storage_idx as u32, 0)),
-            kind: ConnectionKind::Input,
-            index: 0,
-        },
+        GraphConnectionHandle::new(
+            GraphNode::Factory(FactoryId::new(factory_idx as u32, 0)),
+            GraphConnectionKind::Output,
+            0,
+        ),
+        GraphConnectionHandle::new(
+            GraphNode::Storage(StorageId::new(storage_idx as u32, 0)),
+            GraphConnectionKind::Input,
+            0,
+        ),
     )
 }
 
-/// Creates an edge connecting a storage output to a factory input.
+/// Creates a graph edge connecting a storage output to a factory input.
 pub fn edge_storage_to_factory(
     belt_id: BeltId,
     storage_idx: usize,
     factory_idx: usize,
     input_idx: usize,
-) -> Edge {
-    Edge::new(
+) -> GraphEdge {
+    GraphEdge::new(
         belt_id,
-        ConnectionHandle {
-            node: NodeId::Storage(StorageId::new(storage_idx as u32, 0)),
-            kind: ConnectionKind::Output,
-            index: 0,
-        },
-        ConnectionHandle {
-            node: NodeId::Factory(FactoryId::new(factory_idx as u32, 0)),
-            kind: ConnectionKind::Input,
-            index: input_idx,
-        },
+        GraphConnectionHandle::new(
+            GraphNode::Storage(StorageId::new(storage_idx as u32, 0)),
+            GraphConnectionKind::Output,
+            0,
+        ),
+        GraphConnectionHandle::new(
+            GraphNode::Factory(FactoryId::new(factory_idx as u32, 0)),
+            GraphConnectionKind::Input,
+            input_idx,
+        ),
     )
 }
 
-/// Creates an edge connecting two factories.
+/// Creates a graph edge connecting two factories.
 pub fn edge_factory_to_factory(
     belt_id: BeltId,
     from_factory: usize,
     from_output: usize,
     to_factory: usize,
     to_input: usize,
-) -> Edge {
-    Edge::new(
+) -> GraphEdge {
+    GraphEdge::new(
         belt_id,
-        ConnectionHandle {
-            node: NodeId::Factory(FactoryId::new(from_factory as u32, 0)),
-            kind: ConnectionKind::Output,
-            index: from_output,
-        },
-        ConnectionHandle {
-            node: NodeId::Factory(FactoryId::new(to_factory as u32, 0)),
-            kind: ConnectionKind::Input,
-            index: to_input,
-        },
+        GraphConnectionHandle::new(
+            GraphNode::Factory(FactoryId::new(from_factory as u32, 0)),
+            GraphConnectionKind::Output,
+            from_output,
+        ),
+        GraphConnectionHandle::new(
+            GraphNode::Factory(FactoryId::new(to_factory as u32, 0)),
+            GraphConnectionKind::Input,
+            to_input,
+        ),
     )
 }
 
@@ -398,14 +403,14 @@ pub fn source_to_storage_segment(
 
     let belt = standard_belt();
     let storage = Storage::new(storage_capacity, u16::MAX);
-    let edge = edge_factory_to_storage(BeltId::new(0, 0), 0, 0);
+    let graph_edge = edge_factory_to_storage(BeltId::new(0, 0), 0, 0);
 
     Segment::new(
         vec![belt],
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        vec![edge],
+        vec![graph_edge],
     )
 }
 
@@ -421,14 +426,14 @@ pub fn storage_to_sink_segment(
 
     let belt = standard_belt();
     let storage = Storage::new(storage_capacity, u16::MAX);
-    let edge = edge_storage_to_factory(BeltId::new(0, 0), 0, 0, 0);
+    let graph_edge = edge_storage_to_factory(BeltId::new(0, 0), 0, 0, 0);
 
     Segment::new(
         vec![belt],
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        vec![edge],
+        vec![graph_edge],
     )
 }
 
@@ -448,7 +453,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
     let belts = vec![standard_belt(), standard_belt()];
     let storage = Storage::new(100, u16::MAX);
 
-    let edges = vec![
+    let graph_edges = vec![
         edge_factory_to_factory(BeltId::new(0, 0), 0, 0, 1, 0),
         edge_factory_to_storage(BeltId::new(1, 0), 1, 0),
     ];
@@ -458,7 +463,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        edges,
+        graph_edges,
     )
 }
 

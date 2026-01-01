@@ -63,7 +63,6 @@ fn test_1_to_n_split() {
     let rid = factory_core::logistics::RouterId::new(0, 0);
     assert!(segment.router_arrays().uses_buffer_model(rid));
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
-    assert_eq!(segment.edges().len(), 0); // No legacy edges
 
     // Wake the router to start processing
     segment.router_arrays_mut().wake(rid);

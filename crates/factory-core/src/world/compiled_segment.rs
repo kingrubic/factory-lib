@@ -274,10 +274,11 @@ impl Segment {
             .filter(|&fid| {
                 // A factory is an exit factory if all its downstream edges go to non-factories
                 // (or if it has no downstream edges at all)
-                self.edges()
+                let factory_node = crate::world::graph::GraphNode::Factory(fid);
+                self.graph_edges()
                     .iter()
-                    .filter(|e| e.from.node == NodeId::Factory(fid))
-                    .all(|e| !factory_set.contains(&e.to.node))
+                    .filter(|e| e.from.node == factory_node)
+                    .all(|e| !factory_set.contains(&e.to.node.to_node_id()))
             })
             .collect()
     }

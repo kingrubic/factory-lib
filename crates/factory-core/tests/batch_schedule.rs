@@ -11,7 +11,10 @@ use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
 use factory_core::production::{FactoryArrays, FactoryConfig, FactoryId};
-use factory_core::world::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment};
+use factory_core::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
+};
+use factory_core::world::segment::Segment;
 use factory_types::{ITEM_SIZE, ItemBatch, SegmentId, StorageId};
 
 /// Creates a simple linear chain: Factory0 -> Belt0 -> Factory1 -> Belt1 -> Storage0
@@ -62,32 +65,32 @@ fn create_linear_chain() -> Segment {
 
     let edges = vec![
         // Factory0 output -> Belt0 -> Factory1 input
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(0, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(0, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(1, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(0, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(1, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
         // Factory1 output -> Belt1 -> Storage0 input
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(1, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(1, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(1, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(0, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
     ];
 
@@ -145,31 +148,31 @@ fn create_parallel_chains() -> Segment {
     let storages = vec![Storage::new(100, u16::MAX), Storage::new(100, u16::MAX)];
 
     let edges = vec![
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(0, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(0, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(0, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(0, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(1, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(1, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(1, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(1, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(1, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
     ];
 
@@ -228,31 +231,31 @@ fn create_independent_belts() -> Segment {
     let storages = vec![Storage::new(100, u16::MAX), Storage::new(100, u16::MAX)];
 
     let edges = vec![
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(0, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(0, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(0, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(0, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(1, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(1, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(1, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(1, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(1, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
     ];
 

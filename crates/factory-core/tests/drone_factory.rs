@@ -14,9 +14,11 @@ use factory_core::logistics::{
 use factory_core::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
-use factory_core::world::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
+use factory_core::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
+use factory_core::world::segment::Segment;
+use factory_types::StorageId;
 use factory_types::{
     Coordinates, DroneNetworkId, ITEM_SIZE, ItemBatch, ItemType, SegmentId, StationSlotId, Ticks,
 };
@@ -163,46 +165,46 @@ fn build_producer_segment_with_supplier(
     // Create edges
     let edges = vec![
         // Source 1 → Processor input 0
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(0, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(0, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(2, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(0, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(2, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
         // Source 2 → Processor input 1
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(1, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(1, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(2, 0)),
-                kind: ConnectionKind::Input,
-                index: 1,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(1, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(2, 0)),
+                GraphConnectionKind::Input,
+                1,
+            ),
         ),
         // Processor → Storage
-        Edge::new(
+        GraphEdge::new(
             BeltId::new(2, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(FactoryId::new(2, 0)),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(2, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(0, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ),
     ];
 

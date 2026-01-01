@@ -14,7 +14,8 @@ use factory_types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
-use super::segment::{ConnectionKind, Segment};
+use super::segment::Segment;
+use crate::world::graph::GraphNode;
 
 /// Pending messages collected from segments before parallel execution.
 ///
@@ -305,9 +306,10 @@ impl World {
         // (only for factory outputs - storage can have multiple outputs)
         if from_is_factory && let Some(segment_arc) = self.segments.get(from_segment.0) {
             let segment = segment_arc.lock().unwrap();
-            for edge in segment.edges() {
-                if edge.from.kind == ConnectionKind::Output
-                    && edge.from.node == from_node
+            let from_graph_node: GraphNode = from_node.into();
+            for edge in segment.graph_edges() {
+                if edge.from.kind.is_output()
+                    && edge.from.node == from_graph_node
                     && edge.from.index == from_output_idx
                 {
                     panic!(
@@ -324,9 +326,10 @@ impl World {
         // (only for factory inputs - storage can have multiple inputs)
         if to_is_factory && let Some(segment_arc) = self.segments.get(to_segment.0) {
             let segment = segment_arc.lock().unwrap();
-            for edge in segment.edges() {
-                if edge.to.kind == ConnectionKind::Input
-                    && edge.to.node == to_node
+            let to_graph_node: GraphNode = to_node.into();
+            for edge in segment.graph_edges() {
+                if edge.to.kind.is_input()
+                    && edge.to.node == to_graph_node
                     && edge.to.index == to_input_idx
                 {
                     panic!(

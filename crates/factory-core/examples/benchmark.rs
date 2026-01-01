@@ -24,9 +24,11 @@ use factory_core::logistics::{
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
-use factory_core::world::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
+use factory_core::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
+use factory_core::world::segment::Segment;
+use factory_types::StorageId;
 use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
 
 // === Configuration ===
@@ -266,36 +268,36 @@ fn build_linear_pipeline_segment(
             let src_factory_id = FactoryId::new((pipeline_start + layer) as u32, 0);
             let dst_factory_id = FactoryId::new((pipeline_start + layer + 1) as u32, 0);
 
-            edges.push(Edge::new(
+            edges.push(GraphEdge::new(
                 BeltId::new(belt_idx, 0),
-                ConnectionHandle {
-                    node: NodeId::Factory(src_factory_id),
-                    kind: ConnectionKind::Output,
-                    index: 0,
-                },
-                ConnectionHandle {
-                    node: NodeId::Factory(dst_factory_id),
-                    kind: ConnectionKind::Input,
-                    index: 0,
-                },
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(src_factory_id),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(dst_factory_id),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
             ));
             belt_idx += 1;
         }
 
         // Connect last factory to storage
         let last_factory_id = FactoryId::new((pipeline_start + num_layers) as u32, 0);
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(last_factory_id),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(pipeline_idx as u32, 0)),
-                kind: ConnectionKind::Input,
-                index: 0,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(last_factory_id),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Storage(StorageId::new(pipeline_idx as u32, 0)),
+                GraphConnectionKind::Input,
+                0,
+            ),
         ));
         belt_idx += 1;
     }
@@ -392,18 +394,18 @@ fn build_merging_segment(
         let input_idx = i % 10;
         let reduction_id = FactoryId::new((reduction_start_idx + reduction_idx) as u32, 0);
 
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(merger_id),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(reduction_id),
-                kind: ConnectionKind::Input,
-                index: input_idx,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(merger_id),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(reduction_id),
+                GraphConnectionKind::Input,
+                input_idx,
+            ),
         ));
         belt_idx += 1;
     }
@@ -412,35 +414,35 @@ fn build_merging_segment(
     let final_factory_id = FactoryId::new((reduction_start_idx + reduction_count) as u32, 0);
     for i in 0..reduction_count {
         let reduction_id = FactoryId::new((reduction_start_idx + i) as u32, 0);
-        edges.push(Edge::new(
+        edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
-            ConnectionHandle {
-                node: NodeId::Factory(reduction_id),
-                kind: ConnectionKind::Output,
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Factory(final_factory_id),
-                kind: ConnectionKind::Input,
-                index: i,
-            },
+            GraphConnectionHandle::new(
+                GraphNode::Factory(reduction_id),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            GraphConnectionHandle::new(
+                GraphNode::Factory(final_factory_id),
+                GraphConnectionKind::Input,
+                i,
+            ),
         ));
         belt_idx += 1;
     }
 
     // Connect final factory to storage
-    edges.push(Edge::new(
+    edges.push(GraphEdge::new(
         BeltId::new(belt_idx, 0),
-        ConnectionHandle {
-            node: NodeId::Factory(final_factory_id),
-            kind: ConnectionKind::Output,
-            index: 0,
-        },
-        ConnectionHandle {
-            node: NodeId::Storage(StorageId::new(0, 0)),
-            kind: ConnectionKind::Input,
-            index: 0,
-        },
+        GraphConnectionHandle::new(
+            GraphNode::Factory(final_factory_id),
+            GraphConnectionKind::Output,
+            0,
+        ),
+        GraphConnectionHandle::new(
+            GraphNode::Storage(StorageId::new(0, 0)),
+            GraphConnectionKind::Input,
+            0,
+        ),
     ));
 
     Segment::with_id(

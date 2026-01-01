@@ -33,8 +33,7 @@ use crate::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection, 
 use crate::power::PowerNetworkId;
 use crate::production::FactoryConfig;
 use crate::world::Segment;
-use crate::world::graph::GraphNode;
-use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge};
+use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
     BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, RouterId, StorageId, Ticks,
 };
@@ -793,24 +792,26 @@ impl<'a> SegmentMutation<'a> {
 
             // Create belt
             let belt = Belt::new(spec.belt_length, spec.belt_speed);
-            let belt_id = BeltId::new(segment.belts().len() as u32, 0);
+            let belt_id = segment.add_belt(belt);
 
-            // Create edge
-            let edge = Edge::new(
+            // Create graph edge
+            let from_graph_node: GraphNode = from_node.into();
+            let to_graph_node: GraphNode = to_node.into();
+            let graph_edge = GraphEdge::new(
                 belt_id,
-                ConnectionHandle {
-                    node: from_node,
-                    kind: ConnectionKind::Output,
-                    index: spec.from_index,
-                },
-                ConnectionHandle {
-                    node: to_node,
-                    kind: ConnectionKind::Input,
-                    index: spec.to_index,
-                },
+                GraphConnectionHandle::new(
+                    from_graph_node,
+                    GraphConnectionKind::Output,
+                    spec.from_index,
+                ),
+                GraphConnectionHandle::new(
+                    to_graph_node,
+                    GraphConnectionKind::Input,
+                    spec.to_index,
+                ),
             );
 
-            segment.add_edge(belt, edge);
+            segment.add_graph_edge(graph_edge);
             result.belt_id_map.insert(pending_id, belt_id);
         }
 
@@ -837,13 +838,11 @@ impl<'a> SegmentMutation<'a> {
 
                     if cascade {
                         // Find and remove all edges connected to this factory
+                        let factory_node = GraphNode::Factory(id);
                         let edges_to_remove: Vec<BeltId> = segment
-                            .edges()
+                            .graph_edges()
                             .iter()
-                            .filter(|e| {
-                                matches!(e.from.node, NodeId::Factory(fid) if fid == id)
-                                    || matches!(e.to.node, NodeId::Factory(fid) if fid == id)
-                            })
+                            .filter(|e| e.from.node == factory_node || e.to.node == factory_node)
                             .map(|e| e.belt)
                             .collect();
 
@@ -871,13 +870,11 @@ impl<'a> SegmentMutation<'a> {
 
                     if cascade {
                         // Find and remove all edges connected to this storage
+                        let storage_node = GraphNode::Storage(id);
                         let edges_to_remove: Vec<BeltId> = segment
-                            .edges()
+                            .graph_edges()
                             .iter()
-                            .filter(|e| {
-                                matches!(e.from.node, NodeId::Storage(sid) if sid == id)
-                                    || matches!(e.to.node, NodeId::Storage(sid) if sid == id)
-                            })
+                            .filter(|e| e.from.node == storage_node || e.to.node == storage_node)
                             .map(|e| e.belt)
                             .collect();
 
@@ -1171,7 +1168,7 @@ mod tests {
         assert_eq!(segment.factory_arrays().len(), 1);
         assert_eq!(segment.storages().len(), 1);
         assert_eq!(segment.belts().len(), 1);
-        assert_eq!(segment.edges().len(), 1);
+        assert_eq!(segment.graph_edges().len(), 1);
     }
 
     #[test]
