@@ -772,22 +772,41 @@ impl StorageSchema {
 }
 
 /// Serializable representation of a router configuration.
-/// Routers operate directly on belts, so we store belt names instead of connections.
+///
+/// Supports both buffer-model routers (connection counts) and legacy belt-based routers.
+/// On deserialization, connection counts take precedence over belt lists.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouterConfigSchema {
     pub name: String,
-    /// Belt names for priority inputs.
+
+    // Buffer-model fields (preferred for new routers)
+    /// Number of priority input connections (buffer-model).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub priority_input_count: usize,
+    /// Number of round-robin input connections (buffer-model).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub rr_input_count: usize,
+    /// Number of priority output connections (buffer-model).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub priority_output_count: usize,
+    /// Number of round-robin output connections (buffer-model).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub rr_output_count: usize,
+
+    // Legacy belt-based fields (for backward compatibility)
+    /// Belt names for priority inputs (legacy).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub priority_input_belts: Vec<String>,
-    /// Belt names for round-robin inputs.
+    /// Belt names for round-robin inputs (legacy).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rr_input_belts: Vec<String>,
-    /// Belt names for priority outputs.
+    /// Belt names for priority outputs (legacy).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub priority_output_belts: Vec<String>,
-    /// Belt names for round-robin outputs.
+    /// Belt names for round-robin outputs (legacy).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rr_output_belts: Vec<String>,
+
     /// Current round-robin index for inputs (runtime state).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub input_rr_index: usize,
@@ -801,27 +820,45 @@ fn is_zero_usize(v: &usize) -> bool {
 }
 
 impl RouterConfigSchema {
+    /// Returns true if this schema uses the buffer-model (connection counts).
+    pub fn uses_buffer_model(&self) -> bool {
+        self.priority_input_count > 0
+            || self.rr_input_count > 0
+            || self.priority_output_count > 0
+            || self.rr_output_count > 0
+    }
+
     /// Validates this router config schema, returning an error if invariants are violated.
     pub fn validate(&self) -> Result<(), SegmentSerdeError> {
-        // Validate input_rr_index is within bounds of rr_input_belts
-        // Note: if rr_input_belts is empty, any index is technically valid (will be reset to 0 at runtime)
-        // But we should validate that if there are belts, the index makes sense
-        if !self.rr_input_belts.is_empty() && self.input_rr_index >= self.rr_input_belts.len() {
+        // Determine RR input/output counts based on model
+        let rr_input_count = if self.uses_buffer_model() {
+            self.rr_input_count
+        } else {
+            self.rr_input_belts.len()
+        };
+        let rr_output_count = if self.uses_buffer_model() {
+            self.rr_output_count
+        } else {
+            self.rr_output_belts.len()
+        };
+
+        // Validate input_rr_index is within bounds
+        if rr_input_count > 0 && self.input_rr_index >= rr_input_count {
             return Err(SegmentSerdeError::InvalidRouterRrIndex {
                 router: self.name.clone(),
                 index_type: "input_rr_index".to_string(),
                 index: self.input_rr_index,
-                belt_count: self.rr_input_belts.len(),
+                belt_count: rr_input_count,
             });
         }
 
-        // Validate output_rr_index is within bounds of rr_output_belts
-        if !self.rr_output_belts.is_empty() && self.output_rr_index >= self.rr_output_belts.len() {
+        // Validate output_rr_index is within bounds
+        if rr_output_count > 0 && self.output_rr_index >= rr_output_count {
             return Err(SegmentSerdeError::InvalidRouterRrIndex {
                 router: self.name.clone(),
                 index_type: "output_rr_index".to_string(),
                 index: self.output_rr_index,
-                belt_count: self.rr_output_belts.len(),
+                belt_count: rr_output_count,
             });
         }
 
@@ -836,30 +873,56 @@ impl RouterConfigSchema {
         belt_names: &[String],
     ) -> Self {
         let (input_rr_index, output_rr_index) = router_arrays.rr_indices(id);
-        Self {
-            name,
-            priority_input_belts: router_arrays
-                .priority_input_belts(id)
-                .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                .collect(),
-            rr_input_belts: router_arrays
-                .rr_input_belts(id)
-                .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                .collect(),
-            priority_output_belts: router_arrays
-                .priority_output_belts(id)
-                .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                .collect(),
-            rr_output_belts: router_arrays
-                .rr_output_belts(id)
-                .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                .collect(),
-            input_rr_index,
-            output_rr_index,
+
+        // Check if this is a buffer-model router (uses connection buffers)
+        let uses_buffer_model = router_arrays.uses_buffer_model(id);
+
+        if uses_buffer_model {
+            // Buffer-model: output connection counts, not belt names
+            Self {
+                name,
+                priority_input_count: router_arrays.priority_input_connections(id).len(),
+                rr_input_count: router_arrays.rr_input_connections(id).len(),
+                priority_output_count: router_arrays.priority_output_connections(id).len(),
+                rr_output_count: router_arrays.rr_output_connections(id).len(),
+                priority_input_belts: vec![],
+                rr_input_belts: vec![],
+                priority_output_belts: vec![],
+                rr_output_belts: vec![],
+                input_rr_index,
+                output_rr_index,
+            }
+        } else {
+            // Legacy: output belt names
+            Self {
+                name,
+                priority_input_count: 0,
+                rr_input_count: 0,
+                priority_output_count: 0,
+                rr_output_count: 0,
+                priority_input_belts: router_arrays
+                    .priority_input_belts(id)
+                    .iter()
+                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
+                    .collect(),
+                rr_input_belts: router_arrays
+                    .rr_input_belts(id)
+                    .iter()
+                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
+                    .collect(),
+                priority_output_belts: router_arrays
+                    .priority_output_belts(id)
+                    .iter()
+                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
+                    .collect(),
+                rr_output_belts: router_arrays
+                    .rr_output_belts(id)
+                    .iter()
+                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
+                    .collect(),
+                input_rr_index,
+                output_rr_index,
+            }
         }
     }
 
@@ -869,28 +932,43 @@ impl RouterConfigSchema {
         router_arrays: &mut RouterArrays,
         belt_indices: &HashMap<&str, usize>,
     ) -> Result<RouterId, SegmentSerdeError> {
-        let resolve_belts = |names: &[String]| -> Result<Vec<BeltId>, SegmentSerdeError> {
-            names
-                .iter()
-                .map(|name| {
-                    belt_indices
-                        .get(name.as_str())
-                        .map(|&i| BeltId::new(i as u32, 0))
-                        .ok_or_else(|| SegmentSerdeError::BeltNotFound(name.clone()))
-                })
-                .collect()
-        };
+        if self.uses_buffer_model() {
+            // Buffer-model: use add_buffer_only with connection counts
+            let id = router_arrays.add_buffer_only_with_state(
+                self.priority_input_count,
+                self.rr_input_count,
+                self.priority_output_count,
+                self.rr_output_count,
+                self.input_rr_index,
+                self.output_rr_index,
+                true, // Start awake
+            );
+            Ok(id)
+        } else {
+            // Legacy: use add_with_state with belt IDs
+            let resolve_belts = |names: &[String]| -> Result<Vec<BeltId>, SegmentSerdeError> {
+                names
+                    .iter()
+                    .map(|name| {
+                        belt_indices
+                            .get(name.as_str())
+                            .map(|&i| BeltId::new(i as u32, 0))
+                            .ok_or_else(|| SegmentSerdeError::BeltNotFound(name.clone()))
+                    })
+                    .collect()
+            };
 
-        let id = router_arrays.add_with_state(
-            resolve_belts(&self.priority_input_belts)?,
-            resolve_belts(&self.rr_input_belts)?,
-            resolve_belts(&self.priority_output_belts)?,
-            resolve_belts(&self.rr_output_belts)?,
-            self.input_rr_index,
-            self.output_rr_index,
-            true, // Start awake
-        );
-        Ok(id)
+            let id = router_arrays.add_with_state(
+                resolve_belts(&self.priority_input_belts)?,
+                resolve_belts(&self.rr_input_belts)?,
+                resolve_belts(&self.priority_output_belts)?,
+                resolve_belts(&self.rr_output_belts)?,
+                self.input_rr_index,
+                self.output_rr_index,
+                true, // Start awake
+            );
+            Ok(id)
+        }
     }
 }
 
@@ -1440,20 +1518,20 @@ mod tests {
 
     #[test]
     fn test_router_config_roundtrip() {
-        // Test that router configs (which reference belts) serialize/deserialize correctly
+        // Test that buffer-model routers serialize/deserialize correctly
         let belts = vec![
-            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // input belt
-            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output belt 1
-            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output belt 2
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // belt 0
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // belt 1
+            Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // belt 2
         ];
 
-        // Router with 1 input belt and 2 output belts
+        // Buffer-model router with 1 priority input and 2 rr outputs
         let mut router_arrays = RouterArrays::new();
-        router_arrays.add(
-            vec![BeltId::new(0, 0)],                    // priority input: belt 0
-            vec![],                                     // no rr inputs
-            vec![],                                     // no priority outputs
-            vec![BeltId::new(1, 0), BeltId::new(2, 0)], // rr outputs: belts 1 and 2
+        router_arrays.add_buffer_only(
+            1, // 1 priority input
+            0, // 0 rr inputs
+            0, // 0 priority outputs
+            2, // 2 rr outputs
         );
 
         let factory_arrays = FactoryArrays::new();
@@ -1462,8 +1540,41 @@ mod tests {
         // Serialize to YAML
         let yaml = segment.to_yaml().expect("should serialize");
 
+        // Verify the YAML contains connection counts (buffer model)
+        assert!(
+            yaml.contains("priority_input_count: 1"),
+            "YAML should contain priority_input_count"
+        );
+        assert!(
+            yaml.contains("rr_output_count: 2"),
+            "YAML should contain rr_output_count"
+        );
+
         // Deserialize back
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
+
+        // Verify the deserialized router uses buffer model
+        let rid = RouterId::new(0, 0);
+        assert!(
+            deserialized.router_arrays().uses_buffer_model(rid),
+            "Deserialized router should use buffer model"
+        );
+
+        // Verify connection counts match
+        assert_eq!(
+            deserialized
+                .router_arrays()
+                .priority_input_connections(rid)
+                .len(),
+            1
+        );
+        assert_eq!(
+            deserialized
+                .router_arrays()
+                .rr_output_connections(rid)
+                .len(),
+            2
+        );
 
         // Re-serialize to compare schemas
         let schema1 = SegmentSchema::from_segment(&segment);

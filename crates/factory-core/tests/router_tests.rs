@@ -12,24 +12,16 @@
 //! Router-connected belts are configured using `RouterEdgeSpec` via the `SegmentBuilder`:
 //! - `connect_storage_to_router()` - creates a belt from storage to router input
 //! - `connect_router_to_storage()` - creates a belt from router output to storage
+//! - `connect_routers()` - creates a belt between two routers (for manifolds)
 //!
 //! The builder automatically:
 //! - Creates belts for each router connection
-//! - Registers belts with the appropriate router input/output lists
+//! - Registers buffer connections with the appropriate router input/output lists
 //! - Records endpoint mappings for proper GraphEdge construction
-//!
-//! # Manifold Tests (Router Chains)
-//!
-//! The manifold tests use the legacy "partial edges" pattern because they chain
-//! routers together (router→router internal belts). These work but don't have
-//! proper GraphEdge entries for internal belts.
+//! - Handles router-to-router chains (manifolds) with full graph integration
 
-use factory_core::logistics::{Belt, BeltId, RouterArrays, Stack, Storage};
-use factory_core::production::FactoryArrays;
+use factory_core::logistics::{Belt, RouterId, Stack, Storage};
 use factory_core::utils::builders::{RouterConnectionKind, SegmentBuilder};
-use factory_core::world::segment::{
-    ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
-};
 use factory_types::{ITEM_SIZE, ItemType};
 
 // Test item types
@@ -41,25 +33,10 @@ const ITEM_C: ItemType = 3;
 const BELT_LENGTH: u32 = ITEM_SIZE * 10;
 const BELT_SPEED: u32 = ITEM_SIZE;
 const STORAGE_CAPACITY: u32 = 1000;
-const STACK_SIZE: u16 = 100;
 
 /// Helper to create a standard belt for testing.
 fn standard_belt() -> Belt {
     Belt::new(BELT_LENGTH, BELT_SPEED)
-}
-
-/// Helper to create a storage container with pre-populated items.
-fn storage_with_items(item_type: ItemType, count: u16) -> Storage {
-    Storage::with_contents(
-        STORAGE_CAPACITY,
-        STACK_SIZE,
-        vec![Stack::new(item_type, count)],
-    )
-}
-
-/// Helper to create an empty storage container.
-fn empty_storage() -> Storage {
-    Storage::new(STORAGE_CAPACITY, STACK_SIZE)
 }
 
 /// Helper to count items of a specific type in storage.
@@ -194,317 +171,129 @@ fn test_m_to_n_round_robin() {
 
 #[test]
 fn test_manifold_split() {
-    // Chained splitters: each router splits 50-50
-    // Storage0 -> Belt0 -> R0 splits -> Belt1, Belt2
-    //                                   Belt1 -> R1 splits -> Belt3, Belt4
-    //                                                         Belt3 -> R2 splits -> Belt5, Belt6
-    //                                                                               Belt5 -> R3 splits -> Belt7, Belt8
-    //                                                                                                     Belt7 -> S4
-    //                                                                                                     Belt8 -> S5
-    //                                                                               Belt6 -> S3
-    //                                                         Belt4 -> S2
-    //                                   Belt2 -> S1
+    // Chained splitters using buffer-model routers:
+    // Storage0 -> R0 -> (R1, S1)   via RR outputs
+    //                    R1 -> (R2, S2)
+    //                           R2 -> (R3, S3)
+    //                                  R3 -> (S4, S5)
     //
-    // Partial edges: Belt0 input-only, Belt2,4,6,7,8 output-only
-    // Belt1,3,5 are router-to-router (no external edges needed)
+    // Each router splits 50/50 via RR outputs to next router and storage
+    // Expected distribution: S1=16, S2=8, S3=4, S4=2, S5=2 (total=32)
 
-    let mut router_arrays = RouterArrays::new();
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 32) // S0: source
+        .storage(STORAGE_CAPACITY) // S1
+        .storage(STORAGE_CAPACITY) // S2
+        .storage(STORAGE_CAPACITY) // S3
+        .storage(STORAGE_CAPACITY) // S4
+        .storage(STORAGE_CAPACITY) // S5
+        // R0: S0 -> (R1, S1) - RR split
+        .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
+        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
+        .connect_routers(
+            0,
+            RouterConnectionKind::RrOutput,
+            1,
+            RouterConnectionKind::PriorityInput,
+        )
+        // R1: R0 -> (R2, S2) - RR split
+        .connect_router_to_storage(1, RouterConnectionKind::RrOutput, 2)
+        .connect_routers(
+            1,
+            RouterConnectionKind::RrOutput,
+            2,
+            RouterConnectionKind::PriorityInput,
+        )
+        // R2: R1 -> (R3, S3) - RR split
+        .connect_router_to_storage(2, RouterConnectionKind::RrOutput, 3)
+        .connect_routers(
+            2,
+            RouterConnectionKind::RrOutput,
+            3,
+            RouterConnectionKind::PriorityInput,
+        )
+        // R3: R2 -> (S4, S5) - RR split
+        .connect_router_to_storage(3, RouterConnectionKind::RrOutput, 4)
+        .connect_router_to_storage(3, RouterConnectionKind::RrOutput, 5)
+        .build();
 
-    let r0 = router_arrays.add(
-        vec![BeltId::new(0, 0)],
-        vec![],
-        vec![],
-        vec![BeltId::new(1, 0), BeltId::new(2, 0)],
-    );
-    router_arrays.wake(r0);
-    let r1 = router_arrays.add(
-        vec![BeltId::new(1, 0)],
-        vec![],
-        vec![],
-        vec![BeltId::new(3, 0), BeltId::new(4, 0)],
-    );
-    router_arrays.wake(r1);
-    let r2 = router_arrays.add(
-        vec![BeltId::new(3, 0)],
-        vec![],
-        vec![],
-        vec![BeltId::new(5, 0), BeltId::new(6, 0)],
-    );
-    router_arrays.wake(r2);
-    let r3 = router_arrays.add(
-        vec![BeltId::new(5, 0)],
-        vec![],
-        vec![],
-        vec![BeltId::new(7, 0), BeltId::new(8, 0)],
-    );
-    router_arrays.wake(r3);
-
-    let belts = vec![
-        standard_belt(), // Belt 0: Storage0 -> R0
-        standard_belt(), // Belt 1: R0 -> R1 (internal)
-        standard_belt(), // Belt 2: R0 -> S1
-        standard_belt(), // Belt 3: R1 -> R2 (internal)
-        standard_belt(), // Belt 4: R1 -> S2
-        standard_belt(), // Belt 5: R2 -> R3 (internal)
-        standard_belt(), // Belt 6: R2 -> S3
-        standard_belt(), // Belt 7: R3 -> S4
-        standard_belt(), // Belt 8: R3 -> S5
-    ];
-
-    let storages = vec![
-        storage_with_items(ITEM_A, 32),
-        empty_storage(), // S1
-        empty_storage(), // S2
-        empty_storage(), // S3
-        empty_storage(), // S4
-        empty_storage(), // S5
-    ];
-
-    // Partial edges
-    let edges = vec![
-        // Belt0: input-only (pulls from Storage0)
-        Edge::new(
-            BeltId::new(0, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Output, // INVALID sink
-                index: 0,
-            },
-        ),
-        // Belt2: output-only (pushes to Storage1)
-        Edge::new(
-            BeltId::new(2, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(1, 0)),
-                kind: ConnectionKind::Input, // INVALID source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(1, 0)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt4: output-only (pushes to Storage2)
-        Edge::new(
-            BeltId::new(4, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(2, 0)),
-                kind: ConnectionKind::Input, // INVALID source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(2, 0)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt6: output-only (pushes to Storage3)
-        Edge::new(
-            BeltId::new(6, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(3, 0)),
-                kind: ConnectionKind::Input, // INVALID source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(3, 0)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt7: output-only (pushes to Storage4)
-        Edge::new(
-            BeltId::new(7, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(4, 0)),
-                kind: ConnectionKind::Input, // INVALID source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(4, 0)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt8: output-only (pushes to Storage5)
-        Edge::new(
-            BeltId::new(8, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(5, 0)),
-                kind: ConnectionKind::Input, // INVALID source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(5, 0)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-    ];
-
-    let mut segment = Segment::new(belts, FactoryArrays::new(), router_arrays, storages, edges);
+    // Wake all routers
+    for i in 0..4 {
+        let rid = RouterId::new(i, 0);
+        segment.router_arrays_mut().wake(rid);
+    }
 
     for _ in 0..2000 {
         segment.run();
     }
 
-    let s0 = count_items(&segment.storages()[1], ITEM_A);
-    let s1 = count_items(&segment.storages()[2], ITEM_A);
-    let s2 = count_items(&segment.storages()[3], ITEM_A);
-    let s3 = count_items(&segment.storages()[4], ITEM_A);
-    let s4 = count_items(&segment.storages()[5], ITEM_A);
-    let total = s0 + s1 + s2 + s3 + s4;
+    let s1 = count_items(&segment.storages()[1], ITEM_A);
+    let s2 = count_items(&segment.storages()[2], ITEM_A);
+    let s3 = count_items(&segment.storages()[3], ITEM_A);
+    let s4 = count_items(&segment.storages()[4], ITEM_A);
+    let s5 = count_items(&segment.storages()[5], ITEM_A);
+    let total = s1 + s2 + s3 + s4 + s5;
 
     println!(
-        "Manifold Split - S0: {}, S1: {}, S2: {}, S3: {}, S4: {}, Total: {}",
-        s0, s1, s2, s3, s4, total
+        "Manifold Split - S1: {}, S2: {}, S3: {}, S4: {}, S5: {}, Total: {}",
+        s1, s2, s3, s4, s5, total
     );
 
     assert_eq!(total, 32, "All 32 items distributed");
-    assert_eq!(s0, 16, "S0 = 16");
-    assert_eq!(s1, 8, "S1 = 8");
-    assert_eq!(s2, 4, "S2 = 4");
-    assert_eq!(s3, 2, "S3 = 2");
+    assert_eq!(s1, 16, "S1 = 16");
+    assert_eq!(s2, 8, "S2 = 8");
+    assert_eq!(s3, 4, "S3 = 4");
     assert_eq!(s4, 2, "S4 = 2");
+    assert_eq!(s5, 2, "S5 = 2");
 }
 
 #[test]
 fn test_manifold_merge() {
-    // Chained mergers
-    // S0 -> Belt0 \              S0, S1 have ITEM_A (10 each)
-    // S1 -> Belt1 -> R0 -> Belt4 \
-    //                             -> R2 -> Belt6 -> S4
-    // S2 -> Belt2 \              /
-    // S3 -> Belt3 -> R1 -> Belt5    S2, S3 have ITEM_B (10 each)
+    // Chained mergers using buffer-model routers:
+    // S0 (ITEM_A, 10) -> R0 \
+    // S1 (ITEM_A, 10) -> R0  -> R2 -> S4
+    // S2 (ITEM_B, 10) -> R1 /
+    // S3 (ITEM_B, 10) -> R1
     //
-    // Partial edges: Belt0-3 input-only, Belt6 output-only
-    // Belt4,5 are router-to-router (no external edges needed)
+    // R0: merges S0, S1 -> forwards to R2
+    // R1: merges S2, S3 -> forwards to R2
+    // R2: merges R0, R1 -> outputs to S4
 
-    let mut router_arrays = RouterArrays::new();
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 10) // S0
+        .storage_with_items(ITEM_A, 10) // S1
+        .storage_with_items(ITEM_B, 10) // S2
+        .storage_with_items(ITEM_B, 10) // S3
+        .storage(STORAGE_CAPACITY) // S4: output
+        // R0: S0, S1 -> R2
+        .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
+        .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
+        .connect_routers(
+            0,
+            RouterConnectionKind::PriorityOutput,
+            2,
+            RouterConnectionKind::RrInput,
+        )
+        // R1: S2, S3 -> R2
+        .connect_storage_to_router(2, 1, RouterConnectionKind::RrInput)
+        .connect_storage_to_router(3, 1, RouterConnectionKind::RrInput)
+        .connect_routers(
+            1,
+            RouterConnectionKind::PriorityOutput,
+            2,
+            RouterConnectionKind::RrInput,
+        )
+        // R2 -> S4
+        .connect_router_to_storage(2, RouterConnectionKind::PriorityOutput, 4)
+        .build();
 
-    let r0 = router_arrays.add(
-        vec![],
-        vec![BeltId::new(0, 0), BeltId::new(1, 0)],
-        vec![BeltId::new(4, 0)],
-        vec![],
-    );
-    router_arrays.wake(r0);
-    let r1 = router_arrays.add(
-        vec![],
-        vec![BeltId::new(2, 0), BeltId::new(3, 0)],
-        vec![BeltId::new(5, 0)],
-        vec![],
-    );
-    router_arrays.wake(r1);
-    let r2 = router_arrays.add(
-        vec![],
-        vec![BeltId::new(4, 0), BeltId::new(5, 0)],
-        vec![BeltId::new(6, 0)],
-        vec![],
-    );
-    router_arrays.wake(r2);
+    // Wake all routers
+    for i in 0..3 {
+        let rid = RouterId::new(i, 0);
+        segment.router_arrays_mut().wake(rid);
+    }
 
-    let belts = vec![
-        standard_belt(), // Belt 0: S0 -> R0
-        standard_belt(), // Belt 1: S1 -> R0
-        standard_belt(), // Belt 2: S2 -> R1
-        standard_belt(), // Belt 3: S3 -> R1
-        standard_belt(), // Belt 4: R0 -> R2 (internal)
-        standard_belt(), // Belt 5: R1 -> R2 (internal)
-        standard_belt(), // Belt 6: R2 -> S4
-    ];
-
-    let storages = vec![
-        storage_with_items(ITEM_A, 10),
-        storage_with_items(ITEM_A, 10),
-        storage_with_items(ITEM_B, 10),
-        storage_with_items(ITEM_B, 10),
-        empty_storage(), // S4 - output
-    ];
-
-    // Partial edges
-    let edges = vec![
-        // Belt0: input-only (pulls from S0)
-        Edge::new(
-            BeltId::new(0, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(0, 0)),
-                kind: ConnectionKind::Output, // INVALID sink
-                index: 0,
-            },
-        ),
-        // Belt1: input-only (pulls from S1)
-        Edge::new(
-            BeltId::new(1, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(1, 0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(1, 0)),
-                kind: ConnectionKind::Output, // INVALID sink
-                index: 0,
-            },
-        ),
-        // Belt2: input-only (pulls from S2)
-        Edge::new(
-            BeltId::new(2, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(2, 0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(2, 0)),
-                kind: ConnectionKind::Output, // INVALID sink
-                index: 0,
-            },
-        ),
-        // Belt3: input-only (pulls from S3)
-        Edge::new(
-            BeltId::new(3, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(3, 0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(3, 0)),
-                kind: ConnectionKind::Output, // INVALID sink
-                index: 0,
-            },
-        ),
-        // Belt6: output-only (pushes to S4)
-        Edge::new(
-            BeltId::new(6, 0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(4, 0)),
-                kind: ConnectionKind::Input, // INVALID source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId::new(4, 0)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-    ];
-
-    let mut segment = Segment::new(belts, FactoryArrays::new(), router_arrays, storages, edges);
-
-    for _ in 0..1500 {
+    for _ in 0..2000 {
         segment.run();
     }
 

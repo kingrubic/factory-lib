@@ -462,44 +462,6 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
     )
 }
 
-// =============================================================================
-// Router Shortcuts
-// =============================================================================
-
-/// Creates a router arrays with a splitter configuration.
-pub fn splitter_router(
-    router_arrays: &mut RouterArrays,
-    input_belt: usize,
-    output_belts: Vec<usize>,
-) {
-    router_arrays.add(
-        vec![BeltId::new(input_belt as u32, 0)],
-        vec![],
-        vec![],
-        output_belts
-            .into_iter()
-            .map(|i| BeltId::new(i as u32, 0))
-            .collect(),
-    );
-}
-
-/// Creates a router arrays with a merger configuration.
-pub fn merger_router(
-    router_arrays: &mut RouterArrays,
-    input_belts: Vec<usize>,
-    output_belt: usize,
-) {
-    router_arrays.add(
-        vec![],
-        input_belts
-            .into_iter()
-            .map(|i| BeltId::new(i as u32, 0))
-            .collect(),
-        vec![BeltId::new(output_belt as u32, 0)],
-        vec![],
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

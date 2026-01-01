@@ -1,21 +1,31 @@
 //! Router system for merging and splitting item flows between belts.
 //!
-//! Routers operate on belts directly by borrowing mutable references during execution,
-//! enabling efficient item distribution without requiring routers to be nodes in the
-//! edge graph. This design allows routers to sit "between" belts, routing items based
-//! on configurable priority and round-robin rules.
+//! Routers are graph nodes that connect to belts via single-item connection buffers.
+//! They route items from input buffers to output buffers based on configurable priority
+//! and round-robin rules.
 //!
 //! # Architecture
 //!
 //! - **RouterArrays**: SoA storage for router configuration and state (segment-local)
-//! - **Router**: Temporary execution type that borrows belts during routing
+//! - **RouterConnectionArrays**: SoA storage for connection buffers (single-item per connection)
+//! - **RouterBuffer**: Single-item buffer for each router connection
+//! - **Router**: Temporary execution type for buffer-to-buffer routing
 //! - Routers are event-driven (no timed wakes) and sleep when inputs are empty or outputs are full
+//!
+//! # Buffer Model
+//!
+//! Each router connection has a single-item buffer:
+//! - Input buffers receive items from upstream belts
+//! - Output buffers hold items for downstream belts
+//! - Routers transfer items between their input and output buffers
+//!
+//! This design makes routers proper graph nodes, enabling router-to-router chains (manifolds).
 //!
 //! # Priority System
 //!
 //! Routers process items in three phases per tick:
 //!
-//! 1. **Priority inputs → Priority outputs (then RR outputs)**: Process priority input belts
+//! 1. **Priority inputs → Priority outputs (then RR outputs)**: Process priority input buffers
 //!    in order, routing items to priority outputs first, then round-robin outputs
 //! 2. **RR inputs → Priority outputs**: Fill any remaining space in priority outputs using
 //!    round-robin inputs
@@ -24,93 +34,94 @@
 //!
 //! Round-robin indices persist between ticks to ensure fairness.
 //!
-//! # Common Patterns
+//! # Common Patterns (using SegmentBuilder)
 //!
 //! ## 1:N Splitter
 //! ```
-//! use factory_core::logistics::{RouterArrays, BeltId};
+//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
 //!
-//! let mut router_arrays = RouterArrays::new();
-//!
-//! // Split input Belt 0 to outputs Belt 1 and Belt 2 (round-robin)
-//! let router_id = router_arrays.add(
-//!     vec![BeltId::new(0, 0)],           // priority_inputs
-//!     vec![],                    // rr_inputs (empty)
-//!     vec![],                    // priority_outputs (empty)
-//!     vec![BeltId::new(1, 0), BeltId::new(2, 0)] // rr_outputs (round-robin split)
-//! );
-//! router_arrays.wake(router_id);
+//! // Split items from storage 0 to storages 1 and 2 (round-robin)
+//! let segment = SegmentBuilder::new()
+//!     .storage_with_items(1, 100)  // Storage 0: source
+//!     .storage(1000)               // Storage 1: output
+//!     .storage(1000)               // Storage 2: output
+//!     .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
+//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
+//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+//!     .build();
 //! ```
 //!
 //! ## N:1 Merger
 //! ```
-//! use factory_core::logistics::{RouterArrays, BeltId};
+//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
 //!
-//! let mut router_arrays = RouterArrays::new();
-//!
-//! // Merge Belt 0, 1, 2 into Belt 3 (round-robin inputs)
-//! let router_id = router_arrays.add(
-//!     vec![],                             // priority_inputs (empty)
-//!     vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)], // rr_inputs (round-robin)
-//!     vec![BeltId::new(3, 0)],                    // priority_outputs
-//!     vec![]                              // rr_outputs (empty)
-//! );
-//! router_arrays.wake(router_id);
+//! // Merge storages 0, 1, 2 into storage 3
+//! let segment = SegmentBuilder::new()
+//!     .storage_with_items(1, 100)  // Storage 0
+//!     .storage_with_items(2, 100)  // Storage 1
+//!     .storage_with_items(3, 100)  // Storage 2
+//!     .storage(1000)               // Storage 3: output
+//!     .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
+//!     .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
+//!     .connect_storage_to_router(2, 0, RouterConnectionKind::RrInput)
+//!     .connect_router_to_storage(0, RouterConnectionKind::PriorityOutput, 3)
+//!     .build();
 //! ```
 //!
 //! ## M:N Balancer
 //! ```
-//! use factory_core::logistics::{RouterArrays, BeltId};
+//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
 //!
-//! let mut router_arrays = RouterArrays::new();
-//!
-//! // Balance 2 inputs to 3 outputs (all round-robin)
-//! let router_id = router_arrays.add(
-//!     vec![],                             // priority_inputs (empty)
-//!     vec![BeltId::new(0, 0), BeltId::new(1, 0)],         // rr_inputs
-//!     vec![],                             // priority_outputs (empty)
-//!     vec![BeltId::new(2, 0), BeltId::new(3, 0), BeltId::new(4, 0)] // rr_outputs
-//! );
-//! router_arrays.wake(router_id);
+//! // Balance 2 inputs to 3 outputs
+//! let segment = SegmentBuilder::new()
+//!     .storage_with_items(1, 100)  // Storage 0
+//!     .storage_with_items(2, 100)  // Storage 1
+//!     .storage(1000)               // Storage 2
+//!     .storage(1000)               // Storage 3
+//!     .storage(1000)               // Storage 4
+//!     .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
+//!     .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
+//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 3)
+//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 4)
+//!     .build();
 //! ```
 //!
-//! ## Priority Merger (Main + Overflow)
+//! ## Router Chain (Manifold)
 //! ```
-//! use factory_core::logistics::{RouterArrays, BeltId};
+//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
 //!
-//! let mut router_arrays = RouterArrays::new();
-//!
-//! // Main input Belt 0 gets priority, Belt 1 is overflow, output to Belt 2
-//! let router_id = router_arrays.add(
-//!     vec![BeltId::new(0, 0)],  // priority_inputs (processed first)
-//!     vec![BeltId::new(1, 0)],  // rr_inputs (processed after priority)
-//!     vec![BeltId::new(2, 0)],  // priority_outputs
-//!     vec![]            // rr_outputs (empty)
-//! );
-//! router_arrays.wake(router_id);
+//! // Chain routers: Storage -> R0 -> R1 -> Storage
+//! let segment = SegmentBuilder::new()
+//!     .storage_with_items(1, 100)  // Storage 0: source
+//!     .storage(1000)               // Storage 1: output
+//!     .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
+//!     .connect_routers(0, RouterConnectionKind::PriorityOutput, 1, RouterConnectionKind::PriorityInput)
+//!     .connect_router_to_storage(1, RouterConnectionKind::PriorityOutput, 1)
+//!     .build();
 //! ```
 //!
 //! # Sleep/Wake Behavior
 //!
 //! Routers sleep when:
-//! - All input belts are empty (no items to route)
-//! - All output belts are full (nowhere to route items)
+//! - All input buffers are empty (no items to route)
+//! - All output buffers are full (nowhere to route items)
 //!
 //! Routers wake on:
-//! - `WakeEvent::ItemAtFront` - An input belt received items at its front
-//! - `WakeEvent::SpaceAtBack` - An output belt has space at its back
+//! - `WakeEvent::ItemsArrived` - An input buffer received an item
+//! - `WakeEvent::SpaceAvailable` - An output buffer has space
 //!
 //! # Round-Robin Fairness
 //!
 //! Round-robin indices are stored in `RouterArrays` and persist between ticks, ensuring
 //! fair distribution even when routers process items across multiple ticks. This prevents
-//! starvation of later belts in the round-robin order.
+//! starvation of later connections in the round-robin order.
 //!
 //! # Integration with Segment Execution
 //!
 //! Routers are executed during the segment's execution phase:
-//! - `Segment::run()` calls router execution for awake routers
-//! - Routers borrow belts temporarily (safe via split_at_mut)
+//! - `Segment::run()` executes routing for awake routers
+//! - Items flow from input buffers through the router to output buffers
 //! - After execution, RR indices are updated in RouterArrays
 //! - Wake events are dispatched to downstream components
 //!
@@ -449,29 +460,31 @@ pub struct RouterClassificationResult {
 /// # Usage
 ///
 /// RouterArrays stores configuration and state for all routers in a segment:
-/// - **Configuration**: Belt IDs for priority/RR inputs and outputs (immutable)
+/// - **Connection buffers**: Input and output buffers for item flow
+/// - **Configuration**: Connection counts for priority/RR inputs and outputs
 /// - **State**: Wake flags and round-robin indices (mutable per tick)
 ///
-/// During execution, the segment temporarily borrows belts and creates `Router` instances
-/// to perform the actual routing. After execution, updated RR indices are stored back
-/// in RouterArrays for persistence between ticks.
+/// ## Buffer Model
+///
+/// Routers use single-item connection buffers for input and output. Items flow:
+/// 1. Belt output → Router input buffer
+/// 2. Router executes → Transfers items to output buffers
+/// 3. Router output buffer → Belt input
+///
+/// This makes routers proper graph nodes, enabling router-to-router chains.
 ///
 /// # Example
 ///
 /// ```
-/// use factory_core::logistics::{RouterArrays, BeltId};
+/// use factory_core::logistics::RouterArrays;
 ///
 /// let mut router_arrays = RouterArrays::new();
 ///
-/// // Create a splitter: Belt 0 → Belt 1, Belt 2 (round-robin)
-/// let splitter = router_arrays.add(
-///     vec![BeltId::new(0, 0)], vec![], vec![], vec![BeltId::new(1, 0), BeltId::new(2, 0)]
-/// );
+/// // Create a splitter with 1 priority input and 2 RR outputs
+/// let splitter = router_arrays.add_buffer_only(1, 0, 0, 2);
 ///
-/// // Create a merger: Belt 3, Belt 4 → Belt 5 (round-robin inputs)
-/// let merger = router_arrays.add(
-///     vec![], vec![BeltId::new(3, 0), BeltId::new(4, 0)], vec![BeltId::new(5, 0)], vec![]
-/// );
+/// // Create a merger with 2 RR inputs and 1 priority output
+/// let merger = router_arrays.add_buffer_only(0, 2, 1, 0);
 ///
 /// // Wake both routers for initial execution
 /// router_arrays.wake(splitter);
@@ -481,6 +494,10 @@ pub struct RouterClassificationResult {
 /// let (input_idx, output_idx) = router_arrays.rr_indices(splitter);
 /// assert_eq!(input_idx, 0);
 /// assert_eq!(output_idx, 0);
+///
+/// // Check that they use buffer model
+/// assert!(router_arrays.uses_buffer_model(splitter));
+/// assert!(router_arrays.uses_buffer_model(merger));
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct RouterArrays {
@@ -759,6 +776,55 @@ impl RouterArrays {
         self.rr_output_belts.push(vec![]);
         self.input_rr_indices.push(0);
         self.output_rr_indices.push(0);
+
+        id
+    }
+
+    /// Adds a buffer-only router with explicit state (for deserialization).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_buffer_only_with_state(
+        &mut self,
+        num_priority_inputs: usize,
+        num_rr_inputs: usize,
+        num_priority_outputs: usize,
+        num_rr_outputs: usize,
+        input_rr_index: usize,
+        output_rr_index: usize,
+        is_awake: bool,
+    ) -> RouterId {
+        let idx = self.is_awake.len();
+        let id = RouterId::new(idx as u32, 0);
+        self.is_alive.resize(idx + 1);
+        self.is_alive.set(idx);
+        self.generations.push(0);
+        self.is_awake.push(is_awake);
+
+        // Create connection buffers (no belt IDs)
+        let priority_input_conns: Vec<_> = (0..num_priority_inputs)
+            .map(|_| self.input_buffers.add(id))
+            .collect();
+        let rr_input_conns: Vec<_> = (0..num_rr_inputs)
+            .map(|_| self.input_buffers.add(id))
+            .collect();
+        let priority_output_conns: Vec<_> = (0..num_priority_outputs)
+            .map(|_| self.output_buffers.add(id))
+            .collect();
+        let rr_output_conns: Vec<_> = (0..num_rr_outputs)
+            .map(|_| self.output_buffers.add(id))
+            .collect();
+
+        self.priority_input_connections.push(priority_input_conns);
+        self.rr_input_connections.push(rr_input_conns);
+        self.priority_output_connections.push(priority_output_conns);
+        self.rr_output_connections.push(rr_output_conns);
+
+        // Empty belt lists (buffer-only model)
+        self.priority_input_belts.push(vec![]);
+        self.rr_input_belts.push(vec![]);
+        self.priority_output_belts.push(vec![]);
+        self.rr_output_belts.push(vec![]);
+        self.input_rr_indices.push(input_rr_index);
+        self.output_rr_indices.push(output_rr_index);
 
         id
     }

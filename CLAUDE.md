@@ -167,6 +167,14 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 - **Safe borrowing**: Use `split_at_mut` for multiple mutable references, never `unsafe`
 - **Data-oriented design**: Keep systems modular; `World` orchestrates phases but doesn't absorb all storage
 
+## Breaking Changes Policy
+
+**Breaking changes are acceptable.** This library is in active development and API stability is not a priority. When refactoring:
+- Remove deprecated APIs rather than maintaining backward compatibility
+- Update serialization formats as needed (saved state compatibility is not required)
+- Simplify code by removing legacy code paths
+- Update all call sites when changing APIs
+
 ## SoA Type Placement Guidelines
 
 SoA (Structure-of-Arrays) types belong in their domain module, not in `world/segment.rs`:
