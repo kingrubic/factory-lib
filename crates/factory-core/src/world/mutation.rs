@@ -1042,4 +1042,195 @@ mod tests {
         };
         assert!(error.to_string().contains("Duplicate connection"));
     }
+
+    /// Helper to create an empty segment for testing.
+    fn empty_segment() -> Segment {
+        Segment::new(
+            vec![],
+            Default::default(),
+            Default::default(),
+            vec![],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn test_add_factory_via_mutation() {
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1));
+        assert_eq!(pending.0, 0);
+        assert_eq!(mutation.pending_count(), 1);
+
+        let result = mutation.commit().unwrap();
+        assert!(result.factory(pending).is_some());
+        assert_eq!(segment.factory_arrays().len(), 1);
+    }
+
+    #[test]
+    fn test_add_storage_via_mutation() {
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_storage(StorageSpec::new(100, 10));
+        assert_eq!(pending.0, 0);
+
+        let result = mutation.commit().unwrap();
+        assert!(result.storage(pending).is_some());
+        assert_eq!(segment.storages().len(), 1);
+    }
+
+    #[test]
+    fn test_add_factory_and_storage_with_edge() {
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+
+        // Add a factory with one output
+        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+
+        // Add a storage
+        let storage = mutation.add_storage(StorageSpec::new(100, 10));
+
+        // Connect factory output to storage input
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: NodeRef::PendingFactory(factory),
+            from_index: 0,
+            to: NodeRef::PendingStorage(storage),
+            to_index: 0,
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit().unwrap();
+
+        // Verify all entities were created
+        assert!(result.factory(factory).is_some());
+        assert!(result.storage(storage).is_some());
+        assert!(result.belt(belt).is_some());
+
+        // Verify segment state
+        assert_eq!(segment.factory_arrays().len(), 1);
+        assert_eq!(segment.storages().len(), 1);
+        assert_eq!(segment.belts().len(), 1);
+        assert_eq!(segment.edges().len(), 1);
+    }
+
+    #[test]
+    fn test_remove_factory_cascade() {
+        let mut segment = empty_segment();
+
+        // First add a factory and storage with an edge
+        {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            mutation.add_edge(PendingEdgeSpec {
+                from: NodeRef::PendingFactory(factory),
+                from_index: 0,
+                to: NodeRef::PendingStorage(storage),
+                to_index: 0,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            mutation.commit().unwrap();
+        }
+
+        assert_eq!(segment.factory_arrays().len(), 1);
+        assert_eq!(segment.belts().len(), 1);
+
+        // Now remove the factory with cascade
+        {
+            let factory_id = FactoryId::new(0, 0);
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_factory(factory_id);
+            let result = mutation.commit().unwrap();
+
+            // Factory should be marked as dead
+            assert!(!segment.factory_arrays().is_valid(factory_id));
+
+            // Belt should also be marked as dead (cascade)
+            let belt_id = BeltId::new(0, 0);
+            assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
+
+            // No item loss expected (empty belt and factory)
+            assert!(!result.item_loss.has_losses());
+        }
+    }
+
+    #[test]
+    fn test_factory_slot_reuse_after_removal() {
+        let mut segment = empty_segment();
+
+        // Add two factories
+        let (factory1, factory2) = {
+            let mut mutation = segment.begin_mutation();
+            let f1 = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
+            let f2 = mutation.add_factory(FactorySpec::simple(vec![], vec![], 20, 0, 0));
+            let result = mutation.commit().unwrap();
+            (result.factory(f1).unwrap(), result.factory(f2).unwrap())
+        };
+
+        assert_eq!(factory1.index, 0);
+        assert_eq!(factory1.generation, 0);
+        assert_eq!(factory2.index, 1);
+        assert_eq!(factory2.generation, 0);
+
+        // Remove the first factory
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_factory(factory1);
+            mutation.commit().unwrap();
+        }
+
+        assert!(!segment.factory_arrays().is_valid(factory1));
+        assert!(segment.factory_arrays().is_valid(factory2));
+
+        // Add a new factory - should reuse slot 0 with incremented generation
+        let factory3 = {
+            let mut mutation = segment.begin_mutation();
+            let f3 = mutation.add_factory(FactorySpec::simple(vec![], vec![], 30, 0, 0));
+            let result = mutation.commit().unwrap();
+            result.factory(f3).unwrap()
+        };
+
+        // Should reuse slot 0 with generation 1
+        assert_eq!(factory3.index, 0);
+        assert_eq!(factory3.generation, 1);
+        assert!(segment.factory_arrays().is_valid(factory3));
+
+        // Old factory1 ID should still be invalid (wrong generation)
+        assert!(!segment.factory_arrays().is_valid(factory1));
+    }
+
+    #[test]
+    fn test_discard_mutation() {
+        let mut segment = empty_segment();
+
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
+            mutation.add_storage(StorageSpec::new(100, 10));
+            // Discard without committing
+            mutation.discard();
+        }
+
+        // Segment should be unchanged
+        assert_eq!(segment.factory_arrays().len(), 0);
+        assert_eq!(segment.storages().len(), 0);
+    }
+
+    #[test]
+    fn test_empty_mutation_commit() {
+        let mut segment = empty_segment();
+
+        let mutation = segment.begin_mutation();
+        assert!(mutation.is_empty());
+
+        let result = mutation.commit().unwrap();
+        assert!(result.factory_id_map.is_empty());
+        assert!(result.storage_id_map.is_empty());
+        assert!(!result.was_decompiled);
+    }
 }

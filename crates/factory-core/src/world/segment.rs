@@ -379,6 +379,24 @@ impl Segment {
         self.order_dirty = true;
     }
 
+    /// Begins a batched mutation transaction on this segment.
+    ///
+    /// Returns a mutation handle that can be used to queue additions and removals.
+    /// Changes are applied atomically when `commit()` is called on the handle.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let mut mutation = segment.begin_mutation();
+    /// let factory = mutation.add_factory(spec);
+    /// let storage = mutation.add_storage(StorageSpec::new(100, 10));
+    /// mutation.add_edge(PendingEdgeSpec { ... });
+    /// let result = mutation.commit()?;
+    /// ```
+    pub fn begin_mutation(&mut self) -> super::mutation::SegmentMutation<'_> {
+        super::mutation::SegmentMutation::new(self)
+    }
+
     /// Returns a reference to the belts in this segment.
     pub fn belts(&self) -> &[Belt] {
         &self.belts
