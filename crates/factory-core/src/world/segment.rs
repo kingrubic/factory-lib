@@ -1963,12 +1963,20 @@ impl Segment {
         // Run Tarjan's SCC algorithm
         let sccs = tarjan_scc(&graph);
 
-        // Build condensation DAG and topologically sort
-        let sorted_sccs = topological_sort_sccs(&graph, &sccs);
+        // Single BFS traversal to compute both topological order and layer assignments
+        let Some(analysis) = analyze_scc_dag(&graph, &sccs) else {
+            // Empty graph - clear everything
+            self.execution_order.clear();
+            self.rebuild_index_tables();
+            self.wake_bitmap.clear_and_resize(0);
+            self.batch_schedule = BatchSchedule::default();
+            self.order_dirty = false;
+            return;
+        };
 
-        // Flatten SCCs, sorting by ID within each SCC for determinism
+        // Flatten SCCs using sorted order, sorting by ID within each SCC for determinism
         self.execution_order.clear();
-        for scc_idx in sorted_sccs {
+        for &scc_idx in &analysis.sorted_sccs {
             let mut components: Vec<ExecutionStep> =
                 sccs[scc_idx].iter().map(|&v| vertex_to_step[v]).collect();
             components.sort_by_key(|s| s.ordering_key());
@@ -1982,8 +1990,9 @@ impl Segment {
         self.wake_bitmap
             .clear_and_resize(self.execution_order.len());
 
-        // Build batch schedule using the same SCCs
-        self.batch_schedule = self.build_batch_schedule(&graph, &sccs, &step_to_vertex);
+        // Build batch schedule using pre-computed analysis
+        self.batch_schedule =
+            self.build_batch_schedule_with_analysis(&sccs, &step_to_vertex, &analysis);
 
         self.order_dirty = false;
     }
@@ -2188,31 +2197,24 @@ impl Segment {
 
     // === Batch Execution Schedule ===
 
-    /// Builds the batch schedule using pre-computed SCCs from recompute_execution_order.
+    /// Builds the batch schedule using pre-computed SCC analysis.
     ///
-    /// This method computes topological layers from the SCC condensation DAG,
+    /// Uses the topological layers from SccAnalysis to group components,
     /// builds conflict graphs for belts within each layer, and partitions
     /// components into batches that can execute together.
-    fn build_batch_schedule(
+    fn build_batch_schedule_with_analysis(
         &self,
-        graph: &[Vec<usize>],
         sccs: &[Vec<usize>],
         step_to_vertex: &HashMap<ExecutionStep, usize>,
+        analysis: &SccAnalysis,
     ) -> BatchSchedule {
         if sccs.is_empty() {
             return BatchSchedule::default();
         }
 
-        // Build mapping from vertex to SCC index
-        let mut vertex_to_scc = vec![0usize; graph.len()];
-        for (scc_idx, scc) in sccs.iter().enumerate() {
-            for &v in scc {
-                vertex_to_scc[v] = scc_idx;
-            }
-        }
-
-        // Compute layer index for each SCC
-        let scc_layers = self.compute_scc_layers(sccs, graph, &vertex_to_scc);
+        // Use pre-computed mappings from single BFS traversal
+        let vertex_to_scc = &analysis.vertex_to_scc;
+        let scc_layers = &analysis.scc_layers;
         let num_layers = scc_layers.iter().copied().max().unwrap_or(0) + 1;
 
         // Group components by layer
@@ -2329,77 +2331,6 @@ impl Segment {
             scc_blocks,
             order_to_batch,
         }
-    }
-
-    /// Computes layer index for each SCC in the condensation DAG.
-    ///
-    /// Layer 0 contains SCCs with no incoming edges (sources).
-    /// Layer N contains SCCs whose predecessors are all in layers 0..N-1.
-    fn compute_scc_layers(
-        &self,
-        sccs: &[Vec<usize>],
-        graph: &[Vec<usize>],
-        vertex_to_scc: &[usize],
-    ) -> Vec<usize> {
-        let scc_count = sccs.len();
-        if scc_count == 0 {
-            return vec![];
-        }
-
-        // Build condensation DAG
-        let mut dag: Vec<HashSet<usize>> = vec![HashSet::new(); scc_count];
-        for (u, edges) in graph.iter().enumerate() {
-            let su = vertex_to_scc[u];
-            for &v in edges {
-                let sv = vertex_to_scc[v];
-                if su != sv {
-                    dag[su].insert(sv);
-                }
-            }
-        }
-
-        // Build predecessor list
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
-        for (u, outs) in dag.iter().enumerate() {
-            for &v in outs {
-                preds[v].push(u);
-            }
-        }
-
-        // Compute layers via longest path (topological order)
-        let mut layer = vec![0usize; scc_count];
-        let mut in_degree = vec![0usize; scc_count];
-
-        for outs in &dag {
-            for &v in outs {
-                in_degree[v] += 1;
-            }
-        }
-
-        // Process in topological order using Kahn's algorithm
-        let mut queue: Vec<usize> = (0..scc_count).filter(|&i| in_degree[i] == 0).collect();
-        queue.sort_by_key(|&scc_idx| sccs[scc_idx].iter().min().copied().unwrap_or(usize::MAX));
-
-        let mut idx = 0;
-        while idx < queue.len() {
-            let s = queue[idx];
-            idx += 1;
-
-            // Layer is 1 + max of predecessor layers
-            if let Some(max_pred) = preds[s].iter().map(|&p| layer[p]).max() {
-                layer[s] = max_pred + 1;
-            }
-
-            // Add successors with no remaining predecessors
-            for &v in &dag[s] {
-                in_degree[v] -= 1;
-                if in_degree[v] == 0 {
-                    queue.push(v);
-                }
-            }
-        }
-
-        layer
     }
 
     /// Builds conflict graph for belts within a layer.
@@ -3095,13 +3026,37 @@ fn tarjan_scc(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
     sccs
 }
 
-/// Topologically sorts SCCs and returns indices in execution order.
-fn topological_sort_sccs(graph: &[Vec<usize>], sccs: &[Vec<usize>]) -> Vec<usize> {
+/// Result of SCC analysis on the condensation DAG.
+///
+/// Contains all the information needed for both execution order flattening
+/// and batch schedule construction, computed in a single BFS traversal.
+struct SccAnalysis {
+    /// Mapping from vertex index to SCC index.
+    vertex_to_scc: Vec<usize>,
+    /// Topologically sorted SCC indices (deterministic by min vertex ID).
+    sorted_sccs: Vec<usize>,
+    /// Layer index for each SCC (longest-path from sources).
+    scc_layers: Vec<usize>,
+}
+
+/// Analyzes the SCC condensation DAG in a single BFS traversal.
+///
+/// Builds the condensation DAG once, then runs a modified Kahn's algorithm
+/// that simultaneously computes:
+/// - Topological order of SCCs (deterministic by minimum vertex ID)
+/// - Layer assignment for each SCC (longest-path from sources)
+///
+/// Returns `None` if there are no SCCs (empty graph).
+fn analyze_scc_dag(graph: &[Vec<usize>], sccs: &[Vec<usize>]) -> Option<SccAnalysis> {
     if sccs.is_empty() {
-        return Vec::new();
+        return None;
     }
 
-    // Build mapping from vertex to SCC index
+    use std::collections::VecDeque;
+
+    let scc_count = sccs.len();
+
+    // 1. Build vertex_to_scc mapping (once)
     let mut vertex_to_scc = vec![0usize; graph.len()];
     for (scc_idx, scc) in sccs.iter().enumerate() {
         for &v in scc {
@@ -3109,67 +3064,72 @@ fn topological_sort_sccs(graph: &[Vec<usize>], sccs: &[Vec<usize>]) -> Vec<usize
         }
     }
 
-    // Build condensation DAG (edges between SCCs)
-    let scc_count = sccs.len();
-    let mut condensation: Vec<HashSet<usize>> = vec![HashSet::new(); scc_count];
-    let mut in_degree = vec![0usize; scc_count];
-
+    // 2. Build condensation DAG and predecessor list (once)
+    let mut dag: Vec<HashSet<usize>> = vec![HashSet::new(); scc_count];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
     for (v, neighbors) in graph.iter().enumerate() {
         let v_scc = vertex_to_scc[v];
         for &w in neighbors {
             let w_scc = vertex_to_scc[w];
-            if v_scc != w_scc && !condensation[v_scc].contains(&w_scc) {
-                condensation[v_scc].insert(w_scc);
-                in_degree[w_scc] += 1;
+            if v_scc != w_scc && dag[v_scc].insert(w_scc) {
+                preds[w_scc].push(v_scc);
             }
         }
     }
 
-    // Kahn's algorithm for topological sort using VecDeque
-    use std::collections::VecDeque;
+    // 3. Compute in-degrees
+    let mut in_degree = vec![0usize; scc_count];
+    for succs in &dag {
+        for &s in succs {
+            in_degree[s] += 1;
+        }
+    }
 
+    // 4. Single Kahn's traversal: emit topological order + compute layers
+    let mut scc_layers = vec![0usize; scc_count];
+    let mut sorted_sccs = Vec::with_capacity(scc_count);
+
+    // Initialize queue with sources, sorted by min vertex for determinism
     let mut queue: VecDeque<usize> = (0..scc_count).filter(|&i| in_degree[i] == 0).collect();
-    // Sort initially by first vertex for determinism
     let mut queue_vec: Vec<usize> = queue.drain(..).collect();
     queue_vec.sort_by_key(|&scc_idx| sccs[scc_idx].iter().min().copied().unwrap_or(usize::MAX));
     queue = queue_vec.into_iter().collect();
 
-    let mut result = Vec::with_capacity(scc_count);
-
     while let Some(scc_idx) = queue.pop_front() {
-        result.push(scc_idx);
+        sorted_sccs.push(scc_idx);
 
-        // Collect neighbors and sort for determinism
-        let mut neighbors: Vec<usize> = condensation[scc_idx].iter().copied().collect();
-        neighbors.sort_by_key(|&neighbor_scc| {
-            sccs[neighbor_scc]
-                .iter()
-                .min()
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+        // Layer = 1 + max(predecessor layers)
+        // Since we process in topological order, all predecessors are already finalized
+        if let Some(max_pred) = preds[scc_idx].iter().map(|&p| scc_layers[p]).max() {
+            scc_layers[scc_idx] = max_pred + 1;
+        }
 
-        for neighbor_scc in neighbors {
-            in_degree[neighbor_scc] -= 1;
-            if in_degree[neighbor_scc] == 0 {
+        // Collect successors and sort for determinism
+        let mut successors: Vec<usize> = dag[scc_idx].iter().copied().collect();
+        successors
+            .sort_by_key(|&succ_scc| sccs[succ_scc].iter().min().copied().unwrap_or(usize::MAX));
+
+        for succ_scc in successors {
+            in_degree[succ_scc] -= 1;
+            if in_degree[succ_scc] == 0 {
                 // Insert in sorted position for determinism
                 let insert_pos = queue
                     .iter()
                     .position(|&q_scc| {
                         sccs[q_scc].iter().min().copied().unwrap_or(usize::MAX)
-                            > sccs[neighbor_scc]
-                                .iter()
-                                .min()
-                                .copied()
-                                .unwrap_or(usize::MAX)
+                            > sccs[succ_scc].iter().min().copied().unwrap_or(usize::MAX)
                     })
                     .unwrap_or(queue.len());
-                queue.insert(insert_pos, neighbor_scc);
+                queue.insert(insert_pos, succ_scc);
             }
         }
     }
 
-    result
+    Some(SccAnalysis {
+        vertex_to_scc,
+        sorted_sccs,
+        scc_layers,
+    })
 }
 
 // =============================================================================
