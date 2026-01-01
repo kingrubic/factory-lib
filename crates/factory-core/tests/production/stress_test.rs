@@ -28,6 +28,7 @@
 //! - Power network management across segments
 //! - Complex item flow graphs
 
+use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
@@ -441,20 +442,20 @@ fn stress_test_dense_world() {
         // Segment 1 storage → Segment 3 merger input 0
         world.connect_segments(
             seg_1_id,
-            factory_types::NodeId::Storage(storage_id),
+            BufferedNodeId::Storage(storage_id),
             0, // output index
             seg_3_id,
-            factory_types::NodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
             0, // input index
         );
 
         // Segment 2 storage → Segment 3 merger input 1
         world.connect_segments(
             seg_2_id,
-            factory_types::NodeId::Storage(storage_id),
+            BufferedNodeId::Storage(storage_id),
             0, // output index
             seg_3_id,
-            factory_types::NodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
             1, // input index
         );
     }

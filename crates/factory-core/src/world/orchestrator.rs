@@ -8,7 +8,9 @@ use crate::drone::messages::{
 };
 use crate::drone::station::StationConfig;
 use crate::drone::{DroneNetwork, StationArrays};
-use crate::execution::{CrossSegmentEdge, CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool};
+use crate::execution::{
+    BufferedNodeId, CrossSegmentEdge, CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool,
+};
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
 use std::sync::{Arc, Mutex};
@@ -288,25 +290,33 @@ impl World {
     /// the source node will be transferred to the destination node. The destination
     /// segment must run after the source segment (wave ordering).
     ///
+    /// Only [`BufferedNodeId`] endpoints (Factory, Storage) can participate in
+    /// cross-segment edges because they have buffered connections that can
+    /// accept/emit stacks. Routers and StationSlots are rejected at compile time.
+    ///
     /// Returns the edge ID for later disconnection.
     pub fn connect_segments(
         &mut self,
         from_segment: SegmentId,
-        from_node: factory_types::NodeId,
+        from_node: BufferedNodeId,
         from_output_idx: usize,
         to_segment: SegmentId,
-        to_node: factory_types::NodeId,
+        to_node: BufferedNodeId,
         to_input_idx: usize,
     ) -> CrossSegmentEdgeId {
         // Skip validation for storage nodes - they can have multiple connections
-        let from_is_factory = matches!(from_node, factory_types::NodeId::Factory(_));
-        let to_is_factory = matches!(to_node, factory_types::NodeId::Factory(_));
+        let from_is_factory = matches!(from_node, BufferedNodeId::Factory(_));
+        let to_is_factory = matches!(to_node, BufferedNodeId::Factory(_));
+
+        // Convert to NodeId for GraphNode comparison
+        let from_node_id: factory_types::NodeId = from_node.into();
+        let to_node_id: factory_types::NodeId = to_node.into();
 
         // Validate: the output is not already used by an internal edge in the source segment
         // (only for factory outputs - storage can have multiple outputs)
         if from_is_factory && let Some(segment_arc) = self.segments.get(from_segment.0) {
             let segment = segment_arc.lock().unwrap();
-            let from_graph_node: GraphNode = from_node.into();
+            let from_graph_node: GraphNode = from_node_id.into();
             for edge in segment.graph_edges() {
                 if edge.from.kind.is_output()
                     && edge.from.node == from_graph_node
@@ -326,7 +336,7 @@ impl World {
         // (only for factory inputs - storage can have multiple inputs)
         if to_is_factory && let Some(segment_arc) = self.segments.get(to_segment.0) {
             let segment = segment_arc.lock().unwrap();
-            let to_graph_node: GraphNode = to_node.into();
+            let to_graph_node: GraphNode = to_node_id.into();
             for edge in segment.graph_edges() {
                 if edge.to.kind.is_input()
                     && edge.to.node == to_graph_node
@@ -1447,7 +1457,7 @@ mod tests {
     #[test]
     fn cross_segment_item_transfer() {
         use crate::logistics::Storage;
-        use factory_types::{NodeId, StorageId};
+        use factory_types::StorageId;
 
         let mut world = World::new();
 
@@ -1487,10 +1497,10 @@ mod tests {
         // Connect factory output (segment 0) to storage input (segment 1)
         let _edge_id = world.connect_segments(
             segment_0_id,
-            NodeId::Factory(FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0, // output index 0
             segment_1_id,
-            NodeId::Storage(StorageId::new(0, 0)),
+            BufferedNodeId::Storage(StorageId::new(0, 0)),
             0, // input index 0
         );
 
@@ -1719,7 +1729,7 @@ mod tests {
     #[test]
     fn remove_segment_removes_cross_segment_edges() {
         use crate::logistics::Storage;
-        use factory_types::{NodeId, StorageId};
+        use factory_types::StorageId;
 
         let mut world = World::new();
 
@@ -1759,10 +1769,10 @@ mod tests {
         // Connect factory output (segment 0) to storage input (segment 1)
         world.connect_segments(
             segment_0_id,
-            NodeId::Factory(FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
             segment_1_id,
-            NodeId::Storage(StorageId::new(0, 0)),
+            BufferedNodeId::Storage(StorageId::new(0, 0)),
             0,
         );
 

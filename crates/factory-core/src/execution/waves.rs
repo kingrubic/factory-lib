@@ -3,6 +3,20 @@
 //! Segments are grouped into "waves" based on belt dependencies. Segments in the
 //! same wave can execute in parallel, while waves must execute sequentially.
 //!
+//! # Cross-Segment Edges
+//!
+//! Cross-segment edges connect nodes in different segments via buffered item transfer.
+//! Only nodes with buffered connections can participate:
+//!
+//! - **Factory**: Has `BufferedInputConnection` and `BufferedOutputConnection`
+//! - **Storage**: Has internal item buffers
+//!
+//! These are represented by [`BufferedNodeId`]. The following node types CANNOT
+//! participate in cross-segment edges:
+//!
+//! - **Router**: Operates directly on belt references (segment-internal only)
+//! - **StationSlot**: Uses drone logistics with 1-tick latency (separate transport)
+//!
 //! # Design
 //!
 //! - **Same-tick belt propagation**: Items cross segment boundaries within a single tick
@@ -16,8 +30,79 @@
 use std::collections::VecDeque;
 
 use crate::logistics::Stack;
-use factory_types::NodeId;
-use factory_types::{CrossSegmentEdgeId, SegmentId};
+use crate::production::FactoryId;
+use factory_types::{CrossSegmentEdgeId, NodeId, SegmentId, StorageId};
+
+// =============================================================================
+// BufferedNodeId - Type-safe cross-segment endpoints
+// =============================================================================
+
+/// A node ID restricted to types with buffered connections.
+///
+/// Only Factory and Storage nodes can participate in cross-segment edges because:
+/// - They have buffered input/output connections that can accept/emit stacks
+/// - Routers operate on raw belts (segment-internal only)
+/// - StationSlots use drone logistics (separate transport mechanism)
+///
+/// This provides compile-time enforcement that cross-segment edges only connect
+/// valid endpoint types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferedNodeId {
+    Factory(FactoryId),
+    Storage(StorageId),
+}
+
+impl From<FactoryId> for BufferedNodeId {
+    fn from(id: FactoryId) -> Self {
+        BufferedNodeId::Factory(id)
+    }
+}
+
+impl From<StorageId> for BufferedNodeId {
+    fn from(id: StorageId) -> Self {
+        BufferedNodeId::Storage(id)
+    }
+}
+
+impl From<BufferedNodeId> for NodeId {
+    fn from(id: BufferedNodeId) -> Self {
+        match id {
+            BufferedNodeId::Factory(id) => NodeId::Factory(id),
+            BufferedNodeId::Storage(id) => NodeId::Storage(id),
+        }
+    }
+}
+
+/// Error when attempting to convert an invalid NodeId to BufferedNodeId.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidBufferedNode;
+
+impl std::fmt::Display for InvalidBufferedNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "only Factory and Storage nodes can be cross-segment endpoints"
+        )
+    }
+}
+
+impl std::error::Error for InvalidBufferedNode {}
+
+impl TryFrom<NodeId> for BufferedNodeId {
+    type Error = InvalidBufferedNode;
+
+    fn try_from(node: NodeId) -> Result<Self, Self::Error> {
+        match node {
+            NodeId::Factory(id) => Ok(BufferedNodeId::Factory(id)),
+            NodeId::Storage(id) => Ok(BufferedNodeId::Storage(id)),
+            NodeId::StationSlot(_, _) | NodeId::Router(_) => Err(InvalidBufferedNode),
+        }
+    }
+}
+
+// =============================================================================
+// CrossSegmentEdge
+// =============================================================================
 
 /// A belt connection crossing segment boundaries.
 ///
@@ -31,11 +116,11 @@ pub struct CrossSegmentEdge {
     /// Destination segment.
     pub to_segment: SegmentId,
     /// Source node (Factory or Storage output).
-    pub from_node: NodeId,
+    pub from_node: BufferedNodeId,
     /// Which output connection on the source node.
     pub from_output_idx: usize,
     /// Destination node (Factory or Storage input).
-    pub to_node: NodeId,
+    pub to_node: BufferedNodeId,
     /// Which input connection on the destination node.
     pub to_input_idx: usize,
     /// Buffer for items in transit (transferred at wave start).
@@ -47,9 +132,9 @@ impl CrossSegmentEdge {
     pub fn new(
         from_segment: SegmentId,
         to_segment: SegmentId,
-        from_node: NodeId,
+        from_node: BufferedNodeId,
         from_output_idx: usize,
-        to_node: NodeId,
+        to_node: BufferedNodeId,
         to_input_idx: usize,
     ) -> Self {
         Self {
@@ -281,9 +366,9 @@ mod tests {
         CrossSegmentEdge::new(
             SegmentId(from),
             SegmentId(to),
-            NodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
             0,
-            NodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
             0,
         )
     }

@@ -44,4 +44,4 @@ pub use thread_pool::ThreadPool;
 
 // Wave-based parallel execution
 pub use factory_types::CrossSegmentEdgeId;
-pub use waves::{CrossSegmentEdge, SegmentDependencyGraph};
+pub use waves::{BufferedNodeId, CrossSegmentEdge, InvalidBufferedNode, SegmentDependencyGraph};

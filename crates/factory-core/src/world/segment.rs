@@ -3,8 +3,8 @@ use crate::drone::station::StationConfig;
 use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
 use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
-    BatchType, ComponentId, ConnectionIdentity, ExecutionStep, LayerStep, SccBlock, WakeEvent,
-    WakeQueue, partition_into_batches,
+    BatchType, BufferedNodeId, ComponentId, ConnectionIdentity, ExecutionStep, LayerStep, SccBlock,
+    WakeEvent, WakeQueue, partition_into_batches,
 };
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
@@ -2871,12 +2871,12 @@ impl Segment {
     /// destination segment via a cross-segment edge.
     pub fn accept_cross_segment_input(
         &mut self,
-        to_node: NodeId,
+        to_node: BufferedNodeId,
         to_input_idx: usize,
         stack: crate::logistics::Stack,
     ) {
         match to_node {
-            NodeId::Factory(fid) => {
+            BufferedNodeId::Factory(fid) => {
                 if let Some(conn) = self.factory_arrays.input_connection_mut(fid, to_input_idx) {
                     // Try to accept the stack into the input connection
                     if conn.accept_stack(&stack) {
@@ -2885,7 +2885,7 @@ impl Segment {
                     }
                 }
             }
-            NodeId::Storage(sid) => {
+            BufferedNodeId::Storage(sid) => {
                 if let Some(storage) = self.storages.get_mut(sid.idx()) {
                     // Push items into storage
                     // Note: Storage::push takes u16, so cap multiplicity and use saturating ops
@@ -2894,10 +2894,6 @@ impl Segment {
                     storage.push(stack.item_type, total_items);
                 }
             }
-            // Station slots use drone logistics, not belt cross-segment connections
-            NodeId::StationSlot(_, _) => {}
-            // Routers don't have cross-segment connections (they're internal to segments)
-            NodeId::Router(_) => {}
         }
     }
 
@@ -2909,11 +2905,11 @@ impl Segment {
     /// Returns `Some(stack)` if items were available, `None` otherwise.
     pub fn take_cross_segment_output(
         &mut self,
-        from_node: NodeId,
+        from_node: BufferedNodeId,
         from_output_idx: usize,
     ) -> Option<crate::logistics::Stack> {
         match from_node {
-            NodeId::Factory(fid) => {
+            BufferedNodeId::Factory(fid) => {
                 if let Some(conn) = self
                     .factory_arrays
                     .output_connection_mut(fid, from_output_idx)
@@ -2925,7 +2921,7 @@ impl Segment {
                 }
                 None
             }
-            NodeId::Storage(sid) => {
+            BufferedNodeId::Storage(sid) => {
                 if let Some(storage) = self.storages.get_mut(sid.idx()) {
                     // Pull items from storage
                     let stack_size = 1;
@@ -2937,10 +2933,6 @@ impl Segment {
                 }
                 None
             }
-            // Station slots use drone logistics, not belt cross-segment connections
-            NodeId::StationSlot(_, _) => None,
-            // Routers don't have cross-segment connections (they're internal to segments)
-            NodeId::Router(_) => None,
         }
     }
 }

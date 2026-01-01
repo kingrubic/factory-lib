@@ -18,6 +18,7 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
+use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
@@ -661,20 +662,20 @@ fn main() {
         // Segment 1 storage -> Segment 3 merger input 0
         world.connect_segments(
             seg_1_id,
-            factory_types::NodeId::Storage(storage_id),
+            BufferedNodeId::Storage(storage_id),
             0,
             seg_3_id,
-            factory_types::NodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
             0,
         );
 
         // Segment 2 storage -> Segment 3 merger input 1
         world.connect_segments(
             seg_2_id,
-            factory_types::NodeId::Storage(storage_id),
+            BufferedNodeId::Storage(storage_id),
             0,
             seg_3_id,
-            factory_types::NodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
             1,
         );
     }
