@@ -239,3 +239,32 @@ let (output_conn, input_conn) = factory_arrays.connection_pair_mut(
     to_id, to_index,
 );
 ```
+
+## MCP Tools Available
+
+### Memory (Knowledge Graph)
+Use the memory tools to maintain persistent notes about this codebase:
+- **Store** architectural decisions, patterns, conventions, and gotchas as entities
+- **Retrieve** relevant memories before major work to inform your approach
+- Entity types to use: `Module`, `Convention`, `Decision`, `Gotcha`, `Pattern`, `Dependency`
+- Create relations between entities (e.g., `AuthModule DEPENDS_ON DatabaseModule`)
+
+When you discover something important about this codebase that would be useful to remember across sessions, store it. Keep it up to date and timestamp learnings so we can review old knowledge and either prune it or mark it as still valid. 
+
+### rust-analyzer
+Use rust-analyzer tools for accurate Rust code intelligence:
+- `get_hover` - Get type info and docs for symbols
+- `find_definition` - Jump to where something is defined
+- `find_references` - Find all usages of a symbol
+- `get_diagnostics` - Get compiler errors/warnings for a file
+
+Prefer these over guessing at types or searching manually.
+
+### tree-sitter
+Use tree-sitter for structural code analysis:
+- Register this project before use: `register_project`
+- `get_file_symbols` - List all functions, structs, etc in a file
+- `run_query` - Find patterns across the codebase
+- `search_project` - Text search with structural context
+
+Use for refactoring tasks that need to understand code structure across multiple files.

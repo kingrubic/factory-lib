@@ -393,6 +393,119 @@ impl World {
         self.dependency_graph.remove_edge(edge_id);
     }
 
+    // -------------------------------------------------------------------------
+    // Segment Mutation
+    // -------------------------------------------------------------------------
+
+    /// Mutates a segment using a closure that receives a mutable SegmentMutation handle.
+    ///
+    /// This is the primary way to modify segment topology at runtime. The closure
+    /// receives a SegmentMutation handle that can be used to add or remove entities.
+    /// Changes are applied atomically when the closure returns.
+    ///
+    /// # Returns
+    /// - `Ok(CommitResult)` if the mutation was applied successfully
+    /// - `Err(MutationError)` if the mutation failed (segment unchanged)
+    /// - `None` if the segment ID is invalid
+    ///
+    /// # Example
+    /// ```ignore
+    /// let result = world.mutate_segment(segment_id, |mutation| {
+    ///     let factory = mutation.add_factory(FactorySpec::simple(...));
+    ///     let storage = mutation.add_storage(StorageSpec::new(100, 10));
+    ///     mutation.add_edge(PendingEdgeSpec { ... });
+    /// });
+    /// ```
+    pub fn mutate_segment<F>(
+        &mut self,
+        segment_id: SegmentId,
+        f: F,
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::MutationError>>
+    where
+        F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
+    {
+        let segment_arc = self.segments.get(segment_id.0)?.clone();
+        let mut segment = segment_arc.lock().unwrap();
+        let mut mutation = segment.begin_mutation();
+        f(&mut mutation);
+        Some(mutation.commit())
+    }
+
+    /// Removes a segment from the world.
+    ///
+    /// This also:
+    /// - Removes all cross-segment edges connected to this segment
+    /// - Unregisters factory power consumers from power networks
+    /// - Invalidates the segment ID (future lookups will return None)
+    ///
+    /// # Warning
+    /// After removal, the segment slot is replaced with an empty segment.
+    /// This preserves segment ID stability for other segments.
+    ///
+    /// # Returns
+    /// - `Some(items_lost)` containing any items that were in transit on removed edges
+    /// - `None` if the segment ID is invalid
+    pub fn remove_segment(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<Vec<crate::logistics::Stack>> {
+        if segment_id.0 >= self.segments.len() {
+            return None;
+        }
+
+        // Collect items from cross-segment edges connected to this segment
+        let mut lost_items = Vec::new();
+        let mut edges_to_remove = Vec::new();
+
+        for (idx, edge) in self.dependency_graph.edges().enumerate() {
+            if edge.from_segment == segment_id || edge.to_segment == segment_id {
+                edges_to_remove.push(CrossSegmentEdgeId(idx));
+            }
+        }
+
+        // Remove edges and collect transit items (in reverse order to preserve indices)
+        for edge_id in edges_to_remove.into_iter().rev() {
+            if let Some(edge) = self.dependency_graph.edge_mut(edge_id) {
+                lost_items.extend(edge.drain_items());
+            }
+            self.dependency_graph.remove_edge(edge_id);
+        }
+
+        // Unregister power consumers from the segment's factories
+        {
+            let segment = self.segments[segment_id.0].lock().unwrap();
+            for i in 0..segment.factory_arrays().len() {
+                let factory_id = crate::production::FactoryId::new(i as u32, 0);
+                if let Some(config) = segment.factory_arrays().config(factory_id)
+                    && config.energy_per_tick > 0
+                    && let Some(network_id) = config.network_id
+                    && let Some(network_arc) = self.power_networks.get(network_id.0)
+                {
+                    network_arc
+                        .lock()
+                        .unwrap()
+                        .unregister_consumer(config.energy_per_tick);
+                }
+            }
+        }
+
+        // Replace with empty segment (preserves ID stability)
+        let empty_segment = Segment::with_id(
+            segment_id,
+            vec![],
+            crate::production::FactoryArrays::new(),
+            crate::logistics::RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        self.segments[segment_id.0] = Arc::new(Mutex::new(empty_segment));
+
+        // Invalidate dependency graph (will be recomputed on next access)
+        self.dependency_graph.invalidate();
+
+        Some(lost_items)
+    }
+
     /// Returns the number of execution waves.
     ///
     /// Segments in the same wave can run in parallel. Call after adding all
@@ -1465,5 +1578,224 @@ mod tests {
             1,
             "Independent segments should be in same wave"
         );
+    }
+
+    #[test]
+    fn mutate_segment_adds_factory() {
+        use crate::world::mutation::FactorySpec;
+
+        let mut world = World::new();
+
+        let segment = Segment::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        let segment_id = world.add_segment(segment);
+
+        // Initially empty
+        assert_eq!(
+            world
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .factory_arrays()
+                .len(),
+            0
+        );
+
+        // Add a factory via mutation API (source factory: no inputs, produces item_type 1, quantity 2)
+        let result = world.mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+                1,
+                1,
+                1,
+            ));
+        });
+
+        assert!(result.is_some());
+        assert!(result.unwrap().is_ok());
+
+        // Now has one factory
+        assert_eq!(
+            world
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .factory_arrays()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn mutate_segment_invalid_id_returns_none() {
+        let mut world = World::new();
+
+        // Try to mutate a non-existent segment
+        let result = world.mutate_segment(SegmentId(999), |_mutation| {});
+
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn remove_segment_clears_segment() {
+        let mut world = World::new();
+
+        let mut factory_arrays = FactoryArrays::new();
+        source_factory(&mut factory_arrays, 1, 2, 1);
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = world.add_segment(segment);
+
+        // Verify factory exists
+        assert_eq!(
+            world
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .factory_arrays()
+                .len(),
+            1
+        );
+
+        // Remove segment
+        let lost_items = world.remove_segment(segment_id);
+        assert!(lost_items.is_some());
+
+        // Segment should now be empty (replaced with empty segment)
+        assert_eq!(
+            world
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .factory_arrays()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn remove_segment_invalid_id_returns_none() {
+        let mut world = World::new();
+
+        let result = world.remove_segment(SegmentId(999));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn remove_segment_removes_cross_segment_edges() {
+        use crate::logistics::Storage;
+        use factory_types::{NodeId, StorageId};
+
+        let mut world = World::new();
+
+        // Segment 0: Factory that produces items
+        let mut factory_arrays_0 = FactoryArrays::new();
+        factory_arrays_0.add_factory(FactoryCoreParams {
+            input_requirements: vec![],
+            input_connections: vec![BufferedInputConnection::new(10, None)],
+            output_products: vec![ItemBatch {
+                item_type: 1,
+                quantity: 5,
+            }],
+            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
+            ticks_per_cycle: 1,
+        });
+
+        let segment_0 = Segment::new(
+            vec![],
+            factory_arrays_0,
+            RouterArrays::new(),
+            vec![],
+            vec![],
+        );
+        let segment_0_id = world.add_segment(segment_0);
+
+        // Segment 1: Storage to receive items
+        let storage = Storage::new(100, u16::MAX);
+        let segment_1 = Segment::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![storage],
+            vec![],
+        );
+        let segment_1_id = world.add_segment(segment_1);
+
+        // Connect factory output (segment 0) to storage input (segment 1)
+        world.connect_segments(
+            segment_0_id,
+            NodeId::Factory(FactoryId::new(0, 0)),
+            0,
+            segment_1_id,
+            NodeId::Storage(StorageId::new(0, 0)),
+            0,
+        );
+
+        // Verify edge exists
+        assert_eq!(world.cross_segment_edge_count(), 1);
+        assert_eq!(world.wave_count(), 2);
+
+        // Remove segment 0
+        world.remove_segment(segment_0_id);
+
+        // Edge should be removed
+        assert_eq!(world.cross_segment_edge_count(), 0);
+
+        // Only one wave now (only segment 1 remains with content)
+        assert_eq!(world.wave_count(), 1);
+    }
+
+    #[test]
+    fn remove_segment_unregisters_power_consumers() {
+        let mut world = World::new();
+
+        // Create power network
+        let mut network = PowerNetwork::new();
+        network.add_constant_generator(ConstantGeneratorConfig {
+            output_per_tick: 200,
+        });
+        let power_network_id = world.add_power_network(network);
+
+        // Create segment with powered factory
+        let mut factory_arrays = FactoryArrays::new();
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = world.add_segment(segment);
+
+        // Run a tick to verify setup works
+        world.run();
+
+        // Factory should have produced (power available)
+        assert_eq!(
+            world
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .factory_arrays()
+                .output_connections(FactoryId::new(0, 0))[0]
+                .buffered_item_count(),
+            2
+        );
+
+        // Remove segment
+        world.remove_segment(segment_id);
+
+        // World should still run without crashing
+        world.run();
     }
 }

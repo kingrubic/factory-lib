@@ -177,6 +177,13 @@ impl SegmentDependencyGraph {
         self.dirty
     }
 
+    /// Marks the graph as dirty, forcing recomputation on next access.
+    ///
+    /// Use this when segment topology changes (e.g., segment removal).
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
     /// Ensures waves are computed for the given segment count.
     ///
     /// If the graph is dirty or segment count changed, recomputes waves.
