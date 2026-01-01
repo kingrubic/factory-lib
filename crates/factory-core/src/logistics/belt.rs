@@ -1,6 +1,7 @@
 use crate::execution::{SleepState, WakeEvent, WakeQueue};
 use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::utils::PackedBitmap;
 use factory_types::{BeltId, ITEM_SIZE, Ticks};
 use std::collections::VecDeque;
 
@@ -1780,6 +1781,16 @@ mod tests {
 /// Indexed by BeltId.0 (dense indices within segment).
 #[derive(Debug, Default)]
 pub struct BeltSleepArrays {
+    // === TOMBSTONE TRACKING ===
+    /// Whether each slot is alive (not removed). Used for validity checks.
+    is_alive: PackedBitmap,
+    /// Generation counter per slot. Incremented on removal for ABA protection.
+    generations: Vec<u32>,
+    /// Number of dead (tombstoned) slots. Used to trigger compaction.
+    dead_count: usize,
+    /// Free list of reusable slot indices (from removed belts).
+    free_list: Vec<u32>,
+
     // === HOT PATH ===
     /// SleepState.is_awake - checked every tick
     is_awake: Vec<bool>,
@@ -1808,7 +1819,14 @@ impl BeltSleepArrays {
     }
 
     /// Adds a belt's sleep state (starts awake).
+    ///
+    /// Note: Unlike FactoryArrays/RouterArrays, this doesn't do slot reuse
+    /// because Belt storage is managed separately in Segment::belts.
     pub fn add(&mut self) {
+        let idx = self.is_awake.len();
+        self.is_alive.resize(idx + 1);
+        self.is_alive.set(idx);
+        self.generations.push(0);
         self.is_awake.push(true);
         self.wake_at_tick.push(None);
         self.last_computed_tick.push(0);
@@ -1821,9 +1839,54 @@ impl BeltSleepArrays {
         wake_at_tick: Option<Ticks>,
         last_computed_tick: Ticks,
     ) {
+        let idx = self.is_awake.len();
+        self.is_alive.resize(idx + 1);
+        self.is_alive.set(idx);
+        self.generations.push(0);
         self.is_awake.push(is_awake);
         self.wake_at_tick.push(wake_at_tick);
         self.last_computed_tick.push(last_computed_tick);
+    }
+
+    // === Tombstone Methods ===
+
+    /// Returns whether a belt ID is valid (alive with matching generation).
+    #[inline]
+    pub fn is_valid(&self, id: BeltId) -> bool {
+        let idx = id.idx();
+        if idx >= self.generations.len() {
+            return false;
+        }
+        self.is_alive.get(idx) && self.generations[idx] == id.generation
+    }
+
+    /// Removes a belt, marking it as a tombstone.
+    ///
+    /// Returns `true` if the belt was removed, `false` if the ID was invalid.
+    /// Note: The actual Belt in Segment::belts must also be handled separately.
+    pub fn remove(&mut self, id: BeltId) -> bool {
+        if !self.is_valid(id) {
+            return false;
+        }
+        let idx = id.idx();
+        self.is_alive.clear_bit(idx);
+        self.is_awake[idx] = false;
+        self.wake_at_tick[idx] = None;
+        self.dead_count += 1;
+        self.free_list.push(id.index);
+        true
+    }
+
+    /// Returns the number of tombstoned (dead) slots.
+    #[inline]
+    pub fn dead_count(&self) -> usize {
+        self.dead_count
+    }
+
+    /// Returns the number of alive belts.
+    #[inline]
+    pub fn alive_count(&self) -> usize {
+        self.len().saturating_sub(self.dead_count)
     }
 
     /// Returns whether a belt is awake.

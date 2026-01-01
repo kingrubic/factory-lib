@@ -117,6 +117,7 @@
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
 use crate::logistics::{Belt, BeltId, Stack};
+use crate::utils::PackedBitmap;
 use factory_types::{ITEM_SIZE, RouterId};
 
 /// Router execution state for batch classification.
@@ -185,6 +186,16 @@ pub struct RouterClassificationResult {
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct RouterArrays {
+    // === TOMBSTONE TRACKING ===
+    /// Whether each slot is alive (not removed). Used for validity checks.
+    is_alive: PackedBitmap,
+    /// Generation counter per slot. Incremented on removal for ABA protection.
+    generations: Vec<u32>,
+    /// Number of dead (tombstoned) slots. Used to trigger compaction.
+    dead_count: usize,
+    /// Free list of reusable slot indices (from removed routers).
+    free_list: Vec<u32>,
+
     // === HOT PATH (every tick) ===
     /// Wake state - checked every tick to skip sleeping routers
     is_awake: Vec<bool>,
@@ -222,6 +233,9 @@ impl RouterArrays {
 
     /// Adds a router's execution state to the arrays.
     /// Returns the RouterId for the new entry.
+    ///
+    /// If there are tombstoned slots available, one will be reused with an
+    /// incremented generation. Otherwise, a new slot is appended.
     pub fn add(
         &mut self,
         priority_input_belts: Vec<BeltId>,
@@ -229,18 +243,43 @@ impl RouterArrays {
         priority_output_belts: Vec<BeltId>,
         rr_output_belts: Vec<BeltId>,
     ) -> RouterId {
-        let id = RouterId::new(self.is_awake.len() as u32, 0);
-        self.is_awake.push(true); // Start awake
-        self.priority_input_belts.push(priority_input_belts);
-        self.rr_input_belts.push(rr_input_belts);
-        self.priority_output_belts.push(priority_output_belts);
-        self.rr_output_belts.push(rr_output_belts);
-        self.input_rr_indices.push(0);
-        self.output_rr_indices.push(0);
-        id
+        if let Some(reuse_idx) = self.free_list.pop() {
+            // Reuse a tombstoned slot
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.is_awake[idx] = true;
+            self.priority_input_belts[idx] = priority_input_belts;
+            self.rr_input_belts[idx] = rr_input_belts;
+            self.priority_output_belts[idx] = priority_output_belts;
+            self.rr_output_belts[idx] = rr_output_belts;
+            self.input_rr_indices[idx] = 0;
+            self.output_rr_indices[idx] = 0;
+            self.dead_count -= 1;
+            RouterId::new(reuse_idx, generation)
+        } else {
+            // Append new slot
+            let idx = self.is_awake.len();
+            let id = RouterId::new(idx as u32, 0);
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.is_awake.push(true); // Start awake
+            self.priority_input_belts.push(priority_input_belts);
+            self.rr_input_belts.push(rr_input_belts);
+            self.priority_output_belts.push(priority_output_belts);
+            self.rr_output_belts.push(rr_output_belts);
+            self.input_rr_indices.push(0);
+            self.output_rr_indices.push(0);
+            id
+        }
     }
 
     /// Adds a router with specified round-robin indices. Used for deserialization.
+    ///
+    /// Note: This always appends (no slot reuse) since it's used for
+    /// restoring serialized state where indices must be preserved.
     #[allow(clippy::too_many_arguments)]
     pub fn add_with_state(
         &mut self,
@@ -252,7 +291,11 @@ impl RouterArrays {
         output_rr_index: usize,
         is_awake: bool,
     ) -> RouterId {
-        let id = RouterId::new(self.is_awake.len() as u32, 0);
+        let idx = self.is_awake.len();
+        let id = RouterId::new(idx as u32, 0);
+        self.is_alive.resize(idx + 1);
+        self.is_alive.set(idx);
+        self.generations.push(0);
         self.is_awake.push(is_awake);
         self.priority_input_belts.push(priority_input_belts);
         self.rr_input_belts.push(rr_input_belts);
@@ -261,6 +304,46 @@ impl RouterArrays {
         self.input_rr_indices.push(input_rr_index);
         self.output_rr_indices.push(output_rr_index);
         id
+    }
+
+    // === Tombstone Methods ===
+
+    /// Returns whether a router ID is valid (alive with matching generation).
+    #[inline]
+    pub fn is_valid(&self, id: RouterId) -> bool {
+        let idx = id.idx();
+        if idx >= self.generations.len() {
+            return false;
+        }
+        self.is_alive.get(idx) && self.generations[idx] == id.generation
+    }
+
+    /// Removes a router, marking it as a tombstone.
+    ///
+    /// Returns `true` if the router was removed, `false` if the ID was invalid.
+    /// The slot will be reused by future `add()` calls.
+    pub fn remove(&mut self, id: RouterId) -> bool {
+        if !self.is_valid(id) {
+            return false;
+        }
+        let idx = id.idx();
+        self.is_alive.clear_bit(idx);
+        self.is_awake[idx] = false;
+        self.dead_count += 1;
+        self.free_list.push(id.index);
+        true
+    }
+
+    /// Returns the number of tombstoned (dead) slots.
+    #[inline]
+    pub fn dead_count(&self) -> usize {
+        self.dead_count
+    }
+
+    /// Returns the number of alive routers.
+    #[inline]
+    pub fn alive_count(&self) -> usize {
+        self.len().saturating_sub(self.dead_count)
     }
 
     // === Sleep State Methods ===

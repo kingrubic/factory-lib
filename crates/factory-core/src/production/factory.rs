@@ -1,6 +1,7 @@
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
 use crate::power::{POWER_SHIFT, PowerNetworkId};
+use crate::utils::PackedBitmap;
 use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Ticks};
 
 // === Wake Wheel Constants ===
@@ -95,6 +96,16 @@ pub struct FactoryConfig {
 /// Indexed by FactoryId (dense indices within segment).
 #[derive(Debug, Default)]
 pub struct FactoryArrays {
+    // === TOMBSTONE TRACKING ===
+    /// Whether each slot is alive (not removed). Used for validity checks.
+    is_alive: PackedBitmap,
+    /// Generation counter per slot. Incremented on removal for ABA protection.
+    generations: Vec<u32>,
+    /// Number of dead (tombstoned) slots. Used to trigger compaction.
+    dead_count: usize,
+    /// Free list of reusable slot indices (from removed factories).
+    free_list: Vec<u32>,
+
     // === HOT PATH (every tick) ===
     /// SleepState.is_awake - checked every tick
     is_awake: Vec<bool>,
@@ -148,6 +159,9 @@ impl FactoryArrays {
     /// Adds a factory's execution state to the arrays.
     /// Returns the FactoryId for the new entry.
     ///
+    /// If there are tombstoned slots available, one will be reused with an
+    /// incremented generation. Otherwise, a new slot is appended.
+    ///
     /// # Panics
     /// Panics if `ticks_per_cycle` is 0.
     pub fn add(
@@ -161,20 +175,47 @@ impl FactoryArrays {
             ticks_per_cycle >= 1,
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
         );
-        let id = FactoryId::new(self.is_awake.len() as u32, 0);
-        self.is_awake.push(true); // Start awake
-        self.wake_at_tick.push(None);
-        self.remaining_ticks_in_cycle.push(0);
-        self.last_computed_tick.push(0);
-        self.cycle_wait_ticks.push(ticks_per_cycle - 1);
-        self.input_connections.push(input_connections);
-        self.output_connections.push(output_connections);
-        self.configs.push(config);
-        id
+
+        if let Some(reuse_idx) = self.free_list.pop() {
+            // Reuse a tombstoned slot
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.is_awake[idx] = true;
+            self.wake_at_tick[idx] = None;
+            self.remaining_ticks_in_cycle[idx] = 0;
+            self.last_computed_tick[idx] = 0;
+            self.cycle_wait_ticks[idx] = ticks_per_cycle - 1;
+            self.input_connections[idx] = input_connections;
+            self.output_connections[idx] = output_connections;
+            self.configs[idx] = config;
+            self.dead_count -= 1;
+            FactoryId::new(reuse_idx, generation)
+        } else {
+            // Append new slot
+            let idx = self.is_awake.len();
+            let id = FactoryId::new(idx as u32, 0);
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.is_awake.push(true); // Start awake
+            self.wake_at_tick.push(None);
+            self.remaining_ticks_in_cycle.push(0);
+            self.last_computed_tick.push(0);
+            self.cycle_wait_ticks.push(ticks_per_cycle - 1);
+            self.input_connections.push(input_connections);
+            self.output_connections.push(output_connections);
+            self.configs.push(config);
+            id
+        }
     }
 
     /// Adds a factory with initial runtime state (for deserialization).
     /// Populates wake wheel if there's a scheduled wake.
+    ///
+    /// Note: This always appends (no slot reuse) since it's used for
+    /// restoring serialized state where indices must be preserved.
     ///
     /// # Panics
     /// Panics if `ticks_per_cycle` is 0.
@@ -191,7 +232,11 @@ impl FactoryArrays {
             ticks_per_cycle >= 1,
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
         );
-        let id = FactoryId::new(self.is_awake.len() as u32, 0);
+        let idx = self.is_awake.len();
+        let id = FactoryId::new(idx as u32, 0);
+        self.is_alive.resize(idx + 1);
+        self.is_alive.set(idx);
+        self.generations.push(0);
         self.is_awake.push(sleep_state.is_awake);
         self.wake_at_tick.push(sleep_state.wake_at_tick);
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
@@ -231,6 +276,47 @@ impl FactoryArrays {
     #[inline]
     pub fn clear_awake(&mut self, id: FactoryId) {
         self.set_awake(id, false);
+    }
+
+    // === Tombstone Methods ===
+
+    /// Returns whether a factory ID is valid (alive with matching generation).
+    #[inline]
+    pub fn is_valid(&self, id: FactoryId) -> bool {
+        let idx = id.idx();
+        if idx >= self.generations.len() {
+            return false;
+        }
+        self.is_alive.get(idx) && self.generations[idx] == id.generation
+    }
+
+    /// Removes a factory, marking it as a tombstone.
+    ///
+    /// Returns `true` if the factory was removed, `false` if the ID was invalid.
+    /// The slot will be reused by future `add()` calls.
+    pub fn remove(&mut self, id: FactoryId) -> bool {
+        if !self.is_valid(id) {
+            return false;
+        }
+        let idx = id.idx();
+        self.is_alive.clear_bit(idx);
+        self.is_awake[idx] = false;
+        self.wake_at_tick[idx] = None;
+        self.dead_count += 1;
+        self.free_list.push(id.index);
+        true
+    }
+
+    /// Returns the number of tombstoned (dead) slots.
+    #[inline]
+    pub fn dead_count(&self) -> usize {
+        self.dead_count
+    }
+
+    /// Returns the number of alive factories.
+    #[inline]
+    pub fn alive_count(&self) -> usize {
+        self.len().saturating_sub(self.dead_count)
     }
 
     /// Returns the wake_at_tick for a factory.
