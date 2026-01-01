@@ -361,6 +361,24 @@ impl Segment {
         &self.storages
     }
 
+    /// Adds a storage container to the segment.
+    ///
+    /// Returns the StorageId for the newly added storage.
+    /// This marks the execution order as dirty.
+    pub fn add_storage(&mut self, storage: Storage) -> StorageId {
+        let id = StorageId::new(self.storages.len() as u32, 0);
+        self.storages.push(storage);
+        self.order_dirty = true;
+        id
+    }
+
+    /// Marks the execution order as dirty, requiring recomputation.
+    ///
+    /// This should be called after any topology changes (adding/removing nodes or edges).
+    pub(crate) fn mark_order_dirty(&mut self) {
+        self.order_dirty = true;
+    }
+
     /// Returns a reference to the belts in this segment.
     pub fn belts(&self) -> &[Belt] {
         &self.belts
@@ -1172,7 +1190,7 @@ impl Segment {
         let mut results = Vec::with_capacity(belt_ids.len());
 
         for &bid in belt_ids {
-            if let Some(belt) = self.belts.get_mut(bid.0) {
+            if let Some(belt) = self.belts.get_mut(bid.idx()) {
                 let result: BeltAdvanceResult = belt.advance_internal(1);
                 results.push((bid, result));
             }
@@ -1457,7 +1475,7 @@ impl Segment {
         // === Phase 3: Wake downstream belts ===
         // Deduplicate wake targets
         wake_targets.sort_by_key(|c| match c {
-            ComponentId::Belt(bid) => bid.0,
+            ComponentId::Belt(bid) => bid.idx(),
             _ => usize::MAX,
         });
         wake_targets.dedup();
@@ -1531,7 +1549,7 @@ impl Segment {
     /// Get downstream belts from a factory (O(1) lookup via precomputed index).
     fn factory_downstream_belts(&self, factory_id: FactoryId) -> &[BeltId] {
         self.factory_to_downstream_belts
-            .get(factory_id.0)
+            .get(factory_id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -1539,7 +1557,7 @@ impl Segment {
     /// Get upstream belts to a factory (O(1) lookup via precomputed index).
     fn factory_upstream_belts(&self, factory_id: FactoryId) -> &[BeltId] {
         self.factory_to_upstream_belts
-            .get(factory_id.0)
+            .get(factory_id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -1644,7 +1662,7 @@ impl Segment {
         let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(belt_id);
 
         // Run the belt with SoA method
-        let belt = match self.belts.get_mut(belt_id.0) {
+        let belt = match self.belts.get_mut(belt_id.idx()) {
             Some(b) => b,
             None => return,
         };
@@ -1790,7 +1808,7 @@ impl Segment {
             WakeEvent::NetworkPowerRestored { network } => {
                 // Wake all factories bound to this network
                 for i in 0..self.factory_arrays.len() {
-                    let factory_id = FactoryId(i);
+                    let factory_id = FactoryId::new(i as u32, 0);
                     if let Some(config) = self.factory_arrays.config(factory_id)
                         && config.network_id == Some(network)
                     {
@@ -1855,7 +1873,7 @@ impl Segment {
 
         // Wake belts based on lazy evaluation conditions
         for i in 0..self.belt_sleep_arrays.len() {
-            let bid = BeltId(i);
+            let bid = BeltId::new(i as u32, 0);
             let is_awake = self.belt_sleep_arrays.is_awake(bid);
             let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(bid);
 
@@ -1875,7 +1893,7 @@ impl Segment {
 
         // Wake routers (only is_awake flag, no timed wakes)
         for i in 0..self.router_arrays.len() {
-            let rid = RouterId(i);
+            let rid = RouterId::new(i as u32, 0);
             if self.router_arrays.is_awake(rid)
                 && let Some(idx) = self.router_order_index(rid)
             {
@@ -1975,7 +1993,7 @@ impl Segment {
         self.output_belt_to_router.clear();
 
         for router_idx in 0..self.router_arrays.len() {
-            let rid = RouterId(router_idx);
+            let rid = RouterId::new(router_idx as u32, 0);
             for bid in self.router_arrays.all_input_belts(rid) {
                 self.router_input_belts.insert(bid);
                 self.input_belt_to_router.insert(bid, rid);
@@ -2063,7 +2081,7 @@ impl Segment {
 
         // Convert router belt connections
         for rid in 0..self.router_arrays.len() {
-            let router_id = RouterId(rid);
+            let router_id = RouterId::new(rid as u32, 0);
             let router_node = GraphNode::Router(router_id);
 
             // Priority input belts (belts that feed into router)
@@ -2231,7 +2249,7 @@ impl Segment {
         }
         // Check if belt is output of another router
         for rid in 0..self.router_arrays.len() {
-            let router_id = RouterId(rid);
+            let router_id = RouterId::new(rid as u32, 0);
             if self
                 .router_arrays
                 .all_output_belts(router_id)
@@ -2257,7 +2275,7 @@ impl Segment {
         }
         // Check if belt is input to another router
         for rid in 0..self.router_arrays.len() {
-            let router_id = RouterId(rid);
+            let router_id = RouterId::new(rid as u32, 0);
             if self
                 .router_arrays
                 .all_input_belts(router_id)
@@ -2347,22 +2365,22 @@ impl Segment {
 
         // Add all components as vertices
         for i in 0..self.factory_arrays.len() {
-            let step = ExecutionStep::Node(GraphNode::Factory(FactoryId(i)));
+            let step = ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u32, 0)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
         for i in 0..self.storages.len() {
-            let step = ExecutionStep::Node(GraphNode::Storage(StorageId(i)));
+            let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u32, 0)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
         for i in 0..self.belts.len() {
-            let step = ExecutionStep::Belt(BeltId(i));
+            let step = ExecutionStep::Belt(BeltId::new(i as u32, 0));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
         for i in 0..self.router_arrays.len() {
-            let step = ExecutionStep::Node(GraphNode::Router(RouterId(i)));
+            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u32, 0)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
@@ -2435,23 +2453,23 @@ impl Segment {
         for (idx, step) in self.execution_order.iter().enumerate() {
             match step {
                 ExecutionStep::Belt(belt_id) => {
-                    if belt_id.0 < self.belt_to_order_index.len() {
-                        self.belt_to_order_index[belt_id.0] = idx;
+                    if belt_id.idx() < self.belt_to_order_index.len() {
+                        self.belt_to_order_index[belt_id.idx()] = idx;
                     }
                 }
                 ExecutionStep::Node(graph_node) => match graph_node {
                     GraphNode::Router(router_id) => {
-                        if router_id.0 < self.router_to_order_index.len() {
-                            self.router_to_order_index[router_id.0] = idx;
+                        if router_id.idx() < self.router_to_order_index.len() {
+                            self.router_to_order_index[router_id.idx()] = idx;
                         }
                     }
                     GraphNode::Factory(fid) => {
-                        if fid.0 < self.node_to_order_index.len() {
-                            self.node_to_order_index[fid.0] = idx;
+                        if fid.idx() < self.node_to_order_index.len() {
+                            self.node_to_order_index[fid.idx()] = idx;
                         }
                     }
                     GraphNode::Storage(sid) => {
-                        let flat_idx = self.factory_arrays.len() + sid.0;
+                        let flat_idx = self.factory_arrays.len() + sid.idx();
                         if flat_idx < self.node_to_order_index.len() {
                             self.node_to_order_index[flat_idx] = idx;
                         }
@@ -2484,15 +2502,15 @@ impl Segment {
         for edge in &self.edges {
             // Upstream: edge.to is the factory's input
             if let NodeId::Factory(fid) = edge.to.node
-                && fid.0 < factory_count
+                && fid.idx() < factory_count
             {
-                self.factory_to_upstream_belts[fid.0].push(edge.belt);
+                self.factory_to_upstream_belts[fid.idx()].push(edge.belt);
             }
             // Downstream: edge.from is the factory's output
             if let NodeId::Factory(fid) = edge.from.node
-                && fid.0 < factory_count
+                && fid.idx() < factory_count
             {
-                self.factory_to_downstream_belts[fid.0].push(edge.belt);
+                self.factory_to_downstream_belts[fid.idx()].push(edge.belt);
             }
         }
     }
@@ -2804,7 +2822,7 @@ impl Segment {
         let belt_id_set: HashSet<BeltId> = belt_ids.iter().copied().collect();
 
         for router_idx in 0..self.router_arrays.len() {
-            let rid = RouterId(router_idx);
+            let rid = RouterId::new(router_idx as u32, 0);
 
             // Input belts of this router that are in our layer
             let input_belts: Vec<BeltId> = self
@@ -3212,7 +3230,7 @@ impl Segment {
     #[inline]
     pub(super) fn belt_order_index(&self, belt_id: BeltId) -> Option<usize> {
         self.belt_to_order_index
-            .get(belt_id.0)
+            .get(belt_id.idx())
             .copied()
             .filter(|&idx| idx != usize::MAX)
     }
@@ -3221,7 +3239,7 @@ impl Segment {
     #[inline]
     pub(super) fn router_order_index(&self, router_id: RouterId) -> Option<usize> {
         self.router_to_order_index
-            .get(router_id.0)
+            .get(router_id.idx())
             .copied()
             .filter(|&idx| idx != usize::MAX)
     }
@@ -3230,8 +3248,8 @@ impl Segment {
     #[inline]
     pub(super) fn node_order_index(&self, node_id: NodeId) -> Option<usize> {
         let flat_idx = match node_id {
-            NodeId::Factory(fid) => Some(fid.0),
-            NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.0),
+            NodeId::Factory(fid) => Some(fid.idx()),
+            NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.idx()),
             NodeId::StationSlot(_, _) => None, // Not indexed segment-locally
         };
         flat_idx.and_then(|idx| {
@@ -3284,7 +3302,7 @@ impl Segment {
                 }
             }
             NodeId::Storage(sid) => {
-                if let Some(storage) = self.storages.get_mut(sid.0) {
+                if let Some(storage) = self.storages.get_mut(sid.idx()) {
                     // Push items into storage
                     // Note: Storage::push takes u16, so cap multiplicity and use saturating ops
                     let multiplicity = u16::try_from(stack.multiplicity.max(1)).unwrap_or(u16::MAX);
@@ -3322,7 +3340,7 @@ impl Segment {
                 None
             }
             NodeId::Storage(sid) => {
-                if let Some(storage) = self.storages.get_mut(sid.0) {
+                if let Some(storage) = self.storages.get_mut(sid.idx()) {
                     // Pull items from storage
                     let stack_size = 1;
                     let max_stacks = 1;
@@ -3513,22 +3531,26 @@ fn run_router_with_arrays(router_arrays: &mut RouterArrays, id: RouterId, belts:
     let belts_len = belts.len();
     let mut indexed: Vec<(usize, Category)> = Vec::new();
 
-    for &BeltId(idx) in router_arrays.priority_input_belts(id) {
+    for belt_id in router_arrays.priority_input_belts(id) {
+        let idx = belt_id.idx();
         if idx < belts_len {
             indexed.push((idx, Category::PriorityInput));
         }
     }
-    for &BeltId(idx) in router_arrays.rr_input_belts(id) {
+    for belt_id in router_arrays.rr_input_belts(id) {
+        let idx = belt_id.idx();
         if idx < belts_len {
             indexed.push((idx, Category::RrInput));
         }
     }
-    for &BeltId(idx) in router_arrays.priority_output_belts(id) {
+    for belt_id in router_arrays.priority_output_belts(id) {
+        let idx = belt_id.idx();
         if idx < belts_len {
             indexed.push((idx, Category::PriorityOutput));
         }
     }
-    for &BeltId(idx) in router_arrays.rr_output_belts(id) {
+    for belt_id in router_arrays.rr_output_belts(id) {
+        let idx = belt_id.idx();
         if idx < belts_len {
             indexed.push((idx, Category::RrOutput));
         }
@@ -3638,7 +3660,7 @@ fn storage_pair_endpoints<'a>(
     from_id: StorageId,
     to_id: StorageId,
 ) -> BeltEndpoints<'a> {
-    if from_id.0 == to_id.0 {
+    if from_id.idx() == to_id.idx() {
         // Same storage, can't borrow twice
         return BeltEndpoints {
             input: None,
@@ -3646,7 +3668,7 @@ fn storage_pair_endpoints<'a>(
         };
     }
 
-    let (from_idx, to_idx) = (from_id.0, to_id.0);
+    let (from_idx, to_idx) = (from_id.idx(), to_id.idx());
     if from_idx < to_idx {
         let (left, right) = storages.split_at_mut(to_idx);
         BeltEndpoints {
@@ -3691,7 +3713,9 @@ fn endpoints_for_edge<'a>(
                 SourceKind::Factory(id, idx) => factory_arrays
                     .output_connection_mut(id, idx)
                     .map(|c| c as &mut dyn BeltSource),
-                SourceKind::Storage(id) => storages.get_mut(id.0).map(|s| s as &mut dyn BeltSource),
+                SourceKind::Storage(id) => {
+                    storages.get_mut(id.idx()).map(|s| s as &mut dyn BeltSource)
+                }
                 SourceKind::StationSlot(station, slot) => station_arrays
                     .slot_output_connection_mut(station, slot)
                     .map(|c| c as &mut dyn BeltSource),
@@ -3707,7 +3731,7 @@ fn endpoints_for_edge<'a>(
                 SinkKind::Factory(id, idx) => factory_arrays
                     .input_connection_mut(id, idx)
                     .map(|c| c as &mut dyn BeltSink),
-                SinkKind::Storage(id) => storages.get_mut(id.0).map(|s| s as &mut dyn BeltSink),
+                SinkKind::Storage(id) => storages.get_mut(id.idx()).map(|s| s as &mut dyn BeltSink),
                 SinkKind::StationSlot(station, slot) => station_arrays
                     .slot_input_connection_mut(station, slot)
                     .map(|c| c as &mut dyn BeltSink),
@@ -3774,7 +3798,9 @@ fn endpoints_for_edge_both<'a>(
             input: factory_arrays
                 .output_connection_mut(from_id, from_idx)
                 .map(|c| c as &mut dyn BeltSource),
-            output: storages.get_mut(to_id.0).map(|s| s as &mut dyn BeltSink),
+            output: storages
+                .get_mut(to_id.idx())
+                .map(|s| s as &mut dyn BeltSink),
         },
         // Factory -> StationSlot
         (SourceKind::Factory(from_id, from_idx), SinkKind::StationSlot(to_station, to_slot)) => {
@@ -3790,7 +3816,7 @@ fn endpoints_for_edge_both<'a>(
         // Storage -> Factory
         (SourceKind::Storage(from_id), SinkKind::Factory(to_id, to_idx)) => BeltEndpoints {
             input: storages
-                .get_mut(from_id.0)
+                .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource),
             output: factory_arrays
                 .input_connection_mut(to_id, to_idx)
@@ -3800,7 +3826,7 @@ fn endpoints_for_edge_both<'a>(
         (SourceKind::Storage(from_id), SinkKind::StationSlot(to_station, to_slot)) => {
             BeltEndpoints {
                 input: storages
-                    .get_mut(from_id.0)
+                    .get_mut(from_id.idx())
                     .map(|s| s as &mut dyn BeltSource),
                 output: station_arrays
                     .slot_input_connection_mut(to_station, to_slot)
@@ -3824,7 +3850,9 @@ fn endpoints_for_edge_both<'a>(
                 input: station_arrays
                     .slot_output_connection_mut(from_station, from_slot)
                     .map(|c| c as &mut dyn BeltSource),
-                output: storages.get_mut(to_id.0).map(|s| s as &mut dyn BeltSink),
+                output: storages
+                    .get_mut(to_id.idx())
+                    .map(|s| s as &mut dyn BeltSink),
             }
         }
     }
@@ -3889,7 +3917,7 @@ mod station_slot_belt_tests {
 
         // Create edge from factory output to station slot input
         let edge = Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
                 node: NodeId::Factory(factory_id),
                 kind: ConnectionKind::Output,
@@ -3946,14 +3974,14 @@ mod station_slot_belt_tests {
 
         // Create edge from station slot output to storage input
         let edge = Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
                 node: NodeId::StationSlot(global_station_id, StationSlotId(0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -4003,7 +4031,7 @@ mod station_slot_belt_tests {
 
         // Create edge from slot 0 output to slot 1 input (same station)
         let edge = Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
                 node: NodeId::StationSlot(global_station_id, StationSlotId(0)),
                 kind: ConnectionKind::Output,
@@ -4065,7 +4093,7 @@ mod station_slot_belt_tests {
 
         // Create edge from station 0 slot 0 to station 1 slot 0
         let edge = Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
                 node: NodeId::StationSlot(station_0, StationSlotId(0)),
                 kind: ConnectionKind::Output,
@@ -4120,14 +4148,14 @@ mod station_slot_belt_tests {
 
         // Edge from foreign station slot to local storage
         let edge = Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
                 node: NodeId::StationSlot(foreign_station_id, StationSlotId(0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },

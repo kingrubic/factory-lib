@@ -119,7 +119,7 @@ impl World {
     pub fn add_segment(&mut self, segment: Segment) -> SegmentId {
         // Register factory power consumption with networks
         for i in 0..segment.factory_arrays().len() {
-            let factory_id = crate::production::FactoryId(i);
+            let factory_id = crate::production::FactoryId::new(i as u32, 0);
             if let Some(config) = segment.factory_arrays().config(factory_id)
                 && config.energy_per_tick > 0
                 && let Some(network_id) = config.network_id
@@ -893,7 +893,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .factory_arrays()
-                .output_connections(FactoryId(0))[0]
+                .output_connections(FactoryId::new(0, 0))[0]
                 .buffered_item_count(),
             2
         );
@@ -929,7 +929,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .factory_arrays()
-                .output_connections(FactoryId(0))[0]
+                .output_connections(FactoryId::new(0, 0))[0]
                 .buffered_item_count(),
             2
         );
@@ -968,7 +968,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .factory_arrays()
-                .output_connections(FactoryId(0))[0]
+                .output_connections(FactoryId::new(0, 0))[0]
                 .buffered_item_count(),
             0
         );
@@ -1009,7 +1009,7 @@ mod tests {
         world.run();
 
         // Factory should NOT have produced (no power)
-        let fid = FactoryId(0);
+        let fid = FactoryId::new(0, 0);
         assert_eq!(
             world
                 .segment(segment_id)
@@ -1352,10 +1352,10 @@ mod tests {
         // Connect factory output (segment 0) to storage input (segment 1)
         let _edge_id = world.connect_segments(
             segment_0_id,
-            NodeId::Factory(FactoryId(0)),
+            NodeId::Factory(FactoryId::new(0, 0)),
             0, // output index 0
             segment_1_id,
-            NodeId::Storage(StorageId(0)),
+            NodeId::Storage(StorageId::new(0, 0)),
             0, // input index 0
         );
 
@@ -1373,7 +1373,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .factory_arrays()
-                .output_connections(FactoryId(0))[0]
+                .output_connections(FactoryId::new(0, 0))[0]
                 .buffered_item_count(),
             4,
             "Factory output should have 4 items (5 produced, 1 transferred)"

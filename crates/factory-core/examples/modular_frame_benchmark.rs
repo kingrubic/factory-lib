@@ -428,7 +428,7 @@ fn build_segment(
 
     // Connect miners to smelters 1:1 (they have equal counts)
     for i in 0..num_miners.min(num_smelters) {
-        let belt_id = BeltId(belts.len());
+        let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
         edges.push(Edge::new(
             belt_id,
@@ -477,7 +477,7 @@ fn build_segment(
             if smelter_idx >= smelters_for_plates {
                 break;
             }
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
             edges.push(Edge::new(
                 belt_id,
@@ -499,7 +499,7 @@ fn build_segment(
     // Connect smelters to rod constructors (1:1, round-robin)
     for (i, &rod_const_id) in rod_constructors.iter().enumerate() {
         let smelter_idx = smelters_for_plates + (i % smelters_for_rods.max(1));
-        let belt_id = BeltId(belts.len());
+        let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
         edges.push(Edge::new(
             belt_id,
@@ -533,7 +533,7 @@ fn build_segment(
     // Connect rod constructors to screw constructors (1:1)
     for (i, &screw_const_id) in screw_constructors.iter().enumerate() {
         let rod_idx = i % rod_const_for_screws.max(1);
-        let belt_id = BeltId(belts.len());
+        let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
         edges.push(Edge::new(
             belt_id,
@@ -564,7 +564,7 @@ fn build_segment(
             if plate_idx >= num_plate_const {
                 break; // No more plate constructors available
             }
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
             edges.push(Edge::new(
                 belt_id,
@@ -590,7 +590,7 @@ fn build_segment(
             if screw_idx >= num_screw_const {
                 break; // No more screw constructors available
             }
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
             edges.push(Edge::new(
                 belt_id,
@@ -622,7 +622,7 @@ fn build_segment(
             if rip_idx >= num_rip_assemblers {
                 break; // No more RIP assemblers available
             }
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
             edges.push(Edge::new(
                 belt_id,
@@ -649,7 +649,7 @@ fn build_segment(
                 break; // No more rod constructors available for MF
             }
             let rod_idx = rod_const_for_screws + rod_mf_idx;
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
             edges.push(Edge::new(
                 belt_id,
@@ -673,7 +673,7 @@ fn build_segment(
 
     // Connect MF assemblers to storage
     for (i, &mf_id) in mf_assemblers.iter().enumerate() {
-        let belt_id = BeltId(belts.len());
+        let belt_id = BeltId::new(belts.len() as u32, 0);
         belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
         edges.push(Edge::new(
             belt_id,
@@ -683,7 +683,7 @@ fn build_segment(
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: i,
             },

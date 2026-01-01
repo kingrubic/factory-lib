@@ -161,7 +161,7 @@ impl FactoryArrays {
             ticks_per_cycle >= 1,
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
         );
-        let id = FactoryId(self.is_awake.len());
+        let id = FactoryId::new(self.is_awake.len() as u32, 0);
         self.is_awake.push(true); // Start awake
         self.wake_at_tick.push(None);
         self.remaining_ticks_in_cycle.push(0);
@@ -191,7 +191,7 @@ impl FactoryArrays {
             ticks_per_cycle >= 1,
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
         );
-        let id = FactoryId(self.is_awake.len());
+        let id = FactoryId::new(self.is_awake.len() as u32, 0);
         self.is_awake.push(sleep_state.is_awake);
         self.wake_at_tick.push(sleep_state.wake_at_tick);
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
@@ -210,13 +210,13 @@ impl FactoryArrays {
     /// Returns whether a factory is awake.
     #[inline]
     pub fn is_awake(&self, id: FactoryId) -> bool {
-        self.is_awake.get(id.0).copied().unwrap_or(false)
+        self.is_awake.get(id.idx()).copied().unwrap_or(false)
     }
 
     /// Sets whether a factory is awake.
     #[inline]
     pub fn set_awake(&mut self, id: FactoryId, awake: bool) {
-        if let Some(slot) = self.is_awake.get_mut(id.0) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = awake;
         }
     }
@@ -236,7 +236,7 @@ impl FactoryArrays {
     /// Returns the wake_at_tick for a factory.
     #[inline]
     pub fn wake_at_tick(&self, id: FactoryId) -> Option<Ticks> {
-        self.wake_at_tick.get(id.0).copied().flatten()
+        self.wake_at_tick.get(id.idx()).copied().flatten()
     }
 
     /// Schedules a timed wake for a factory.
@@ -244,7 +244,7 @@ impl FactoryArrays {
     /// Inserts to wake wheel for O(k) scanning in large segments.
     #[inline]
     pub fn schedule_wake(&mut self, id: FactoryId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             // De-duplicate: skip if already scheduled for same tick
             if *slot == Some(tick) {
                 return;
@@ -265,14 +265,14 @@ impl FactoryArrays {
     /// De-duplicates: skips if already awake.
     #[inline]
     pub fn event_wake(&mut self, id: FactoryId, current_tick: Ticks) {
-        if self.is_awake.get(id.0).copied().unwrap_or(false) {
+        if self.is_awake.get(id.idx()).copied().unwrap_or(false) {
             return; // De-duplicate: already awake
         }
-        if let Some(slot) = self.is_awake.get_mut(id.0) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = true;
         }
         let wake_tick = current_tick + 1;
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = Some(wake_tick);
         }
         // Only insert to wake wheel if we're large enough to use it
@@ -286,7 +286,7 @@ impl FactoryArrays {
     /// Clears a scheduled wake for a factory.
     #[inline]
     pub fn clear_scheduled_wake(&mut self, id: FactoryId) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = None;
         }
     }
@@ -295,7 +295,7 @@ impl FactoryArrays {
     #[inline]
     pub fn remaining_ticks_in_cycle(&self, id: FactoryId) -> Ticks {
         self.remaining_ticks_in_cycle
-            .get(id.0)
+            .get(id.idx())
             .copied()
             .unwrap_or(0)
     }
@@ -303,7 +303,7 @@ impl FactoryArrays {
     /// Sets the remaining ticks in cycle for a factory.
     #[inline]
     pub fn set_remaining_ticks_in_cycle(&mut self, id: FactoryId, ticks: Ticks) {
-        if let Some(slot) = self.remaining_ticks_in_cycle.get_mut(id.0) {
+        if let Some(slot) = self.remaining_ticks_in_cycle.get_mut(id.idx()) {
             *slot = ticks;
         }
     }
@@ -311,13 +311,13 @@ impl FactoryArrays {
     /// Returns the last computed tick for a factory.
     #[inline]
     pub fn last_computed_tick(&self, id: FactoryId) -> Ticks {
-        self.last_computed_tick.get(id.0).copied().unwrap_or(0)
+        self.last_computed_tick.get(id.idx()).copied().unwrap_or(0)
     }
 
     /// Marks a factory as computed at the given tick.
     #[inline]
     pub fn mark_computed(&mut self, id: FactoryId, tick: Ticks) {
-        if let Some(slot) = self.last_computed_tick.get_mut(id.0) {
+        if let Some(slot) = self.last_computed_tick.get_mut(id.idx()) {
             *slot = tick;
         }
     }
@@ -325,25 +325,25 @@ impl FactoryArrays {
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
-        self.cycle_wait_ticks.get(id.0).copied().unwrap_or(0) + 1
+        self.cycle_wait_ticks.get(id.idx()).copied().unwrap_or(0) + 1
     }
 
     /// Returns the internal cycle wait ticks (ticks_per_cycle - 1).
     /// This is the value used directly for `remaining_ticks_in_cycle` at cycle start.
     #[inline]
     fn cycle_wait_ticks(&self, id: FactoryId) -> Ticks {
-        self.cycle_wait_ticks.get(id.0).copied().unwrap_or(0)
+        self.cycle_wait_ticks.get(id.idx()).copied().unwrap_or(0)
     }
 
     /// Returns the configuration for a factory.
     pub fn config(&self, id: FactoryId) -> Option<&FactoryConfig> {
-        self.configs.get(id.0)
+        self.configs.get(id.idx())
     }
 
     /// Returns the input connections for a factory.
     pub fn input_connections(&self, id: FactoryId) -> &[BufferedInputConnection] {
         self.input_connections
-            .get(id.0)
+            .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -354,13 +354,13 @@ impl FactoryArrays {
         id: FactoryId,
         index: usize,
     ) -> Option<&mut BufferedInputConnection> {
-        self.input_connections.get_mut(id.0)?.get_mut(index)
+        self.input_connections.get_mut(id.idx())?.get_mut(index)
     }
 
     /// Returns the output connections for a factory.
     pub fn output_connections(&self, id: FactoryId) -> &[BufferedOutputConnection] {
         self.output_connections
-            .get(id.0)
+            .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -371,7 +371,7 @@ impl FactoryArrays {
         id: FactoryId,
         index: usize,
     ) -> Option<&mut BufferedOutputConnection> {
-        self.output_connections.get_mut(id.0)?.get_mut(index)
+        self.output_connections.get_mut(id.idx())?.get_mut(index)
     }
 
     /// Returns mutable references to both an output connection and an input connection
@@ -395,10 +395,10 @@ impl FactoryArrays {
         } = self;
 
         let output = output_connections
-            .get_mut(from_factory.0)
+            .get_mut(from_factory.idx())
             .and_then(|conns| conns.get_mut(from_output_idx));
         let input = input_connections
-            .get_mut(to_factory.0)
+            .get_mut(to_factory.idx())
             .and_then(|conns| conns.get_mut(to_input_idx));
         (output, input)
     }
@@ -422,7 +422,7 @@ impl FactoryArrays {
 
         if use_scan {
             for i in 0..self.len() {
-                let fid = FactoryId(i);
+                let fid = FactoryId::new(i as u32, 0);
                 let sleep_state = self.sleep_state(fid);
 
                 if sleep_state.is_awake
@@ -439,21 +439,21 @@ impl FactoryArrays {
 
             for (_, id) in due_entries {
                 // Filter against SoA: check that wake_at_tick is due (handles stale/rescheduled entries)
-                if let Some(wake_tick) = self.wake_at_tick.get(id.0).copied().flatten()
+                if let Some(wake_tick) = self.wake_at_tick.get(id.idx()).copied().flatten()
                     && wake_tick <= current_tick
                 {
                     // Mark awake in SoA
-                    if let Some(slot) = self.is_awake.get_mut(id.0) {
+                    if let Some(slot) = self.is_awake.get_mut(id.idx()) {
                         *slot = true;
                     }
                     // Clear scheduled wake (one-shot)
-                    if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+                    if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
                         *slot = None;
                     }
                     result.push(id);
                 }
                 // Also check if factory was event-woken (is_awake already true)
-                else if self.is_awake.get(id.0).copied().unwrap_or(false) {
+                else if self.is_awake.get(id.idx()).copied().unwrap_or(false) {
                     // Already awake from event, include it but don't double-clear
                     result.push(id);
                 }
@@ -465,9 +465,9 @@ impl FactoryArrays {
     /// Returns a SleepState struct for the given factory (for API compatibility).
     pub fn sleep_state(&self, id: FactoryId) -> SleepState {
         SleepState {
-            is_awake: self.is_awake.get(id.0).copied().unwrap_or(true),
-            wake_at_tick: self.wake_at_tick.get(id.0).copied().flatten(),
-            last_computed_tick: self.last_computed_tick.get(id.0).copied().unwrap_or(0),
+            is_awake: self.is_awake.get(id.idx()).copied().unwrap_or(true),
+            wake_at_tick: self.wake_at_tick.get(id.idx()).copied().flatten(),
+            last_computed_tick: self.last_computed_tick.get(id.idx()).copied().unwrap_or(0),
         }
     }
 
@@ -678,7 +678,7 @@ impl FactoryArrays {
     /// Consumes input items from the factory's input connections.
     /// Used by compiled mode to run source factories.
     pub fn consume_inputs(&mut self, id: FactoryId, input_requirements: &[ItemBatch]) {
-        let input_conns = match self.input_connections.get_mut(id.0) {
+        let input_conns = match self.input_connections.get_mut(id.idx()) {
             Some(conns) => conns,
             None => return,
         };
@@ -723,7 +723,7 @@ impl FactoryArrays {
     /// Emits output products to the factory's output connections.
     /// Used by compiled mode to run dest factories.
     pub fn emit_outputs(&mut self, id: FactoryId, output_products: &[ItemBatch]) {
-        let output_conns = match self.output_connections.get_mut(id.0) {
+        let output_conns = match self.output_connections.get_mut(id.idx()) {
             Some(conns) => conns,
             None => return,
         };
@@ -1183,7 +1183,7 @@ impl FactoryArrays {
         // Use SIMD for large uniform batches
         if uniform && factories.len() >= 8 {
             let tick_progress = (first_satisfaction >> POWER_SHIFT) as Ticks;
-            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.0).collect();
+            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
 
             {
                 let _simd_span = tracing::trace_span!("simd_decrement_uniform").entered();
@@ -1215,7 +1215,7 @@ impl FactoryArrays {
             }
         } else if factories.len() >= 8 {
             // SIMD path with variable decrements
-            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.0).collect();
+            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
             let decrements: Vec<u64> = factories
                 .iter()
                 .map(|(_, sat)| *sat >> POWER_SHIFT)
@@ -1636,7 +1636,7 @@ mod tests {
     #[test]
     fn wake_wheel_basic_timed_wake() {
         let mut wheel = WakeWheel::new();
-        let fid = FactoryId(0);
+        let fid = FactoryId::new(0, 0);
 
         // Schedule wake for tick 100
         wheel.insert(100, fid);
@@ -1654,7 +1654,7 @@ mod tests {
     #[test]
     fn wake_wheel_far_future_wake() {
         let mut wheel = WakeWheel::new();
-        let fid = FactoryId(0);
+        let fid = FactoryId::new(0, 0);
 
         // Schedule wake 5000 ticks ahead (beyond wheel size of 4096)
         wheel.insert(5000, fid);
@@ -1673,8 +1673,8 @@ mod tests {
     #[test]
     fn wake_wheel_bucket_collision() {
         let mut wheel = WakeWheel::new();
-        let fid1 = FactoryId(0);
-        let fid2 = FactoryId(1);
+        let fid1 = FactoryId::new(0, 0);
+        let fid2 = FactoryId::new(1, 0);
 
         // Ticks 100 and 4196 both map to bucket 100 (4196 & 4095 = 100)
         wheel.insert(100, fid1);
@@ -2027,7 +2027,7 @@ mod tests {
 
         // Future drains (if still large and flag is false) would use wake wheel
         // Schedule a new wake - this time it should go to the wheel
-        let new_fid = FactoryId(arrays.len() - 1);
+        let new_fid = FactoryId::new((arrays.len() - 1) as u32, 0);
         arrays.schedule_wake(new_fid, 200);
 
         // Wake wheel should now have an entry
@@ -2678,9 +2678,9 @@ mod tests {
 
         // Verify mutable access works
         arrays.remaining_ticks_slice_mut()[0] = 42;
-        assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId(0)), 42);
+        assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId::new(0, 0)), 42);
 
         arrays.is_awake_slice_mut()[1] = false;
-        assert!(!arrays.is_awake(FactoryId(1)));
+        assert!(!arrays.is_awake(FactoryId::new(1, 0)));
     }
 }

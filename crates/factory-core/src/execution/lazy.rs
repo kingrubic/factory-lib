@@ -34,10 +34,10 @@ impl ExecutionStep {
     /// IDs are ordered: Belts < Routers < Factories < Storages < StationSlots
     pub fn ordering_key(&self) -> (u8, usize) {
         match self {
-            ExecutionStep::Belt(id) => (0, id.0),
-            ExecutionStep::Node(GraphNode::Router(id)) => (1, id.0),
-            ExecutionStep::Node(GraphNode::Factory(id)) => (2, id.0),
-            ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.0),
+            ExecutionStep::Belt(id) => (0, id.idx()),
+            ExecutionStep::Node(GraphNode::Router(id)) => (1, id.idx()),
+            ExecutionStep::Node(GraphNode::Factory(id)) => (2, id.idx()),
+            ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.idx()),
             ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
                 // Combine station and slot for unique ordering
                 (4, station_id.local_id.0 as usize * 1000 + slot_id.0)
@@ -288,8 +288,12 @@ mod tests {
     fn wake_queue_pending_events() {
         let mut queue = WakeQueue::new();
 
-        queue.push(WakeEvent::ItemAtFront { belt: BeltId(0) });
-        queue.push(WakeEvent::SpaceAtBack { belt: BeltId(1) });
+        queue.push(WakeEvent::ItemAtFront {
+            belt: BeltId::new(0, 0),
+        });
+        queue.push(WakeEvent::SpaceAtBack {
+            belt: BeltId::new(1, 0),
+        });
 
         assert_eq!(queue.pending_count(), 2);
 
@@ -305,16 +309,21 @@ mod tests {
         queue.push_deferred(
             5,
             WakeEvent::ItemsArrived {
-                target: ComponentId::Node(GraphNode::Factory(FactoryId(0))),
+                target: ComponentId::Node(GraphNode::Factory(FactoryId::new(0, 0))),
             },
         );
         queue.push_deferred(
             3,
             WakeEvent::SpaceAvailable {
-                target: ComponentId::Belt(BeltId(1)),
+                target: ComponentId::Belt(BeltId::new(1, 0)),
             },
         );
-        queue.push_deferred(7, WakeEvent::ItemAtFront { belt: BeltId(2) });
+        queue.push_deferred(
+            7,
+            WakeEvent::ItemAtFront {
+                belt: BeltId::new(2, 0),
+            },
+        );
 
         // At tick 2, nothing is due
         queue.process_deferred(2);

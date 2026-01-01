@@ -119,7 +119,7 @@ impl Segment {
         // Collect unique network IDs from all factories
         let mut network_ids: HashSet<PowerNetworkId> = HashSet::new();
         for i in 0..self.factory_arrays.len() {
-            if let Some(config) = self.factory_arrays.config(FactoryId(i))
+            if let Some(config) = self.factory_arrays.config(FactoryId::new(i as u32, 0))
                 && let Some(network_id) = config.network_id
             {
                 network_ids.insert(network_id);
@@ -266,11 +266,11 @@ impl Segment {
     /// items destined for non-factory nodes (storage, station slots, etc.).
     fn compute_exit_factories(&self) -> Vec<FactoryId> {
         let factory_set: HashSet<NodeId> = (0..self.factory_arrays.len())
-            .map(|i| NodeId::Factory(FactoryId(i)))
+            .map(|i| NodeId::Factory(FactoryId::new(i as u32, 0)))
             .collect();
 
         (0..self.factory_arrays.len())
-            .map(FactoryId)
+            .map(|i| FactoryId::new(i as u32, 0))
             .filter(|&fid| {
                 // A factory is an exit factory if all its downstream edges go to non-factories
                 // (or if it has no downstream edges at all)

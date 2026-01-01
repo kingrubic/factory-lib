@@ -145,14 +145,14 @@ fn build_dense_segment() -> Segment {
     let mut edges: Vec<Edge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(Edge::new(
-            BeltId(producer_idx),
+            BeltId::new(producer_idx as u32, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(producer_idx)),
+                node: NodeId::Factory(FactoryId::new(producer_idx as u32, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(NUM_PRODUCERS)), // The processor
+                node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
                 kind: ConnectionKind::Input,
                 index: producer_idx,
             },
@@ -161,14 +161,14 @@ fn build_dense_segment() -> Segment {
 
     // Add edge from processor to storage
     edges.push(Edge::new(
-        BeltId(NUM_PRODUCERS),
+        BeltId::new(NUM_PRODUCERS as u32, 0),
         ConnectionHandle {
-            node: NodeId::Factory(FactoryId(NUM_PRODUCERS)),
+            node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
             kind: ConnectionKind::Output,
             index: 0,
         },
         ConnectionHandle {
-            node: NodeId::Storage(StorageId(0)),
+            node: NodeId::Storage(StorageId::new(0, 0)),
             kind: ConnectionKind::Input,
             index: 0,
         },
@@ -250,14 +250,14 @@ fn build_dense_segment_with_speeds() -> Segment {
     let mut edges: Vec<Edge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(Edge::new(
-            BeltId(producer_idx),
+            BeltId::new(producer_idx as u32, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(producer_idx)),
+                node: NodeId::Factory(FactoryId::new(producer_idx as u32, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(NUM_PRODUCERS)), // The processor
+                node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
                 kind: ConnectionKind::Input,
                 index: producer_idx,
             },
@@ -266,14 +266,14 @@ fn build_dense_segment_with_speeds() -> Segment {
 
     // Add edge from processor to storage
     edges.push(Edge::new(
-        BeltId(NUM_PRODUCERS),
+        BeltId::new(NUM_PRODUCERS as u32, 0),
         ConnectionHandle {
-            node: NodeId::Factory(FactoryId(NUM_PRODUCERS)),
+            node: NodeId::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
             kind: ConnectionKind::Output,
             index: 0,
         },
         ConnectionHandle {
-            node: NodeId::Storage(StorageId(0)),
+            node: NodeId::Storage(StorageId::new(0, 0)),
             kind: ConnectionKind::Input,
             index: 0,
         },

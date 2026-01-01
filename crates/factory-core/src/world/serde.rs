@@ -841,22 +841,22 @@ impl RouterConfigSchema {
             priority_input_belts: router_arrays
                 .priority_input_belts(id)
                 .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
                 .collect(),
             rr_input_belts: router_arrays
                 .rr_input_belts(id)
                 .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
                 .collect(),
             priority_output_belts: router_arrays
                 .priority_output_belts(id)
                 .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
                 .collect(),
             rr_output_belts: router_arrays
                 .rr_output_belts(id)
                 .iter()
-                .filter_map(|belt_id| belt_names.get(belt_id.0).cloned())
+                .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
                 .collect(),
             input_rr_index,
             output_rr_index,
@@ -875,7 +875,7 @@ impl RouterConfigSchema {
                 .map(|name| {
                     belt_indices
                         .get(name.as_str())
-                        .map(|&i| BeltId(i))
+                        .map(|&i| BeltId::new(i as u32, 0))
                         .ok_or_else(|| SegmentSerdeError::BeltNotFound(name.clone()))
                 })
                 .collect()
@@ -986,9 +986,10 @@ impl SegmentSchema {
                 belt_names.push(name.clone());
                 // Build sleep state from SoA arrays
                 let sleep_state = SleepState {
-                    is_awake: belt_sleep_arrays.is_awake(BeltId(i)),
-                    wake_at_tick: belt_sleep_arrays.wake_at_tick(BeltId(i)),
-                    last_computed_tick: belt_sleep_arrays.last_computed_tick(BeltId(i)),
+                    is_awake: belt_sleep_arrays.is_awake(BeltId::new(i as u32, 0)),
+                    wake_at_tick: belt_sleep_arrays.wake_at_tick(BeltId::new(i as u32, 0)),
+                    last_computed_tick: belt_sleep_arrays
+                        .last_computed_tick(BeltId::new(i as u32, 0)),
                 };
                 BeltSchema::from_belt_with_state(belt, name, &sleep_state)
             })
@@ -1000,7 +1001,7 @@ impl SegmentSchema {
             .map(|i| {
                 let name = format!("factory_{}", i);
                 factory_names.push(name.clone());
-                FactorySchema::from_factory(FactoryId(i), factory_arrays, name)
+                FactorySchema::from_factory(FactoryId::new(i as u32, 0), factory_arrays, name)
             })
             .collect();
 
@@ -1010,7 +1011,12 @@ impl SegmentSchema {
             .map(|i| {
                 let name = format!("router_{}", i);
                 router_names.push(name.clone());
-                RouterConfigSchema::from_router(router_arrays, RouterId(i), name, &belt_names)
+                RouterConfigSchema::from_router(
+                    router_arrays,
+                    RouterId::new(i as u32, 0),
+                    name,
+                    &belt_names,
+                )
             })
             .collect();
 
@@ -1029,8 +1035,8 @@ impl SegmentSchema {
         // Helper to convert NodeId to string name
         let node_to_name = |node: &NodeId| -> String {
             match node {
-                NodeId::Factory(FactoryId(i)) => factory_names.get(*i).cloned().unwrap_or_default(),
-                NodeId::Storage(StorageId(i)) => storage_names.get(*i).cloned().unwrap_or_default(),
+                NodeId::Factory(fid) => factory_names.get(fid.idx()).cloned().unwrap_or_default(),
+                NodeId::Storage(sid) => storage_names.get(sid.idx()).cloned().unwrap_or_default(),
                 NodeId::StationSlot(station_id, slot_id) => {
                     format!(
                         "station_s{}_l{}_slot_{}",
@@ -1045,7 +1051,7 @@ impl SegmentSchema {
             .edges()
             .iter()
             .map(|edge| EdgeSchema {
-                belt: belt_names.get(edge.belt.0).cloned().unwrap_or_default(),
+                belt: belt_names.get(edge.belt.idx()).cloned().unwrap_or_default(),
                 from: ConnectionHandleSchema {
                     node: node_to_name(&edge.from.node),
                     kind: edge.from.kind.into(),
@@ -1096,10 +1102,10 @@ impl SegmentSchema {
         // Helper to resolve node name to NodeId
         let resolve_node = |name: &str| -> Result<NodeId, SegmentSerdeError> {
             if let Some(&i) = factory_indices.get(name) {
-                return Ok(NodeId::Factory(FactoryId(i)));
+                return Ok(NodeId::Factory(FactoryId::new(i as u32, 0)));
             }
             if let Some(&i) = storage_indices.get(name) {
-                return Ok(NodeId::Storage(StorageId(i)));
+                return Ok(NodeId::Storage(StorageId::new(i as u32, 0)));
             }
             // Try parsing station slot format: "station_s{segment_id}_l{local_id}_slot_{slot_id}"
             if name.starts_with("station_s") {
@@ -1204,7 +1210,7 @@ impl SegmentSchema {
             let to_node = resolve_node(&edge_schema.to.node)?;
 
             edges.push(Edge::new(
-                BeltId(*belt_idx),
+                BeltId::new(*belt_idx as u32, 0),
                 ConnectionHandle {
                     node: from_node,
                     kind: edge_schema.from.kind.into(),
@@ -1268,27 +1274,27 @@ mod tests {
 
         let edges = vec![
             Edge::new(
-                BeltId(0),
+                BeltId::new(0, 0),
                 ConnectionHandle {
-                    node: NodeId::Storage(StorageId(0)),
+                    node: NodeId::Storage(StorageId::new(0, 0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
                 ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
+                    node: NodeId::Factory(FactoryId::new(0, 0)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
             ),
             Edge::new(
-                BeltId(1),
+                BeltId::new(1, 0),
                 ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
+                    node: NodeId::Factory(FactoryId::new(0, 0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
                 ConnectionHandle {
-                    node: NodeId::Storage(StorageId(1)),
+                    node: NodeId::Storage(StorageId::new(1, 0)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
@@ -1363,9 +1369,9 @@ mod tests {
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
 
         // Check that power settings are preserved (via factory_arrays)
-        let original_fid = FactoryId(0);
+        let original_fid = FactoryId::new(0, 0);
         let original_config = segment.factory_arrays().config(original_fid).unwrap();
-        let deserialized_fid = FactoryId(0);
+        let deserialized_fid = FactoryId::new(0, 0);
         let deserialized_config = deserialized
             .factory_arrays()
             .config(deserialized_fid)
@@ -1419,7 +1425,7 @@ mod tests {
         let deserialized = Segment::from_yaml(&yaml).expect("should deserialize");
 
         // Check that the factory has no power settings (via factory_arrays)
-        let fid = FactoryId(0);
+        let fid = FactoryId::new(0, 0);
         let config = deserialized.factory_arrays().config(fid).unwrap();
         assert_eq!(
             config.energy_per_tick, 0,
@@ -1443,10 +1449,10 @@ mod tests {
         // Router with 1 input belt and 2 output belts
         let mut router_arrays = RouterArrays::new();
         router_arrays.add(
-            vec![BeltId(0)],            // priority input: belt 0
-            vec![],                     // no rr inputs
-            vec![],                     // no priority outputs
-            vec![BeltId(1), BeltId(2)], // rr outputs: belts 1 and 2
+            vec![BeltId::new(0, 0)],                    // priority input: belt 0
+            vec![],                                     // no rr inputs
+            vec![],                                     // no priority outputs
+            vec![BeltId::new(1, 0), BeltId::new(2, 0)], // rr outputs: belts 1 and 2
         );
 
         let factory_arrays = FactoryArrays::new();
@@ -1714,28 +1720,28 @@ sinks:
         let edges = vec![
             // Source factory output -> belt 0 -> processing factory input
             Edge::new(
-                BeltId(0),
+                BeltId::new(0, 0),
                 ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(0)),
+                    node: NodeId::Factory(FactoryId::new(0, 0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
                 ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
+                    node: NodeId::Factory(FactoryId::new(1, 0)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
             ),
             // Processing factory output -> belt 1 -> storage input
             Edge::new(
-                BeltId(1),
+                BeltId::new(1, 0),
                 ConnectionHandle {
-                    node: NodeId::Factory(FactoryId(1)),
+                    node: NodeId::Factory(FactoryId::new(1, 0)),
                     kind: ConnectionKind::Output,
                     index: 0,
                 },
                 ConnectionHandle {
-                    node: NodeId::Storage(StorageId(0)),
+                    node: NodeId::Storage(StorageId::new(0, 0)),
                     kind: ConnectionKind::Input,
                     index: 0,
                 },
@@ -1770,8 +1776,8 @@ sinks:
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
 
         // Verify state is preserved
-        let restored_fid0 = FactoryId(0);
-        let restored_fid1 = FactoryId(1);
+        let restored_fid0 = FactoryId::new(0, 0);
+        let restored_fid1 = FactoryId::new(1, 0);
 
         assert_eq!(
             restored.factory_arrays().output_connections(restored_fid0)[0].buffered_item_count(),
@@ -1865,13 +1871,13 @@ sinks:
         // Router with round-robin inputs and outputs
         let mut router_arrays = RouterArrays::new();
         router_arrays.add_with_state(
-            vec![],                     // no priority inputs
-            vec![BeltId(0), BeltId(1)], // rr inputs
-            vec![],                     // no priority outputs
-            vec![BeltId(2), BeltId(3)], // rr outputs
-            1,                          // input_rr_index = 1 (simulating some previous execution)
-            1,                          // output_rr_index = 1
-            true,                       // is_awake
+            vec![],                                     // no priority inputs
+            vec![BeltId::new(0, 0), BeltId::new(1, 0)], // rr inputs
+            vec![],                                     // no priority outputs
+            vec![BeltId::new(2, 0), BeltId::new(3, 0)], // rr outputs
+            1,    // input_rr_index = 1 (simulating some previous execution)
+            1,    // output_rr_index = 1
+            true, // is_awake
         );
 
         let factory_arrays = FactoryArrays::new();
@@ -1884,8 +1890,8 @@ sinks:
         let restored = Segment::from_yaml(&yaml).expect("should deserialize");
 
         // Verify router indices are preserved
-        let orig_indices = segment.router_arrays().rr_indices(RouterId(0));
-        let restored_indices = restored.router_arrays().rr_indices(RouterId(0));
+        let orig_indices = segment.router_arrays().rr_indices(RouterId::new(0, 0));
+        let restored_indices = restored.router_arrays().rr_indices(RouterId::new(0, 0));
 
         assert_eq!(
             orig_indices, restored_indices,

@@ -299,12 +299,12 @@ pub fn edge_factory_to_storage(belt_id: BeltId, factory_idx: usize, storage_idx:
     Edge::new(
         belt_id,
         ConnectionHandle {
-            node: NodeId::Factory(FactoryId(factory_idx)),
+            node: NodeId::Factory(FactoryId::new(factory_idx as u32, 0)),
             kind: ConnectionKind::Output,
             index: 0,
         },
         ConnectionHandle {
-            node: NodeId::Storage(StorageId(storage_idx)),
+            node: NodeId::Storage(StorageId::new(storage_idx as u32, 0)),
             kind: ConnectionKind::Input,
             index: 0,
         },
@@ -321,12 +321,12 @@ pub fn edge_storage_to_factory(
     Edge::new(
         belt_id,
         ConnectionHandle {
-            node: NodeId::Storage(StorageId(storage_idx)),
+            node: NodeId::Storage(StorageId::new(storage_idx as u32, 0)),
             kind: ConnectionKind::Output,
             index: 0,
         },
         ConnectionHandle {
-            node: NodeId::Factory(FactoryId(factory_idx)),
+            node: NodeId::Factory(FactoryId::new(factory_idx as u32, 0)),
             kind: ConnectionKind::Input,
             index: input_idx,
         },
@@ -344,12 +344,12 @@ pub fn edge_factory_to_factory(
     Edge::new(
         belt_id,
         ConnectionHandle {
-            node: NodeId::Factory(FactoryId(from_factory)),
+            node: NodeId::Factory(FactoryId::new(from_factory as u32, 0)),
             kind: ConnectionKind::Output,
             index: from_output,
         },
         ConnectionHandle {
-            node: NodeId::Factory(FactoryId(to_factory)),
+            node: NodeId::Factory(FactoryId::new(to_factory as u32, 0)),
             kind: ConnectionKind::Input,
             index: to_input,
         },
@@ -398,7 +398,7 @@ pub fn source_to_storage_segment(
 
     let belt = standard_belt();
     let storage = Storage::new(storage_capacity, u16::MAX);
-    let edge = edge_factory_to_storage(BeltId(0), 0, 0);
+    let edge = edge_factory_to_storage(BeltId::new(0, 0), 0, 0);
 
     Segment::new(
         vec![belt],
@@ -421,7 +421,7 @@ pub fn storage_to_sink_segment(
 
     let belt = standard_belt();
     let storage = Storage::new(storage_capacity, u16::MAX);
-    let edge = edge_storage_to_factory(BeltId(0), 0, 0, 0);
+    let edge = edge_storage_to_factory(BeltId::new(0, 0), 0, 0, 0);
 
     Segment::new(
         vec![belt],
@@ -449,8 +449,8 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
     let storage = Storage::new(100, u16::MAX);
 
     let edges = vec![
-        edge_factory_to_factory(BeltId(0), 0, 0, 1, 0),
-        edge_factory_to_storage(BeltId(1), 1, 0),
+        edge_factory_to_factory(BeltId::new(0, 0), 0, 0, 1, 0),
+        edge_factory_to_storage(BeltId::new(1, 0), 1, 0),
     ];
 
     Segment::new(
@@ -473,10 +473,13 @@ pub fn splitter_router(
     output_belts: Vec<usize>,
 ) {
     router_arrays.add(
-        vec![BeltId(input_belt)],
+        vec![BeltId::new(input_belt as u32, 0)],
         vec![],
         vec![],
-        output_belts.into_iter().map(BeltId).collect(),
+        output_belts
+            .into_iter()
+            .map(|i| BeltId::new(i as u32, 0))
+            .collect(),
     );
 }
 
@@ -488,8 +491,11 @@ pub fn merger_router(
 ) {
     router_arrays.add(
         vec![],
-        input_belts.into_iter().map(BeltId).collect(),
-        vec![BeltId(output_belt)],
+        input_belts
+            .into_iter()
+            .map(|i| BeltId::new(i as u32, 0))
+            .collect(),
+        vec![BeltId::new(output_belt as u32, 0)],
         vec![],
     );
 }
@@ -502,7 +508,7 @@ mod tests {
     fn source_factory_creates_factory() {
         let mut arrays = FactoryArrays::new();
         let id = source_factory(&mut arrays, 1, 2, 5);
-        assert_eq!(id, FactoryId(0));
+        assert_eq!(id, FactoryId::new(0, 0));
         assert_eq!(arrays.len(), 1);
     }
 
@@ -510,7 +516,7 @@ mod tests {
     fn processor_factory_creates_factory() {
         let mut arrays = FactoryArrays::new();
         let id = processor_factory(&mut arrays, 1, 2, 2, 1, 10);
-        assert_eq!(id, FactoryId(0));
+        assert_eq!(id, FactoryId::new(0, 0));
         assert_eq!(arrays.len(), 1);
     }
 

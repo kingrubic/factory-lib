@@ -142,28 +142,28 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
     let edges = vec![
         // Source output → Processor input
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Processor output → Sink input
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -196,7 +196,7 @@ fn factory_to_factory_interpreted_runs() {
     let guard = seg_arc.lock().unwrap();
     let sink_remaining = guard
         .factory_arrays()
-        .remaining_ticks_in_cycle(FactoryId(2));
+        .remaining_ticks_in_cycle(FactoryId::new(2, 0));
     drop(guard);
 
     // Re-check by running more ticks and verifying no panics
@@ -276,28 +276,28 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
     let edges = vec![
         // Source → Processor
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Processor → Storage
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -409,28 +409,28 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
     let edges = vec![
         // Source output → Processor input
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Processor output → Storage
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -551,54 +551,54 @@ fn compiled_mode_with_multiple_exit_factories() {
     let edges = vec![
         // Chain 1: Source1 → Proc1 → Storage
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Chain 2: Source2 → Proc2 → Storage
         Edge::new(
-            BeltId(2),
+            BeltId::new(2, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(3),
+            BeltId::new(3, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -636,53 +636,53 @@ fn compiled_mode_with_multiple_exit_factories() {
     let output_storage2 = Storage::new(10000, u16::MAX);
     let edges2 = vec![
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(2),
+            BeltId::new(2, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(3),
+            BeltId::new(3, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -751,7 +751,9 @@ fn compiled_mode_timing_matches_interpreted() {
         let guard = seg_arc.lock().unwrap();
         let items = guard.storages()[0].total_item_count();
         // Get current tick for processor (factory 1)
-        let last_tick = guard.factory_arrays().last_computed_tick(FactoryId(1));
+        let last_tick = guard
+            .factory_arrays()
+            .last_computed_tick(FactoryId::new(1, 0));
         (items, last_tick)
     };
 
@@ -784,7 +786,9 @@ fn compiled_mode_timing_matches_interpreted() {
         let seg_arc = world.segment(segment_id).unwrap();
         let guard = seg_arc.lock().unwrap();
         let items = guard.storages()[0].total_item_count();
-        let last_tick = guard.factory_arrays().last_computed_tick(FactoryId(1));
+        let last_tick = guard
+            .factory_arrays()
+            .last_computed_tick(FactoryId::new(1, 0));
         (items, last_tick)
     };
 

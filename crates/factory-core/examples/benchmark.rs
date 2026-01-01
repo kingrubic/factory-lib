@@ -263,11 +263,11 @@ fn build_linear_pipeline_segment(
 
         // Connect producer to first processor, then each processor to the next
         for layer in 0..num_layers {
-            let src_factory_id = FactoryId(pipeline_start + layer);
-            let dst_factory_id = FactoryId(pipeline_start + layer + 1);
+            let src_factory_id = FactoryId::new((pipeline_start + layer) as u32, 0);
+            let dst_factory_id = FactoryId::new((pipeline_start + layer + 1) as u32, 0);
 
             edges.push(Edge::new(
-                BeltId(belt_idx),
+                BeltId::new(belt_idx, 0),
                 ConnectionHandle {
                     node: NodeId::Factory(src_factory_id),
                     kind: ConnectionKind::Output,
@@ -283,16 +283,16 @@ fn build_linear_pipeline_segment(
         }
 
         // Connect last factory to storage
-        let last_factory_id = FactoryId(pipeline_start + num_layers);
+        let last_factory_id = FactoryId::new((pipeline_start + num_layers) as u32, 0);
         edges.push(Edge::new(
-            BeltId(belt_idx),
+            BeltId::new(belt_idx, 0),
             ConnectionHandle {
                 node: NodeId::Factory(last_factory_id),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(pipeline_idx)),
+                node: NodeId::Storage(StorageId::new(pipeline_idx as u32, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -387,13 +387,13 @@ fn build_merging_segment(
     // Connect mergers to reduction layer
     let reduction_start_idx = num_producers;
     for i in 0..num_producers {
-        let merger_id = FactoryId(i);
+        let merger_id = FactoryId::new(i as u32, 0);
         let reduction_idx = i / 10;
         let input_idx = i % 10;
-        let reduction_id = FactoryId(reduction_start_idx + reduction_idx);
+        let reduction_id = FactoryId::new((reduction_start_idx + reduction_idx) as u32, 0);
 
         edges.push(Edge::new(
-            BeltId(belt_idx),
+            BeltId::new(belt_idx, 0),
             ConnectionHandle {
                 node: NodeId::Factory(merger_id),
                 kind: ConnectionKind::Output,
@@ -409,11 +409,11 @@ fn build_merging_segment(
     }
 
     // Connect reduction layer to final factory
-    let final_factory_id = FactoryId(reduction_start_idx + reduction_count);
+    let final_factory_id = FactoryId::new((reduction_start_idx + reduction_count) as u32, 0);
     for i in 0..reduction_count {
-        let reduction_id = FactoryId(reduction_start_idx + i);
+        let reduction_id = FactoryId::new((reduction_start_idx + i) as u32, 0);
         edges.push(Edge::new(
-            BeltId(belt_idx),
+            BeltId::new(belt_idx, 0),
             ConnectionHandle {
                 node: NodeId::Factory(reduction_id),
                 kind: ConnectionKind::Output,
@@ -430,14 +430,14 @@ fn build_merging_segment(
 
     // Connect final factory to storage
     edges.push(Edge::new(
-        BeltId(belt_idx),
+        BeltId::new(belt_idx, 0),
         ConnectionHandle {
             node: NodeId::Factory(final_factory_id),
             kind: ConnectionKind::Output,
             index: 0,
         },
         ConnectionHandle {
-            node: NodeId::Storage(StorageId(0)),
+            node: NodeId::Storage(StorageId::new(0, 0)),
             kind: ConnectionKind::Input,
             index: 0,
         },
@@ -490,7 +490,7 @@ fn collect_stats(
         .map(|i| {
             seg1_guard
                 .factory_arrays()
-                .output_connections(FactoryId(i))
+                .output_connections(FactoryId::new(i as u32, 0))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
@@ -514,7 +514,7 @@ fn collect_stats(
         .map(|i| {
             seg2_guard
                 .factory_arrays()
-                .output_connections(FactoryId(i))
+                .output_connections(FactoryId::new(i as u32, 0))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
@@ -540,7 +540,7 @@ fn collect_stats(
         .map(|i| {
             seg3_guard
                 .factory_arrays()
-                .input_connections(FactoryId(i))
+                .input_connections(FactoryId::new(i as u32, 0))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
@@ -550,7 +550,7 @@ fn collect_stats(
         .map(|i| {
             seg3_guard
                 .factory_arrays()
-                .output_connections(FactoryId(i))
+                .output_connections(FactoryId::new(i as u32, 0))
                 .iter()
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
@@ -653,8 +653,8 @@ fn main() {
 
     // Add cross-segment edges
     for pipeline_idx in 0..config.num_producers {
-        let storage_id = factory_types::StorageId(pipeline_idx);
-        let merger_id = FactoryId(pipeline_idx);
+        let storage_id = factory_types::StorageId::new(pipeline_idx as u32, 0);
+        let merger_id = FactoryId::new(pipeline_idx as u32, 0);
 
         // Segment 1 storage -> Segment 3 merger input 0
         world.connect_segments(
@@ -662,7 +662,7 @@ fn main() {
             factory_types::NodeId::Storage(storage_id),
             0,
             seg_3_id,
-            factory_types::NodeId::Factory(factory_types::FactoryId(merger_id.0)),
+            factory_types::NodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
             0,
         );
 
@@ -672,7 +672,7 @@ fn main() {
             factory_types::NodeId::Storage(storage_id),
             0,
             seg_3_id,
-            factory_types::NodeId::Factory(factory_types::FactoryId(merger_id.0)),
+            factory_types::NodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
             1,
         );
     }

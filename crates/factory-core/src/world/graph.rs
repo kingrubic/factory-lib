@@ -207,59 +207,59 @@ mod tests {
 
     #[test]
     fn graph_node_from_node_id() {
-        let factory_node = NodeId::Factory(FactoryId(0));
+        let factory_node = NodeId::Factory(FactoryId::new(0, 0));
         let graph_node: GraphNode = factory_node.into();
-        assert!(matches!(graph_node, GraphNode::Factory(FactoryId(0))));
+        assert_eq!(graph_node, GraphNode::Factory(FactoryId::new(0, 0)));
     }
 
     #[test]
     fn graph_node_to_node_id() {
-        let graph_node = GraphNode::Factory(FactoryId(0));
+        let graph_node = GraphNode::Factory(FactoryId::new(0, 0));
         assert!(graph_node.to_node_id().is_some());
 
-        let router_node = GraphNode::Router(RouterId(0));
+        let router_node = GraphNode::Router(RouterId::new(0, 0));
         assert!(router_node.to_node_id().is_none());
     }
 
     #[test]
     fn graph_edge_wake_targets() {
         let from = GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId(0)),
+            GraphNode::Factory(FactoryId::new(0, 0)),
             GraphConnectionKind::Output,
             0,
         );
         let to = GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId(1)),
+            GraphNode::Factory(FactoryId::new(1, 0)),
             GraphConnectionKind::Input,
             0,
         );
-        let edge = GraphEdge::new(BeltId(0), from, to);
+        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
 
         // wake_on_front_item should be the destination
-        assert!(matches!(
+        assert_eq!(
             edge.wake_on_front_item,
-            GraphNode::Factory(FactoryId(1))
-        ));
+            GraphNode::Factory(FactoryId::new(1, 0))
+        );
         // wake_on_back_space should be the source
-        assert!(matches!(
+        assert_eq!(
             edge.wake_on_back_space,
-            GraphNode::Factory(FactoryId(0))
-        ));
+            GraphNode::Factory(FactoryId::new(0, 0))
+        );
     }
 
     #[test]
     fn router_to_router_detection() {
         let from = GraphConnectionHandle::new(
-            GraphNode::Router(RouterId(0)),
+            GraphNode::Router(RouterId::new(0, 0)),
             GraphConnectionKind::RouterPriorityOutput,
             0,
         );
         let to = GraphConnectionHandle::new(
-            GraphNode::Router(RouterId(1)),
+            GraphNode::Router(RouterId::new(1, 0)),
             GraphConnectionKind::RouterPriorityInput,
             0,
         );
-        let edge = GraphEdge::new(BeltId(0), from, to);
+        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
 
         assert!(edge.is_router_to_router());
         assert!(edge.involves_router());

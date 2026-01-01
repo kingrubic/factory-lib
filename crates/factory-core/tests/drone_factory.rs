@@ -164,42 +164,42 @@ fn build_producer_segment_with_supplier(
     let edges = vec![
         // Source 1 → Processor input 0
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Source 2 → Processor input 1
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Input,
                 index: 1,
             },
         ),
         // Processor → Storage
         Edge::new(
-            BeltId(2),
+            BeltId::new(2, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },

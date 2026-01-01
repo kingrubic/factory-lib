@@ -586,12 +586,17 @@ impl FlowGraph {
 
         // 1. Add all factories as nodes
         for fid in 0..segment.factory_arrays().len() {
-            let node = GraphNode::Factory(FactoryId(fid));
+            let node = GraphNode::Factory(FactoryId::new(fid as u32, 0));
             graph.add_node(node);
 
             // Set production and consumption rates
-            if let Some(config) = segment.factory_arrays().config(FactoryId(fid)) {
-                let ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(FactoryId(fid));
+            if let Some(config) = segment
+                .factory_arrays()
+                .config(FactoryId::new(fid as u32, 0))
+            {
+                let ticks_per_cycle = segment
+                    .factory_arrays()
+                    .ticks_per_cycle(FactoryId::new(fid as u32, 0));
                 if ticks_per_cycle > 0 {
                     // Production rates
                     for product in &config.output_products {
@@ -615,12 +620,12 @@ impl FlowGraph {
 
         // 2. Add all storages as nodes
         for sid in 0..segment.storages().len() {
-            graph.add_node(GraphNode::Storage(StorageId(sid)));
+            graph.add_node(GraphNode::Storage(StorageId::new(sid as u32, 0)));
         }
 
         // 3. Add all routers as pseudo-nodes
         for rid in 0..segment.router_arrays().len() {
-            graph.add_node(GraphNode::Router(RouterId(rid)));
+            graph.add_node(GraphNode::Router(RouterId::new(rid as u32, 0)));
         }
 
         // Build helper data structures for belt source/dest lookup
@@ -640,7 +645,7 @@ impl FlowGraph {
 
         // 5. Add edges for router connections
         for rid in 0..segment.router_arrays().len() {
-            let router_id = RouterId(rid);
+            let router_id = RouterId::new(rid as u32, 0);
             let router_node = GraphNode::Router(router_id);
 
             // Input belts: find their source and create edge -> Router
@@ -689,7 +694,7 @@ fn build_belt_source_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
 
     // From router outputs: if a belt is in a router's output list, router is the source
     for rid in 0..segment.router_arrays().len() {
-        let router_id = RouterId(rid);
+        let router_id = RouterId::new(rid as u32, 0);
         for belt_id in segment.router_arrays().all_output_belts(router_id) {
             map.insert(belt_id, GraphNode::Router(router_id));
         }
@@ -713,7 +718,7 @@ fn build_belt_dest_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
 
     // From router inputs: if a belt is in a router's input list, router is the dest
     for rid in 0..segment.router_arrays().len() {
-        let router_id = RouterId(rid);
+        let router_id = RouterId::new(rid as u32, 0);
         for belt_id in segment.router_arrays().all_input_belts(router_id) {
             map.insert(belt_id, GraphNode::Router(router_id));
         }
@@ -724,7 +729,7 @@ fn build_belt_dest_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
 
 /// Computes the throughput capacity of a belt (items per tick).
 fn compute_belt_capacity(segment: &Segment, belt_id: BeltId) -> ThroughputRate {
-    if let Some(belt) = segment.belts().get(belt_id.0) {
+    if let Some(belt) = segment.belts().get(belt_id.idx()) {
         let items_per_tick = belt.speed() as u64 / ITEM_SIZE as u64;
         ThroughputRate::items_per_tick(items_per_tick)
     } else {

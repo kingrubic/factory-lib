@@ -266,12 +266,12 @@ impl EdgeSpec {
     /// Creates the Edge with the given belt ID.
     pub fn to_edge(&self, belt_id: BeltId) -> Edge {
         let from_node = match self.from {
-            NodeSpec::Factory(idx) => NodeId::Factory(FactoryId(idx)),
-            NodeSpec::Storage(idx) => NodeId::Storage(StorageId(idx)),
+            NodeSpec::Factory(idx) => NodeId::Factory(FactoryId::new(idx as u32, 0)),
+            NodeSpec::Storage(idx) => NodeId::Storage(StorageId::new(idx as u32, 0)),
         };
         let to_node = match self.to {
-            NodeSpec::Factory(idx) => NodeId::Factory(FactoryId(idx)),
-            NodeSpec::Storage(idx) => NodeId::Storage(StorageId(idx)),
+            NodeSpec::Factory(idx) => NodeId::Factory(FactoryId::new(idx as u32, 0)),
+            NodeSpec::Storage(idx) => NodeId::Storage(StorageId::new(idx as u32, 0)),
         };
 
         Edge::new(
@@ -727,7 +727,7 @@ impl SegmentBuilder {
         // Build edges (each edge creates a belt)
         let mut edges: Vec<Edge> = Vec::new();
         for edge_spec in &self.edges {
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(edge_spec.create_belt());
             edges.push(edge_spec.to_edge(belt_id));
         }
@@ -766,10 +766,19 @@ impl SegmentBuilder {
             validate_indices(&spec.priority_outputs, "priority_output");
             validate_indices(&spec.rr_outputs, "rr_output");
 
-            router_priority_inputs[idx].extend(spec.priority_inputs.iter().map(|&i| BeltId(i)));
-            router_rr_inputs[idx].extend(spec.rr_inputs.iter().map(|&i| BeltId(i)));
-            router_priority_outputs[idx].extend(spec.priority_outputs.iter().map(|&i| BeltId(i)));
-            router_rr_outputs[idx].extend(spec.rr_outputs.iter().map(|&i| BeltId(i)));
+            router_priority_inputs[idx].extend(
+                spec.priority_inputs
+                    .iter()
+                    .map(|&i| BeltId::new(i as u32, 0)),
+            );
+            router_rr_inputs[idx].extend(spec.rr_inputs.iter().map(|&i| BeltId::new(i as u32, 0)));
+            router_priority_outputs[idx].extend(
+                spec.priority_outputs
+                    .iter()
+                    .map(|&i| BeltId::new(i as u32, 0)),
+            );
+            router_rr_outputs[idx]
+                .extend(spec.rr_outputs.iter().map(|&i| BeltId::new(i as u32, 0)));
         }
 
         // Process router edges: create belts, register with routers, and collect endpoints
@@ -777,7 +786,7 @@ impl SegmentBuilder {
         let mut router_belt_destinations: HashMap<BeltId, GraphNode> = HashMap::new();
 
         for edge_spec in &self.router_edges {
-            let belt_id = BeltId(belts.len());
+            let belt_id = BeltId::new(belts.len() as u32, 0);
             belts.push(edge_spec.create_belt());
 
             let rid = edge_spec.router_idx;
@@ -806,15 +815,15 @@ impl SegmentBuilder {
             // For input connections (node → router): source is the node
             if let Some(from_node) = &edge_spec.from_node {
                 let source = match from_node {
-                    NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId(*idx)),
-                    NodeSpec::Storage(idx) => GraphNode::Storage(StorageId(*idx)),
+                    NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId::new(*idx as u32, 0)),
+                    NodeSpec::Storage(idx) => GraphNode::Storage(StorageId::new(*idx as u32, 0)),
                 };
                 router_belt_sources.insert(belt_id, source);
 
                 // Create partial edge for belt execution (valid source, invalid sink)
                 let node_id = match from_node {
-                    NodeSpec::Factory(idx) => NodeId::Factory(FactoryId(*idx)),
-                    NodeSpec::Storage(idx) => NodeId::Storage(StorageId(*idx)),
+                    NodeSpec::Factory(idx) => NodeId::Factory(FactoryId::new(*idx as u32, 0)),
+                    NodeSpec::Storage(idx) => NodeId::Storage(StorageId::new(*idx as u32, 0)),
                 };
                 edges.push(Edge::new(
                     belt_id,
@@ -833,15 +842,15 @@ impl SegmentBuilder {
             // For output connections (router → node): destination is the node
             if let Some(to_node) = &edge_spec.to_node {
                 let dest = match to_node {
-                    NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId(*idx)),
-                    NodeSpec::Storage(idx) => GraphNode::Storage(StorageId(*idx)),
+                    NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId::new(*idx as u32, 0)),
+                    NodeSpec::Storage(idx) => GraphNode::Storage(StorageId::new(*idx as u32, 0)),
                 };
                 router_belt_destinations.insert(belt_id, dest);
 
                 // Create partial edge for belt execution (invalid source, valid sink)
                 let node_id = match to_node {
-                    NodeSpec::Factory(idx) => NodeId::Factory(FactoryId(*idx)),
-                    NodeSpec::Storage(idx) => NodeId::Storage(StorageId(*idx)),
+                    NodeSpec::Factory(idx) => NodeId::Factory(FactoryId::new(*idx as u32, 0)),
+                    NodeSpec::Storage(idx) => NodeId::Storage(StorageId::new(*idx as u32, 0)),
                 };
                 edges.push(Edge::new(
                     belt_id,

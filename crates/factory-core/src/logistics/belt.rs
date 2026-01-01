@@ -1829,13 +1829,13 @@ impl BeltSleepArrays {
     /// Returns whether a belt is awake.
     #[inline]
     pub fn is_awake(&self, id: BeltId) -> bool {
-        self.is_awake.get(id.0).copied().unwrap_or(false)
+        self.is_awake.get(id.idx()).copied().unwrap_or(false)
     }
 
     /// Sets whether a belt is awake.
     #[inline]
     pub fn set_awake(&mut self, id: BeltId, awake: bool) {
-        if let Some(slot) = self.is_awake.get_mut(id.0) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = awake;
         }
     }
@@ -1855,13 +1855,13 @@ impl BeltSleepArrays {
     /// Returns the wake_at_tick for a belt.
     #[inline]
     pub fn wake_at_tick(&self, id: BeltId) -> Option<Ticks> {
-        self.wake_at_tick.get(id.0).copied().flatten()
+        self.wake_at_tick.get(id.idx()).copied().flatten()
     }
 
     /// Schedules a timed wake for a belt.
     #[inline]
     pub fn schedule_wake(&mut self, id: BeltId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = Some(tick);
         }
     }
@@ -1869,7 +1869,7 @@ impl BeltSleepArrays {
     /// Clears a scheduled wake for a belt.
     #[inline]
     pub fn clear_scheduled_wake(&mut self, id: BeltId) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = None;
         }
     }
@@ -1877,13 +1877,13 @@ impl BeltSleepArrays {
     /// Returns the last computed tick for a belt.
     #[inline]
     pub fn last_computed_tick(&self, id: BeltId) -> Ticks {
-        self.last_computed_tick.get(id.0).copied().unwrap_or(0)
+        self.last_computed_tick.get(id.idx()).copied().unwrap_or(0)
     }
 
     /// Marks a belt as computed at the given tick.
     #[inline]
     pub fn mark_computed(&mut self, id: BeltId, tick: Ticks) {
-        if let Some(slot) = self.last_computed_tick.get_mut(id.0) {
+        if let Some(slot) = self.last_computed_tick.get_mut(id.idx()) {
             *slot = tick;
         }
     }
@@ -1927,7 +1927,7 @@ impl BeltSleepArrays {
                 continue;
             }
 
-            let belt = match belts.get(bid.0) {
+            let belt = match belts.get(bid.idx()) {
                 Some(b) => b,
                 None => continue,
             };
@@ -2252,22 +2252,22 @@ mod classification_tests {
         arrays.add(); // Belt 1
         arrays.add(); // Belt 2
 
-        let belt_ids = vec![BeltId(0), BeltId(1), BeltId(2)];
+        let belt_ids = vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)];
         let result = arrays.classify_batch(
             &belt_ids,
             &belts,
-            0,                // current_tick
-            |bid| bid.0 == 1, // Belt 1 has input
-            |_| false,        // No outputs
-            |_| true,         // All batchable
+            0,                    // current_tick
+            |bid| bid.idx() == 1, // Belt 1 has input
+            |_| false,            // No outputs
+            |_| true,             // All batchable
         );
 
         assert_eq!(result.empty_no_input.len(), 1);
-        assert_eq!(result.empty_no_input[0], BeltId(0));
+        assert_eq!(result.empty_no_input[0], BeltId::new(0, 0));
         assert_eq!(result.empty_with_input.len(), 1);
-        assert_eq!(result.empty_with_input[0], BeltId(1));
+        assert_eq!(result.empty_with_input[0], BeltId::new(1, 0));
         assert_eq!(result.can_advance.len(), 1);
-        assert_eq!(result.can_advance[0], BeltId(2));
+        assert_eq!(result.can_advance[0], BeltId::new(2, 0));
     }
 
     #[test]
@@ -2275,13 +2275,13 @@ mod classification_tests {
         let belts = vec![belt_with_slots(10, ITEM_SIZE)];
         let mut arrays = BeltSleepArrays::new();
         arrays.add();
-        arrays.clear_awake(BeltId(0)); // Mark as sleeping
+        arrays.clear_awake(BeltId::new(0, 0)); // Mark as sleeping
 
-        let belt_ids = vec![BeltId(0)];
+        let belt_ids = vec![BeltId::new(0, 0)];
         let result = arrays.classify_batch(&belt_ids, &belts, 0, |_| false, |_| false, |_| true);
 
         assert_eq!(result.sleeping.len(), 1);
-        assert_eq!(result.sleeping[0], BeltId(0));
+        assert_eq!(result.sleeping[0], BeltId::new(0, 0));
         assert!(result.empty_no_input.is_empty());
     }
 
@@ -2290,10 +2290,10 @@ mod classification_tests {
         let belts = vec![belt_with_slots(10, ITEM_SIZE)];
         let mut arrays = BeltSleepArrays::new();
         arrays.add();
-        arrays.clear_awake(BeltId(0)); // Mark as not awake
-        arrays.schedule_wake(BeltId(0), 10); // But schedule wake at tick 10
+        arrays.clear_awake(BeltId::new(0, 0)); // Mark as not awake
+        arrays.schedule_wake(BeltId::new(0, 0), 10); // But schedule wake at tick 10
 
-        let belt_ids = vec![BeltId(0)];
+        let belt_ids = vec![BeltId::new(0, 0)];
 
         // At tick 5, belt is still sleeping (wake_at_tick > current_tick)
         let result = arrays.classify_batch(&belt_ids, &belts, 5, |_| false, |_| false, |_| true);
@@ -2319,7 +2319,7 @@ mod classification_tests {
 
         let results = vec![
             (
-                BeltId(0),
+                BeltId::new(0, 0),
                 BeltAdvanceResult {
                     is_awake: false,
                     wake_at_tick: Some(5),
@@ -2328,7 +2328,7 @@ mod classification_tests {
                 },
             ),
             (
-                BeltId(1),
+                BeltId::new(1, 0),
                 BeltAdvanceResult {
                     is_awake: true,
                     wake_at_tick: None,
@@ -2340,13 +2340,13 @@ mod classification_tests {
 
         arrays.apply_advance_results(&results, 10);
 
-        assert!(!arrays.is_awake(BeltId(0)));
-        assert_eq!(arrays.wake_at_tick(BeltId(0)), Some(15)); // 10 + 5
-        assert_eq!(arrays.last_computed_tick(BeltId(0)), 10);
+        assert!(!arrays.is_awake(BeltId::new(0, 0)));
+        assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), Some(15)); // 10 + 5
+        assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 10);
 
-        assert!(arrays.is_awake(BeltId(1)));
-        assert_eq!(arrays.wake_at_tick(BeltId(1)), None);
-        assert_eq!(arrays.last_computed_tick(BeltId(1)), 10);
+        assert!(arrays.is_awake(BeltId::new(1, 0)));
+        assert_eq!(arrays.wake_at_tick(BeltId::new(1, 0)), None);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 10);
     }
 
     #[test]
@@ -2354,16 +2354,16 @@ mod classification_tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add();
         arrays.add();
-        arrays.schedule_wake(BeltId(0), 100);
-        arrays.schedule_wake(BeltId(1), 200);
+        arrays.schedule_wake(BeltId::new(0, 0), 100);
+        arrays.schedule_wake(BeltId::new(1, 0), 200);
 
-        arrays.set_sleeping_batch(&[BeltId(0), BeltId(1)], 50);
+        arrays.set_sleeping_batch(&[BeltId::new(0, 0), BeltId::new(1, 0)], 50);
 
-        assert!(!arrays.is_awake(BeltId(0)));
-        assert!(!arrays.is_awake(BeltId(1)));
-        assert_eq!(arrays.wake_at_tick(BeltId(0)), None);
-        assert_eq!(arrays.wake_at_tick(BeltId(1)), None);
-        assert_eq!(arrays.last_computed_tick(BeltId(0)), 50);
-        assert_eq!(arrays.last_computed_tick(BeltId(1)), 50);
+        assert!(!arrays.is_awake(BeltId::new(0, 0)));
+        assert!(!arrays.is_awake(BeltId::new(1, 0)));
+        assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), None);
+        assert_eq!(arrays.wake_at_tick(BeltId::new(1, 0)), None);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 50);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 50);
     }
 }

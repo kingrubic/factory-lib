@@ -63,28 +63,28 @@ fn create_linear_chain() -> Segment {
     let edges = vec![
         // Factory0 output -> Belt0 -> Factory1 input
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Factory1 output -> Belt1 -> Storage0 input
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -146,27 +146,27 @@ fn create_parallel_chains() -> Segment {
 
     let edges = vec![
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
@@ -229,27 +229,27 @@ fn create_independent_belts() -> Segment {
 
     let edges = vec![
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId::new(1, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },

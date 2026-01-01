@@ -74,6 +74,10 @@ pub struct SegmentId(pub usize);
 // =============================================================================
 
 /// Unique identifier for a belt within a segment.
+///
+/// Uses generational indexing for stable IDs across removals:
+/// - `index`: Slot index into belt arrays
+/// - `generation`: Incremented on slot reuse to detect stale IDs
 #[derive(
     Debug,
     Clone,
@@ -90,9 +94,32 @@ pub struct SegmentId(pub usize);
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct BeltId(pub usize);
+pub struct BeltId {
+    /// Slot index into belt arrays.
+    pub index: u32,
+    /// Generation counter for stale ID detection.
+    pub generation: u32,
+}
+
+impl BeltId {
+    /// Creates a new belt ID with the given index and generation.
+    #[inline]
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Returns the slot index as usize for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.index as usize
+    }
+}
 
 /// Unique identifier for a router within a segment.
+///
+/// Uses generational indexing for stable IDs across removals:
+/// - `index`: Slot index into router arrays
+/// - `generation`: Incremented on slot reuse to detect stale IDs
 #[derive(
     Debug,
     Clone,
@@ -109,9 +136,32 @@ pub struct BeltId(pub usize);
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct RouterId(pub usize);
+pub struct RouterId {
+    /// Slot index into router arrays.
+    pub index: u32,
+    /// Generation counter for stale ID detection.
+    pub generation: u32,
+}
+
+impl RouterId {
+    /// Creates a new router ID with the given index and generation.
+    #[inline]
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Returns the slot index as usize for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.index as usize
+    }
+}
 
 /// Unique identifier for a storage within a segment.
+///
+/// Uses generational indexing for stable IDs across removals:
+/// - `index`: Slot index into storage arrays
+/// - `generation`: Incremented on slot reuse to detect stale IDs
 #[derive(
     Debug,
     Clone,
@@ -126,13 +176,36 @@ pub struct RouterId(pub usize);
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct StorageId(pub usize);
+pub struct StorageId {
+    /// Slot index into storage arrays.
+    pub index: u32,
+    /// Generation counter for stale ID detection.
+    pub generation: u32,
+}
+
+impl StorageId {
+    /// Creates a new storage ID with the given index and generation.
+    #[inline]
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Returns the slot index as usize for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.index as usize
+    }
+}
 
 // =============================================================================
 // Production IDs
 // =============================================================================
 
 /// Unique identifier for a factory within a segment.
+///
+/// Uses generational indexing for stable IDs across removals:
+/// - `index`: Slot index into SoA arrays
+/// - `generation`: Incremented on slot reuse to detect stale IDs
 #[derive(
     Debug,
     Clone,
@@ -149,7 +222,26 @@ pub struct StorageId(pub usize);
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct FactoryId(pub usize);
+pub struct FactoryId {
+    /// Slot index into SoA arrays.
+    pub index: u32,
+    /// Generation counter for stale ID detection.
+    pub generation: u32,
+}
+
+impl FactoryId {
+    /// Creates a new factory ID with the given index and generation.
+    #[inline]
+    pub const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Returns the slot index as usize for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.index as usize
+    }
+}
 
 // =============================================================================
 // Node IDs (for segment topology)

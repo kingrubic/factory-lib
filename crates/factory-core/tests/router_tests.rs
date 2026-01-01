@@ -85,7 +85,7 @@ fn test_1_to_n_split() {
     // Wake the router to start processing
     segment
         .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId(0));
+        .wake(factory_core::logistics::RouterId::new(0, 0));
 
     // Run simulation
     for _ in 0..1000 {
@@ -122,7 +122,7 @@ fn test_n_to_1_merge() {
     // Wake the router to start processing
     segment
         .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId(0));
+        .wake(factory_core::logistics::RouterId::new(0, 0));
 
     for _ in 0..1000 {
         segment.run();
@@ -163,7 +163,7 @@ fn test_m_to_n_round_robin() {
     // Wake the router to start processing
     segment
         .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId(0));
+        .wake(factory_core::logistics::RouterId::new(0, 0));
 
     for _ in 0..1000 {
         segment.run();
@@ -206,13 +206,33 @@ fn test_manifold_split() {
 
     let mut router_arrays = RouterArrays::new();
 
-    let r0 = router_arrays.add(vec![BeltId(0)], vec![], vec![], vec![BeltId(1), BeltId(2)]);
+    let r0 = router_arrays.add(
+        vec![BeltId::new(0, 0)],
+        vec![],
+        vec![],
+        vec![BeltId::new(1, 0), BeltId::new(2, 0)],
+    );
     router_arrays.wake(r0);
-    let r1 = router_arrays.add(vec![BeltId(1)], vec![], vec![], vec![BeltId(3), BeltId(4)]);
+    let r1 = router_arrays.add(
+        vec![BeltId::new(1, 0)],
+        vec![],
+        vec![],
+        vec![BeltId::new(3, 0), BeltId::new(4, 0)],
+    );
     router_arrays.wake(r1);
-    let r2 = router_arrays.add(vec![BeltId(3)], vec![], vec![], vec![BeltId(5), BeltId(6)]);
+    let r2 = router_arrays.add(
+        vec![BeltId::new(3, 0)],
+        vec![],
+        vec![],
+        vec![BeltId::new(5, 0), BeltId::new(6, 0)],
+    );
     router_arrays.wake(r2);
-    let r3 = router_arrays.add(vec![BeltId(5)], vec![], vec![], vec![BeltId(7), BeltId(8)]);
+    let r3 = router_arrays.add(
+        vec![BeltId::new(5, 0)],
+        vec![],
+        vec![],
+        vec![BeltId::new(7, 0), BeltId::new(8, 0)],
+    );
     router_arrays.wake(r3);
 
     let belts = vec![
@@ -240,84 +260,84 @@ fn test_manifold_split() {
     let edges = vec![
         // Belt0: input-only (pulls from Storage0)
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Output, // Valid source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Output, // INVALID sink
                 index: 0,
             },
         ),
         // Belt2: output-only (pushes to Storage1)
         Edge::new(
-            BeltId(2),
+            BeltId::new(2, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId::new(1, 0)),
                 kind: ConnectionKind::Input, // INVALID source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId::new(1, 0)),
                 kind: ConnectionKind::Input, // Valid sink
                 index: 0,
             },
         ),
         // Belt4: output-only (pushes to Storage2)
         Edge::new(
-            BeltId(4),
+            BeltId::new(4, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
+                node: NodeId::Storage(StorageId::new(2, 0)),
                 kind: ConnectionKind::Input, // INVALID source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
+                node: NodeId::Storage(StorageId::new(2, 0)),
                 kind: ConnectionKind::Input, // Valid sink
                 index: 0,
             },
         ),
         // Belt6: output-only (pushes to Storage3)
         Edge::new(
-            BeltId(6),
+            BeltId::new(6, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
+                node: NodeId::Storage(StorageId::new(3, 0)),
                 kind: ConnectionKind::Input, // INVALID source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
+                node: NodeId::Storage(StorageId::new(3, 0)),
                 kind: ConnectionKind::Input, // Valid sink
                 index: 0,
             },
         ),
         // Belt7: output-only (pushes to Storage4)
         Edge::new(
-            BeltId(7),
+            BeltId::new(7, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(4)),
+                node: NodeId::Storage(StorageId::new(4, 0)),
                 kind: ConnectionKind::Input, // INVALID source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(4)),
+                node: NodeId::Storage(StorageId::new(4, 0)),
                 kind: ConnectionKind::Input, // Valid sink
                 index: 0,
             },
         ),
         // Belt8: output-only (pushes to Storage5)
         Edge::new(
-            BeltId(8),
+            BeltId::new(8, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(5)),
+                node: NodeId::Storage(StorageId::new(5, 0)),
                 kind: ConnectionKind::Input, // INVALID source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(5)),
+                node: NodeId::Storage(StorageId::new(5, 0)),
                 kind: ConnectionKind::Input, // Valid sink
                 index: 0,
             },
@@ -364,11 +384,26 @@ fn test_manifold_merge() {
 
     let mut router_arrays = RouterArrays::new();
 
-    let r0 = router_arrays.add(vec![], vec![BeltId(0), BeltId(1)], vec![BeltId(4)], vec![]);
+    let r0 = router_arrays.add(
+        vec![],
+        vec![BeltId::new(0, 0), BeltId::new(1, 0)],
+        vec![BeltId::new(4, 0)],
+        vec![],
+    );
     router_arrays.wake(r0);
-    let r1 = router_arrays.add(vec![], vec![BeltId(2), BeltId(3)], vec![BeltId(5)], vec![]);
+    let r1 = router_arrays.add(
+        vec![],
+        vec![BeltId::new(2, 0), BeltId::new(3, 0)],
+        vec![BeltId::new(5, 0)],
+        vec![],
+    );
     router_arrays.wake(r1);
-    let r2 = router_arrays.add(vec![], vec![BeltId(4), BeltId(5)], vec![BeltId(6)], vec![]);
+    let r2 = router_arrays.add(
+        vec![],
+        vec![BeltId::new(4, 0), BeltId::new(5, 0)],
+        vec![BeltId::new(6, 0)],
+        vec![],
+    );
     router_arrays.wake(r2);
 
     let belts = vec![
@@ -393,70 +428,70 @@ fn test_manifold_merge() {
     let edges = vec![
         // Belt0: input-only (pulls from S0)
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Output, // Valid source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Output, // INVALID sink
                 index: 0,
             },
         ),
         // Belt1: input-only (pulls from S1)
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId::new(1, 0)),
                 kind: ConnectionKind::Output, // Valid source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
+                node: NodeId::Storage(StorageId::new(1, 0)),
                 kind: ConnectionKind::Output, // INVALID sink
                 index: 0,
             },
         ),
         // Belt2: input-only (pulls from S2)
         Edge::new(
-            BeltId(2),
+            BeltId::new(2, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
+                node: NodeId::Storage(StorageId::new(2, 0)),
                 kind: ConnectionKind::Output, // Valid source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
+                node: NodeId::Storage(StorageId::new(2, 0)),
                 kind: ConnectionKind::Output, // INVALID sink
                 index: 0,
             },
         ),
         // Belt3: input-only (pulls from S3)
         Edge::new(
-            BeltId(3),
+            BeltId::new(3, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
+                node: NodeId::Storage(StorageId::new(3, 0)),
                 kind: ConnectionKind::Output, // Valid source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
+                node: NodeId::Storage(StorageId::new(3, 0)),
                 kind: ConnectionKind::Output, // INVALID sink
                 index: 0,
             },
         ),
         // Belt6: output-only (pushes to S4)
         Edge::new(
-            BeltId(6),
+            BeltId::new(6, 0),
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(4)),
+                node: NodeId::Storage(StorageId::new(4, 0)),
                 kind: ConnectionKind::Input, // INVALID source
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(4)),
+                node: NodeId::Storage(StorageId::new(4, 0)),
                 kind: ConnectionKind::Input, // Valid sink
                 index: 0,
             },

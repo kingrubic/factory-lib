@@ -34,10 +34,10 @@
 //!
 //! // Split input Belt 0 to outputs Belt 1 and Belt 2 (round-robin)
 //! let router_id = router_arrays.add(
-//!     vec![BeltId(0)],           // priority_inputs
+//!     vec![BeltId::new(0, 0)],           // priority_inputs
 //!     vec![],                    // rr_inputs (empty)
 //!     vec![],                    // priority_outputs (empty)
-//!     vec![BeltId(1), BeltId(2)] // rr_outputs (round-robin split)
+//!     vec![BeltId::new(1, 0), BeltId::new(2, 0)] // rr_outputs (round-robin split)
 //! );
 //! router_arrays.wake(router_id);
 //! ```
@@ -51,8 +51,8 @@
 //! // Merge Belt 0, 1, 2 into Belt 3 (round-robin inputs)
 //! let router_id = router_arrays.add(
 //!     vec![],                             // priority_inputs (empty)
-//!     vec![BeltId(0), BeltId(1), BeltId(2)], // rr_inputs (round-robin)
-//!     vec![BeltId(3)],                    // priority_outputs
+//!     vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)], // rr_inputs (round-robin)
+//!     vec![BeltId::new(3, 0)],                    // priority_outputs
 //!     vec![]                              // rr_outputs (empty)
 //! );
 //! router_arrays.wake(router_id);
@@ -67,9 +67,9 @@
 //! // Balance 2 inputs to 3 outputs (all round-robin)
 //! let router_id = router_arrays.add(
 //!     vec![],                             // priority_inputs (empty)
-//!     vec![BeltId(0), BeltId(1)],         // rr_inputs
+//!     vec![BeltId::new(0, 0), BeltId::new(1, 0)],         // rr_inputs
 //!     vec![],                             // priority_outputs (empty)
-//!     vec![BeltId(2), BeltId(3), BeltId(4)] // rr_outputs
+//!     vec![BeltId::new(2, 0), BeltId::new(3, 0), BeltId::new(4, 0)] // rr_outputs
 //! );
 //! router_arrays.wake(router_id);
 //! ```
@@ -82,9 +82,9 @@
 //!
 //! // Main input Belt 0 gets priority, Belt 1 is overflow, output to Belt 2
 //! let router_id = router_arrays.add(
-//!     vec![BeltId(0)],  // priority_inputs (processed first)
-//!     vec![BeltId(1)],  // rr_inputs (processed after priority)
-//!     vec![BeltId(2)],  // priority_outputs
+//!     vec![BeltId::new(0, 0)],  // priority_inputs (processed first)
+//!     vec![BeltId::new(1, 0)],  // rr_inputs (processed after priority)
+//!     vec![BeltId::new(2, 0)],  // priority_outputs
 //!     vec![]            // rr_outputs (empty)
 //! );
 //! router_arrays.wake(router_id);
@@ -166,12 +166,12 @@ pub struct RouterClassificationResult {
 ///
 /// // Create a splitter: Belt 0 → Belt 1, Belt 2 (round-robin)
 /// let splitter = router_arrays.add(
-///     vec![BeltId(0)], vec![], vec![], vec![BeltId(1), BeltId(2)]
+///     vec![BeltId::new(0, 0)], vec![], vec![], vec![BeltId::new(1, 0), BeltId::new(2, 0)]
 /// );
 ///
 /// // Create a merger: Belt 3, Belt 4 → Belt 5 (round-robin inputs)
 /// let merger = router_arrays.add(
-///     vec![], vec![BeltId(3), BeltId(4)], vec![BeltId(5)], vec![]
+///     vec![], vec![BeltId::new(3, 0), BeltId::new(4, 0)], vec![BeltId::new(5, 0)], vec![]
 /// );
 ///
 /// // Wake both routers for initial execution
@@ -229,7 +229,7 @@ impl RouterArrays {
         priority_output_belts: Vec<BeltId>,
         rr_output_belts: Vec<BeltId>,
     ) -> RouterId {
-        let id = RouterId(self.is_awake.len());
+        let id = RouterId::new(self.is_awake.len() as u32, 0);
         self.is_awake.push(true); // Start awake
         self.priority_input_belts.push(priority_input_belts);
         self.rr_input_belts.push(rr_input_belts);
@@ -252,7 +252,7 @@ impl RouterArrays {
         output_rr_index: usize,
         is_awake: bool,
     ) -> RouterId {
-        let id = RouterId(self.is_awake.len());
+        let id = RouterId::new(self.is_awake.len() as u32, 0);
         self.is_awake.push(is_awake);
         self.priority_input_belts.push(priority_input_belts);
         self.rr_input_belts.push(rr_input_belts);
@@ -268,13 +268,13 @@ impl RouterArrays {
     /// Returns whether a router is awake.
     #[inline]
     pub fn is_awake(&self, id: RouterId) -> bool {
-        self.is_awake.get(id.0).copied().unwrap_or(false)
+        self.is_awake.get(id.idx()).copied().unwrap_or(false)
     }
 
     /// Wakes a router.
     #[inline]
     pub fn wake(&mut self, id: RouterId) {
-        if let Some(slot) = self.is_awake.get_mut(id.0) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = true;
         }
     }
@@ -282,7 +282,7 @@ impl RouterArrays {
     /// Clears the awake flag for a router.
     #[inline]
     pub fn clear_awake(&mut self, id: RouterId) {
-        if let Some(slot) = self.is_awake.get_mut(id.0) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = false;
         }
     }
@@ -292,7 +292,7 @@ impl RouterArrays {
     /// Returns the priority input belts for a router.
     pub fn priority_input_belts(&self, id: RouterId) -> &[BeltId] {
         self.priority_input_belts
-            .get(id.0)
+            .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -300,7 +300,7 @@ impl RouterArrays {
     /// Returns the round-robin input belts for a router.
     pub fn rr_input_belts(&self, id: RouterId) -> &[BeltId] {
         self.rr_input_belts
-            .get(id.0)
+            .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -308,7 +308,7 @@ impl RouterArrays {
     /// Returns the priority output belts for a router.
     pub fn priority_output_belts(&self, id: RouterId) -> &[BeltId] {
         self.priority_output_belts
-            .get(id.0)
+            .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -316,7 +316,7 @@ impl RouterArrays {
     /// Returns the round-robin output belts for a router.
     pub fn rr_output_belts(&self, id: RouterId) -> &[BeltId] {
         self.rr_output_belts
-            .get(id.0)
+            .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
@@ -339,17 +339,17 @@ impl RouterArrays {
 
     /// Returns the current round-robin indices (input, output).
     pub fn rr_indices(&self, id: RouterId) -> (usize, usize) {
-        let input = self.input_rr_indices.get(id.0).copied().unwrap_or(0);
-        let output = self.output_rr_indices.get(id.0).copied().unwrap_or(0);
+        let input = self.input_rr_indices.get(id.idx()).copied().unwrap_or(0);
+        let output = self.output_rr_indices.get(id.idx()).copied().unwrap_or(0);
         (input, output)
     }
 
     /// Sets the round-robin indices for a router.
     pub fn set_rr_indices(&mut self, id: RouterId, input: usize, output: usize) {
-        if let Some(slot) = self.input_rr_indices.get_mut(id.0) {
+        if let Some(slot) = self.input_rr_indices.get_mut(id.idx()) {
             *slot = input;
         }
-        if let Some(slot) = self.output_rr_indices.get_mut(id.0) {
+        if let Some(slot) = self.output_rr_indices.get_mut(id.idx()) {
             *slot = output;
         }
     }
@@ -360,7 +360,7 @@ impl RouterArrays {
     pub fn any_input_has_front_item(&self, id: RouterId, belts: &[Belt]) -> bool {
         let check_belt = |belt_id: &BeltId| -> bool {
             belts
-                .get(belt_id.0)
+                .get(belt_id.idx())
                 .is_some_and(|b| b.peek_front_stack().is_some())
         };
 
@@ -372,7 +372,7 @@ impl RouterArrays {
     pub fn any_output_has_back_space(&self, id: RouterId, belts: &[Belt]) -> bool {
         let check_belt = |belt_id: &BeltId| -> bool {
             belts
-                .get(belt_id.0)
+                .get(belt_id.idx())
                 .is_some_and(|b| b.empty_space_back() >= ITEM_SIZE)
         };
 

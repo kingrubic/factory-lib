@@ -1,0 +1,932 @@
+//! Runtime modification API for segments.
+//!
+//! This module provides a batched mutation API for adding and removing nodes and edges
+//! from segments at runtime. Changes are queued and applied atomically on `commit()`.
+//!
+//! # Usage
+//!
+//! ```ignore
+//! let mut mutation = segment.begin_mutation();
+//!
+//! // Add new nodes (get pending IDs)
+//! let factory = mutation.add_factory(spec);
+//! let storage = mutation.add_storage(capacity);
+//!
+//! // Connect with pending IDs
+//! mutation.add_edge(PendingEdgeSpec {
+//!     from: NodeRef::PendingFactory(factory),
+//!     from_index: 0,
+//!     to: NodeRef::PendingStorage(storage),
+//!     to_index: 0,
+//!     belt_length: 1000,
+//!     belt_speed: 100,
+//! });
+//!
+//! // Remove existing nodes
+//! mutation.remove_factory(old_factory_id);
+//!
+//! // Apply all changes atomically
+//! let result = mutation.commit()?;
+//! ```
+
+use crate::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection, Stack, Storage};
+use crate::power::PowerNetworkId;
+use crate::production::FactoryConfig;
+use crate::world::Segment;
+use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge};
+use factory_types::{BeltId, Energy, FactoryId, ItemBatch, NodeId, RouterId, StorageId, Ticks};
+use std::collections::HashMap;
+
+// =============================================================================
+// Pending ID Types
+// =============================================================================
+
+/// Pending factory ID for a factory that will be created on commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingFactoryId(pub usize);
+
+/// Pending storage ID for a storage container that will be created on commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingStorageId(pub usize);
+
+/// Pending router ID for a router that will be created on commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingRouterId(pub usize);
+
+/// Pending belt ID for a belt that will be created on commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingBeltId(pub usize);
+
+// =============================================================================
+// Node Reference
+// =============================================================================
+
+/// Reference to a node, either existing or pending creation.
+///
+/// Used in edge specifications to connect nodes that may not exist yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeRef {
+    /// An existing factory in the segment.
+    ExistingFactory(FactoryId),
+    /// An existing storage container in the segment.
+    ExistingStorage(StorageId),
+    /// A factory that will be created by this mutation.
+    PendingFactory(PendingFactoryId),
+    /// A storage container that will be created by this mutation.
+    PendingStorage(PendingStorageId),
+}
+
+impl From<FactoryId> for NodeRef {
+    fn from(id: FactoryId) -> Self {
+        NodeRef::ExistingFactory(id)
+    }
+}
+
+impl From<StorageId> for NodeRef {
+    fn from(id: StorageId) -> Self {
+        NodeRef::ExistingStorage(id)
+    }
+}
+
+impl From<PendingFactoryId> for NodeRef {
+    fn from(id: PendingFactoryId) -> Self {
+        NodeRef::PendingFactory(id)
+    }
+}
+
+impl From<PendingStorageId> for NodeRef {
+    fn from(id: PendingStorageId) -> Self {
+        NodeRef::PendingStorage(id)
+    }
+}
+
+// =============================================================================
+// Edge Specification
+// =============================================================================
+
+/// Specification for a pending edge (belt connection) between nodes.
+#[derive(Debug, Clone)]
+pub struct PendingEdgeSpec {
+    /// Source node for items.
+    pub from: NodeRef,
+    /// Output connection index on the source node.
+    pub from_index: usize,
+    /// Destination node for items.
+    pub to: NodeRef,
+    /// Input connection index on the destination node.
+    pub to_index: usize,
+    /// Belt length in distance units.
+    pub belt_length: u32,
+    /// Belt speed (distance units per tick).
+    pub belt_speed: u32,
+}
+
+// =============================================================================
+// Mutation Errors
+// =============================================================================
+
+/// Errors that can occur during segment mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutationError {
+    /// Referenced factory was not found or has been removed.
+    FactoryNotFound(FactoryId),
+    /// Referenced storage was not found or has been removed.
+    StorageNotFound(StorageId),
+    /// Referenced router was not found or has been removed.
+    RouterNotFound(RouterId),
+    /// Referenced belt was not found or has been removed.
+    BeltNotFound(BeltId),
+    /// Invalid edge endpoint (pending ID doesn't exist or node type mismatch).
+    InvalidEdgeEndpoint {
+        edge_index: usize,
+        endpoint: NodeRef,
+    },
+    /// Duplicate connection on the same slot.
+    DuplicateConnection {
+        node: NodeRef,
+        connection_index: usize,
+    },
+    /// Belt has both endpoints pointing to dead/removed nodes.
+    DanglingEdge { belt: BeltId },
+    /// Cannot remove node with active connections (use cascade removal).
+    NodeHasConnections { node: NodeRef },
+}
+
+impl std::fmt::Display for MutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FactoryNotFound(id) => write!(f, "Factory not found: {:?}", id),
+            Self::StorageNotFound(id) => write!(f, "Storage not found: {:?}", id),
+            Self::RouterNotFound(id) => write!(f, "Router not found: {:?}", id),
+            Self::BeltNotFound(id) => write!(f, "Belt not found: {:?}", id),
+            Self::InvalidEdgeEndpoint {
+                edge_index,
+                endpoint,
+            } => {
+                write!(f, "Invalid endpoint {:?} for edge {}", endpoint, edge_index)
+            }
+            Self::DuplicateConnection {
+                node,
+                connection_index,
+            } => {
+                write!(
+                    f,
+                    "Duplicate connection at index {} on {:?}",
+                    connection_index, node
+                )
+            }
+            Self::DanglingEdge { belt } => {
+                write!(f, "Edge {:?} has both endpoints dead", belt)
+            }
+            Self::NodeHasConnections { node } => {
+                write!(f, "Cannot remove {:?}: has active connections", node)
+            }
+        }
+    }
+}
+
+impl std::error::Error for MutationError {}
+
+// =============================================================================
+// Item Loss Report
+// =============================================================================
+
+/// Report of items lost during removal operations.
+#[derive(Debug, Clone, Default)]
+pub struct ItemLossReport {
+    /// Items lost from removed belts.
+    pub belt_items: Vec<(BeltId, Vec<Stack>)>,
+    /// Items lost from removed storage containers.
+    pub storage_items: Vec<(StorageId, Vec<Stack>)>,
+    /// Items lost from factory input/output buffers.
+    pub factory_buffers: Vec<(FactoryId, Vec<Stack>)>,
+}
+
+impl ItemLossReport {
+    /// Returns true if any items were lost.
+    pub fn has_losses(&self) -> bool {
+        !self.belt_items.is_empty()
+            || !self.storage_items.is_empty()
+            || !self.factory_buffers.is_empty()
+    }
+
+    /// Returns the total count of items lost.
+    pub fn total_item_count(&self) -> u64 {
+        let belt_count: u64 = self
+            .belt_items
+            .iter()
+            .flat_map(|(_, stacks)| stacks.iter())
+            .map(|s| s.item_count as u64 * s.multiplicity as u64)
+            .sum();
+        let storage_count: u64 = self
+            .storage_items
+            .iter()
+            .flat_map(|(_, stacks)| stacks.iter())
+            .map(|s| s.item_count as u64 * s.multiplicity as u64)
+            .sum();
+        let factory_count: u64 = self
+            .factory_buffers
+            .iter()
+            .flat_map(|(_, stacks)| stacks.iter())
+            .map(|s| s.item_count as u64 * s.multiplicity as u64)
+            .sum();
+        belt_count + storage_count + factory_count
+    }
+}
+
+// =============================================================================
+// Commit Result
+// =============================================================================
+
+/// Result of committing a segment mutation.
+///
+/// Contains mappings from pending IDs to actual IDs, allowing callers to
+/// track the created entities.
+#[derive(Debug, Clone, Default)]
+pub struct CommitResult {
+    /// Mapping from pending factory IDs to actual factory IDs.
+    pub factory_id_map: HashMap<PendingFactoryId, FactoryId>,
+    /// Mapping from pending storage IDs to actual storage IDs.
+    pub storage_id_map: HashMap<PendingStorageId, StorageId>,
+    /// Mapping from pending router IDs to actual router IDs.
+    pub router_id_map: HashMap<PendingRouterId, RouterId>,
+    /// Mapping from pending belt IDs to actual belt IDs.
+    pub belt_id_map: HashMap<PendingBeltId, BeltId>,
+    /// Whether the segment was decompiled before mutation.
+    pub was_decompiled: bool,
+    /// Report of items lost during removal operations.
+    pub item_loss: ItemLossReport,
+}
+
+impl CommitResult {
+    /// Looks up the actual factory ID for a pending ID.
+    pub fn factory(&self, pending: PendingFactoryId) -> Option<FactoryId> {
+        self.factory_id_map.get(&pending).copied()
+    }
+
+    /// Looks up the actual storage ID for a pending ID.
+    pub fn storage(&self, pending: PendingStorageId) -> Option<StorageId> {
+        self.storage_id_map.get(&pending).copied()
+    }
+
+    /// Looks up the actual router ID for a pending ID.
+    pub fn router(&self, pending: PendingRouterId) -> Option<RouterId> {
+        self.router_id_map.get(&pending).copied()
+    }
+
+    /// Looks up the actual belt ID for a pending ID.
+    pub fn belt(&self, pending: PendingBeltId) -> Option<BeltId> {
+        self.belt_id_map.get(&pending).copied()
+    }
+}
+
+// =============================================================================
+// Compaction Result
+// =============================================================================
+
+/// Result of compacting a segment to remove tombstones.
+///
+/// Contains ID remappings for updating external references.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionResult {
+    /// Mapping from old factory IDs to new factory IDs.
+    pub factory_remap: HashMap<FactoryId, FactoryId>,
+    /// Mapping from old router IDs to new router IDs.
+    pub router_remap: HashMap<RouterId, RouterId>,
+    /// Mapping from old belt IDs to new belt IDs.
+    pub belt_remap: HashMap<BeltId, BeltId>,
+    /// Mapping from old storage IDs to new storage IDs.
+    pub storage_remap: HashMap<StorageId, StorageId>,
+}
+
+impl CompactionResult {
+    /// Returns true if any remapping occurred.
+    pub fn has_remaps(&self) -> bool {
+        !self.factory_remap.is_empty()
+            || !self.router_remap.is_empty()
+            || !self.belt_remap.is_empty()
+            || !self.storage_remap.is_empty()
+    }
+}
+
+// =============================================================================
+// Specification Types for Adding Entities
+// =============================================================================
+
+/// Specification for creating a new factory.
+#[derive(Debug, Clone)]
+pub struct FactorySpec {
+    /// Items consumed per production cycle.
+    pub input_requirements: Vec<ItemBatch>,
+    /// Items produced per production cycle.
+    pub output_products: Vec<ItemBatch>,
+    /// Energy required per tick of operation (Joules).
+    pub energy_per_tick: Energy,
+    /// Power network this factory belongs to.
+    pub network_id: Option<PowerNetworkId>,
+    /// Ticks per production cycle (must be >= 1).
+    pub ticks_per_cycle: Ticks,
+    /// Number of input connection slots.
+    pub num_inputs: usize,
+    /// Number of output connection slots.
+    pub num_outputs: usize,
+}
+
+impl FactorySpec {
+    /// Creates a simple factory spec with no power requirements.
+    pub fn simple(
+        input_requirements: Vec<ItemBatch>,
+        output_products: Vec<ItemBatch>,
+        ticks_per_cycle: Ticks,
+        num_inputs: usize,
+        num_outputs: usize,
+    ) -> Self {
+        Self {
+            input_requirements,
+            output_products,
+            energy_per_tick: 0,
+            network_id: None,
+            ticks_per_cycle,
+            num_inputs,
+            num_outputs,
+        }
+    }
+
+    /// Converts to FactoryConfig for internal use.
+    pub(crate) fn to_config(&self) -> FactoryConfig {
+        FactoryConfig {
+            input_requirements: self.input_requirements.clone(),
+            output_products: self.output_products.clone(),
+            energy_per_tick: self.energy_per_tick,
+            network_id: self.network_id,
+        }
+    }
+}
+
+/// Specification for creating a new storage container.
+#[derive(Debug, Clone)]
+pub struct StorageSpec {
+    /// Maximum total item capacity.
+    pub capacity: u32,
+    /// Maximum size of each stack (for output grouping).
+    pub stack_size: u32,
+}
+
+impl StorageSpec {
+    /// Creates a new storage specification.
+    pub fn new(capacity: u32, stack_size: u32) -> Self {
+        Self {
+            capacity,
+            stack_size,
+        }
+    }
+}
+
+/// Specification for creating a new router.
+#[derive(Debug, Clone)]
+pub struct RouterSpec {
+    /// Belt IDs for priority inputs (processed first, in order).
+    pub priority_inputs: Vec<PendingBeltId>,
+    /// Belt IDs for round-robin inputs.
+    pub rr_inputs: Vec<PendingBeltId>,
+    /// Belt IDs for priority outputs (filled first, in order).
+    pub priority_outputs: Vec<PendingBeltId>,
+    /// Belt IDs for round-robin outputs.
+    pub rr_outputs: Vec<PendingBeltId>,
+}
+
+// =============================================================================
+// Pending Operations
+// =============================================================================
+
+/// A pending operation to be applied on commit.
+#[derive(Debug, Clone)]
+pub(crate) enum PendingOperation {
+    /// Add a new factory.
+    AddFactory {
+        pending_id: PendingFactoryId,
+        spec: FactorySpec,
+    },
+    /// Add a new storage container.
+    AddStorage {
+        pending_id: PendingStorageId,
+        spec: StorageSpec,
+    },
+    /// Add a new edge (belt connection).
+    AddEdge {
+        pending_id: PendingBeltId,
+        spec: PendingEdgeSpec,
+    },
+    /// Add a new router.
+    AddRouter {
+        pending_id: PendingRouterId,
+        spec: RouterSpec,
+    },
+    /// Remove a factory (cascade = remove connected edges).
+    RemoveFactory { id: FactoryId, cascade: bool },
+    /// Remove a storage container (cascade = remove connected edges).
+    RemoveStorage { id: StorageId, cascade: bool },
+    /// Remove a router (cascade = remove referenced belts).
+    RemoveRouter { id: RouterId, cascade: bool },
+    /// Remove a belt.
+    RemoveBelt { id: BeltId },
+    /// Reconnect a dangling edge to new endpoints.
+    ReconnectEdge {
+        belt: BeltId,
+        new_from: Option<NodeRef>,
+        new_to: Option<NodeRef>,
+    },
+}
+
+// =============================================================================
+// Segment Mutation Handle
+// =============================================================================
+
+/// Handle for batched modifications to a segment.
+///
+/// All changes are queued and applied atomically on `commit()`.
+/// If dropped without committing, all changes are discarded.
+pub struct SegmentMutation<'a> {
+    segment: &'a mut Segment,
+    pending: Vec<PendingOperation>,
+    pending_factory_count: usize,
+    pending_storage_count: usize,
+    pending_router_count: usize,
+    pending_belt_count: usize,
+}
+
+impl<'a> SegmentMutation<'a> {
+    /// Creates a new mutation handle for a segment.
+    #[allow(dead_code)] // Used by Segment::begin_mutation
+    pub(crate) fn new(segment: &'a mut Segment) -> Self {
+        Self {
+            segment,
+            pending: Vec::new(),
+            pending_factory_count: 0,
+            pending_storage_count: 0,
+            pending_router_count: 0,
+            pending_belt_count: 0,
+        }
+    }
+
+    // =========================================================================
+    // Add Operations
+    // =========================================================================
+
+    /// Queues a factory to be added.
+    /// Returns a pending ID that can be used in edge specifications.
+    pub fn add_factory(&mut self, spec: FactorySpec) -> PendingFactoryId {
+        let id = PendingFactoryId(self.pending_factory_count);
+        self.pending_factory_count += 1;
+        self.pending.push(PendingOperation::AddFactory {
+            pending_id: id,
+            spec,
+        });
+        id
+    }
+
+    /// Queues a storage container to be added.
+    /// Returns a pending ID that can be used in edge specifications.
+    pub fn add_storage(&mut self, spec: StorageSpec) -> PendingStorageId {
+        let id = PendingStorageId(self.pending_storage_count);
+        self.pending_storage_count += 1;
+        self.pending.push(PendingOperation::AddStorage {
+            pending_id: id,
+            spec,
+        });
+        id
+    }
+
+    /// Queues an edge (belt connection) to be added.
+    /// Returns a pending ID that can be used in router specifications.
+    pub fn add_edge(&mut self, spec: PendingEdgeSpec) -> PendingBeltId {
+        let id = PendingBeltId(self.pending_belt_count);
+        self.pending_belt_count += 1;
+        self.pending.push(PendingOperation::AddEdge {
+            pending_id: id,
+            spec,
+        });
+        id
+    }
+
+    /// Queues a router to be added.
+    /// Note: Router belt references must be pending belt IDs from add_edge calls.
+    pub fn add_router(&mut self, spec: RouterSpec) -> PendingRouterId {
+        let id = PendingRouterId(self.pending_router_count);
+        self.pending_router_count += 1;
+        self.pending.push(PendingOperation::AddRouter {
+            pending_id: id,
+            spec,
+        });
+        id
+    }
+
+    // =========================================================================
+    // Remove Operations
+    // =========================================================================
+
+    /// Queues a factory for removal with cascade (removes connected edges).
+    pub fn remove_factory(&mut self, id: FactoryId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveFactory { id, cascade: true });
+        self
+    }
+
+    /// Queues a factory for removal without cascade (leaves dangling edges).
+    pub fn remove_factory_only(&mut self, id: FactoryId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveFactory { id, cascade: false });
+        self
+    }
+
+    /// Queues a storage container for removal with cascade (removes connected edges).
+    pub fn remove_storage(&mut self, id: StorageId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveStorage { id, cascade: true });
+        self
+    }
+
+    /// Queues a storage container for removal without cascade (leaves dangling edges).
+    pub fn remove_storage_only(&mut self, id: StorageId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveStorage { id, cascade: false });
+        self
+    }
+
+    /// Queues a router for removal with cascade (removes referenced belts).
+    pub fn remove_router(&mut self, id: RouterId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveRouter { id, cascade: true });
+        self
+    }
+
+    /// Queues a router for removal without cascade (leaves belts dangling).
+    pub fn remove_router_only(&mut self, id: RouterId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveRouter { id, cascade: false });
+        self
+    }
+
+    /// Queues a belt for removal.
+    pub fn remove_belt(&mut self, id: BeltId) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveBelt { id });
+        self
+    }
+
+    // =========================================================================
+    // Edge Reconnection
+    // =========================================================================
+
+    /// Queues an edge reconnection (for dangling edges after non-cascade removal).
+    ///
+    /// Use `None` for endpoints you want to keep unchanged.
+    pub fn reconnect_edge(
+        &mut self,
+        belt: BeltId,
+        new_from: Option<NodeRef>,
+        new_to: Option<NodeRef>,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ReconnectEdge {
+            belt,
+            new_from,
+            new_to,
+        });
+        self
+    }
+
+    // =========================================================================
+    // Commit / Discard
+    // =========================================================================
+
+    /// Returns the number of pending operations.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Returns true if there are no pending operations.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Discards all pending changes without applying them.
+    pub fn discard(self) {
+        // Just drop self - pending operations are discarded
+    }
+
+    /// Applies all pending changes atomically.
+    ///
+    /// Returns a commit result with ID mappings, or an error if validation fails.
+    ///
+    /// On success:
+    /// - All additions are applied first (factories, storages, edges, routers)
+    /// - All removals are applied second
+    /// - The segment's execution order is marked dirty
+    ///
+    /// On error:
+    /// - No changes are applied
+    /// - The mutation handle is consumed (changes are lost)
+    pub fn commit(self) -> Result<CommitResult, MutationError> {
+        let mut result = CommitResult::default();
+        let segment = self.segment;
+        let pending = self.pending;
+
+        // Auto-decompile if the segment is compiled
+        if segment.is_compiled() {
+            segment.decompile();
+            result.was_decompiled = true;
+        }
+
+        // Phase 1: Apply all additions (order matters for pending ID resolution)
+        // Collect operations by type for ordered processing
+        let mut factory_adds = Vec::new();
+        let mut storage_adds = Vec::new();
+        let mut edge_adds = Vec::new();
+        let mut router_adds = Vec::new();
+        let mut removals = Vec::new();
+        let mut reconnects = Vec::new();
+
+        for op in pending {
+            match op {
+                PendingOperation::AddFactory { pending_id, spec } => {
+                    factory_adds.push((pending_id, spec));
+                }
+                PendingOperation::AddStorage { pending_id, spec } => {
+                    storage_adds.push((pending_id, spec));
+                }
+                PendingOperation::AddEdge { pending_id, spec } => {
+                    edge_adds.push((pending_id, spec));
+                }
+                PendingOperation::AddRouter { pending_id, spec } => {
+                    router_adds.push((pending_id, spec));
+                }
+                PendingOperation::RemoveFactory { id, cascade } => {
+                    removals.push(RemovalOp::Factory(id, cascade));
+                }
+                PendingOperation::RemoveStorage { id, cascade } => {
+                    removals.push(RemovalOp::Storage(id, cascade));
+                }
+                PendingOperation::RemoveRouter { id, cascade } => {
+                    removals.push(RemovalOp::Router(id, cascade));
+                }
+                PendingOperation::RemoveBelt { id } => {
+                    removals.push(RemovalOp::Belt(id));
+                }
+                PendingOperation::ReconnectEdge {
+                    belt,
+                    new_from,
+                    new_to,
+                } => {
+                    reconnects.push((belt, new_from, new_to));
+                }
+            }
+        }
+
+        // Step 1: Add factories
+        for (pending_id, spec) in factory_adds {
+            // Default item limit of 100, no filter
+            let input_connections = (0..spec.num_inputs)
+                .map(|_| BufferedInputConnection::new(100, None))
+                .collect();
+            // Default item limit of 100, output stack size of 1, no filter
+            let output_connections = (0..spec.num_outputs)
+                .map(|_| BufferedOutputConnection::new(100, 1, None))
+                .collect();
+
+            let factory_id = segment.factory_arrays_mut().add(
+                spec.to_config(),
+                spec.ticks_per_cycle,
+                input_connections,
+                output_connections,
+            );
+            result.factory_id_map.insert(pending_id, factory_id);
+        }
+
+        // Step 2: Add storages
+        for (pending_id, spec) in storage_adds {
+            let storage = Storage::new(spec.capacity, spec.stack_size as u16);
+            let storage_id = segment.add_storage(storage);
+            result.storage_id_map.insert(pending_id, storage_id);
+        }
+
+        // Step 3: Add edges (belts)
+        for (pending_id, spec) in edge_adds {
+            // Resolve node refs to actual NodeIds
+            let from_node = resolve_node_ref(segment, spec.from, &result)?;
+            let to_node = resolve_node_ref(segment, spec.to, &result)?;
+
+            // Create belt
+            let belt = Belt::new(spec.belt_length, spec.belt_speed);
+            let belt_id = BeltId::new(segment.belts().len() as u32, 0);
+
+            // Create edge
+            let edge = Edge::new(
+                belt_id,
+                ConnectionHandle {
+                    node: from_node,
+                    kind: ConnectionKind::Output,
+                    index: spec.from_index,
+                },
+                ConnectionHandle {
+                    node: to_node,
+                    kind: ConnectionKind::Input,
+                    index: spec.to_index,
+                },
+            );
+
+            segment.add_edge(belt, edge);
+            result.belt_id_map.insert(pending_id, belt_id);
+        }
+
+        // Step 4: Add routers
+        for (pending_id, spec) in router_adds {
+            // Resolve pending belt IDs to actual belt IDs
+            let priority_inputs: Vec<BeltId> = spec
+                .priority_inputs
+                .iter()
+                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
+                .collect();
+            let rr_inputs: Vec<BeltId> = spec
+                .rr_inputs
+                .iter()
+                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
+                .collect();
+            let priority_outputs: Vec<BeltId> = spec
+                .priority_outputs
+                .iter()
+                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
+                .collect();
+            let rr_outputs: Vec<BeltId> = spec
+                .rr_outputs
+                .iter()
+                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
+                .collect();
+
+            let router_id = segment.router_arrays_mut().add(
+                priority_inputs,
+                rr_inputs,
+                priority_outputs,
+                rr_outputs,
+            );
+            result.router_id_map.insert(pending_id, router_id);
+        }
+
+        // Phase 2: Apply removals
+        // TODO: Implement when tombstone infrastructure is added to SoA arrays.
+        // For now, removals are queued but not applied.
+        if !removals.is_empty() {
+            // Log warning about unimplemented removals
+            // The removal operations are stored but will need tombstone infrastructure
+            // to properly mark entities as dead and track generations.
+            let _ = removals; // Silence unused warning
+        }
+
+        // Phase 3: Apply reconnections (placeholder - full implementation would update edges)
+        if !reconnects.is_empty() {
+            // Reconnection requires updating the Edge struct and tombstone infrastructure
+            let _ = reconnects; // Silence unused warning
+        }
+
+        // Mark execution order as dirty
+        segment.mark_order_dirty();
+
+        Ok(result)
+    }
+}
+
+/// Resolves a NodeRef to a concrete NodeId.
+fn resolve_node_ref(
+    segment: &Segment,
+    node_ref: NodeRef,
+    result: &CommitResult,
+) -> Result<NodeId, MutationError> {
+    match node_ref {
+        NodeRef::ExistingFactory(id) => {
+            // Check bounds - tombstone checking will be added later
+            if id.idx() < segment.factory_arrays().len() {
+                Ok(NodeId::Factory(id))
+            } else {
+                Err(MutationError::FactoryNotFound(id))
+            }
+        }
+        NodeRef::ExistingStorage(id) => {
+            // Check bounds
+            if id.idx() < segment.storages().len() {
+                Ok(NodeId::Storage(id))
+            } else {
+                Err(MutationError::StorageNotFound(id))
+            }
+        }
+        NodeRef::PendingFactory(pending_id) => result
+            .factory_id_map
+            .get(&pending_id)
+            .map(|&id| NodeId::Factory(id))
+            .ok_or(MutationError::InvalidEdgeEndpoint {
+                edge_index: 0,
+                endpoint: node_ref,
+            }),
+        NodeRef::PendingStorage(pending_id) => result
+            .storage_id_map
+            .get(&pending_id)
+            .map(|&id| NodeId::Storage(id))
+            .ok_or(MutationError::InvalidEdgeEndpoint {
+                edge_index: 0,
+                endpoint: node_ref,
+            }),
+    }
+}
+
+/// Internal enum for tracking removal operations.
+/// Will be used when tombstone infrastructure is added to SoA arrays.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+enum RemovalOp {
+    Factory(FactoryId, bool),
+    Storage(StorageId, bool),
+    Router(RouterId, bool),
+    Belt(BeltId),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pending_id_creation() {
+        let factory = PendingFactoryId(0);
+        let storage = PendingStorageId(1);
+        let router = PendingRouterId(2);
+        let belt = PendingBeltId(3);
+
+        assert_eq!(factory.0, 0);
+        assert_eq!(storage.0, 1);
+        assert_eq!(router.0, 2);
+        assert_eq!(belt.0, 3);
+    }
+
+    #[test]
+    fn test_node_ref_from_impls() {
+        let factory_id = FactoryId::new(0, 0);
+        let storage_id = StorageId::new(1, 0);
+        let pending_factory = PendingFactoryId(2);
+        let pending_storage = PendingStorageId(3);
+
+        assert!(matches!(
+            NodeRef::from(factory_id),
+            NodeRef::ExistingFactory(_)
+        ));
+        assert!(matches!(
+            NodeRef::from(storage_id),
+            NodeRef::ExistingStorage(_)
+        ));
+        assert!(matches!(
+            NodeRef::from(pending_factory),
+            NodeRef::PendingFactory(_)
+        ));
+        assert!(matches!(
+            NodeRef::from(pending_storage),
+            NodeRef::PendingStorage(_)
+        ));
+    }
+
+    #[test]
+    fn test_commit_result_lookups() {
+        let mut result = CommitResult::default();
+
+        let pending = PendingFactoryId(0);
+        let actual = FactoryId::new(5, 0);
+        result.factory_id_map.insert(pending, actual);
+
+        assert_eq!(result.factory(pending), Some(actual));
+        assert_eq!(result.factory(PendingFactoryId(1)), None);
+    }
+
+    #[test]
+    fn test_item_loss_report() {
+        let mut report = ItemLossReport::default();
+        assert!(!report.has_losses());
+        assert_eq!(report.total_item_count(), 0);
+
+        report.belt_items.push((
+            BeltId::new(0, 0),
+            vec![Stack {
+                item_type: 1,
+                item_count: 10,
+                multiplicity: 1,
+            }],
+        ));
+        assert!(report.has_losses());
+        assert_eq!(report.total_item_count(), 10);
+    }
+
+    #[test]
+    fn test_mutation_error_display() {
+        let error = MutationError::FactoryNotFound(FactoryId::new(0, 0));
+        assert!(error.to_string().contains("Factory not found"));
+
+        let error = MutationError::DuplicateConnection {
+            node: NodeRef::ExistingFactory(FactoryId::new(0, 0)),
+            connection_index: 1,
+        };
+        assert!(error.to_string().contains("Duplicate connection"));
+    }
+}

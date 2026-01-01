@@ -274,9 +274,9 @@ mod tests {
         CrossSegmentEdge::new(
             SegmentId(from),
             SegmentId(to),
-            NodeId::Factory(crate::production::FactoryId(0)),
+            NodeId::Factory(crate::production::FactoryId::new(0, 0)),
             0,
-            NodeId::Factory(crate::production::FactoryId(0)),
+            NodeId::Factory(crate::production::FactoryId::new(0, 0)),
             0,
         )
     }

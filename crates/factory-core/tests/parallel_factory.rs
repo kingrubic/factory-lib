@@ -153,81 +153,81 @@ fn build_production_segment(network_id: factory_core::power::PowerNetworkId) -> 
     // Create edges
     let edges = vec![
         Edge::new(
-            BeltId(0),
+            BeltId::new(0, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(1),
+            BeltId::new(1, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 kind: ConnectionKind::Output,
                 index: 1,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         Edge::new(
-            BeltId(2),
+            BeltId::new(2, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Input,
                 index: 1,
             },
         ),
         Edge::new(
-            BeltId(3),
+            BeltId::new(3, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(1)),
+                node: NodeId::Factory(FactoryId::new(1, 0)),
                 kind: ConnectionKind::Output,
                 index: 1,
             },
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Input,
                 index: 1,
             },
         ),
         // Processor 2 output -> Storage
         Edge::new(
-            BeltId(4),
+            BeltId::new(4, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(2)),
+                node: NodeId::Factory(FactoryId::new(2, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },
         ),
         // Processor 3 output -> Storage (same storage - storage allows multiple inputs)
         Edge::new(
-            BeltId(5),
+            BeltId::new(5, 0),
             ConnectionHandle {
-                node: NodeId::Factory(FactoryId(3)),
+                node: NodeId::Factory(FactoryId::new(3, 0)),
                 kind: ConnectionKind::Output,
                 index: 0,
             },
             ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
+                node: NodeId::Storage(StorageId::new(0, 0)),
                 kind: ConnectionKind::Input,
                 index: 0,
             },

@@ -251,9 +251,9 @@ mod tests {
 
     #[test]
     fn compiled_state_basic() {
-        let source_nodes = vec![NodeId::Factory(FactoryId(0))];
-        let dest_nodes = vec![NodeId::Factory(FactoryId(1))];
-        let exit_factory_ids = vec![FactoryId(1)];
+        let source_nodes = vec![NodeId::Factory(FactoryId::new(0, 0))];
+        let dest_nodes = vec![NodeId::Factory(FactoryId::new(1, 0))];
+        let exit_factory_ids = vec![FactoryId::new(1, 0)];
 
         let state = CompiledSegmentState::new(
             CompilationMode::Soft,
@@ -280,7 +280,7 @@ mod tests {
 
         state.interrupt(
             InterruptionReason::MissingInput {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 conn_idx: 0,
                 item_type: 1,
                 needed: 5,
@@ -303,7 +303,7 @@ mod tests {
 
         state.interrupt(
             InterruptionReason::BlockedOutput {
-                node: NodeId::Factory(FactoryId(0)),
+                node: NodeId::Factory(FactoryId::new(0, 0)),
                 conn_idx: 0,
                 item_type: 1,
                 blocked: 5,
