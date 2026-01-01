@@ -133,6 +133,22 @@ use crate::utils::PackedBitmap;
 use factory_types::{ItemType, RouterId};
 
 // =============================================================================
+// Router Port Kind
+// =============================================================================
+
+/// Distinguishes priority from round-robin router ports.
+///
+/// Used to identify which type of connection to access when getting
+/// buffer references from routers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouterPortKind {
+    /// Priority port (processed/filled first, in order).
+    Priority,
+    /// Round-robin port (processed/filled after priority, round-robin).
+    RoundRobin,
+}
+
+// =============================================================================
 // Router Buffer Types
 // =============================================================================
 
@@ -835,6 +851,54 @@ impl RouterArrays {
     /// safe because they are stored in separate fields.
     pub fn buffers_mut(&mut self) -> (&mut RouterConnectionArrays, &mut RouterConnectionArrays) {
         (&mut self.input_buffers, &mut self.output_buffers)
+    }
+
+    /// Returns mutable references to both an output buffer and an input buffer
+    /// from potentially different routers.
+    ///
+    /// This is safe because `output_buffers` and `input_buffers` are separate fields.
+    /// Used for router-to-router connections where we need simultaneous access
+    /// to both endpoints.
+    pub fn connection_pair_mut(
+        &mut self,
+        from_router: RouterId,
+        from_port_kind: RouterPortKind,
+        from_index: usize,
+        to_router: RouterId,
+        to_port_kind: RouterPortKind,
+        to_index: usize,
+    ) -> (Option<&mut RouterBuffer>, Option<&mut RouterBuffer>) {
+        // Look up connection IDs first (immutable borrows via slices)
+        let from_conn_id = match from_port_kind {
+            RouterPortKind::Priority => self
+                .priority_output_connections(from_router)
+                .get(from_index)
+                .copied(),
+            RouterPortKind::RoundRobin => self
+                .rr_output_connections(from_router)
+                .get(from_index)
+                .copied(),
+        };
+        let to_conn_id = match to_port_kind {
+            RouterPortKind::Priority => self
+                .priority_input_connections(to_router)
+                .get(to_index)
+                .copied(),
+            RouterPortKind::RoundRobin => {
+                self.rr_input_connections(to_router).get(to_index).copied()
+            }
+        };
+
+        // Destructure to borrow different fields independently
+        let Self {
+            input_buffers,
+            output_buffers,
+            ..
+        } = self;
+
+        let output = from_conn_id.and_then(|cid| output_buffers.buffer_mut(cid));
+        let input = to_conn_id.and_then(|cid| input_buffers.buffer_mut(cid));
+        (output, input)
     }
 
     /// Returns the current round-robin indices (input, output).

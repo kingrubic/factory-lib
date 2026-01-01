@@ -9,7 +9,7 @@ use crate::execution::{
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{
-    Belt, BeltEndpoints, BeltId, BeltSleepArrays, RouterArrays, RouterId, Storage,
+    Belt, BeltEndpoints, BeltId, BeltSleepArrays, RouterArrays, RouterId, RouterPortKind, Storage,
 };
 use crate::power::{PowerNetworkId, StationPowerBuffers};
 use crate::production::{FactoryArrays, FactoryId};
@@ -3135,10 +3135,9 @@ enum GraphSourceKind {
     Storage(StorageId),
     StationSlot(SegmentLocalStationId, StationSlotId),
     /// Router output buffer source.
-    /// `is_priority`: true for priority output, false for round-robin output.
     RouterOutput {
         id: RouterId,
-        is_priority: bool,
+        port_kind: RouterPortKind,
         index: usize,
     },
 }
@@ -3150,10 +3149,9 @@ enum GraphSinkKind {
     Storage(StorageId),
     StationSlot(SegmentLocalStationId, StationSlotId),
     /// Router input buffer sink.
-    /// `is_priority`: true for priority input, false for round-robin input.
     RouterInput {
         id: RouterId,
-        is_priority: bool,
+        port_kind: RouterPortKind,
         index: usize,
     },
 }
@@ -3179,10 +3177,14 @@ fn classify_graph_source(
             }
         }
         GraphNode::Router(id) => {
-            let is_priority = matches!(conn.kind, GraphConnectionKind::RouterPriorityOutput);
+            let port_kind = if matches!(conn.kind, GraphConnectionKind::RouterPriorityOutput) {
+                RouterPortKind::Priority
+            } else {
+                RouterPortKind::RoundRobin
+            };
             Some(GraphSourceKind::RouterOutput {
                 id: *id,
-                is_priority,
+                port_kind,
                 index: conn.index,
             })
         }
@@ -3210,10 +3212,14 @@ fn classify_graph_sink(
             }
         }
         GraphNode::Router(id) => {
-            let is_priority = matches!(conn.kind, GraphConnectionKind::RouterPriorityInput);
+            let port_kind = if matches!(conn.kind, GraphConnectionKind::RouterPriorityInput) {
+                RouterPortKind::Priority
+            } else {
+                RouterPortKind::RoundRobin
+            };
             Some(GraphSinkKind::RouterInput {
                 id: *id,
-                is_priority,
+                port_kind,
                 index: conn.index,
             })
         }
@@ -3324,17 +3330,18 @@ fn get_graph_source<'a>(
             .map(|c| c as &mut dyn BeltSource),
         GraphSourceKind::RouterOutput {
             id,
-            is_priority,
+            port_kind,
             index,
         } => {
             // Get the connection ID from the router's output connection list
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_output_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_output_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_output_connections(id).get(index).copied()
+                }
             };
             conn_id.and_then(|cid| {
                 router_arrays
@@ -3364,17 +3371,18 @@ fn get_graph_sink<'a>(
             .map(|c| c as &mut dyn BeltSink),
         GraphSinkKind::RouterInput {
             id,
-            is_priority,
+            port_kind,
             index,
         } => {
             // Get the connection ID from the router's input connection list
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_input_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_input_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_input_connections(id).get(index).copied()
+                }
             };
             conn_id.and_then(|cid| {
                 router_arrays
@@ -3417,67 +3425,38 @@ fn endpoints_for_graph_edge_both<'a>(
             GraphSourceKind::StationSlot(from_station, from_slot),
             GraphSinkKind::StationSlot(to_station, to_slot),
         ) => {
-            let (output_conn, input_conn) = station_arrays.slot_connection_pair_mut(
-                from_station,
-                from_slot,
-                to_station,
-                to_slot,
-            );
+            let (output_conn, input_conn) =
+                station_arrays.connection_pair_mut(from_station, from_slot, to_station, to_slot);
             BeltEndpoints {
                 input: output_conn.map(|c| c as &mut dyn BeltSource),
                 output: input_conn.map(|c| c as &mut dyn BeltSink),
             }
         }
-        // Router -> Router (output buffer -> input buffer, using buffers_mut for disjoint borrow)
+        // Router -> Router (output buffer -> input buffer, using connection_pair_mut)
         (
             GraphSourceKind::RouterOutput {
                 id: from_id,
-                is_priority: from_priority,
+                port_kind: from_port_kind,
                 index: from_idx,
             },
             GraphSinkKind::RouterInput {
                 id: to_id,
-                is_priority: to_priority,
+                port_kind: to_port_kind,
                 index: to_idx,
             },
         ) => {
-            // Get connection IDs first
-            let from_conn_id = if from_priority {
-                router_arrays
-                    .priority_output_connections(from_id)
-                    .get(from_idx)
-                    .copied()
-            } else {
-                router_arrays
-                    .rr_output_connections(from_id)
-                    .get(from_idx)
-                    .copied()
-            };
-            let to_conn_id = if to_priority {
-                router_arrays
-                    .priority_input_connections(to_id)
-                    .get(to_idx)
-                    .copied()
-            } else {
-                router_arrays
-                    .rr_input_connections(to_id)
-                    .get(to_idx)
-                    .copied()
-            };
-
-            // Use buffers_mut to get both buffer arrays at once
-            let (input_buffers, output_buffers) = router_arrays.buffers_mut();
-            let input = from_conn_id.and_then(|cid| {
-                output_buffers
-                    .buffer_mut(cid)
-                    .map(|b| b as &mut dyn BeltSource)
-            });
-            let output = to_conn_id.and_then(|cid| {
-                input_buffers
-                    .buffer_mut(cid)
-                    .map(|b| b as &mut dyn BeltSink)
-            });
-            BeltEndpoints { input, output }
+            let (output, input) = router_arrays.connection_pair_mut(
+                from_id,
+                from_port_kind,
+                from_idx,
+                to_id,
+                to_port_kind,
+                to_idx,
+            );
+            BeltEndpoints {
+                input: output.map(|b| b as &mut dyn BeltSource),
+                output: input.map(|b| b as &mut dyn BeltSink),
+            }
         }
 
         // === Cross-type pairs: borrows are disjoint by construction ===
@@ -3510,17 +3489,18 @@ fn endpoints_for_graph_edge_both<'a>(
             GraphSourceKind::Factory(from_id, from_idx),
             GraphSinkKind::RouterInput {
                 id,
-                is_priority,
+                port_kind,
                 index,
             },
         ) => {
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_input_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_input_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_input_connections(id).get(index).copied()
+                }
             };
             BeltEndpoints {
                 input: factory_arrays
@@ -3561,17 +3541,18 @@ fn endpoints_for_graph_edge_both<'a>(
             GraphSourceKind::Storage(from_id),
             GraphSinkKind::RouterInput {
                 id,
-                is_priority,
+                port_kind,
                 index,
             },
         ) => {
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_input_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_input_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_input_connections(id).get(index).copied()
+                }
             };
             BeltEndpoints {
                 input: storages
@@ -3613,17 +3594,18 @@ fn endpoints_for_graph_edge_both<'a>(
             GraphSourceKind::StationSlot(from_station, from_slot),
             GraphSinkKind::RouterInput {
                 id,
-                is_priority,
+                port_kind,
                 index,
             },
         ) => {
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_input_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_input_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_input_connections(id).get(index).copied()
+                }
             };
             BeltEndpoints {
                 input: station_arrays
@@ -3641,18 +3623,19 @@ fn endpoints_for_graph_edge_both<'a>(
         (
             GraphSourceKind::RouterOutput {
                 id,
-                is_priority,
+                port_kind,
                 index,
             },
             GraphSinkKind::Factory(to_id, to_idx),
         ) => {
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_output_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_output_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_output_connections(id).get(index).copied()
+                }
             };
             BeltEndpoints {
                 input: conn_id.and_then(|cid| {
@@ -3670,18 +3653,19 @@ fn endpoints_for_graph_edge_both<'a>(
         (
             GraphSourceKind::RouterOutput {
                 id,
-                is_priority,
+                port_kind,
                 index,
             },
             GraphSinkKind::Storage(to_id),
         ) => {
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_output_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_output_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_output_connections(id).get(index).copied()
+                }
             };
             BeltEndpoints {
                 input: conn_id.and_then(|cid| {
@@ -3699,18 +3683,19 @@ fn endpoints_for_graph_edge_both<'a>(
         (
             GraphSourceKind::RouterOutput {
                 id,
-                is_priority,
+                port_kind,
                 index,
             },
             GraphSinkKind::StationSlot(to_station, to_slot),
         ) => {
-            let conn_id = if is_priority {
-                router_arrays
+            let conn_id = match port_kind {
+                RouterPortKind::Priority => router_arrays
                     .priority_output_connections(id)
                     .get(index)
-                    .copied()
-            } else {
-                router_arrays.rr_output_connections(id).get(index).copied()
+                    .copied(),
+                RouterPortKind::RoundRobin => {
+                    router_arrays.rr_output_connections(id).get(index).copied()
+                }
             };
             BeltEndpoints {
                 input: conn_id.and_then(|cid| {

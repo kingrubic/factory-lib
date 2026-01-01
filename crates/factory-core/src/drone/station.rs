@@ -995,7 +995,7 @@ impl SegmentStationArrays {
     ///
     /// Used for station-to-station belt transfers within the same segment.
     /// Returns None for both if the same slot is referenced twice.
-    pub fn slot_connection_pair_mut(
+    pub fn connection_pair_mut(
         &mut self,
         from_station: SegmentLocalStationId,
         from_slot: StationSlotId,
