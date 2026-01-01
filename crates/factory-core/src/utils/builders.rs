@@ -7,8 +7,10 @@ use crate::logistics::{
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use crate::world::graph::{GraphConnectionKind, GraphNode};
 use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
+use std::collections::HashMap;
 
 // =============================================================================
 // FactorySpec - Compact Factory Description
@@ -410,6 +412,120 @@ impl BeltSpec {
 }
 
 // =============================================================================
+// RouterEdgeSpec - Router Connection Description
+// =============================================================================
+
+/// Kind of router connection (input or output, priority or round-robin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouterConnectionKind {
+    /// Priority input (processed first, in order).
+    PriorityInput,
+    /// Round-robin input.
+    RrInput,
+    /// Priority output (filled first, in order).
+    PriorityOutput,
+    /// Round-robin output.
+    RrOutput,
+}
+
+impl RouterConnectionKind {
+    /// Converts to the corresponding GraphConnectionKind.
+    pub fn to_graph_kind(self) -> GraphConnectionKind {
+        match self {
+            RouterConnectionKind::PriorityInput => GraphConnectionKind::RouterPriorityInput,
+            RouterConnectionKind::RrInput => GraphConnectionKind::RouterRrInput,
+            RouterConnectionKind::PriorityOutput => GraphConnectionKind::RouterPriorityOutput,
+            RouterConnectionKind::RrOutput => GraphConnectionKind::RouterRrOutput,
+        }
+    }
+
+    /// Returns true if this is an input connection.
+    pub fn is_input(self) -> bool {
+        matches!(
+            self,
+            RouterConnectionKind::PriorityInput | RouterConnectionKind::RrInput
+        )
+    }
+}
+
+/// Specification for a router edge connecting a node to a router or vice versa.
+///
+/// This creates both the belt and the proper graph edge with router semantics.
+#[derive(Debug, Clone)]
+pub struct RouterEdgeSpec {
+    /// Source: either a node (Factory/Storage) or router index.
+    pub from_node: Option<NodeSpec>,
+    /// Source router index (if source is a router).
+    pub from_router: Option<usize>,
+    /// Connection kind for the router endpoint.
+    pub router_connection: RouterConnectionKind,
+    /// Router index that this edge connects to/from.
+    pub router_idx: usize,
+    /// Destination node (if dest is a node).
+    pub to_node: Option<NodeSpec>,
+    /// Belt length.
+    pub belt_length: u32,
+    /// Belt speed.
+    pub belt_speed: u32,
+}
+
+impl RouterEdgeSpec {
+    /// Creates an edge from a node to a router input.
+    pub fn node_to_router(
+        from: NodeSpec,
+        router_idx: usize,
+        connection: RouterConnectionKind,
+    ) -> Self {
+        assert!(
+            connection.is_input(),
+            "node_to_router requires an input connection kind"
+        );
+        Self {
+            from_node: Some(from),
+            from_router: None,
+            router_connection: connection,
+            router_idx,
+            to_node: None,
+            belt_length: ITEM_SIZE,
+            belt_speed: ITEM_SIZE,
+        }
+    }
+
+    /// Creates an edge from a router output to a node.
+    pub fn router_to_node(
+        router_idx: usize,
+        connection: RouterConnectionKind,
+        to: NodeSpec,
+    ) -> Self {
+        assert!(
+            !connection.is_input(),
+            "router_to_node requires an output connection kind"
+        );
+        Self {
+            from_node: None,
+            from_router: Some(router_idx),
+            router_connection: connection,
+            router_idx,
+            to_node: Some(to),
+            belt_length: ITEM_SIZE,
+            belt_speed: ITEM_SIZE,
+        }
+    }
+
+    /// Sets belt dimensions.
+    pub fn with_belt(mut self, length: u32, speed: u32) -> Self {
+        self.belt_length = length;
+        self.belt_speed = speed;
+        self
+    }
+
+    /// Creates the Belt for this edge.
+    pub fn create_belt(&self) -> Belt {
+        Belt::new(self.belt_length, self.belt_speed)
+    }
+}
+
+// =============================================================================
 // SegmentBuilder - Fluent Segment Construction
 // =============================================================================
 
@@ -421,6 +537,8 @@ pub struct SegmentBuilder {
     edges: Vec<EdgeSpec>,
     explicit_belts: Vec<BeltSpec>,
     routers: Vec<RouterSpec>,
+    /// Router edge specs for explicit node-router connections.
+    router_edges: Vec<RouterEdgeSpec>,
 }
 
 impl SegmentBuilder {
@@ -444,6 +562,17 @@ impl SegmentBuilder {
     /// Adds a storage with custom stack limit.
     pub fn storage_with_limit(mut self, capacity: u32, stack_limit: u16) -> Self {
         self.storages.push(Storage::new(capacity, stack_limit));
+        self
+    }
+
+    /// Adds a storage pre-populated with items.
+    pub fn storage_with_items(mut self, item_type: ItemType, quantity: u16) -> Self {
+        use crate::logistics::Stack;
+        self.storages.push(Storage::with_contents(
+            1000, // default capacity
+            u16::MAX,
+            vec![Stack::new(item_type, quantity)],
+        ));
         self
     }
 
@@ -510,6 +639,80 @@ impl SegmentBuilder {
         self.explicit_belts.len()
     }
 
+    /// Adds a router edge specification.
+    pub fn router_edge(mut self, spec: RouterEdgeSpec) -> Self {
+        self.router_edges.push(spec);
+        self
+    }
+
+    /// Connects a factory output to a router input.
+    ///
+    /// Creates a belt from the factory's output to the router's input.
+    /// The belt will be created automatically.
+    pub fn connect_factory_to_router(
+        self,
+        factory_idx: usize,
+        router_idx: usize,
+        connection: RouterConnectionKind,
+    ) -> Self {
+        self.router_edge(RouterEdgeSpec::node_to_router(
+            NodeSpec::Factory(factory_idx),
+            router_idx,
+            connection,
+        ))
+    }
+
+    /// Connects a storage output to a router input.
+    ///
+    /// Creates a belt from the storage's output to the router's input.
+    /// The belt will be created automatically.
+    pub fn connect_storage_to_router(
+        self,
+        storage_idx: usize,
+        router_idx: usize,
+        connection: RouterConnectionKind,
+    ) -> Self {
+        self.router_edge(RouterEdgeSpec::node_to_router(
+            NodeSpec::Storage(storage_idx),
+            router_idx,
+            connection,
+        ))
+    }
+
+    /// Connects a router output to a factory input.
+    ///
+    /// Creates a belt from the router's output to the factory's input.
+    /// The belt will be created automatically.
+    pub fn connect_router_to_factory(
+        self,
+        router_idx: usize,
+        connection: RouterConnectionKind,
+        factory_idx: usize,
+    ) -> Self {
+        self.router_edge(RouterEdgeSpec::router_to_node(
+            router_idx,
+            connection,
+            NodeSpec::Factory(factory_idx),
+        ))
+    }
+
+    /// Connects a router output to a storage input.
+    ///
+    /// Creates a belt from the router's output to the storage's input.
+    /// The belt will be created automatically.
+    pub fn connect_router_to_storage(
+        self,
+        router_idx: usize,
+        connection: RouterConnectionKind,
+        storage_idx: usize,
+    ) -> Self {
+        self.router_edge(RouterEdgeSpec::router_to_node(
+            router_idx,
+            connection,
+            NodeSpec::Storage(storage_idx),
+        ))
+    }
+
     /// Builds the Segment.
     pub fn build(self) -> Segment {
         // Build factories
@@ -529,16 +732,32 @@ impl SegmentBuilder {
             edges.push(edge_spec.to_edge(belt_id));
         }
 
-        // Build routers - convert builder indices to BeltIds
-        let mut router_arrays = RouterArrays::new();
-        for spec in &self.routers {
-            // Validate that all belt indices are within bounds
+        // Determine how many routers we need
+        let router_count = {
+            let from_specs = self.routers.len();
+            let from_edges = self
+                .router_edges
+                .iter()
+                .map(|e| e.router_idx + 1)
+                .max()
+                .unwrap_or(0);
+            from_specs.max(from_edges)
+        };
+
+        // Initialize per-router belt collections
+        let mut router_priority_inputs: Vec<Vec<BeltId>> = vec![Vec::new(); router_count];
+        let mut router_rr_inputs: Vec<Vec<BeltId>> = vec![Vec::new(); router_count];
+        let mut router_priority_outputs: Vec<Vec<BeltId>> = vec![Vec::new(); router_count];
+        let mut router_rr_outputs: Vec<Vec<BeltId>> = vec![Vec::new(); router_count];
+
+        // Populate from RouterSpec
+        for (idx, spec) in self.routers.iter().enumerate() {
             let max_belt = belts.len();
             let validate_indices = |indices: &[usize], name: &str| {
-                for &idx in indices {
+                for &i in indices {
                     assert!(
-                        idx < max_belt,
-                        "Router {name} belt index {idx} out of bounds (max: {max_belt})"
+                        i < max_belt,
+                        "Router {name} belt index {i} out of bounds (max: {max_belt})"
                     );
                 }
             };
@@ -547,15 +766,118 @@ impl SegmentBuilder {
             validate_indices(&spec.priority_outputs, "priority_output");
             validate_indices(&spec.rr_outputs, "rr_output");
 
+            router_priority_inputs[idx].extend(spec.priority_inputs.iter().map(|&i| BeltId(i)));
+            router_rr_inputs[idx].extend(spec.rr_inputs.iter().map(|&i| BeltId(i)));
+            router_priority_outputs[idx].extend(spec.priority_outputs.iter().map(|&i| BeltId(i)));
+            router_rr_outputs[idx].extend(spec.rr_outputs.iter().map(|&i| BeltId(i)));
+        }
+
+        // Process router edges: create belts, register with routers, and collect endpoints
+        let mut router_belt_sources: HashMap<BeltId, GraphNode> = HashMap::new();
+        let mut router_belt_destinations: HashMap<BeltId, GraphNode> = HashMap::new();
+
+        for edge_spec in &self.router_edges {
+            let belt_id = BeltId(belts.len());
+            belts.push(edge_spec.create_belt());
+
+            let rid = edge_spec.router_idx;
+            assert!(
+                rid < router_count,
+                "Router edge references router index {rid} but only {router_count} routers exist"
+            );
+
+            // Add belt to appropriate router list
+            match edge_spec.router_connection {
+                RouterConnectionKind::PriorityInput => {
+                    router_priority_inputs[rid].push(belt_id);
+                }
+                RouterConnectionKind::RrInput => {
+                    router_rr_inputs[rid].push(belt_id);
+                }
+                RouterConnectionKind::PriorityOutput => {
+                    router_priority_outputs[rid].push(belt_id);
+                }
+                RouterConnectionKind::RrOutput => {
+                    router_rr_outputs[rid].push(belt_id);
+                }
+            }
+
+            // Record explicit endpoints for this belt AND create partial edges
+            // For input connections (node → router): source is the node
+            if let Some(from_node) = &edge_spec.from_node {
+                let source = match from_node {
+                    NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId(*idx)),
+                    NodeSpec::Storage(idx) => GraphNode::Storage(StorageId(*idx)),
+                };
+                router_belt_sources.insert(belt_id, source);
+
+                // Create partial edge for belt execution (valid source, invalid sink)
+                let node_id = match from_node {
+                    NodeSpec::Factory(idx) => NodeId::Factory(FactoryId(*idx)),
+                    NodeSpec::Storage(idx) => NodeId::Storage(StorageId(*idx)),
+                };
+                edges.push(Edge::new(
+                    belt_id,
+                    ConnectionHandle {
+                        node: node_id,
+                        kind: ConnectionKind::Output, // Valid source
+                        index: 0,
+                    },
+                    ConnectionHandle {
+                        node: node_id,                // Dummy - doesn't matter
+                        kind: ConnectionKind::Output, // INVALID sink
+                        index: 0,
+                    },
+                ));
+            }
+            // For output connections (router → node): destination is the node
+            if let Some(to_node) = &edge_spec.to_node {
+                let dest = match to_node {
+                    NodeSpec::Factory(idx) => GraphNode::Factory(FactoryId(*idx)),
+                    NodeSpec::Storage(idx) => GraphNode::Storage(StorageId(*idx)),
+                };
+                router_belt_destinations.insert(belt_id, dest);
+
+                // Create partial edge for belt execution (invalid source, valid sink)
+                let node_id = match to_node {
+                    NodeSpec::Factory(idx) => NodeId::Factory(FactoryId(*idx)),
+                    NodeSpec::Storage(idx) => NodeId::Storage(StorageId(*idx)),
+                };
+                edges.push(Edge::new(
+                    belt_id,
+                    ConnectionHandle {
+                        node: node_id,               // Dummy - doesn't matter
+                        kind: ConnectionKind::Input, // INVALID source
+                        index: 0,
+                    },
+                    ConnectionHandle {
+                        node: node_id,
+                        kind: ConnectionKind::Input, // Valid sink
+                        index: 0,
+                    },
+                ));
+            }
+        }
+
+        // Build router arrays
+        let mut router_arrays = RouterArrays::new();
+        for idx in 0..router_count {
             router_arrays.add(
-                spec.priority_inputs.iter().map(|&i| BeltId(i)).collect(),
-                spec.rr_inputs.iter().map(|&i| BeltId(i)).collect(),
-                spec.priority_outputs.iter().map(|&i| BeltId(i)).collect(),
-                spec.rr_outputs.iter().map(|&i| BeltId(i)).collect(),
+                std::mem::take(&mut router_priority_inputs[idx]),
+                std::mem::take(&mut router_rr_inputs[idx]),
+                std::mem::take(&mut router_priority_outputs[idx]),
+                std::mem::take(&mut router_rr_outputs[idx]),
             );
         }
 
-        Segment::new(belts, factory_arrays, router_arrays, self.storages, edges)
+        let mut segment = Segment::new(belts, factory_arrays, router_arrays, self.storages, edges);
+
+        // Set router belt endpoints if any were collected
+        if !router_belt_sources.is_empty() || !router_belt_destinations.is_empty() {
+            segment.set_router_belt_endpoints(router_belt_sources, router_belt_destinations);
+        }
+
+        segment
     }
 }
 
@@ -633,5 +955,72 @@ mod tests {
         assert_eq!(spec.rr_inputs, vec![0, 1]);
         assert_eq!(spec.priority_outputs, vec![2]);
         assert!(spec.rr_outputs.is_empty());
+    }
+
+    #[test]
+    fn router_edge_spec_node_to_router() {
+        let spec = RouterEdgeSpec::node_to_router(
+            NodeSpec::Factory(0),
+            1,
+            RouterConnectionKind::PriorityInput,
+        );
+        assert!(spec.from_node.is_some());
+        assert!(spec.to_node.is_none());
+        assert_eq!(spec.router_idx, 1);
+        assert_eq!(spec.router_connection, RouterConnectionKind::PriorityInput);
+    }
+
+    #[test]
+    fn router_edge_spec_router_to_node() {
+        let spec =
+            RouterEdgeSpec::router_to_node(0, RouterConnectionKind::RrOutput, NodeSpec::Storage(2));
+        assert!(spec.from_node.is_none());
+        assert!(spec.to_node.is_some());
+        assert_eq!(spec.router_idx, 0);
+        assert_eq!(spec.router_connection, RouterConnectionKind::RrOutput);
+    }
+
+    #[test]
+    fn segment_builder_with_router_edges() {
+        // Create a segment using the new router edge methods
+        // Factory 0 → Router 0 (priority input) → Factory 1
+        let segment = SegmentBuilder::new()
+            .factory(FactorySpec::source(1, 1, 1))
+            .factory(FactorySpec::processor(vec![(1, 1)], vec![(2, 1)], 2))
+            .connect_factory_to_router(0, 0, RouterConnectionKind::PriorityInput)
+            .connect_router_to_factory(0, RouterConnectionKind::RrOutput, 1)
+            .build();
+
+        // Should have 1 router and 2 belts (one for each router edge)
+        assert_eq!(segment.router_arrays().len(), 1);
+        assert_eq!(segment.belts().len(), 2);
+        assert_eq!(segment.factory_count(), 2);
+    }
+
+    #[test]
+    fn segment_builder_mixed_router_and_router_edges() {
+        // Use both RouterSpec and router_edge methods together
+        let segment = SegmentBuilder::new()
+            .factory(FactorySpec::source(1, 1, 1))
+            .factory(FactorySpec::processor(vec![(1, 1)], vec![(2, 1)], 2))
+            .storage(100)
+            // Explicit belts for RouterSpec
+            .standard_belt() // index 0
+            .standard_belt() // index 1
+            // Router 0 uses explicit belts
+            .router(
+                RouterSpec::new()
+                    .with_priority_inputs(vec![0])
+                    .with_rr_outputs(vec![1]),
+            )
+            // Router 1 uses router_edge methods
+            .connect_factory_to_router(0, 1, RouterConnectionKind::RrInput)
+            .connect_router_to_storage(1, RouterConnectionKind::PriorityOutput, 0)
+            .build();
+
+        // Should have 2 routers
+        assert_eq!(segment.router_arrays().len(), 2);
+        // 2 explicit belts + 2 from router edges = 4 belts
+        assert_eq!(segment.belts().len(), 4);
     }
 }

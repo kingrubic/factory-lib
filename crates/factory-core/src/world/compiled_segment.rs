@@ -22,6 +22,7 @@ use crate::production::FactoryId;
 use factory_types::Energy;
 use std::collections::HashSet;
 
+use super::graph::GraphNode;
 use super::segment::{NodeId, Segment};
 
 impl Segment {
@@ -302,7 +303,7 @@ impl Segment {
                     matches!(
                         s,
                         BatchStep::FactoryBatch(_)
-                            | BatchStep::Scalar(ExecutionStep::Node(NodeId::Factory(_)))
+                            | BatchStep::Scalar(ExecutionStep::Node(GraphNode::Factory(_)))
                     )
                 });
 

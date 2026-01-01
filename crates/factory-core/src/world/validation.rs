@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::logistics::{BeltId, RouterId};
 use crate::production::FactoryId;
-use factory_types::{ItemType, Ticks};
+use factory_types::{ItemType, StorageId, Ticks};
 
+use super::graph::GraphNode;
 use super::segment::NodeId;
 
 // =============================================================================
@@ -283,59 +284,38 @@ pub enum ValidationWarning {
 // Flow Graph Types
 // =============================================================================
 
-/// Extended node type for flow graph analysis.
-///
-/// This includes routers as pseudo-nodes for throughput validation,
-/// even though they're not part of the regular `NodeId` enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FlowNode {
-    /// A regular node (Factory, Storage, StationSlot).
-    Node(NodeId),
-    /// A router treated as a pseudo-node for flow analysis.
-    Router(RouterId),
-}
+// Note: GraphNode has been replaced by GraphNode from world/graph.rs
+// which provides a unified representation for all node types including routers.
 
-impl From<NodeId> for FlowNode {
-    fn from(node: NodeId) -> Self {
-        FlowNode::Node(node)
-    }
-}
-
-impl From<RouterId> for FlowNode {
-    fn from(router: RouterId) -> Self {
-        FlowNode::Router(router)
-    }
-}
-
-/// An edge in the flow graph (belt connecting two flow nodes).
+/// An edge in the flow graph (belt connecting two graph nodes).
 #[derive(Debug, Clone)]
 pub struct FlowEdge {
     /// The belt this edge represents.
     pub belt: BeltId,
-    /// Source flow node.
-    pub from: FlowNode,
-    /// Destination flow node.
-    pub to: FlowNode,
+    /// Source graph node.
+    pub from: GraphNode,
+    /// Destination graph node.
+    pub to: GraphNode,
     /// Throughput capacity of the belt (items per tick).
     pub throughput_capacity: ThroughputRate,
 }
 
 /// Complete flow graph for validation.
 ///
-/// This graph includes routers as pseudo-nodes, enabling throughput
+/// This graph includes routers as nodes, enabling throughput
 /// analysis across M:N manifolds and multi-layer router chains.
 #[derive(Debug, Clone, Default)]
 pub struct FlowGraph {
     /// All nodes in the flow graph.
-    nodes: Vec<FlowNode>,
+    nodes: Vec<GraphNode>,
     /// All edges in the flow graph.
     edges: Vec<FlowEdge>,
     /// Production rate per node per item type.
-    node_production: HashMap<FlowNode, HashMap<ItemType, ThroughputRate>>,
+    node_production: HashMap<GraphNode, HashMap<ItemType, ThroughputRate>>,
     /// Consumption rate per node per item type.
-    node_consumption: HashMap<FlowNode, HashMap<ItemType, ThroughputRate>>,
+    node_consumption: HashMap<GraphNode, HashMap<ItemType, ThroughputRate>>,
     /// Set of nodes for O(1) lookup.
-    node_set: HashSet<FlowNode>,
+    node_set: HashSet<GraphNode>,
 }
 
 impl FlowGraph {
@@ -345,7 +325,7 @@ impl FlowGraph {
     }
 
     /// Adds a node to the flow graph.
-    pub fn add_node(&mut self, node: FlowNode) {
+    pub fn add_node(&mut self, node: GraphNode) {
         if self.node_set.insert(node) {
             self.nodes.push(node);
         }
@@ -357,7 +337,7 @@ impl FlowGraph {
     }
 
     /// Sets the production rate for a node and item type.
-    pub fn set_production(&mut self, node: FlowNode, item_type: ItemType, rate: ThroughputRate) {
+    pub fn set_production(&mut self, node: GraphNode, item_type: ItemType, rate: ThroughputRate) {
         self.node_production
             .entry(node)
             .or_default()
@@ -365,7 +345,7 @@ impl FlowGraph {
     }
 
     /// Sets the consumption rate for a node and item type.
-    pub fn set_consumption(&mut self, node: FlowNode, item_type: ItemType, rate: ThroughputRate) {
+    pub fn set_consumption(&mut self, node: GraphNode, item_type: ItemType, rate: ThroughputRate) {
         self.node_consumption
             .entry(node)
             .or_default()
@@ -373,7 +353,7 @@ impl FlowGraph {
     }
 
     /// Returns all nodes in the flow graph.
-    pub fn nodes(&self) -> &[FlowNode] {
+    pub fn nodes(&self) -> &[GraphNode] {
         &self.nodes
     }
 
@@ -383,32 +363,32 @@ impl FlowGraph {
     }
 
     /// Returns the production rates for a node.
-    pub fn production(&self, node: FlowNode) -> Option<&HashMap<ItemType, ThroughputRate>> {
+    pub fn production(&self, node: GraphNode) -> Option<&HashMap<ItemType, ThroughputRate>> {
         self.node_production.get(&node)
     }
 
     /// Returns the consumption rates for a node.
-    pub fn consumption(&self, node: FlowNode) -> Option<&HashMap<ItemType, ThroughputRate>> {
+    pub fn consumption(&self, node: GraphNode) -> Option<&HashMap<ItemType, ThroughputRate>> {
         self.node_consumption.get(&node)
     }
 
     /// Returns all edges originating from a given node.
-    pub fn outgoing_edges(&self, node: FlowNode) -> impl Iterator<Item = &FlowEdge> {
+    pub fn outgoing_edges(&self, node: GraphNode) -> impl Iterator<Item = &FlowEdge> {
         self.edges.iter().filter(move |e| e.from == node)
     }
 
     /// Returns all edges targeting a given node.
-    pub fn incoming_edges(&self, node: FlowNode) -> impl Iterator<Item = &FlowEdge> {
+    pub fn incoming_edges(&self, node: GraphNode) -> impl Iterator<Item = &FlowEdge> {
         self.edges.iter().filter(move |e| e.to == node)
     }
 
     /// Computes which nodes have intra-segment inputs.
-    pub fn nodes_with_inputs(&self) -> HashSet<FlowNode> {
+    pub fn nodes_with_inputs(&self) -> HashSet<GraphNode> {
         self.edges.iter().map(|e| e.to).collect()
     }
 
     /// Computes which nodes have intra-segment outputs.
-    pub fn nodes_with_outputs(&self) -> HashSet<FlowNode> {
+    pub fn nodes_with_outputs(&self) -> HashSet<GraphNode> {
         self.edges.iter().map(|e| e.from).collect()
     }
 
@@ -419,12 +399,12 @@ impl FlowGraph {
         self.nodes
             .iter()
             .filter_map(|&node| {
-                if let FlowNode::Node(node_id) = node
-                    && !has_input.contains(&node)
-                {
-                    return Some(node_id);
+                // Only return non-router nodes that have no inputs
+                if !has_input.contains(&node) {
+                    node.to_node_id()
+                } else {
+                    None
                 }
-                None
             })
             .collect()
     }
@@ -436,12 +416,12 @@ impl FlowGraph {
         self.nodes
             .iter()
             .filter_map(|&node| {
-                if let FlowNode::Node(node_id) = node
-                    && !has_output.contains(&node)
-                {
-                    return Some(node_id);
+                // Only return non-router nodes that have no outputs
+                if !has_output.contains(&node) {
+                    node.to_node_id()
+                } else {
+                    None
                 }
-                None
             })
             .collect()
     }
@@ -459,7 +439,7 @@ impl FlowGraph {
         }
 
         // Build node index mapping
-        let mut node_to_idx: HashMap<FlowNode, usize> = HashMap::new();
+        let mut node_to_idx: HashMap<GraphNode, usize> = HashMap::new();
         for (idx, &node) in self.nodes.iter().enumerate() {
             node_to_idx.insert(node, idx);
         }
@@ -496,13 +476,7 @@ impl FlowGraph {
             })
             .map(|scc| {
                 scc.into_iter()
-                    .filter_map(|idx| {
-                        if let FlowNode::Node(node_id) = self.nodes[idx] {
-                            Some(node_id)
-                        } else {
-                            None
-                        }
-                    })
+                    .filter_map(|idx| self.nodes[idx].to_node_id())
                     .collect()
             })
             .filter(|scc: &Vec<NodeId>| !scc.is_empty())
@@ -596,7 +570,7 @@ fn tarjan_scc(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
 // Flow Graph Construction
 // =============================================================================
 
-use super::segment::{Segment, StorageId};
+use super::segment::Segment;
 use factory_types::ITEM_SIZE;
 
 impl FlowGraph {
@@ -612,7 +586,7 @@ impl FlowGraph {
 
         // 1. Add all factories as nodes
         for fid in 0..segment.factory_arrays().len() {
-            let node = FlowNode::Node(NodeId::Factory(FactoryId(fid)));
+            let node = GraphNode::Factory(FactoryId(fid));
             graph.add_node(node);
 
             // Set production and consumption rates
@@ -641,12 +615,12 @@ impl FlowGraph {
 
         // 2. Add all storages as nodes
         for sid in 0..segment.storages().len() {
-            graph.add_node(FlowNode::Node(NodeId::Storage(StorageId(sid))));
+            graph.add_node(GraphNode::Storage(StorageId(sid)));
         }
 
         // 3. Add all routers as pseudo-nodes
         for rid in 0..segment.router_arrays().len() {
-            graph.add_node(FlowNode::Router(RouterId(rid)));
+            graph.add_node(GraphNode::Router(RouterId(rid)));
         }
 
         // Build helper data structures for belt source/dest lookup
@@ -658,8 +632,8 @@ impl FlowGraph {
             let capacity = compute_belt_capacity(segment, edge.belt);
             graph.add_edge(FlowEdge {
                 belt: edge.belt,
-                from: FlowNode::Node(edge.from.node),
-                to: FlowNode::Node(edge.to.node),
+                from: GraphNode::from(edge.from.node),
+                to: GraphNode::from(edge.to.node),
                 throughput_capacity: capacity,
             });
         }
@@ -667,7 +641,7 @@ impl FlowGraph {
         // 5. Add edges for router connections
         for rid in 0..segment.router_arrays().len() {
             let router_id = RouterId(rid);
-            let router_node = FlowNode::Router(router_id);
+            let router_node = GraphNode::Router(router_id);
 
             // Input belts: find their source and create edge -> Router
             for belt_id in segment.router_arrays().all_input_belts(router_id) {
@@ -700,48 +674,48 @@ impl FlowGraph {
     }
 }
 
-/// Builds a map from belt ID to its source FlowNode.
+/// Builds a map from belt ID to its source GraphNode.
 ///
 /// Sources are found by:
 /// 1. Checking the segment's edge list (where edge.from.node is the source)
 /// 2. Checking router output belts (where the router is the source)
-fn build_belt_source_map(segment: &Segment) -> HashMap<BeltId, FlowNode> {
+fn build_belt_source_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
     let mut map = HashMap::new();
 
     // From edge list: belt's source is the edge's from node
     for edge in segment.edges() {
-        map.insert(edge.belt, FlowNode::Node(edge.from.node));
+        map.insert(edge.belt, GraphNode::from(edge.from.node));
     }
 
     // From router outputs: if a belt is in a router's output list, router is the source
     for rid in 0..segment.router_arrays().len() {
         let router_id = RouterId(rid);
         for belt_id in segment.router_arrays().all_output_belts(router_id) {
-            map.insert(belt_id, FlowNode::Router(router_id));
+            map.insert(belt_id, GraphNode::Router(router_id));
         }
     }
 
     map
 }
 
-/// Builds a map from belt ID to its destination FlowNode.
+/// Builds a map from belt ID to its destination GraphNode.
 ///
 /// Destinations are found by:
 /// 1. Checking the segment's edge list (where edge.to.node is the dest)
 /// 2. Checking router input belts (where the router is the dest)
-fn build_belt_dest_map(segment: &Segment) -> HashMap<BeltId, FlowNode> {
+fn build_belt_dest_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
     let mut map = HashMap::new();
 
     // From edge list: belt's dest is the edge's to node
     for edge in segment.edges() {
-        map.insert(edge.belt, FlowNode::Node(edge.to.node));
+        map.insert(edge.belt, GraphNode::from(edge.to.node));
     }
 
     // From router inputs: if a belt is in a router's input list, router is the dest
     for rid in 0..segment.router_arrays().len() {
         let router_id = RouterId(rid);
         for belt_id in segment.router_arrays().all_input_belts(router_id) {
-            map.insert(belt_id, FlowNode::Router(router_id));
+            map.insert(belt_id, GraphNode::Router(router_id));
         }
     }
 
@@ -812,8 +786,8 @@ impl FlowGraph {
 
         // Collect routers
         for &node in &self.nodes {
-            if let FlowNode::Router(router_id) = node {
-                let router_node = FlowNode::Router(router_id);
+            if let GraphNode::Router(router_id) = node {
+                let router_node = GraphNode::Router(router_id);
 
                 // Sum input belt capacities
                 let input_capacity = self
@@ -856,7 +830,8 @@ impl FlowGraph {
 
         // For each node that consumes items
         for &node in &self.nodes {
-            if let FlowNode::Node(node_id) = node
+            // Only check non-router nodes for production deficits
+            if let Some(node_id) = node.to_node_id()
                 && let Some(consumption) = self.node_consumption.get(&node)
             {
                 for (&item_type, &required_rate) in consumption {
@@ -879,7 +854,7 @@ impl FlowGraph {
     }
 
     /// Computes total production rate at a node (sum across all item types).
-    fn total_production_at(&self, node: FlowNode) -> ThroughputRate {
+    fn total_production_at(&self, node: GraphNode) -> ThroughputRate {
         self.node_production
             .get(&node)
             .map(|rates| {
@@ -891,7 +866,7 @@ impl FlowGraph {
     }
 
     /// Computes incoming throughput to a node (sum of upstream production).
-    fn compute_incoming_throughput(&self, node: FlowNode) -> ThroughputRate {
+    fn compute_incoming_throughput(&self, node: GraphNode) -> ThroughputRate {
         self.incoming_edges(node)
             .map(|e| self.total_production_at(e.from))
             .fold(ThroughputRate::zero(), |acc, rate| acc.add(&rate))
@@ -901,16 +876,16 @@ impl FlowGraph {
     ///
     /// This recursively follows incoming edges, passing through routers,
     /// to sum all production of the given item type.
-    fn trace_upstream_production(&self, node: FlowNode, item_type: ItemType) -> ThroughputRate {
+    fn trace_upstream_production(&self, node: GraphNode, item_type: ItemType) -> ThroughputRate {
         let mut visited = HashSet::new();
         self.trace_upstream_production_inner(node, item_type, &mut visited)
     }
 
     fn trace_upstream_production_inner(
         &self,
-        node: FlowNode,
+        node: GraphNode,
         item_type: ItemType,
-        visited: &mut HashSet<FlowNode>,
+        visited: &mut HashSet<GraphNode>,
     ) -> ThroughputRate {
         if !visited.insert(node) {
             // Already visited (cycle detection)

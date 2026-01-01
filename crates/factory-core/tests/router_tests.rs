@@ -7,20 +7,26 @@
 //! - Manifold split (chained splitters)
 //! - Manifold merge (chained mergers)
 //!
-//! # Edge Configuration for Router Belts
+//! # Router Edge Configuration
 //!
-//! Router-connected belts require "partial edges" where only one endpoint is valid:
-//! - Input belts (feeding INTO router): Use input-only edges
-//!   - `from.kind = Output` (valid source)
-//!   - `to.kind = Output` (invalid sink - makes output endpoint None)
-//! - Output belts (fed BY router): Use output-only edges
-//!   - `from.kind = Input` (invalid source - makes input endpoint None)
-//!   - `to.kind = Input` (valid sink)
+//! Router-connected belts are configured using `RouterEdgeSpec` via the `SegmentBuilder`:
+//! - `connect_storage_to_router()` - creates a belt from storage to router input
+//! - `connect_router_to_storage()` - creates a belt from router output to storage
 //!
-//! This prevents belts from bypassing the router by pushing/pulling directly to endpoints.
+//! The builder automatically:
+//! - Creates belts for each router connection
+//! - Registers belts with the appropriate router input/output lists
+//! - Records endpoint mappings for proper GraphEdge construction
+//!
+//! # Manifold Tests (Router Chains)
+//!
+//! The manifold tests use the legacy "partial edges" pattern because they chain
+//! routers together (router→router internal belts). These work but don't have
+//! proper GraphEdge entries for internal belts.
 
 use factory_core::logistics::{Belt, BeltId, RouterArrays, Stack, Storage};
 use factory_core::production::FactoryArrays;
+use factory_core::utils::builders::{RouterConnectionKind, SegmentBuilder};
 use factory_core::world::segment::{
     ConnectionHandle, ConnectionKind, Edge, NodeId, Segment, StorageId,
 };
@@ -63,87 +69,23 @@ fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
 
 #[test]
 fn test_1_to_n_split() {
-    // Test a simple 1:2 splitter
+    // Test a simple 1:2 splitter using SegmentBuilder
     // Storage0 (source) -> Belt0 -> Router splits -> Belt1, Belt2 -> Storage1, Storage2
-    //
-    // Edge setup for router-connected belts uses partial edges:
-    // - Belt0: pulls from Storage0 (input only), router takes items from front
-    // - Belt1/2: router adds items to back, push to Storage1/2 (output only)
-    //
-    // Partial edges are created by using the wrong ConnectionKind for the
-    // endpoint we want to disable. Using Output for a sink (to field) makes
-    // classify_sink return None, giving us input-only. Using Input for a
-    // source (from field) makes classify_source return None, giving us output-only.
 
-    let mut router_arrays = RouterArrays::new();
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 40) // Storage 0: Source
+        .storage(STORAGE_CAPACITY) // Storage 1: Output 1
+        .storage(STORAGE_CAPACITY) // Storage 2: Output 2
+        // Router 0: Storage0 -> Router (priority input) -> Storage1, Storage2 (RR outputs)
+        .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
+        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
+        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+        .build();
 
-    // Router: Belt0 (priority input) -> Belt1, Belt2 (RR outputs)
-    let router_id = router_arrays.add(vec![BeltId(0)], vec![], vec![], vec![BeltId(1), BeltId(2)]);
-    router_arrays.wake(router_id);
-
-    let belts = vec![
-        standard_belt(), // Belt 0: Source -> Router
-        standard_belt(), // Belt 1: Router -> Output 1
-        standard_belt(), // Belt 2: Router -> Output 2
-    ];
-
-    let storages = vec![
-        storage_with_items(ITEM_A, 40), // Storage 0: Source
-        empty_storage(),                // Storage 1: Output 1
-        empty_storage(),                // Storage 2: Output 2
-    ];
-
-    // Partial edges for router belts:
-    // - Belt0: Input endpoint from Storage0, NO output endpoint (router reads from front)
-    // - Belt1/2: NO input endpoint (router writes to back), Output endpoint to Storage1/2
-    let edges = vec![
-        // Belt0: partial edge with input only (pulls from Storage0)
-        // Use Output for to.kind to make classify_sink return None
-        Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)), // Doesn't matter - will be None
-                kind: ConnectionKind::Output,        // INVALID sink - makes output None
-                index: 0,
-            },
-        ),
-        // Belt1: partial edge with output only (pushes to Storage1)
-        // Use Input for from.kind to make classify_source return None
-        Edge::new(
-            BeltId(1),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)), // Doesn't matter - will be None
-                kind: ConnectionKind::Input,         // INVALID source - makes input None
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt2: partial edge with output only (pushes to Storage2)
-        Edge::new(
-            BeltId(2),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)), // Doesn't matter - will be None
-                kind: ConnectionKind::Input,         // INVALID source - makes input None
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-    ];
-
-    let mut segment = Segment::new(belts, FactoryArrays::new(), router_arrays, storages, edges);
+    // Wake the router to start processing
+    segment
+        .router_arrays_mut()
+        .wake(factory_core::logistics::RouterId(0));
 
     // Run simulation
     for _ in 0..1000 {
@@ -162,101 +104,25 @@ fn test_1_to_n_split() {
 
 #[test]
 fn test_n_to_1_merge() {
-    // Test 3:1 merger
+    // Test 3:1 merger using SegmentBuilder
     // Storage0,1,2 (sources) -> Belt0,1,2 -> Router merges -> Belt3 -> Storage3 (output)
-    //
-    // Edge setup for router-connected belts uses partial edges:
-    // - Belt0,1,2: pulls from Storage0,1,2 (input only), router takes items from front
-    // - Belt3: router adds items to back, push to Storage3 (output only)
 
-    let mut router_arrays = RouterArrays::new();
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 12) // Storage 0
+        .storage_with_items(ITEM_B, 12) // Storage 1
+        .storage_with_items(ITEM_C, 12) // Storage 2
+        .storage(STORAGE_CAPACITY) // Storage 3: Output
+        // Router 0: Storage0,1,2 (RR inputs) -> Storage3 (priority output)
+        .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
+        .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
+        .connect_storage_to_router(2, 0, RouterConnectionKind::RrInput)
+        .connect_router_to_storage(0, RouterConnectionKind::PriorityOutput, 3)
+        .build();
 
-    // Router: Belt0, Belt1, Belt2 (RR inputs) -> Belt3 (priority output)
-    let router_id = router_arrays.add(
-        vec![],
-        vec![BeltId(0), BeltId(1), BeltId(2)],
-        vec![BeltId(3)],
-        vec![],
-    );
-    router_arrays.wake(router_id);
-
-    let belts = vec![
-        standard_belt(), // Belt 0: Storage0 -> Router
-        standard_belt(), // Belt 1: Storage1 -> Router
-        standard_belt(), // Belt 2: Storage2 -> Router
-        standard_belt(), // Belt 3: Router -> Storage3
-    ];
-
-    let storages = vec![
-        storage_with_items(ITEM_A, 12),
-        storage_with_items(ITEM_B, 12),
-        storage_with_items(ITEM_C, 12),
-        empty_storage(), // Output
-    ];
-
-    // Partial edges for router belts:
-    // - Belt0,1,2: Input from Storage, NO output (router reads from front)
-    // - Belt3: NO input (router writes to back), Output to Storage3
-    let edges = vec![
-        // Belt0: partial edge with input only (pulls from Storage0)
-        Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Output, // INVALID sink - makes output None
-                index: 0,
-            },
-        ),
-        // Belt1: partial edge with input only (pulls from Storage1)
-        Edge::new(
-            BeltId(1),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
-                kind: ConnectionKind::Output, // INVALID sink - makes output None
-                index: 0,
-            },
-        ),
-        // Belt2: partial edge with input only (pulls from Storage2)
-        Edge::new(
-            BeltId(2),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
-                kind: ConnectionKind::Output, // INVALID sink - makes output None
-                index: 0,
-            },
-        ),
-        // Belt3: partial edge with output only (pushes to Storage3)
-        Edge::new(
-            BeltId(3),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
-                kind: ConnectionKind::Input, // INVALID source - makes input None
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-    ];
-
-    let mut segment = Segment::new(belts, FactoryArrays::new(), router_arrays, storages, edges);
+    // Wake the router to start processing
+    segment
+        .router_arrays_mut()
+        .wake(factory_core::logistics::RouterId(0));
 
     for _ in 0..1000 {
         segment.run();
@@ -277,114 +143,27 @@ fn test_n_to_1_merge() {
 
 #[test]
 fn test_m_to_n_round_robin() {
-    // Test 2:3 balancer
+    // Test 2:3 balancer using SegmentBuilder
     // Storage0,1 (sources) -> Belt0,1 -> Router -> Belt2,3,4 -> Storage2,3,4 (outputs)
-    //
-    // Edge setup for router-connected belts uses partial edges:
-    // - Belt0,1: pulls from Storage0,1 (input only), router takes items from front
-    // - Belt2,3,4: router adds items to back, push to Storage2,3,4 (output only)
 
-    let mut router_arrays = RouterArrays::new();
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 30) // Storage 0
+        .storage_with_items(ITEM_B, 30) // Storage 1
+        .storage(STORAGE_CAPACITY) // Storage 2: Output 0
+        .storage(STORAGE_CAPACITY) // Storage 3: Output 1
+        .storage(STORAGE_CAPACITY) // Storage 4: Output 2
+        // Router 0: Storage0,1 (RR inputs) -> Storage2,3,4 (RR outputs)
+        .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
+        .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
+        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 3)
+        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 4)
+        .build();
 
-    let router_id = router_arrays.add(
-        vec![],
-        vec![BeltId(0), BeltId(1)],
-        vec![],
-        vec![BeltId(2), BeltId(3), BeltId(4)],
-    );
-    router_arrays.wake(router_id);
-
-    let belts = vec![
-        standard_belt(), // Belt 0: Storage0 -> Router
-        standard_belt(), // Belt 1: Storage1 -> Router
-        standard_belt(), // Belt 2: Router -> Storage2
-        standard_belt(), // Belt 3: Router -> Storage3
-        standard_belt(), // Belt 4: Router -> Storage4
-    ];
-
-    let storages = vec![
-        storage_with_items(ITEM_A, 30),
-        storage_with_items(ITEM_B, 30),
-        empty_storage(),
-        empty_storage(),
-        empty_storage(),
-    ];
-
-    // Partial edges for router belts
-    let edges = vec![
-        // Belt0: partial edge with input only (pulls from Storage0)
-        Edge::new(
-            BeltId(0),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(0)),
-                kind: ConnectionKind::Output, // INVALID sink - makes output None
-                index: 0,
-            },
-        ),
-        // Belt1: partial edge with input only (pulls from Storage1)
-        Edge::new(
-            BeltId(1),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
-                kind: ConnectionKind::Output, // Valid source
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(1)),
-                kind: ConnectionKind::Output, // INVALID sink - makes output None
-                index: 0,
-            },
-        ),
-        // Belt2: partial edge with output only (pushes to Storage2)
-        Edge::new(
-            BeltId(2),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
-                kind: ConnectionKind::Input, // INVALID source - makes input None
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(2)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt3: partial edge with output only (pushes to Storage3)
-        Edge::new(
-            BeltId(3),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
-                kind: ConnectionKind::Input, // INVALID source - makes input None
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(3)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-        // Belt4: partial edge with output only (pushes to Storage4)
-        Edge::new(
-            BeltId(4),
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(4)),
-                kind: ConnectionKind::Input, // INVALID source - makes input None
-                index: 0,
-            },
-            ConnectionHandle {
-                node: NodeId::Storage(StorageId(4)),
-                kind: ConnectionKind::Input, // Valid sink
-                index: 0,
-            },
-        ),
-    ];
-
-    let mut segment = Segment::new(belts, FactoryArrays::new(), router_arrays, storages, edges);
+    // Wake the router to start processing
+    segment
+        .router_arrays_mut()
+        .wake(factory_core::logistics::RouterId(0));
 
     for _ in 0..1000 {
         segment.run();

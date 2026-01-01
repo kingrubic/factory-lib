@@ -5,18 +5,17 @@
 
 use crate::logistics::{BeltId, RouterId};
 use crate::production::FactoryId;
+use crate::world::graph::GraphNode;
 use factory_types::{NodeId, StorageId, Ticks};
 use std::collections::BinaryHeap;
 
 /// Identifies a component that can be woken by events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComponentId {
-    Factory(FactoryId),
+    /// Belt component.
     Belt(BeltId),
-    Router(RouterId),
-    Storage(StorageId),
-    /// Station slot for drone logistics.
-    StationSlot(factory_types::GlobalStationId, factory_types::StationSlotId),
+    /// Graph node (factory, storage, router, or station slot).
+    Node(GraphNode),
 }
 
 /// A step in the linear execution order.
@@ -26,10 +25,8 @@ pub enum ComponentId {
 pub enum ExecutionStep {
     /// Advance items on a belt.
     Belt(BeltId),
-    /// Redistribute items between belt fronts/backs via a router.
-    Router(RouterId),
-    /// Execute a node (factory or storage) - produce/consume items.
-    Node(NodeId),
+    /// Execute a graph node (factory, storage, router, or station slot).
+    Node(GraphNode),
 }
 
 impl ExecutionStep {
@@ -38,10 +35,10 @@ impl ExecutionStep {
     pub fn ordering_key(&self) -> (u8, usize) {
         match self {
             ExecutionStep::Belt(id) => (0, id.0),
-            ExecutionStep::Router(id) => (1, id.0),
-            ExecutionStep::Node(NodeId::Factory(id)) => (2, id.0),
-            ExecutionStep::Node(NodeId::Storage(id)) => (3, id.0),
-            ExecutionStep::Node(NodeId::StationSlot(station_id, slot_id)) => {
+            ExecutionStep::Node(GraphNode::Router(id)) => (1, id.0),
+            ExecutionStep::Node(GraphNode::Factory(id)) => (2, id.0),
+            ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.0),
+            ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
                 // Combine station and slot for unique ordering
                 (4, station_id.local_id.0 as usize * 1000 + slot_id.0)
             }
@@ -51,7 +48,7 @@ impl ExecutionStep {
 
 impl From<FactoryId> for ComponentId {
     fn from(id: FactoryId) -> Self {
-        ComponentId::Factory(id)
+        ComponentId::Node(GraphNode::Factory(id))
     }
 }
 
@@ -63,25 +60,25 @@ impl From<BeltId> for ComponentId {
 
 impl From<RouterId> for ComponentId {
     fn from(id: RouterId) -> Self {
-        ComponentId::Router(id)
+        ComponentId::Node(GraphNode::Router(id))
     }
 }
 
 impl From<StorageId> for ComponentId {
     fn from(id: StorageId) -> Self {
-        ComponentId::Storage(id)
+        ComponentId::Node(GraphNode::Storage(id))
     }
 }
 
 impl From<NodeId> for ComponentId {
     fn from(node: NodeId) -> Self {
-        match node {
-            NodeId::Factory(id) => ComponentId::Factory(id),
-            NodeId::Storage(id) => ComponentId::Storage(id),
-            NodeId::StationSlot(station_id, slot_id) => {
-                ComponentId::StationSlot(station_id, slot_id)
-            }
-        }
+        ComponentId::Node(GraphNode::from(node))
+    }
+}
+
+impl From<GraphNode> for ComponentId {
+    fn from(node: GraphNode) -> Self {
+        ComponentId::Node(node)
     }
 }
 
@@ -318,7 +315,7 @@ mod tests {
         queue.push_deferred(
             5,
             WakeEvent::ItemsArrived {
-                target: ComponentId::Factory(FactoryId(0)),
+                target: ComponentId::Node(GraphNode::Factory(FactoryId(0))),
             },
         );
         queue.push_deferred(

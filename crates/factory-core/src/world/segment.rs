@@ -14,6 +14,7 @@ use crate::logistics::{
 use crate::power::{PowerNetworkId, StationPowerBuffers};
 use crate::production::{FactoryArrays, FactoryId};
 use crate::utils::PackedBitmap;
+use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, RequestId, SegmentId,
@@ -187,6 +188,28 @@ pub struct Segment {
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
     /// Updated by World before each run() call.
     pub(super) network_satisfactions: Vec<u64>,
+
+    // === Unified Graph Representation ===
+    /// Unified graph edges including router connections.
+    /// This is the primary source of truth for topology; edges and router belt lists
+    /// are derived caches.
+    graph_edges: Vec<GraphEdge>,
+    /// Maps belt ID to graph edge index for O(1) lookup.
+    belt_to_graph_edge: HashMap<BeltId, usize>,
+    /// Maps station slot to execution order index for O(1) wake bitmap lookup.
+    station_slot_to_order_index: HashMap<(GlobalStationId, StationSlotId), usize>,
+    /// Precomputed input belts for each station slot (belts that feed into slot).
+    station_slot_input_belts: HashMap<(GlobalStationId, StationSlotId), Vec<BeltId>>,
+    /// Precomputed output belts for each station slot (belts that slot feeds into).
+    station_slot_output_belts: HashMap<(GlobalStationId, StationSlotId), Vec<BeltId>>,
+
+    // === Router Belt Endpoint Overrides ===
+    /// Explicit source nodes for router input belts (from RouterEdgeSpec).
+    /// Used when belts don't appear in regular edges.
+    router_belt_sources: HashMap<BeltId, GraphNode>,
+    /// Explicit destination nodes for router output belts (from RouterEdgeSpec).
+    /// Used when belts don't appear in regular edges.
+    router_belt_destinations: HashMap<BeltId, GraphNode>,
 }
 
 impl Segment {
@@ -259,7 +282,19 @@ impl Segment {
             factory_to_downstream_belts: Vec::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
+            // Unified graph representation (will be built below)
+            graph_edges: Vec::new(),
+            belt_to_graph_edge: HashMap::new(),
+            station_slot_to_order_index: HashMap::new(),
+            station_slot_input_belts: HashMap::new(),
+            station_slot_output_belts: HashMap::new(),
+            // Router belt endpoint overrides (set via set_router_belt_endpoints)
+            router_belt_sources: HashMap::new(),
+            router_belt_destinations: HashMap::new(),
         };
+
+        // Build unified graph edges from existing edges and router connections
+        segment.build_graph_edges();
 
         // Build the initial execution order (also computes router belt membership)
         segment.recompute_execution_order();
@@ -288,6 +323,24 @@ impl Segment {
         )
     }
 
+    /// Sets explicit source/destination nodes for router belts.
+    ///
+    /// This is used for belts created via RouterEdgeSpec where the non-router
+    /// endpoint is known at build time but not discoverable from regular edges.
+    /// After setting, triggers a rebuild of graph edges and execution order.
+    pub fn set_router_belt_endpoints(
+        &mut self,
+        sources: HashMap<BeltId, GraphNode>,
+        destinations: HashMap<BeltId, GraphNode>,
+    ) {
+        self.router_belt_sources = sources;
+        self.router_belt_destinations = destinations;
+        // Mark as dirty to trigger rebuild
+        self.order_dirty = true;
+        // Immediately rebuild (caller expects graph edges to be updated)
+        self.recompute_execution_order();
+    }
+
     /// Returns the number of factories in this segment.
     pub fn factory_count(&self) -> usize {
         self.factory_arrays.len()
@@ -296,6 +349,11 @@ impl Segment {
     /// Returns a reference to the router arrays in this segment.
     pub fn router_arrays(&self) -> &RouterArrays {
         &self.router_arrays
+    }
+
+    /// Returns a mutable reference to the router arrays in this segment.
+    pub fn router_arrays_mut(&mut self) -> &mut RouterArrays {
+        &mut self.router_arrays
     }
 
     /// Returns a reference to the storages in this segment.
@@ -1438,9 +1496,8 @@ impl Segment {
     fn run_step_scalar(&mut self, step: ExecutionStep, current_tick: Ticks) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
         let idx = match step {
-            ExecutionStep::Node(node_id) => self.node_order_index(node_id),
+            ExecutionStep::Node(graph_node) => self.graph_node_order_index(graph_node),
             ExecutionStep::Belt(belt_id) => self.belt_order_index(belt_id),
-            ExecutionStep::Router(router_id) => self.router_order_index(router_id),
         };
 
         let idx = match idx {
@@ -1456,22 +1513,18 @@ impl Segment {
         self.batch_metrics.scalar_fallbacks += 1;
 
         match step {
-            ExecutionStep::Node(node_id) => self.run_node_scalar(node_id, current_tick, idx),
+            ExecutionStep::Node(graph_node) => {
+                self.run_graph_node_scalar(graph_node, current_tick, idx)
+            }
             ExecutionStep::Belt(belt_id) => self.run_belt_scalar(belt_id, current_tick, idx),
-            ExecutionStep::Router(router_id) => self.run_router_scalar(router_id, idx),
         }
     }
 
     /// Get order index for any component type.
     fn component_order_index(&self, component: ComponentId) -> Option<usize> {
         match component {
-            ComponentId::Factory(fid) => self.node_order_index(NodeId::Factory(fid)),
             ComponentId::Belt(bid) => self.belt_order_index(bid),
-            ComponentId::Router(rid) => self.router_order_index(rid),
-            ComponentId::Storage(sid) => self.node_order_index(NodeId::Storage(sid)),
-            ComponentId::StationSlot(station_id, slot_id) => {
-                self.node_order_index(NodeId::StationSlot(station_id, slot_id))
-            }
+            ComponentId::Node(graph_node) => self.graph_node_order_index(graph_node),
         }
     }
 
@@ -1622,8 +1675,8 @@ impl Segment {
             // Wake the destination node (set both is_awake flag and bitmap)
             // Station slots are handled at World level, so skip waking them here
             let component = match edge.to.node {
-                NodeId::Factory(fid) => Some(ComponentId::Factory(fid)),
-                NodeId::Storage(sid) => Some(ComponentId::Storage(sid)),
+                NodeId::Factory(fid) => Some(ComponentId::Node(GraphNode::Factory(fid))),
+                NodeId::Storage(sid) => Some(ComponentId::Node(GraphNode::Storage(sid))),
                 NodeId::StationSlot(_, _) => None, // Handled at World level
             };
             if let Some(comp) = component {
@@ -1668,6 +1721,23 @@ impl Segment {
         }
     }
 
+    /// Runs a single graph node for scalar fallback.
+    /// Dispatches to the appropriate handler based on node type.
+    fn run_graph_node_scalar(&mut self, node: GraphNode, current_tick: Ticks, order_idx: usize) {
+        match node {
+            GraphNode::Factory(fid) => {
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx)
+            }
+            GraphNode::Storage(sid) => {
+                self.run_node_scalar(NodeId::Storage(sid), current_tick, order_idx)
+            }
+            GraphNode::StationSlot(g, s) => {
+                self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx)
+            }
+            GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx),
+        }
+    }
+
     /// Collects wake targets and downstream belt IDs for a factory.
     fn collect_factory_wake_targets_with_belt_ids(
         &self,
@@ -1703,7 +1773,7 @@ impl Segment {
                 }
                 // Also wake any router that reads from this belt as input
                 if let Some(&router_id) = self.input_belt_to_router.get(&belt) {
-                    self.wake_component_with_flag(ComponentId::Router(router_id));
+                    self.wake_component_with_flag(ComponentId::Node(GraphNode::Router(router_id)));
                 }
             }
             WakeEvent::SpaceAtBack { belt } => {
@@ -1714,7 +1784,7 @@ impl Segment {
                 }
                 // Also wake any router that writes to this belt as output
                 if let Some(&router_id) = self.output_belt_to_router.get(&belt) {
-                    self.wake_component_with_flag(ComponentId::Router(router_id));
+                    self.wake_component_with_flag(ComponentId::Node(GraphNode::Router(router_id)));
                 }
             }
             WakeEvent::NetworkPowerRestored { network } => {
@@ -1724,7 +1794,9 @@ impl Segment {
                     if let Some(config) = self.factory_arrays.config(factory_id)
                         && config.network_id == Some(network)
                     {
-                        self.wake_component_with_flag(ComponentId::Factory(factory_id));
+                        self.wake_component_with_flag(ComponentId::Node(GraphNode::Factory(
+                            factory_id,
+                        )));
                     }
                 }
             }
@@ -1740,11 +1812,13 @@ impl Segment {
     fn wake_component_with_flag(&mut self, component: ComponentId) {
         // Set the component's is_awake flag
         match component {
-            ComponentId::Factory(id) => self.factory_arrays.wake(id),
             ComponentId::Belt(id) => self.belt_sleep_arrays.wake(id),
-            ComponentId::Router(id) => self.router_arrays.wake(id),
-            ComponentId::Storage(_) => {}        // Storages are passive
-            ComponentId::StationSlot(_, _) => {} // Handled at World level
+            ComponentId::Node(graph_node) => match graph_node {
+                GraphNode::Factory(id) => self.factory_arrays.wake(id),
+                GraphNode::Router(id) => self.router_arrays.wake(id),
+                GraphNode::Storage(_) => {}        // Storages are passive
+                GraphNode::StationSlot(_, _) => {} // Handled at World level
+            },
         }
         // Also set the wake_bitmap bit
         self.wake_component_in_bitmap(component);
@@ -1753,13 +1827,8 @@ impl Segment {
     /// Wakes a component in the wake bitmap.
     fn wake_component_in_bitmap(&mut self, component: ComponentId) {
         let idx = match component {
-            ComponentId::Factory(id) => self.node_order_index(NodeId::Factory(id)),
             ComponentId::Belt(id) => self.belt_order_index(id),
-            ComponentId::Router(id) => self.router_order_index(id),
-            ComponentId::Storage(id) => self.node_order_index(NodeId::Storage(id)),
-            ComponentId::StationSlot(station_id, slot_id) => {
-                self.node_order_index(NodeId::StationSlot(station_id, slot_id))
-            }
+            ComponentId::Node(graph_node) => self.graph_node_order_index(graph_node),
         };
         if let Some(idx) = idx {
             self.wake_in_bitmap(idx);
@@ -1961,17 +2030,271 @@ impl Segment {
         self.belt_is_router_input(belt_id)
     }
 
+    // === Unified Graph Edge Methods ===
+
+    /// Builds the unified graph edges from existing edges and router belt lists.
+    ///
+    /// This is a one-time migration that converts the legacy Edge and RouterArrays
+    /// representations into the unified GraphEdge format.
+    fn build_graph_edges(&mut self) {
+        self.graph_edges.clear();
+        self.belt_to_graph_edge.clear();
+
+        // Convert existing edges (node-to-node connections)
+        for edge in &self.edges {
+            let from = GraphConnectionHandle::new(
+                edge.from.node.into(),
+                match edge.from.kind {
+                    ConnectionKind::Input => GraphConnectionKind::Input,
+                    ConnectionKind::Output => GraphConnectionKind::Output,
+                },
+                edge.from.index,
+            );
+            let to = GraphConnectionHandle::new(
+                edge.to.node.into(),
+                match edge.to.kind {
+                    ConnectionKind::Input => GraphConnectionKind::Input,
+                    ConnectionKind::Output => GraphConnectionKind::Output,
+                },
+                edge.to.index,
+            );
+            let graph_edge = GraphEdge::new(edge.belt, from, to);
+            self.belt_to_graph_edge
+                .insert(edge.belt, self.graph_edges.len());
+            self.graph_edges.push(graph_edge);
+        }
+
+        // Convert router belt connections
+        for rid in 0..self.router_arrays.len() {
+            let router_id = RouterId(rid);
+            let router_node = GraphNode::Router(router_id);
+
+            // Priority input belts (belts that feed into router)
+            for (idx, &belt_id) in self
+                .router_arrays
+                .priority_input_belts(router_id)
+                .iter()
+                .enumerate()
+            {
+                // Skip belts already added (prevents duplicates)
+                if self.belt_to_graph_edge.contains_key(&belt_id) {
+                    continue;
+                }
+                // Find the source of this belt from existing edges
+                if let Some(source) = self.find_belt_source(belt_id) {
+                    // Skip router→router edges (forbidden topology)
+                    if source.is_router() {
+                        tracing::warn!(
+                            "Skipping forbidden router→router edge: belt {:?} from {:?} to {:?}",
+                            belt_id,
+                            source,
+                            router_node
+                        );
+                        continue;
+                    }
+                    let from = GraphConnectionHandle::new(
+                        source,
+                        GraphConnectionKind::Output,
+                        0, // Source output index (approximation)
+                    );
+                    let to = GraphConnectionHandle::new(
+                        router_node,
+                        GraphConnectionKind::RouterPriorityInput,
+                        idx,
+                    );
+                    let graph_edge = GraphEdge::new(belt_id, from, to);
+                    self.belt_to_graph_edge
+                        .insert(belt_id, self.graph_edges.len());
+                    self.graph_edges.push(graph_edge);
+                }
+            }
+
+            // Round-robin input belts
+            for (idx, &belt_id) in self
+                .router_arrays
+                .rr_input_belts(router_id)
+                .iter()
+                .enumerate()
+            {
+                // Skip belts already added (prevents duplicates)
+                if self.belt_to_graph_edge.contains_key(&belt_id) {
+                    continue;
+                }
+                if let Some(source) = self.find_belt_source(belt_id) {
+                    // Skip router→router edges (forbidden topology)
+                    if source.is_router() {
+                        tracing::warn!(
+                            "Skipping forbidden router→router edge: belt {:?} from {:?} to {:?}",
+                            belt_id,
+                            source,
+                            router_node
+                        );
+                        continue;
+                    }
+                    let from = GraphConnectionHandle::new(source, GraphConnectionKind::Output, 0);
+                    let to = GraphConnectionHandle::new(
+                        router_node,
+                        GraphConnectionKind::RouterRrInput,
+                        idx,
+                    );
+                    let graph_edge = GraphEdge::new(belt_id, from, to);
+                    self.belt_to_graph_edge
+                        .insert(belt_id, self.graph_edges.len());
+                    self.graph_edges.push(graph_edge);
+                }
+            }
+
+            // Priority output belts (belts that router feeds into)
+            for (idx, &belt_id) in self
+                .router_arrays
+                .priority_output_belts(router_id)
+                .iter()
+                .enumerate()
+            {
+                // Skip belts already added (prevents duplicates)
+                if self.belt_to_graph_edge.contains_key(&belt_id) {
+                    continue;
+                }
+                if let Some(dest) = self.find_belt_destination(belt_id) {
+                    // Skip router→router edges (forbidden topology)
+                    if dest.is_router() {
+                        tracing::warn!(
+                            "Skipping forbidden router→router edge: belt {:?} from {:?} to {:?}",
+                            belt_id,
+                            router_node,
+                            dest
+                        );
+                        continue;
+                    }
+                    let from = GraphConnectionHandle::new(
+                        router_node,
+                        GraphConnectionKind::RouterPriorityOutput,
+                        idx,
+                    );
+                    let to = GraphConnectionHandle::new(
+                        dest,
+                        GraphConnectionKind::Input,
+                        0, // Destination input index (approximation)
+                    );
+                    let graph_edge = GraphEdge::new(belt_id, from, to);
+                    self.belt_to_graph_edge
+                        .insert(belt_id, self.graph_edges.len());
+                    self.graph_edges.push(graph_edge);
+                }
+            }
+
+            // Round-robin output belts
+            for (idx, &belt_id) in self
+                .router_arrays
+                .rr_output_belts(router_id)
+                .iter()
+                .enumerate()
+            {
+                // Skip belts already added (prevents duplicates)
+                if self.belt_to_graph_edge.contains_key(&belt_id) {
+                    continue;
+                }
+                if let Some(dest) = self.find_belt_destination(belt_id) {
+                    // Skip router→router edges (forbidden topology)
+                    if dest.is_router() {
+                        tracing::warn!(
+                            "Skipping forbidden router→router edge: belt {:?} from {:?} to {:?}",
+                            belt_id,
+                            router_node,
+                            dest
+                        );
+                        continue;
+                    }
+                    let from = GraphConnectionHandle::new(
+                        router_node,
+                        GraphConnectionKind::RouterRrOutput,
+                        idx,
+                    );
+                    let to = GraphConnectionHandle::new(dest, GraphConnectionKind::Input, 0);
+                    let graph_edge = GraphEdge::new(belt_id, from, to);
+                    self.belt_to_graph_edge
+                        .insert(belt_id, self.graph_edges.len());
+                    self.graph_edges.push(graph_edge);
+                }
+            }
+        }
+    }
+
+    /// Finds the source node for a belt by checking existing edges and endpoint overrides.
+    fn find_belt_source(&self, belt_id: BeltId) -> Option<GraphNode> {
+        // Check explicit endpoint overrides first (from RouterEdgeSpec)
+        if let Some(&source) = self.router_belt_sources.get(&belt_id) {
+            return Some(source);
+        }
+        // Check existing edges
+        for edge in &self.edges {
+            if edge.belt == belt_id {
+                return Some(edge.from.node.into());
+            }
+        }
+        // Check if belt is output of another router
+        for rid in 0..self.router_arrays.len() {
+            let router_id = RouterId(rid);
+            if self
+                .router_arrays
+                .all_output_belts(router_id)
+                .any(|b| b == belt_id)
+            {
+                return Some(GraphNode::Router(router_id));
+            }
+        }
+        None
+    }
+
+    /// Finds the destination node for a belt by checking existing edges and endpoint overrides.
+    fn find_belt_destination(&self, belt_id: BeltId) -> Option<GraphNode> {
+        // Check explicit endpoint overrides first (from RouterEdgeSpec)
+        if let Some(&dest) = self.router_belt_destinations.get(&belt_id) {
+            return Some(dest);
+        }
+        // Check existing edges
+        for edge in &self.edges {
+            if edge.belt == belt_id {
+                return Some(edge.to.node.into());
+            }
+        }
+        // Check if belt is input to another router
+        for rid in 0..self.router_arrays.len() {
+            let router_id = RouterId(rid);
+            if self
+                .router_arrays
+                .all_input_belts(router_id)
+                .any(|b| b == belt_id)
+            {
+                return Some(GraphNode::Router(router_id));
+            }
+        }
+        None
+    }
+
+    /// Returns a reference to the graph edges.
+    pub fn graph_edges(&self) -> &[GraphEdge] {
+        &self.graph_edges
+    }
+
     // === Execution Order and Batch Schedule Methods ===
 
     /// Recomputes the execution order based on the current topology.
     /// Uses Tarjan's SCC algorithm to handle cycles, then topologically sorts.
     pub(super) fn recompute_execution_order(&mut self) {
         let _span = tracing::trace_span!("recompute_execution_order").entered();
+
+        // Rebuild unified graph edges from current topology (edges + router arrays)
+        self.build_graph_edges();
+
         // Refresh router belt membership (topology may have changed)
         self.compute_router_belt_membership();
 
         // Refresh factory-to-belt indices (topology may have changed)
         self.compute_factory_belt_indices();
+
+        // Refresh station slot adjacency (topology may have changed)
+        self.derive_station_slot_adjacency();
 
         // Build adjacency list for the dependency graph
         // Vertices: all components (nodes, belts, routers)
@@ -2006,6 +2329,13 @@ impl Segment {
         self.order_dirty = false;
     }
 
+    /// Converts a GraphNode to the corresponding ExecutionStep.
+    ///
+    /// With the unified ExecutionStep, this is now a simple wrapping.
+    fn graph_node_to_execution_step(node: GraphNode) -> ExecutionStep {
+        ExecutionStep::Node(node)
+    }
+
     /// Builds the dependency graph over all components.
     /// Returns (adjacency list, vertex->step map, step->vertex map).
     fn build_dependency_graph(
@@ -2020,12 +2350,12 @@ impl Segment {
 
         // Add all components as vertices
         for i in 0..self.factory_arrays.len() {
-            let step = ExecutionStep::Node(NodeId::Factory(FactoryId(i)));
+            let step = ExecutionStep::Node(GraphNode::Factory(FactoryId(i)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
         for i in 0..self.storages.len() {
-            let step = ExecutionStep::Node(NodeId::Storage(StorageId(i)));
+            let step = ExecutionStep::Node(GraphNode::Storage(StorageId(i)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
@@ -2035,66 +2365,50 @@ impl Segment {
             vertex_to_step.push(step);
         }
         for i in 0..self.router_arrays.len() {
-            let step = ExecutionStep::Router(RouterId(i));
+            let step = ExecutionStep::Node(GraphNode::Router(RouterId(i)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
+        }
+
+        // Add station slots discovered from graph_edges (they're sparse, so scan edges)
+        let mut seen_station_slots: HashSet<(GlobalStationId, StationSlotId)> = HashSet::new();
+        for edge in &self.graph_edges {
+            if let GraphNode::StationSlot(g, s) = edge.from.node
+                && seen_station_slots.insert((g, s))
+            {
+                let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
+                step_to_vertex.insert(step, vertex_to_step.len());
+                vertex_to_step.push(step);
+            }
+            if let GraphNode::StationSlot(g, s) = edge.to.node
+                && seen_station_slots.insert((g, s))
+            {
+                let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
+                step_to_vertex.insert(step, vertex_to_step.len());
+                vertex_to_step.push(step);
+            }
         }
 
         let vertex_count = vertex_to_step.len();
         let mut graph: Vec<Vec<usize>> = vec![Vec::new(); vertex_count];
 
-        // Add dependency edges from edges (belt connections)
-        for edge in &self.edges {
+        // Add dependency edges from unified graph_edges (single loop for all connections)
+        for edge in &self.graph_edges {
             let belt_step = ExecutionStep::Belt(edge.belt);
-            let belt_vertex = step_to_vertex[&belt_step];
+            let Some(&belt_vertex) = step_to_vertex.get(&belt_step) else {
+                continue;
+            };
 
             // Source node → Belt (producer must run before its output belt transfers)
-            let from_node_step = ExecutionStep::Node(edge.from.node);
-            if let Some(&from_vertex) = step_to_vertex.get(&from_node_step) {
+            let from_step = Self::graph_node_to_execution_step(edge.from.node);
+            if let Some(&from_vertex) = step_to_vertex.get(&from_step) {
                 graph[from_vertex].push(belt_vertex);
             }
 
             // Belt → Destination node (belt must transfer before consumer runs)
-            let to_node_step = ExecutionStep::Node(edge.to.node);
-            if let Some(&to_vertex) = step_to_vertex.get(&to_node_step) {
+            let to_step = Self::graph_node_to_execution_step(edge.to.node);
+            if let Some(&to_vertex) = step_to_vertex.get(&to_step) {
                 graph[belt_vertex].push(to_vertex);
-            }
-        }
-
-        // Add router dependencies
-        // Router reads from input belt fronts, writes to output belt backs
-        // So: input belts → Router → output belts
-        for i in 0..self.router_arrays.len() {
-            let router_id = RouterId(i);
-            let router_step = ExecutionStep::Router(router_id);
-            let router_vertex = step_to_vertex[&router_step];
-
-            // Input belts → Router
-            for &belt_id in self.router_arrays.priority_input_belts(router_id) {
-                let belt_step = ExecutionStep::Belt(belt_id);
-                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
-                    graph[belt_vertex].push(router_vertex);
-                }
-            }
-            for &belt_id in self.router_arrays.rr_input_belts(router_id) {
-                let belt_step = ExecutionStep::Belt(belt_id);
-                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
-                    graph[belt_vertex].push(router_vertex);
-                }
-            }
-
-            // Router → Output belts
-            for &belt_id in self.router_arrays.priority_output_belts(router_id) {
-                let belt_step = ExecutionStep::Belt(belt_id);
-                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
-                    graph[router_vertex].push(belt_vertex);
-                }
-            }
-            for &belt_id in self.router_arrays.rr_output_belts(router_id) {
-                let belt_step = ExecutionStep::Belt(belt_id);
-                if let Some(&belt_vertex) = step_to_vertex.get(&belt_step) {
-                    graph[router_vertex].push(belt_vertex);
-                }
             }
         }
 
@@ -2117,6 +2431,9 @@ impl Segment {
         self.node_to_order_index.clear();
         self.node_to_order_index.resize(node_count, usize::MAX);
 
+        // Station slot index table (uses HashMap for sparse station slots)
+        self.station_slot_to_order_index.clear();
+
         // Build index tables
         for (idx, step) in self.execution_order.iter().enumerate() {
             match step {
@@ -2125,23 +2442,28 @@ impl Segment {
                         self.belt_to_order_index[belt_id.0] = idx;
                     }
                 }
-                ExecutionStep::Router(router_id) => {
-                    if router_id.0 < self.router_to_order_index.len() {
-                        self.router_to_order_index[router_id.0] = idx;
+                ExecutionStep::Node(graph_node) => match graph_node {
+                    GraphNode::Router(router_id) => {
+                        if router_id.0 < self.router_to_order_index.len() {
+                            self.router_to_order_index[router_id.0] = idx;
+                        }
                     }
-                }
-                ExecutionStep::Node(node_id) => {
-                    let flat_idx = match node_id {
-                        NodeId::Factory(fid) => Some(fid.0),
-                        NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.0),
-                        NodeId::StationSlot(_, _) => None, // Not indexed segment-locally
-                    };
-                    if let Some(flat_idx) = flat_idx
-                        && flat_idx < self.node_to_order_index.len()
-                    {
-                        self.node_to_order_index[flat_idx] = idx;
+                    GraphNode::Factory(fid) => {
+                        if fid.0 < self.node_to_order_index.len() {
+                            self.node_to_order_index[fid.0] = idx;
+                        }
                     }
-                }
+                    GraphNode::Storage(sid) => {
+                        let flat_idx = self.factory_arrays.len() + sid.0;
+                        if flat_idx < self.node_to_order_index.len() {
+                            self.node_to_order_index[flat_idx] = idx;
+                        }
+                    }
+                    GraphNode::StationSlot(global_id, slot_id) => {
+                        self.station_slot_to_order_index
+                            .insert((*global_id, *slot_id), idx);
+                    }
+                },
             }
         }
     }
@@ -2174,6 +2496,33 @@ impl Segment {
                 && fid.0 < factory_count
             {
                 self.factory_to_downstream_belts[fid.0].push(edge.belt);
+            }
+        }
+    }
+
+    /// Derives station slot adjacency maps from graph_edges.
+    ///
+    /// Populates `station_slot_input_belts` and `station_slot_output_belts` for O(1)
+    /// lookup of belts connected to each station slot. Only topology data is rebuilt;
+    /// station slot runtime state is preserved.
+    fn derive_station_slot_adjacency(&mut self) {
+        self.station_slot_input_belts.clear();
+        self.station_slot_output_belts.clear();
+
+        for edge in &self.graph_edges {
+            // Belt feeds INTO station slot (station slot is consumer)
+            if let GraphNode::StationSlot(g, s) = edge.to.node {
+                self.station_slot_input_belts
+                    .entry((g, s))
+                    .or_default()
+                    .push(edge.belt);
+            }
+            // Station slot feeds OUT to belt (station slot is producer)
+            if let GraphNode::StationSlot(g, s) = edge.from.node {
+                self.station_slot_output_belts
+                    .entry((g, s))
+                    .or_default()
+                    .push(edge.belt);
             }
         }
     }
@@ -2239,16 +2588,16 @@ impl Segment {
                     ExecutionStep::Belt(_) => {
                         // Will attempt batching later
                     }
-                    ExecutionStep::Router(_) => {
+                    ExecutionStep::Node(GraphNode::Router(_)) => {
                         // Routers in SCCs execute as scalars (no separate tracking needed)
                     }
-                    ExecutionStep::Node(NodeId::Factory(_)) => {
+                    ExecutionStep::Node(GraphNode::Factory(_)) => {
                         // Will attempt batching later
                     }
-                    ExecutionStep::Node(NodeId::Storage(sid)) => {
+                    ExecutionStep::Node(GraphNode::Storage(sid)) => {
                         scc_blocks[block_idx].storages.push(*sid);
                     }
-                    ExecutionStep::Node(NodeId::StationSlot(..)) => {}
+                    ExecutionStep::Node(GraphNode::StationSlot(..)) => {}
                 }
 
                 // Add SCC block reference to layer if not already there
@@ -2262,10 +2611,14 @@ impl Segment {
             // Single-component SCC: add to layer for batching
             match step {
                 ExecutionStep::Belt(bid) => layer_belts[layer_idx].push(*bid),
-                ExecutionStep::Router(rid) => layer_routers[layer_idx].push(*rid),
-                ExecutionStep::Node(NodeId::Factory(fid)) => layer_factories[layer_idx].push(*fid),
-                ExecutionStep::Node(NodeId::Storage(sid)) => layer_storages[layer_idx].push(*sid),
-                ExecutionStep::Node(NodeId::StationSlot(..)) => {}
+                ExecutionStep::Node(GraphNode::Router(rid)) => layer_routers[layer_idx].push(*rid),
+                ExecutionStep::Node(GraphNode::Factory(fid)) => {
+                    layer_factories[layer_idx].push(*fid)
+                }
+                ExecutionStep::Node(GraphNode::Storage(sid)) => {
+                    layer_storages[layer_idx].push(*sid)
+                }
+                ExecutionStep::Node(GraphNode::StationSlot(..)) => {}
             }
             layer_step_order[layer_idx].push(LayerStep::Scalar(*step));
         }
@@ -2606,14 +2959,14 @@ impl Segment {
                     ExecutionStep::Belt(bid) => {
                         StepKind::Belt(*bid, belt_to_batch.get(bid).copied())
                     }
-                    ExecutionStep::Router(rid) => {
+                    ExecutionStep::Node(GraphNode::Router(rid)) => {
                         StepKind::Router(*rid, router_to_batch.get(rid).copied())
                     }
-                    ExecutionStep::Node(NodeId::Factory(fid)) => {
+                    ExecutionStep::Node(GraphNode::Factory(fid)) => {
                         StepKind::Factory(*fid, factory_to_batch.get(fid).copied())
                     }
-                    ExecutionStep::Node(NodeId::Storage(sid)) => StepKind::Storage(*sid),
-                    ExecutionStep::Node(NodeId::StationSlot(..)) => StepKind::Other,
+                    ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
+                    ExecutionStep::Node(GraphNode::StationSlot(..)) => StepKind::Other,
                 },
                 LayerStep::SccBlock(idx) => StepKind::SccBlock(*idx),
             })
@@ -2683,14 +3036,16 @@ impl Segment {
                         for step in classified.iter().take(i).skip(run_start) {
                             if let StepKind::Factory(fid, _) = step {
                                 steps.push(BatchStep::Scalar(ExecutionStep::Node(
-                                    NodeId::Factory(*fid),
+                                    GraphNode::Factory(*fid),
                                 )));
                             }
                         }
                     }
                 }
                 StepKind::Factory(fid, None) => {
-                    steps.push(BatchStep::Scalar(ExecutionStep::Node(NodeId::Factory(fid))));
+                    steps.push(BatchStep::Scalar(ExecutionStep::Node(GraphNode::Factory(
+                        fid,
+                    ))));
                     i += 1;
                 }
                 StepKind::Router(rid, Some(batch_idx)) => {
@@ -2717,13 +3072,17 @@ impl Segment {
                         // Emit as individual scalars to preserve order
                         for step in classified.iter().take(i).skip(run_start) {
                             if let StepKind::Router(rid, _) = step {
-                                steps.push(BatchStep::Scalar(ExecutionStep::Router(*rid)));
+                                steps.push(BatchStep::Scalar(ExecutionStep::Node(
+                                    GraphNode::Router(*rid),
+                                )));
                             }
                         }
                     }
                 }
                 StepKind::Router(rid, None) => {
-                    steps.push(BatchStep::Scalar(ExecutionStep::Router(rid)));
+                    steps.push(BatchStep::Scalar(ExecutionStep::Node(GraphNode::Router(
+                        rid,
+                    ))));
                     i += 1;
                 }
                 StepKind::Storage(sid) => {
@@ -2779,7 +3138,7 @@ impl Segment {
             // Factory batches
             for (batch_idx, batch) in layer.factory_batches.iter().enumerate() {
                 for (idx_in_batch, &fid) in batch.ids.iter().enumerate() {
-                    let step = ExecutionStep::Node(NodeId::Factory(fid));
+                    let step = ExecutionStep::Node(GraphNode::Factory(fid));
                     if let Some(&order_idx) = step_to_order.get(&step) {
                         order_to_batch[order_idx] = BatchLocation {
                             layer_idx,
@@ -2794,7 +3153,7 @@ impl Segment {
             // Router batches
             for (batch_idx, batch) in layer.router_batches.iter().enumerate() {
                 for (idx_in_batch, &rid) in batch.ids.iter().enumerate() {
-                    let step = ExecutionStep::Router(rid);
+                    let step = ExecutionStep::Node(GraphNode::Router(rid));
                     if let Some(&order_idx) = step_to_order.get(&step) {
                         order_to_batch[order_idx] = BatchLocation {
                             layer_idx,
@@ -2808,7 +3167,7 @@ impl Segment {
 
             // Storages
             for (idx, &sid) in layer.storages.iter().enumerate() {
-                let step = ExecutionStep::Node(NodeId::Storage(sid));
+                let step = ExecutionStep::Node(GraphNode::Storage(sid));
                 if let Some(&order_idx) = step_to_order.get(&step) {
                     order_to_batch[order_idx] = BatchLocation {
                         layer_idx,
@@ -2884,6 +3243,17 @@ impl Segment {
                 .copied()
                 .filter(|&i| i != usize::MAX)
         })
+    }
+
+    /// Returns the execution order index for a graph node (unified representation).
+    #[inline]
+    fn graph_node_order_index(&self, node: GraphNode) -> Option<usize> {
+        match node {
+            GraphNode::Factory(fid) => self.node_order_index(NodeId::Factory(fid)),
+            GraphNode::Storage(sid) => self.node_order_index(NodeId::Storage(sid)),
+            GraphNode::StationSlot(g, s) => self.station_slot_to_order_index.get(&(g, s)).copied(),
+            GraphNode::Router(rid) => self.router_order_index(rid),
+        }
     }
 
     /// Wakes a component in the wake bitmap by its execution order index.
