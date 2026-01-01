@@ -9,7 +9,7 @@ use crate::execution::{
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{
-    Belt, BeltEndpoints, BeltId, BeltSleepArrays, Router, RouterArrays, RouterId, Storage,
+    Belt, BeltEndpoints, BeltId, BeltSleepArrays, RouterArrays, RouterId, Storage,
 };
 use crate::power::{PowerNetworkId, StationPowerBuffers};
 use crate::production::{FactoryArrays, FactoryId};
@@ -1800,11 +1800,8 @@ impl Segment {
                     }
                 }
             }
-            // Drone logistics events are handled at World level, not in segment
-            WakeEvent::DroneArrived { .. }
-            | WakeEvent::DroneReturned { .. }
-            | WakeEvent::StationSlotSpaceAvailable { .. }
-            | WakeEvent::StationPowerAvailable { .. } => {}
+            // Station power events are handled at World level, not in segment
+            WakeEvent::StationPowerAvailable { .. } => {}
         }
     }
 
@@ -3276,13 +3273,11 @@ impl Segment {
         to_input_idx: usize,
         stack: crate::logistics::Stack,
     ) {
-        use crate::logistics::buffered_connection::Connection;
-
         match to_node {
             NodeId::Factory(fid) => {
                 if let Some(conn) = self.factory_arrays.input_connection_mut(fid, to_input_idx) {
                     // Try to accept the stack into the input connection
-                    if Connection::accept_stack(conn, &stack) {
+                    if conn.accept_stack(&stack) {
                         // Wake the factory since it received input
                         self.factory_arrays.wake(fid);
                     }
@@ -3319,10 +3314,9 @@ impl Segment {
                     .factory_arrays
                     .output_connection_mut(fid, from_output_idx)
                 {
-                    // Try to take a batch from the output connection
-                    if let Some(batch) = conn.take_output_batch(1) {
-                        // Prefer full_stack, fall back to partial_stack
-                        return batch.full_stack.or(batch.partial_stack);
+                    // Try to take a single stack from the output connection
+                    if let Some(stack) = conn.take_output_stack() {
+                        return Some(stack);
                     }
                 }
                 None
@@ -3574,23 +3568,14 @@ fn run_router_with_arrays(router_arrays: &mut RouterArrays, id: RouterId, belts:
         offset = idx + 1;
     }
 
-    // Get current RR indices
-    let (input_rr_idx, output_rr_idx) = router_arrays.rr_indices(id);
-
-    // Create and run the router
-    let mut router = Router::new_with_indices(
-        priority_inputs,
-        rr_inputs,
-        priority_outputs,
-        rr_outputs,
-        input_rr_idx,
-        output_rr_idx,
+    // Execute routing directly through RouterArrays
+    router_arrays.execute_routing(
+        id,
+        &mut priority_inputs,
+        &mut rr_inputs,
+        &mut priority_outputs,
+        &mut rr_outputs,
     );
-    router.run();
-
-    // Update the round-robin indices in the router arrays
-    let (input_idx, output_idx) = router.rr_indices();
-    router_arrays.set_rr_indices(id, input_idx, output_idx);
 }
 
 /// Represents a source endpoint (outputs items to belt).

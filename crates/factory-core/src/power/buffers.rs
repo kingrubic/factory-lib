@@ -68,21 +68,6 @@ impl StationPowerBuffers {
         }
     }
 
-    /// Returns true if a consumer is waiting for power.
-    pub fn is_waiting_for_power(&self, id: PowerConsumerId) -> bool {
-        self.waiting_for_power.get(id.0).copied().unwrap_or(false)
-    }
-
-    /// Returns the current energy in a consumer's buffer.
-    pub fn energy_buffer(&self, id: PowerConsumerId) -> Energy {
-        self.energy_buffers.get(id.0).copied().unwrap_or(0)
-    }
-
-    /// Returns the consumer type for a consumer.
-    pub fn consumer_type(&self, id: PowerConsumerId) -> Option<PowerConsumerType> {
-        self.consumer_types.get(id.0).copied()
-    }
-
     /// Returns the power network ID for a consumer.
     pub fn network_id(&self, id: PowerConsumerId) -> Option<PowerNetworkId> {
         self.network_ids.get(id.0).copied().flatten()

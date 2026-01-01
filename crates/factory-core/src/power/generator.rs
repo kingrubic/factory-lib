@@ -1,7 +1,6 @@
 //! Power generators that produce energy for the power network.
 
 use crate::logistics::BufferedInputConnection;
-use crate::logistics::buffered_connection::Connection;
 use factory_types::{ConstantGeneratorId, Energy, FuelGeneratorId, ItemType, Ticks};
 
 // ============================================================================

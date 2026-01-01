@@ -16,7 +16,6 @@
 //! - [`world::validation`](super::validation) - Flow graph analysis and throughput validation
 //! - [`world::segment`](super::segment) - Core Segment struct and interpreted execution
 
-use crate::logistics::buffered_connection::Connection;
 use crate::power::{POWER_SCALE, PowerConsumerId, PowerNetworkId};
 use crate::production::FactoryId;
 use factory_types::Energy;
@@ -567,7 +566,7 @@ impl Segment {
                             .network_id(PowerConsumerId(i))
                             .is_some_and(|nid| nid == *network_id)
                     })
-                    .map(|i| self.power_buffers.energy_buffer(PowerConsumerId(i)))
+                    .map(|i| self.power_buffers.buffer_level(PowerConsumerId(i)))
                     .sum();
                 total_energy >= *required
             }

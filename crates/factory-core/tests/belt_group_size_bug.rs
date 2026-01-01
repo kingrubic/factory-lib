@@ -3,7 +3,7 @@
 //! When adding items to extend a group, intermediate items don't get their
 //! group_size updated, leading to stale values that can cause underflows.
 
-use factory_core::logistics::{Belt, Connection, Stack};
+use factory_core::logistics::{Belt, Stack};
 use factory_types::ITEM_SIZE;
 
 #[test]

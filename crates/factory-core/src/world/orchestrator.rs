@@ -732,50 +732,6 @@ impl World {
                 .swap_buffers();
         }
     }
-
-    /// Runs all segments in wave order, handling cross-segment item transfers.
-    ///
-    /// Each wave is a set of segments that can run in parallel (no dependencies
-    /// between them). Between waves, items are transferred from source segments
-    /// to destination segments via cross-segment edges.
-    #[allow(dead_code)]
-    fn run_segments_in_waves(&mut self) {
-        // Ensure wave computation is up to date
-        self.dependency_graph.ensure_computed(self.segments.len());
-
-        // Collect network satisfactions (indexed by network ID)
-        let satisfactions: Vec<u64> = self
-            .power_networks
-            .iter()
-            .map(|n| n.lock().unwrap().satisfaction())
-            .collect();
-
-        // Get waves (cloned to avoid borrow issues)
-        let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
-
-        for (wave_idx, wave) in waves.into_iter().enumerate() {
-            let _wave_span = info_span!(
-                "wave_execution",
-                wave = wave_idx,
-                segment_count = wave.len()
-            )
-            .entered();
-
-            // 1. Transfer items from previous waves via cross-segment edges
-            self.transfer_cross_segment_items(&wave);
-
-            // 2. Run all segments in this wave
-            if self.is_parallel() && wave.len() > 1 {
-                self.run_wave_with_pool(&wave, &satisfactions);
-            } else {
-                self.run_wave_sequential(&wave, &satisfactions);
-            }
-
-            // 3. Collect output from source segments for cross-segment edges
-            self.collect_cross_segment_outputs(&wave);
-        }
-    }
-
     /// Prepares and runs a single segment.
     ///
     /// Sets network satisfactions, fills station power buffers, emits wake events,
@@ -796,17 +752,6 @@ impl World {
         }
 
         segment.run();
-    }
-
-    /// Runs a wave of segments sequentially.
-    #[allow(dead_code)]
-    fn run_wave_sequential(&self, wave: &[SegmentId], satisfactions: &[u64]) {
-        for seg_id in wave {
-            if let Some(segment_arc) = self.segments.get(seg_id.0) {
-                let mut segment = segment_arc.lock().unwrap();
-                Self::prepare_and_run_segment(&mut segment, satisfactions);
-            }
-        }
     }
 
     /// Transfers items from cross-segment edge buffers to destination segments.
@@ -923,7 +868,6 @@ impl Default for World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::buffered_connection::Connection;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, RouterArrays};
     use crate::power::{ConstantGeneratorConfig, PowerNetwork};
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};

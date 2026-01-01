@@ -1,5 +1,5 @@
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
-use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, Connection};
+use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
 use crate::power::{POWER_SHIFT, PowerNetworkId};
 use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Ticks};
 
@@ -1353,34 +1353,34 @@ impl FactoryArrays {
         result
     }
 
-    // === Slice Accessors for SIMD ===
+    // === Slice Accessors (test-only) ===
 
-    /// Returns slice of remaining_ticks_in_cycle values for potential SIMD operations.
+    #[cfg(test)]
     pub fn remaining_ticks_slice(&self) -> &[Ticks] {
         &self.remaining_ticks_in_cycle
     }
 
-    /// Returns mutable slice of remaining_ticks_in_cycle values for potential SIMD operations.
+    #[cfg(test)]
     pub fn remaining_ticks_slice_mut(&mut self) -> &mut [Ticks] {
         &mut self.remaining_ticks_in_cycle
     }
 
-    /// Returns slice of is_awake flags for potential SIMD operations.
+    #[cfg(test)]
     pub fn is_awake_slice(&self) -> &[bool] {
         &self.is_awake
     }
 
-    /// Returns mutable slice of is_awake flags for potential SIMD operations.
+    #[cfg(test)]
     pub fn is_awake_slice_mut(&mut self) -> &mut [bool] {
         &mut self.is_awake
     }
 
-    /// Returns slice of wake_at_tick values for potential SIMD operations.
+    #[cfg(test)]
     pub fn wake_at_tick_slice(&self) -> &[Option<Ticks>] {
         &self.wake_at_tick
     }
 
-    /// Returns slice of last_computed_tick values for potential SIMD operations.
+    #[cfg(test)]
     pub fn last_computed_tick_slice(&self) -> &[Ticks] {
         &self.last_computed_tick
     }

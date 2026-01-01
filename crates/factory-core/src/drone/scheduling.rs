@@ -32,19 +32,6 @@ fn from_global(global_id: GlobalStationId) -> StationId {
     StationId(global_id.local_id.0 as usize)
 }
 
-/// Result of scheduling a single trip.
-#[derive(Debug, Clone)]
-pub struct ScheduledTrip {
-    /// Supplier station (where cargo comes from).
-    pub supplier: StationId,
-    /// Demander station (where cargo goes to).
-    pub demander: StationId,
-    /// Station that initiated the trip (owns the drone).
-    pub initiator: StationId,
-    /// Energy cost for the trip.
-    pub energy_cost: u64,
-}
-
 /// Checks if a station can afford a trip with the given energy cost.
 /// Uses segment power buffers if bound, otherwise returns false.
 fn can_afford_trip_with_segments(

@@ -934,7 +934,6 @@ impl Belt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::buffered_connection::Connection;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
 
     fn sample_stack(id: u16) -> Stack {
@@ -1023,10 +1022,7 @@ mod tests {
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         let mut connection = BufferedOutputConnection::new(10, 3, None);
 
-        assert!(Connection::accept_stack(
-            &mut connection,
-            &Stack::new(42, 6)
-        ));
+        assert!(connection.accept_stack(&Stack::new(42, 6)));
 
         belt.run_with_endpoints(
             1,
@@ -1607,7 +1603,7 @@ mod tests {
         // append_stack_from_connection will read tail_group_size and compute:
         // group_head_index = items.len() - tail_group_size = 2 - 3 = UNDERFLOW!
         let mut input = BufferedOutputConnection::new(10, 1, None);
-        assert!(Connection::accept_stack(&mut input, &Stack::new(99, 1)));
+        assert!(input.accept_stack(&Stack::new(99, 1)));
 
         // This should not panic (but it does with the bug)
         belt.run_with_endpoints(
@@ -1730,7 +1726,7 @@ mod tests {
 
         // Add item from connection (this would trigger the underflow if invariant broken)
         let mut input = BufferedOutputConnection::new(10, 1, None);
-        assert!(Connection::accept_stack(&mut input, &Stack::new(99, 1)));
+        assert!(input.accept_stack(&Stack::new(99, 1)));
         belt.run_with_endpoints(
             1,
             BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),

@@ -271,7 +271,6 @@ impl BufferedInputConnectionSchema {
 
 impl From<&BufferedInputConnection> for BufferedInputConnectionSchema {
     fn from(conn: &BufferedInputConnection) -> Self {
-        use crate::logistics::buffered_connection::Connection;
         Self {
             item_limit: conn.item_limit(),
             item_filter: conn.item_filter().map(|f| f.to_vec()),
@@ -331,7 +330,6 @@ impl BufferedOutputConnectionSchema {
 
 impl From<&BufferedOutputConnection> for BufferedOutputConnectionSchema {
     fn from(conn: &BufferedOutputConnection) -> Self {
-        use crate::logistics::buffered_connection::Connection;
         Self {
             item_limit: conn.item_limit(),
             output_stack_size: conn.output_stack_size(),
@@ -1241,7 +1239,6 @@ impl Segment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::buffered_connection::Connection;
     use factory_types::ITEM_SIZE;
 
     fn create_simple_segment() -> Segment {

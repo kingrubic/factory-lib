@@ -2,6 +2,8 @@ use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use factory_types::ItemType;
 
+/// Internal shared state for buffered connections.
+/// Both input and output connections use the same buffering logic.
 #[derive(Debug, Clone)]
 struct ConnectionState {
     item_limit: u16,
@@ -201,23 +203,7 @@ impl ConnectionState {
     }
 }
 
-pub trait Connection {
-    fn item_limit(&self) -> u16;
-    fn item_filter(&self) -> Option<&[ItemType]>;
-    fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>);
-    fn buffered_item_count(&self) -> u16;
-    fn is_empty(&self) -> bool;
-    fn current_item_type(&self) -> Option<ItemType>;
-    fn can_take_item_type(&self, item_type: ItemType) -> bool;
-    fn can_take_item_count(&self, item_count: u16) -> bool;
-    fn can_accept_stack(&self, stack: &Stack) -> bool;
-    fn accept_stack(&mut self, stack: &Stack) -> bool;
-    fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16;
-    fn dec_item_count(&mut self, item_count: u16) -> u16;
-    fn max_acceptable_item_count(&self) -> u16;
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32;
-}
-
+/// A buffered input connection for receiving items into a factory or other consumer.
 #[derive(Debug, Clone)]
 pub struct BufferedInputConnection {
     state: ConnectionState,
@@ -245,62 +231,74 @@ impl BufferedInputConnection {
         conn.state.buffer = buffer;
         conn
     }
-}
 
-impl Connection for BufferedInputConnection {
-    fn item_limit(&self) -> u16 {
+    /// Returns the maximum number of items this connection can hold.
+    pub fn item_limit(&self) -> u16 {
         self.state.item_limit
     }
 
-    fn item_filter(&self) -> Option<&[ItemType]> {
+    /// Returns the item filter, if any.
+    pub fn item_filter(&self) -> Option<&[ItemType]> {
         self.state.item_filter()
     }
 
-    fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+    /// Sets the item filter.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
         self.state.item_filter = filter;
     }
 
-    fn buffered_item_count(&self) -> u16 {
+    /// Returns the number of items currently buffered.
+    pub fn buffered_item_count(&self) -> u16 {
         self.state.buffered_item_count()
     }
 
-    fn is_empty(&self) -> bool {
+    /// Returns true if the buffer is empty.
+    pub fn is_empty(&self) -> bool {
         self.state.is_empty()
     }
 
-    fn current_item_type(&self) -> Option<ItemType> {
+    /// Returns the item type currently in the buffer, if any.
+    pub fn current_item_type(&self) -> Option<ItemType> {
         self.state.current_item_type()
     }
 
-    fn can_take_item_type(&self, item_type: ItemType) -> bool {
+    /// Returns true if this connection can accept items of the given type.
+    pub fn can_take_item_type(&self, item_type: ItemType) -> bool {
         self.state.can_take_item_type(item_type)
     }
 
-    fn can_take_item_count(&self, item_count: u16) -> bool {
+    /// Returns true if this connection can accept the given number of items.
+    pub fn can_take_item_count(&self, item_count: u16) -> bool {
         self.state.can_take_item_count(item_count)
     }
 
-    fn can_accept_stack(&self, stack: &Stack) -> bool {
+    /// Returns true if this connection can accept the entire stack.
+    pub fn can_accept_stack(&self, stack: &Stack) -> bool {
         self.state.can_accept_stack(stack)
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
+    /// Accepts a stack into the buffer. Returns true if successful.
+    pub fn accept_stack(&mut self, stack: &Stack) -> bool {
         self.state.accept_stack(stack)
     }
 
-    fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+    /// Adds items to the buffer. Returns the number of items that couldn't fit.
+    pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
         self.state.inc_item_count(item_type, item_count)
     }
 
-    fn dec_item_count(&mut self, item_count: u16) -> u16 {
+    /// Removes items from the buffer. Returns the number of items that couldn't be removed.
+    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
         self.state.dec_item_count(item_count)
     }
 
-    fn max_acceptable_item_count(&self) -> u16 {
+    /// Returns the maximum number of items that can be added.
+    pub fn max_acceptable_item_count(&self) -> u16 {
         self.state.max_acceptable_item_count()
     }
 
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+    /// Returns the maximum number of stacks that can be accepted.
+    pub fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
         self.state.max_acceptable_stacks(stack)
     }
 }
@@ -351,14 +349,15 @@ impl Buffer for BufferedInputConnection {
 
 impl BeltSink for BufferedInputConnection {
     fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
-        Connection::max_acceptable_stacks(self, stack)
+        self.state.max_acceptable_stacks(stack)
     }
 
     fn accept_stack(&mut self, stack: &Stack) -> bool {
-        Connection::accept_stack(self, stack)
+        self.state.accept_stack(stack)
     }
 }
 
+/// A buffered output connection for emitting items from a factory or other producer.
 #[derive(Debug, Clone)]
 pub struct BufferedOutputConnection {
     state: ConnectionState,
@@ -398,6 +397,15 @@ impl BufferedOutputConnection {
         let mut conn = Self::new(item_limit, output_stack_size, item_filter);
         conn.state.buffer = buffer;
         conn
+    }
+
+    /// Takes a single output stack from the connection buffer.
+    ///
+    /// This is a simplified version of `take_output_batch` for the common case
+    /// where only one stack is needed. Returns full stack if available, otherwise partial.
+    pub fn take_output_stack(&mut self) -> Option<Stack> {
+        self.take_output_batch(1)
+            .and_then(|b| b.full_stack.or(b.partial_stack))
     }
 
     pub fn take_output_batch(&mut self, max_stacks: u32) -> Option<OutputBatch> {
@@ -466,6 +474,7 @@ impl BufferedOutputConnection {
         })
     }
 
+    #[cfg(test)]
     pub fn peek_next_output(&self) -> Option<Stack> {
         let buffer = self.state.buffer.as_ref()?;
         let count = buffer.item_count.min(self.output_stack_size);
@@ -481,6 +490,7 @@ impl BufferedOutputConnection {
         })
     }
 
+    #[cfg(test)]
     pub fn take_next_output(&mut self) -> Option<Stack> {
         let count;
         {
@@ -506,62 +516,74 @@ impl BufferedOutputConnection {
 
         Some(emitted)
     }
-}
 
-impl Connection for BufferedOutputConnection {
-    fn item_limit(&self) -> u16 {
+    /// Returns the maximum number of items this connection can hold.
+    pub fn item_limit(&self) -> u16 {
         self.state.item_limit
     }
 
-    fn item_filter(&self) -> Option<&[ItemType]> {
+    /// Returns the item filter, if any.
+    pub fn item_filter(&self) -> Option<&[ItemType]> {
         self.state.item_filter()
     }
 
-    fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+    /// Sets the item filter.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
         self.state.item_filter = filter;
     }
 
-    fn buffered_item_count(&self) -> u16 {
+    /// Returns the number of items currently buffered.
+    pub fn buffered_item_count(&self) -> u16 {
         self.state.buffered_item_count()
     }
 
-    fn is_empty(&self) -> bool {
+    /// Returns true if the buffer is empty.
+    pub fn is_empty(&self) -> bool {
         self.state.is_empty()
     }
 
-    fn current_item_type(&self) -> Option<ItemType> {
+    /// Returns the item type currently in the buffer, if any.
+    pub fn current_item_type(&self) -> Option<ItemType> {
         self.state.current_item_type()
     }
 
-    fn can_take_item_type(&self, item_type: ItemType) -> bool {
+    /// Returns true if this connection can accept items of the given type.
+    pub fn can_take_item_type(&self, item_type: ItemType) -> bool {
         self.state.can_take_item_type(item_type)
     }
 
-    fn can_take_item_count(&self, item_count: u16) -> bool {
+    /// Returns true if this connection can accept the given number of items.
+    pub fn can_take_item_count(&self, item_count: u16) -> bool {
         self.state.can_take_item_count(item_count)
     }
 
-    fn can_accept_stack(&self, stack: &Stack) -> bool {
+    /// Returns true if this connection can accept the entire stack.
+    pub fn can_accept_stack(&self, stack: &Stack) -> bool {
         self.state.can_accept_stack(stack)
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
+    /// Accepts a stack into the buffer. Returns true if successful.
+    pub fn accept_stack(&mut self, stack: &Stack) -> bool {
         self.state.accept_stack(stack)
     }
 
-    fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+    /// Adds items to the buffer. Returns the number of items that couldn't fit.
+    pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
         self.state.inc_item_count(item_type, item_count)
     }
 
-    fn dec_item_count(&mut self, item_count: u16) -> u16 {
+    /// Removes items from the buffer. Returns the number of items that couldn't be removed.
+    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
         self.state.dec_item_count(item_count)
     }
 
-    fn max_acceptable_item_count(&self) -> u16 {
+    /// Returns the maximum number of items that can be added.
+    pub fn max_acceptable_item_count(&self) -> u16 {
         self.state.max_acceptable_item_count()
     }
 
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+    /// Returns the maximum number of stacks that can be accepted.
+    pub fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
         self.state.max_acceptable_stacks(stack)
     }
 }
@@ -670,32 +692,23 @@ mod tests {
         let stack_a_small = sample_stack(1, 4);
         let stack_b = sample_stack(2, 1);
 
-        assert!(Connection::accept_stack(&mut connection, &stack_a));
+        assert!(connection.accept_stack(&stack_a));
         assert_eq!(connection.buffered_item_count(), 6);
 
-        assert!(Connection::accept_stack(&mut connection, &stack_a_small));
+        assert!(connection.accept_stack(&stack_a_small));
         assert_eq!(connection.buffered_item_count(), 10);
 
-        assert!(!Connection::accept_stack(
-            &mut connection,
-            &sample_stack(1, 1)
-        ));
-        assert!(!Connection::accept_stack(&mut connection, &stack_b));
+        assert!(!connection.accept_stack(&sample_stack(1, 1)));
+        assert!(!connection.accept_stack(&stack_b));
     }
 
     #[test]
     fn item_filter_blocks_disallowed_items_for_input() {
         let mut connection = BufferedOutputConnection::new(5, 3, Some(vec![1]));
 
-        assert!(Connection::accept_stack(
-            &mut connection,
-            &sample_stack(1, 2)
-        ));
+        assert!(connection.accept_stack(&sample_stack(1, 2)));
         assert_eq!(connection.buffered_item_count(), 2);
-        assert!(!Connection::accept_stack(
-            &mut connection,
-            &sample_stack(2, 1)
-        ));
+        assert!(!connection.accept_stack(&sample_stack(2, 1)));
     }
 
     #[test]
@@ -722,7 +735,7 @@ mod tests {
         let mut stack = sample_stack(1, 2);
         stack.multiplicity = 3;
 
-        assert!(Connection::accept_stack(&mut connection, &stack));
+        assert!(connection.accept_stack(&stack));
         assert_eq!(connection.buffered_item_count(), 6);
     }
 

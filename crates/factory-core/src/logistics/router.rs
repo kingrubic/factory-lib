@@ -429,69 +429,156 @@ impl RouterArrays {
             self.clear_awake(rid);
         }
     }
+
+    // === Execution ===
+
+    /// Executes routing for a router with pre-gathered belt references.
+    ///
+    /// This is the core routing algorithm that routes items from input belts to output belts.
+    /// Priority inputs/outputs are processed first, then round-robin distribution.
+    ///
+    /// Updates the round-robin indices in place.
+    pub fn execute_routing(
+        &mut self,
+        id: RouterId,
+        priority_inputs: &mut [&mut Belt],
+        rr_inputs: &mut [&mut Belt],
+        priority_outputs: &mut [&mut Belt],
+        rr_outputs: &mut [&mut Belt],
+    ) {
+        let (mut input_rr_idx, mut output_rr_idx) = self.rr_indices(id);
+
+        // Normalize RR indices
+        if rr_inputs.is_empty() {
+            input_rr_idx = 0;
+        } else if input_rr_idx >= rr_inputs.len() {
+            input_rr_idx %= rr_inputs.len();
+        }
+        if rr_outputs.is_empty() {
+            output_rr_idx = 0;
+        } else if output_rr_idx >= rr_outputs.len() {
+            output_rr_idx %= rr_outputs.len();
+        }
+
+        // Phase 1: Drain priority inputs to priority outputs, then RR outputs
+        for input in priority_inputs.iter_mut() {
+            loop {
+                let Some((stack, _)) = input.peek_front_stack() else {
+                    break;
+                };
+                if !Self::try_assign_to_outputs(
+                    &stack,
+                    priority_outputs,
+                    rr_outputs,
+                    &mut output_rr_idx,
+                ) {
+                    break;
+                }
+                input.remove_item();
+            }
+        }
+
+        // Phase 2: RR inputs → Priority outputs (fill remaining priority space)
+        if !priority_outputs.is_empty() {
+            let mut progress = true;
+            while progress {
+                progress = false;
+                for input in rr_inputs.iter_mut() {
+                    loop {
+                        let Some((stack, _)) = input.peek_front_stack() else {
+                            break;
+                        };
+                        if !Self::try_assign_to_priority(&stack, priority_outputs) {
+                            break;
+                        }
+                        input.remove_item();
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        // Phase 3: RR inputs → RR outputs (round-robin distribution)
+        let input_len = rr_inputs.len();
+        if input_len > 0 && !rr_outputs.is_empty() {
+            if input_rr_idx >= input_len {
+                input_rr_idx %= input_len;
+            }
+
+            let mut progress = true;
+            while progress {
+                progress = false;
+                for _ in 0..input_len {
+                    let idx = input_rr_idx;
+                    let assigned = if let Some((stack, _)) = rr_inputs[idx].peek_front_stack() {
+                        Self::try_assign_rr(&stack, rr_outputs, &mut output_rr_idx)
+                    } else {
+                        false
+                    };
+                    if assigned {
+                        rr_inputs[idx].remove_item();
+                        progress = true;
+                    }
+                    input_rr_idx = (input_rr_idx + 1) % input_len;
+                }
+            }
+        }
+
+        self.set_rr_indices(id, input_rr_idx, output_rr_idx);
+    }
+
+    /// Try to assign a stack to priority outputs first, then RR outputs.
+    fn try_assign_to_outputs(
+        stack: &Stack,
+        priority_outputs: &mut [&mut Belt],
+        rr_outputs: &mut [&mut Belt],
+        output_rr_idx: &mut usize,
+    ) -> bool {
+        if Self::try_assign_to_priority(stack, priority_outputs) {
+            return true;
+        }
+        Self::try_assign_rr(stack, rr_outputs, output_rr_idx)
+    }
+
+    /// Try to assign a stack to priority outputs (in order).
+    fn try_assign_to_priority(stack: &Stack, priority_outputs: &mut [&mut Belt]) -> bool {
+        for output in priority_outputs.iter_mut() {
+            if output.add_item(Stack::new(stack.item_type, stack.item_count)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Try to assign a stack to RR outputs using round-robin.
+    fn try_assign_rr(
+        stack: &Stack,
+        rr_outputs: &mut [&mut Belt],
+        output_rr_idx: &mut usize,
+    ) -> bool {
+        let len = rr_outputs.len();
+        if len == 0 {
+            return false;
+        }
+        if *output_rr_idx >= len {
+            *output_rr_idx %= len;
+        }
+        for offset in 0..len {
+            let idx = (*output_rr_idx + offset) % len;
+            if rr_outputs[idx].add_item(Stack::new(stack.item_type, stack.item_count)) {
+                *output_rr_idx = (idx + 1) % len;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// A router that merges and splits items between belts.
-/// Belts are grouped into priority and round-robin (RR) sets for both inputs and outputs.
-/// Priority groups are processed greedily in order, while RR groups advance internal indices
-/// to maintain round-robin fairness between ticks.
 ///
-/// The router holds mutable references to belts and is tied to their lifetime.
-///
-/// # Execution Model
-///
-/// Each call to `run()` executes one tick of routing in three phases:
-///
-/// 1. **Drain priority inputs**: Take items from priority input belts (in order) and route
-///    to priority outputs first, then RR outputs if priority outputs are full
-/// 2. **RR inputs → Priority outputs**: Fill any remaining space in priority outputs using
-///    items from RR input belts (round-robin order)
-/// 3. **RR inputs → RR outputs**: Distribute remaining items from RR inputs to RR outputs,
-///    both using round-robin for fairness
-///
-/// Only belt ends are touched - items are read from input belt fronts and written to output
-/// belt backs. The belts themselves must be advanced separately (by calling `belt.run()`).
-///
-/// # Round-Robin Behavior
-///
-/// Round-robin indices advance as items are successfully routed. If an output belt is full,
-/// the router tries the next output in the round-robin sequence. Indices persist in the
-/// `Router` instance and should be saved back to `RouterArrays` after execution for
-/// inter-tick fairness.
-///
-/// # Example
-///
-/// ```ignore
-/// use factory_core::logistics::{Belt, Router, Stack};
-/// use factory_types::ITEM_SIZE;
-///
-/// // Create belts
-/// let mut input_belt = Belt::new(ITEM_SIZE * 4, ITEM_SIZE);
-/// let mut output_a = Belt::new(ITEM_SIZE * 4, ITEM_SIZE);
-/// let mut output_b = Belt::new(ITEM_SIZE * 4, ITEM_SIZE);
-///
-/// // Add an item to the input
-/// input_belt.add_item(Stack::new(1, 10));
-///
-/// // Create a splitter router
-/// let mut router = Router::new(
-///     vec![&mut input_belt],  // priority_inputs
-///     vec![],                 // rr_inputs
-///     vec![],                 // priority_outputs
-///     vec![&mut output_a, &mut output_b]  // rr_outputs (round-robin)
-/// );
-///
-/// // Route items (need to advance input belt first to move item to front)
-/// for _ in 0..10 {
-///     input_belt.run();
-/// }
-/// router.run();
-///
-/// // First item goes to output_a (round-robin starts at index 0)
-/// // Indices now updated: output_rr_index = 1 (next will go to output_b)
-/// let (input_idx, output_idx) = router.rr_indices();
-/// assert_eq!(output_idx, 1);  // Ready for next output
-/// ```
+/// **Note:** Production code should prefer `RouterArrays::execute_routing()` which
+/// integrates directly with the SoA storage. This struct is primarily useful for
+/// testing and scenarios requiring direct belt reference management.
 #[derive(Debug)]
 pub struct Router<'a> {
     priority_inputs: Vec<&'a mut Belt>,

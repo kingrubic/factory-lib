@@ -29,8 +29,7 @@
 //! - Complex item flow graphs
 
 use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, Connection, RouterArrays,
-    Storage,
+    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};

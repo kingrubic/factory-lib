@@ -161,16 +161,6 @@ pub enum WakeEvent {
     NetworkPowerRestored {
         network: factory_types::PowerNetworkId,
     },
-    // --- Drone logistics events (handled at World level) ---
-    /// A drone has arrived at a station with cargo.
-    DroneArrived { station: factory_types::StationId },
-    /// A drone has returned to its owner station (drone now available).
-    DroneReturned { station: factory_types::StationId },
-    /// Space became available in a station slot (can receive more cargo).
-    StationSlotSpaceAvailable {
-        station: factory_types::StationId,
-        slot: factory_types::StationSlotId,
-    },
     /// Power became available for a station that was starving.
     StationPowerAvailable { station: factory_types::StationId },
 }
