@@ -359,7 +359,7 @@ impl EdgeSpec {
 
     /// Creates the Edge with the given belt ID.
     ///
-    /// Note: This creates a legacy Edge (not GraphEdge). For router edges,
+    /// Note: This creates an Edge (not GraphEdge). For router edges,
     /// use `to_graph_edge()` instead.
     pub fn to_edge(&self, belt_id: BeltId) -> Edge {
         let from_node = match self.from {

@@ -33,6 +33,7 @@ use crate::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection, 
 use crate::power::PowerNetworkId;
 use crate::production::FactoryConfig;
 use crate::world::Segment;
+use crate::world::graph::GraphNode;
 use crate::world::segment::{ConnectionHandle, ConnectionKind, Edge};
 use factory_types::{
     BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, RouterId, StorageId, Ticks,
@@ -520,7 +521,6 @@ pub struct SegmentMutation<'a> {
 
 impl<'a> SegmentMutation<'a> {
     /// Creates a new mutation handle for a segment.
-    #[allow(dead_code)] // Used by Segment::begin_mutation
     pub(crate) fn new(segment: &'a mut Segment) -> Self {
         Self {
             segment,
@@ -816,33 +816,13 @@ impl<'a> SegmentMutation<'a> {
 
         // Step 4: Add routers
         for (pending_id, spec) in router_adds {
-            // Resolve pending belt IDs to actual belt IDs
-            let priority_inputs: Vec<BeltId> = spec
-                .priority_inputs
-                .iter()
-                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
-                .collect();
-            let rr_inputs: Vec<BeltId> = spec
-                .rr_inputs
-                .iter()
-                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
-                .collect();
-            let priority_outputs: Vec<BeltId> = spec
-                .priority_outputs
-                .iter()
-                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
-                .collect();
-            let rr_outputs: Vec<BeltId> = spec
-                .rr_outputs
-                .iter()
-                .filter_map(|&pid| result.belt_id_map.get(&pid).copied())
-                .collect();
-
-            let router_id = segment.router_arrays_mut().add(
-                priority_inputs,
-                rr_inputs,
-                priority_outputs,
-                rr_outputs,
+            // Create buffer-model router with connection counts
+            // Note: GraphEdges need to be added separately to connect belts to router buffers
+            let router_id = segment.router_arrays_mut().add_buffer_only(
+                spec.priority_inputs.len(),
+                spec.rr_inputs.len(),
+                spec.priority_outputs.len(),
+                spec.rr_outputs.len(),
             );
             result.router_id_map.insert(pending_id, router_id);
         }
@@ -929,11 +909,13 @@ impl<'a> SegmentMutation<'a> {
                     }
 
                     if cascade {
-                        // Remove all belts referenced by this router
+                        // Find all belts connected to this router via GraphEdges
+                        let router_node = GraphNode::Router(id);
                         let router_belts: Vec<BeltId> = segment
-                            .router_arrays()
-                            .all_input_belts(id)
-                            .chain(segment.router_arrays().all_output_belts(id))
+                            .graph_edges()
+                            .iter()
+                            .filter(|e| e.from.node == router_node || e.to.node == router_node)
+                            .map(|e| e.belt)
                             .collect();
 
                         for belt_id in router_belts {
@@ -1026,9 +1008,7 @@ fn resolve_node_ref(
 }
 
 /// Internal enum for tracking removal operations.
-/// Will be used when tombstone infrastructure is added to SoA arrays.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 enum RemovalOp {
     Factory(FactoryId, bool),
     Storage(StorageId, bool),

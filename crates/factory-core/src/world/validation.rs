@@ -632,32 +632,30 @@ impl FlowGraph {
             });
         }
 
-        // 5. Add edges for router connections
-        for rid in 0..segment.router_arrays().len() {
-            let router_id = RouterId::new(rid as u32, 0);
-            let router_node = GraphNode::Router(router_id);
-
-            // Input belts: find their source and create edge -> Router
-            for belt_id in segment.router_arrays().all_input_belts(router_id) {
-                if let Some(source) = belt_sources.get(&belt_id) {
-                    let capacity = compute_belt_capacity(segment, belt_id);
+        // 5. Add edges for router connections via GraphEdges
+        for graph_edge in segment.graph_edges() {
+            // Router as source (output belt)
+            if let GraphNode::Router(router_id) = graph_edge.from.node {
+                let router_node = GraphNode::Router(router_id);
+                if let Some(dest) = belt_dests.get(&graph_edge.belt) {
+                    let capacity = compute_belt_capacity(segment, graph_edge.belt);
                     graph.add_edge(FlowEdge {
-                        belt: belt_id,
-                        from: *source,
-                        to: router_node,
+                        belt: graph_edge.belt,
+                        from: router_node,
+                        to: *dest,
                         throughput_capacity: capacity,
                     });
                 }
             }
-
-            // Output belts: find their dest and create Router -> edge
-            for belt_id in segment.router_arrays().all_output_belts(router_id) {
-                if let Some(dest) = belt_dests.get(&belt_id) {
-                    let capacity = compute_belt_capacity(segment, belt_id);
+            // Router as destination (input belt)
+            if let GraphNode::Router(router_id) = graph_edge.to.node {
+                let router_node = GraphNode::Router(router_id);
+                if let Some(source) = belt_sources.get(&graph_edge.belt) {
+                    let capacity = compute_belt_capacity(segment, graph_edge.belt);
                     graph.add_edge(FlowEdge {
-                        belt: belt_id,
-                        from: router_node,
-                        to: *dest,
+                        belt: graph_edge.belt,
+                        from: *source,
+                        to: router_node,
                         throughput_capacity: capacity,
                     });
                 }
@@ -672,7 +670,7 @@ impl FlowGraph {
 ///
 /// Sources are found by:
 /// 1. Checking the segment's edge list (where edge.from.node is the source)
-/// 2. Checking router output belts (where the router is the source)
+/// 2. Checking GraphEdges (where graph_edge.from.node is the source)
 fn build_belt_source_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
     let mut map = HashMap::new();
 
@@ -681,12 +679,9 @@ fn build_belt_source_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
         map.insert(edge.belt, GraphNode::from(edge.from.node));
     }
 
-    // From router outputs: if a belt is in a router's output list, router is the source
-    for rid in 0..segment.router_arrays().len() {
-        let router_id = RouterId::new(rid as u32, 0);
-        for belt_id in segment.router_arrays().all_output_belts(router_id) {
-            map.insert(belt_id, GraphNode::Router(router_id));
-        }
+    // From GraphEdges: belt's source is the graph_edge's from node
+    for graph_edge in segment.graph_edges() {
+        map.insert(graph_edge.belt, graph_edge.from.node);
     }
 
     map
@@ -696,7 +691,7 @@ fn build_belt_source_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
 ///
 /// Destinations are found by:
 /// 1. Checking the segment's edge list (where edge.to.node is the dest)
-/// 2. Checking router input belts (where the router is the dest)
+/// 2. Checking GraphEdges (where graph_edge.to.node is the dest)
 fn build_belt_dest_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
     let mut map = HashMap::new();
 
@@ -705,12 +700,9 @@ fn build_belt_dest_map(segment: &Segment) -> HashMap<BeltId, GraphNode> {
         map.insert(edge.belt, GraphNode::from(edge.to.node));
     }
 
-    // From router inputs: if a belt is in a router's input list, router is the dest
-    for rid in 0..segment.router_arrays().len() {
-        let router_id = RouterId::new(rid as u32, 0);
-        for belt_id in segment.router_arrays().all_input_belts(router_id) {
-            map.insert(belt_id, GraphNode::Router(router_id));
-        }
+    // From GraphEdges: belt's dest is the graph_edge's to node
+    for graph_edge in segment.graph_edges() {
+        map.insert(graph_edge.belt, graph_edge.to.node);
     }
 
     map

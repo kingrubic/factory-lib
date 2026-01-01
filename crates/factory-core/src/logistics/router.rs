@@ -128,12 +128,12 @@
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::{Belt, BeltId, Stack};
+use crate::logistics::{Belt, Stack};
 use crate::utils::PackedBitmap;
-use factory_types::{ITEM_SIZE, ItemType, RouterId};
+use factory_types::{ItemType, RouterId};
 
 // =============================================================================
-// Router Buffer Types (Phase 2 of router graph unification)
+// Router Buffer Types
 // =============================================================================
 
 /// A single-item buffer for router connections.
@@ -143,7 +143,7 @@ use factory_types::{ITEM_SIZE, ItemType, RouterId};
 /// Stacks in router buffers always have `multiplicity=1` (enforced at the API).
 ///
 /// This enables routers to be proper graph nodes with buffered connections,
-/// allowing router-to-router edges and eliminating the "partial edge" hack.
+/// supporting router-to-router edges (manifolds).
 #[derive(Debug, Clone, Default)]
 pub struct RouterBuffer {
     /// Single stack buffer (None = empty, Some = holds one item stack)
@@ -516,18 +516,6 @@ pub struct RouterArrays {
     is_awake: Vec<bool>,
 
     // === WARM PATH (execution) ===
-    /// Belt indices for priority inputs (processed first, in order).
-    /// DEPRECATED: Will be replaced by connection buffers in Phase 4.
-    priority_input_belts: Vec<Vec<BeltId>>,
-    /// Belt indices for round-robin inputs.
-    /// DEPRECATED: Will be replaced by connection buffers in Phase 4.
-    rr_input_belts: Vec<Vec<BeltId>>,
-    /// Belt indices for priority outputs (filled first, in order).
-    /// DEPRECATED: Will be replaced by connection buffers in Phase 4.
-    priority_output_belts: Vec<Vec<BeltId>>,
-    /// Belt indices for round-robin outputs.
-    /// DEPRECATED: Will be replaced by connection buffers in Phase 4.
-    rr_output_belts: Vec<Vec<BeltId>>,
     /// Current round-robin index for inputs (persistent across ticks).
     input_rr_indices: Vec<usize>,
     /// Current round-robin index for outputs (persistent across ticks).
@@ -564,172 +552,7 @@ impl RouterArrays {
         self.is_awake.is_empty()
     }
 
-    /// Adds a router's execution state to the arrays.
-    /// Returns the RouterId for the new entry.
-    ///
-    /// If there are tombstoned slots available, one will be reused with an
-    /// incremented generation. Otherwise, a new slot is appended.
-    ///
-    /// This method creates connection buffers for each input/output slot,
-    /// enabling the graph-unified model where belts connect to router buffers.
-    pub fn add(
-        &mut self,
-        priority_input_belts: Vec<BeltId>,
-        rr_input_belts: Vec<BeltId>,
-        priority_output_belts: Vec<BeltId>,
-        rr_output_belts: Vec<BeltId>,
-    ) -> RouterId {
-        if let Some(reuse_idx) = self.free_list.pop() {
-            // Reuse a tombstoned slot
-            let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
-            self.is_alive.set(idx);
-            self.is_awake[idx] = true;
-            self.dead_count -= 1;
-            let id = RouterId::new(reuse_idx, generation);
-
-            // Remove old connection buffers and create new ones
-            for &conn_id in &self.priority_input_connections[idx] {
-                self.input_buffers.remove(conn_id);
-            }
-            for &conn_id in &self.rr_input_connections[idx] {
-                self.input_buffers.remove(conn_id);
-            }
-            for &conn_id in &self.priority_output_connections[idx] {
-                self.output_buffers.remove(conn_id);
-            }
-            for &conn_id in &self.rr_output_connections[idx] {
-                self.output_buffers.remove(conn_id);
-            }
-
-            // Create new connection buffers
-            self.priority_input_connections[idx] = priority_input_belts
-                .iter()
-                .map(|_| self.input_buffers.add(id))
-                .collect();
-            self.rr_input_connections[idx] = rr_input_belts
-                .iter()
-                .map(|_| self.input_buffers.add(id))
-                .collect();
-            self.priority_output_connections[idx] = priority_output_belts
-                .iter()
-                .map(|_| self.output_buffers.add(id))
-                .collect();
-            self.rr_output_connections[idx] = rr_output_belts
-                .iter()
-                .map(|_| self.output_buffers.add(id))
-                .collect();
-
-            // Update belt lists (deprecated, for backward compatibility)
-            self.priority_input_belts[idx] = priority_input_belts;
-            self.rr_input_belts[idx] = rr_input_belts;
-            self.priority_output_belts[idx] = priority_output_belts;
-            self.rr_output_belts[idx] = rr_output_belts;
-            self.input_rr_indices[idx] = 0;
-            self.output_rr_indices[idx] = 0;
-
-            id
-        } else {
-            // Append new slot
-            let idx = self.is_awake.len();
-            let id = RouterId::new(idx as u32, 0);
-            self.is_alive.resize(idx + 1);
-            self.is_alive.set(idx);
-            self.generations.push(0);
-            self.is_awake.push(true); // Start awake
-
-            // Create connection buffers for each input/output
-            let priority_input_conns: Vec<_> = priority_input_belts
-                .iter()
-                .map(|_| self.input_buffers.add(id))
-                .collect();
-            let rr_input_conns: Vec<_> = rr_input_belts
-                .iter()
-                .map(|_| self.input_buffers.add(id))
-                .collect();
-            let priority_output_conns: Vec<_> = priority_output_belts
-                .iter()
-                .map(|_| self.output_buffers.add(id))
-                .collect();
-            let rr_output_conns: Vec<_> = rr_output_belts
-                .iter()
-                .map(|_| self.output_buffers.add(id))
-                .collect();
-
-            self.priority_input_connections.push(priority_input_conns);
-            self.rr_input_connections.push(rr_input_conns);
-            self.priority_output_connections.push(priority_output_conns);
-            self.rr_output_connections.push(rr_output_conns);
-
-            // Belt lists (deprecated, for backward compatibility)
-            self.priority_input_belts.push(priority_input_belts);
-            self.rr_input_belts.push(rr_input_belts);
-            self.priority_output_belts.push(priority_output_belts);
-            self.rr_output_belts.push(rr_output_belts);
-            self.input_rr_indices.push(0);
-            self.output_rr_indices.push(0);
-
-            id
-        }
-    }
-
-    /// Adds a router with specified round-robin indices. Used for deserialization.
-    ///
-    /// Note: This always appends (no slot reuse) since it's used for
-    /// restoring serialized state where indices must be preserved.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_with_state(
-        &mut self,
-        priority_input_belts: Vec<BeltId>,
-        rr_input_belts: Vec<BeltId>,
-        priority_output_belts: Vec<BeltId>,
-        rr_output_belts: Vec<BeltId>,
-        input_rr_index: usize,
-        output_rr_index: usize,
-        is_awake: bool,
-    ) -> RouterId {
-        let idx = self.is_awake.len();
-        let id = RouterId::new(idx as u32, 0);
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.is_awake.push(is_awake);
-
-        // Create connection buffers for each input/output
-        let priority_input_conns: Vec<_> = priority_input_belts
-            .iter()
-            .map(|_| self.input_buffers.add(id))
-            .collect();
-        let rr_input_conns: Vec<_> = rr_input_belts
-            .iter()
-            .map(|_| self.input_buffers.add(id))
-            .collect();
-        let priority_output_conns: Vec<_> = priority_output_belts
-            .iter()
-            .map(|_| self.output_buffers.add(id))
-            .collect();
-        let rr_output_conns: Vec<_> = rr_output_belts
-            .iter()
-            .map(|_| self.output_buffers.add(id))
-            .collect();
-
-        self.priority_input_connections.push(priority_input_conns);
-        self.rr_input_connections.push(rr_input_conns);
-        self.priority_output_connections.push(priority_output_conns);
-        self.rr_output_connections.push(rr_output_conns);
-
-        // Belt lists (deprecated, for backward compatibility)
-        self.priority_input_belts.push(priority_input_belts);
-        self.rr_input_belts.push(rr_input_belts);
-        self.priority_output_belts.push(priority_output_belts);
-        self.rr_output_belts.push(rr_output_belts);
-        self.input_rr_indices.push(input_rr_index);
-        self.output_rr_indices.push(output_rr_index);
-        id
-    }
-
-    /// Adds a buffer-only router for the graph-unified model.
+    /// Adds a router with the specified connection counts.
     ///
     /// Unlike `add()`, this creates a router with only connection buffers and
     /// NO belt IDs. This is for the pure buffer model where belts connect to
@@ -769,11 +592,6 @@ impl RouterArrays {
         self.priority_output_connections.push(priority_output_conns);
         self.rr_output_connections.push(rr_output_conns);
 
-        // Empty belt lists (buffer-only model)
-        self.priority_input_belts.push(vec![]);
-        self.rr_input_belts.push(vec![]);
-        self.priority_output_belts.push(vec![]);
-        self.rr_output_belts.push(vec![]);
         self.input_rr_indices.push(0);
         self.output_rr_indices.push(0);
 
@@ -799,7 +617,7 @@ impl RouterArrays {
         self.generations.push(0);
         self.is_awake.push(is_awake);
 
-        // Create connection buffers (no belt IDs)
+        // Create connection buffers
         let priority_input_conns: Vec<_> = (0..num_priority_inputs)
             .map(|_| self.input_buffers.add(id))
             .collect();
@@ -818,11 +636,6 @@ impl RouterArrays {
         self.priority_output_connections.push(priority_output_conns);
         self.rr_output_connections.push(rr_output_conns);
 
-        // Empty belt lists (buffer-only model)
-        self.priority_input_belts.push(vec![]);
-        self.rr_input_belts.push(vec![]);
-        self.priority_output_belts.push(vec![]);
-        self.rr_output_belts.push(vec![]);
         self.input_rr_indices.push(input_rr_index);
         self.output_rr_indices.push(output_rr_index);
 
@@ -940,56 +753,6 @@ impl RouterArrays {
         }
     }
 
-    // === Configuration Accessors ===
-
-    /// Returns the priority input belts for a router.
-    pub fn priority_input_belts(&self, id: RouterId) -> &[BeltId] {
-        self.priority_input_belts
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Returns the round-robin input belts for a router.
-    pub fn rr_input_belts(&self, id: RouterId) -> &[BeltId] {
-        self.rr_input_belts
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Returns the priority output belts for a router.
-    pub fn priority_output_belts(&self, id: RouterId) -> &[BeltId] {
-        self.priority_output_belts
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Returns the round-robin output belts for a router.
-    pub fn rr_output_belts(&self, id: RouterId) -> &[BeltId] {
-        self.rr_output_belts
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Returns an iterator over all input belts for a router (priority + round-robin).
-    pub fn all_input_belts(&self, id: RouterId) -> impl Iterator<Item = BeltId> + '_ {
-        self.priority_input_belts(id)
-            .iter()
-            .copied()
-            .chain(self.rr_input_belts(id).iter().copied())
-    }
-
-    /// Returns an iterator over all output belts for a router (priority + round-robin).
-    pub fn all_output_belts(&self, id: RouterId) -> impl Iterator<Item = BeltId> + '_ {
-        self.priority_output_belts(id)
-            .iter()
-            .copied()
-            .chain(self.rr_output_belts(id).iter().copied())
-    }
-
     // === Connection Buffer Accessors ===
 
     /// Returns the priority input connection IDs for a router.
@@ -1091,56 +854,22 @@ impl RouterArrays {
         }
     }
 
-    // === Execution Helpers ===
-
-    /// Returns true if any input belt has an item at its front.
-    pub fn any_input_has_front_item(&self, id: RouterId, belts: &[Belt]) -> bool {
-        let check_belt = |belt_id: &BeltId| -> bool {
-            belts
-                .get(belt_id.idx())
-                .is_some_and(|b| b.peek_front_stack().is_some())
-        };
-
-        self.priority_input_belts(id).iter().any(check_belt)
-            || self.rr_input_belts(id).iter().any(check_belt)
-    }
-
-    /// Returns true if any output belt has space at its back.
-    pub fn any_output_has_back_space(&self, id: RouterId, belts: &[Belt]) -> bool {
-        let check_belt = |belt_id: &BeltId| -> bool {
-            belts
-                .get(belt_id.idx())
-                .is_some_and(|b| b.empty_space_back() >= ITEM_SIZE)
-        };
-
-        self.priority_output_belts(id).iter().any(check_belt)
-            || self.rr_output_belts(id).iter().any(check_belt)
-    }
-
     // === Buffer-based Execution Helpers ===
 
     /// Returns true if a router uses the buffer model (graph-unified).
     ///
-    /// A router uses the buffer model if it has connection buffers but NO belt IDs.
-    /// Legacy routers created via `add()` have both belt IDs and connection buffers,
-    /// so they should use the belt model. Pure buffer-model routers only have
-    /// connection buffers.
+    /// All routers now use the buffer model - this method is retained for API
+    /// compatibility but always returns true for valid router IDs.
     pub fn uses_buffer_model(&self, id: RouterId) -> bool {
         let idx = id.idx();
         if idx >= self.priority_input_connections.len() {
             return false;
         }
-        // A router uses the buffer model only if it has connection buffers
-        // AND no belt IDs (pure buffer-model router)
-        let has_connections = !self.priority_input_connections[idx].is_empty()
+        // All routers use the buffer model
+        !self.priority_input_connections[idx].is_empty()
             || !self.rr_input_connections[idx].is_empty()
             || !self.priority_output_connections[idx].is_empty()
-            || !self.rr_output_connections[idx].is_empty();
-        let has_belts = !self.priority_input_belts[idx].is_empty()
-            || !self.rr_input_belts[idx].is_empty()
-            || !self.priority_output_belts[idx].is_empty()
-            || !self.rr_output_belts[idx].is_empty();
-        has_connections && !has_belts
+            || !self.rr_output_connections[idx].is_empty()
     }
 
     /// Returns true if any input buffer has an item.
@@ -1165,39 +894,20 @@ impl RouterArrays {
 
     /// Classify a single router for batch execution.
     ///
-    /// Supports both buffer-model routers (created via `add_buffer_only`) and
-    /// legacy belt-based routers (created via `add`). Buffer-model routers
-    /// check their connection buffers; legacy routers check belt state.
-    pub fn classify_single(
-        &self,
-        id: RouterId,
-        belts: &[Belt],
-        is_batchable: bool,
-    ) -> RouterBatchClassification {
+    /// Routers use buffer-model classification, checking connection buffer state.
+    pub fn classify_single(&self, id: RouterId, is_batchable: bool) -> RouterBatchClassification {
         if !is_batchable {
             return RouterBatchClassification::NeedsScalar;
         }
 
-        if self.uses_buffer_model(id) {
-            // Buffer-model routers: check buffer state
-            let has_input = self.any_input_buffer_has_item(id);
-            let has_output_space = self.any_output_buffer_has_space(id);
+        // Buffer-model routers: check buffer state
+        let has_input = self.any_input_buffer_has_item(id);
+        let has_output_space = self.any_output_buffer_has_space(id);
 
-            if has_input && has_output_space {
-                RouterBatchClassification::NeedsScalar
-            } else {
-                RouterBatchClassification::NoWork
-            }
+        if has_input && has_output_space {
+            RouterBatchClassification::NeedsScalar
         } else {
-            // Legacy belt-based routers: check belt state
-            let has_input = self.any_input_has_front_item(id, belts);
-            let has_output_space = self.any_output_has_back_space(id, belts);
-
-            if has_input && has_output_space {
-                RouterBatchClassification::HasWork
-            } else {
-                RouterBatchClassification::NoWork
-            }
+            RouterBatchClassification::NoWork
         }
     }
 
@@ -1205,13 +915,12 @@ impl RouterArrays {
     pub fn classify_batch(
         &self,
         router_ids: &[RouterId],
-        belts: &[Belt],
         is_batchable_fn: impl Fn(RouterId) -> bool,
     ) -> RouterClassificationResult {
         let mut result = RouterClassificationResult::default();
 
         for &rid in router_ids {
-            match self.classify_single(rid, belts, is_batchable_fn(rid)) {
+            match self.classify_single(rid, is_batchable_fn(rid)) {
                 RouterBatchClassification::HasWork => result.has_work.push(rid),
                 RouterBatchClassification::NoWork => result.no_work.push(rid),
                 RouterBatchClassification::NeedsScalar => result.needs_scalar.push(rid),

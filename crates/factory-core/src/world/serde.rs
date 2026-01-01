@@ -870,59 +870,23 @@ impl RouterConfigSchema {
         router_arrays: &RouterArrays,
         id: RouterId,
         name: String,
-        belt_names: &[String],
+        _belt_names: &[String],
     ) -> Self {
         let (input_rr_index, output_rr_index) = router_arrays.rr_indices(id);
 
-        // Check if this is a buffer-model router (uses connection buffers)
-        let uses_buffer_model = router_arrays.uses_buffer_model(id);
-
-        if uses_buffer_model {
-            // Buffer-model: output connection counts, not belt names
-            Self {
-                name,
-                priority_input_count: router_arrays.priority_input_connections(id).len(),
-                rr_input_count: router_arrays.rr_input_connections(id).len(),
-                priority_output_count: router_arrays.priority_output_connections(id).len(),
-                rr_output_count: router_arrays.rr_output_connections(id).len(),
-                priority_input_belts: vec![],
-                rr_input_belts: vec![],
-                priority_output_belts: vec![],
-                rr_output_belts: vec![],
-                input_rr_index,
-                output_rr_index,
-            }
-        } else {
-            // Legacy: output belt names
-            Self {
-                name,
-                priority_input_count: 0,
-                rr_input_count: 0,
-                priority_output_count: 0,
-                rr_output_count: 0,
-                priority_input_belts: router_arrays
-                    .priority_input_belts(id)
-                    .iter()
-                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                    .collect(),
-                rr_input_belts: router_arrays
-                    .rr_input_belts(id)
-                    .iter()
-                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                    .collect(),
-                priority_output_belts: router_arrays
-                    .priority_output_belts(id)
-                    .iter()
-                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                    .collect(),
-                rr_output_belts: router_arrays
-                    .rr_output_belts(id)
-                    .iter()
-                    .filter_map(|belt_id| belt_names.get(belt_id.idx()).cloned())
-                    .collect(),
-                input_rr_index,
-                output_rr_index,
-            }
+        // All routers use buffer-model: output connection counts
+        Self {
+            name,
+            priority_input_count: router_arrays.priority_input_connections(id).len(),
+            rr_input_count: router_arrays.rr_input_connections(id).len(),
+            priority_output_count: router_arrays.priority_output_connections(id).len(),
+            rr_output_count: router_arrays.rr_output_connections(id).len(),
+            priority_input_belts: vec![],
+            rr_input_belts: vec![],
+            priority_output_belts: vec![],
+            rr_output_belts: vec![],
+            input_rr_index,
+            output_rr_index,
         }
     }
 
@@ -930,45 +894,38 @@ impl RouterConfigSchema {
     pub fn add_to_arrays(
         &self,
         router_arrays: &mut RouterArrays,
-        belt_indices: &HashMap<&str, usize>,
+        _belt_indices: &HashMap<&str, usize>,
     ) -> Result<RouterId, SegmentSerdeError> {
-        if self.uses_buffer_model() {
-            // Buffer-model: use add_buffer_only with connection counts
-            let id = router_arrays.add_buffer_only_with_state(
-                self.priority_input_count,
-                self.rr_input_count,
-                self.priority_output_count,
-                self.rr_output_count,
-                self.input_rr_index,
-                self.output_rr_index,
-                true, // Start awake
-            );
-            Ok(id)
-        } else {
-            // Legacy: use add_with_state with belt IDs
-            let resolve_belts = |names: &[String]| -> Result<Vec<BeltId>, SegmentSerdeError> {
-                names
-                    .iter()
-                    .map(|name| {
-                        belt_indices
-                            .get(name.as_str())
-                            .map(|&i| BeltId::new(i as u32, 0))
-                            .ok_or_else(|| SegmentSerdeError::BeltNotFound(name.clone()))
-                    })
-                    .collect()
+        // Use connection counts from schema (buffer-model only)
+        // Legacy belt names are ignored - GraphEdges connect belts to routers
+        let (priority_input_count, rr_input_count, priority_output_count, rr_output_count) =
+            if self.uses_buffer_model() {
+                (
+                    self.priority_input_count,
+                    self.rr_input_count,
+                    self.priority_output_count,
+                    self.rr_output_count,
+                )
+            } else {
+                // Convert legacy belt lists to counts
+                (
+                    self.priority_input_belts.len(),
+                    self.rr_input_belts.len(),
+                    self.priority_output_belts.len(),
+                    self.rr_output_belts.len(),
+                )
             };
 
-            let id = router_arrays.add_with_state(
-                resolve_belts(&self.priority_input_belts)?,
-                resolve_belts(&self.rr_input_belts)?,
-                resolve_belts(&self.priority_output_belts)?,
-                resolve_belts(&self.rr_output_belts)?,
-                self.input_rr_index,
-                self.output_rr_index,
-                true, // Start awake
-            );
-            Ok(id)
-        }
+        let id = router_arrays.add_buffer_only_with_state(
+            priority_input_count,
+            rr_input_count,
+            priority_output_count,
+            rr_output_count,
+            self.input_rr_index,
+            self.output_rr_index,
+            true, // Start awake
+        );
+        Ok(id)
     }
 }
 
@@ -1980,13 +1937,13 @@ sinks:
             Belt::new(ITEM_SIZE * 4, ITEM_SIZE), // output 2
         ];
 
-        // Router with round-robin inputs and outputs
+        // Router with round-robin inputs and outputs (buffer-model)
         let mut router_arrays = RouterArrays::new();
-        router_arrays.add_with_state(
-            vec![],                                     // no priority inputs
-            vec![BeltId::new(0, 0), BeltId::new(1, 0)], // rr inputs
-            vec![],                                     // no priority outputs
-            vec![BeltId::new(2, 0), BeltId::new(3, 0)], // rr outputs
+        router_arrays.add_buffer_only_with_state(
+            0,    // num_priority_inputs = 0
+            2,    // num_rr_inputs = 2
+            0,    // num_priority_outputs = 0
+            2,    // num_rr_outputs = 2
             1,    // input_rr_index = 1 (simulating some previous execution)
             1,    // output_rr_index = 1
             true, // is_awake
