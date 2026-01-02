@@ -19,18 +19,12 @@ use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
 use factory_core::execution::BufferedNodeId;
-use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
-};
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
-use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use factory_core::world::World;
-use factory_core::world::graph::{
-    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
-};
-use factory_core::world::segment::Segment;
-use factory_types::StorageId;
-use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
+use factory_core::production::FactoryId;
+use factory_core::utils::SegmentBuilder;
+use factory_core::utils::builders::FactoryBuilder;
+use factory_core::world::{Segment, World};
+use factory_types::{ItemType, SegmentId, Ticks};
 
 // === Configuration ===
 
@@ -38,7 +32,6 @@ const PRODUCER_CYCLE_TICKS: Ticks = 10;
 const PROCESSOR_CYCLE_TICKS: Ticks = 10;
 const ENDGAME_CYCLE_TICKS: Ticks = 15;
 const ENERGY_PER_TICK: u64 = 100;
-const BELT_LENGTH: u32 = ITEM_SIZE * 30;
 
 struct BenchmarkConfig {
     num_producers: usize,
@@ -121,98 +114,45 @@ fn print_help() {
     eprintln!("    Parallel execution creates separate trace threads that don't nest properly.");
 }
 
-// === Factory Creation ===
+// === Factory Specifications ===
 
-fn create_producer(
-    arrays: &mut FactoryArrays,
+fn producer_spec(
     output_type: ItemType,
     network_id: factory_core::power::PowerNetworkId,
-) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: PRODUCER_CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
-    )
+) -> FactoryBuilder {
+    FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .with_buffers(50, 50)
 }
 
-fn create_linear_processor(
-    arrays: &mut FactoryArrays,
+fn linear_processor_spec(
     input_type: ItemType,
     output_type: ItemType,
     cycle_ticks: Ticks,
     network_id: factory_core::power::PowerNetworkId,
-) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: input_type,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(50, None)],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
-    )
+) -> FactoryBuilder {
+    FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .with_buffers(50, 50)
 }
 
-fn create_multi_input_processor(
-    arrays: &mut FactoryArrays,
+fn multi_input_processor_spec(
     input_types: &[ItemType],
     input_quantities: &[u32],
     output_type: ItemType,
     output_quantity: u32,
     cycle_ticks: Ticks,
     network_id: factory_core::power::PowerNetworkId,
-) -> FactoryId {
-    let input_requirements: Vec<ItemBatch> = input_types
+) -> FactoryBuilder {
+    let inputs: Vec<(ItemType, u32)> = input_types
         .iter()
         .zip(input_quantities.iter())
-        .map(|(&item_type, &quantity)| ItemBatch {
-            item_type,
-            quantity,
-        })
+        .map(|(&item_type, &quantity)| (item_type, quantity))
         .collect();
 
-    let input_connections: Vec<BufferedInputConnection> = input_types
-        .iter()
-        .map(|_| BufferedInputConnection::new(100, None))
-        .collect();
-
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements,
-            input_connections,
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: output_quantity,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK * 2,
-            network_id,
-        },
-    )
+    FactoryBuilder::processor(inputs, vec![(output_type, output_quantity)], cycle_ticks)
+        .with_power(ENERGY_PER_TICK * 2, network_id)
+        .with_buffers(100, 50)
 }
 
 // === Segment Building ===
@@ -224,93 +164,50 @@ fn build_linear_pipeline_segment(
     num_producers: usize,
     num_layers: usize,
 ) -> Segment {
-    let mut factory_arrays = FactoryArrays::new();
+    let mut builder = SegmentBuilder::new().with_id(segment_id);
 
-    // Create parallel pipelines
+    // Build all factories for all pipelines
     for pipeline_idx in 0..num_producers {
-        // Layer 0: Producer
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
-        create_producer(&mut factory_arrays, layer0_item, network_id);
+
+        // Layer 0: Producer
+        builder = builder.factory(producer_spec(layer0_item, network_id));
 
         // Layers 1-N: Processors in a linear chain
         for layer in 1..=num_layers {
             let input_item = layer0_item + (layer - 1) as ItemType;
             let output_item = layer0_item + layer as ItemType;
-            create_linear_processor(
-                &mut factory_arrays,
+            builder = builder.factory(linear_processor_spec(
                 input_item,
                 output_item,
                 PROCESSOR_CYCLE_TICKS,
                 network_id,
-            );
+            ));
         }
     }
 
-    let total_belts = num_producers * (num_layers + 1);
+    // Add storages (one per pipeline)
+    for _ in 0..num_producers {
+        builder = builder.storage(10000);
+    }
 
-    let belts: Vec<Belt> = (0..total_belts)
-        .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
-        .collect();
-
-    // One storage per pipeline to capture items
-    let storages: Vec<Storage> = (0..num_producers)
-        .map(|_| Storage::new(10000, u16::MAX))
-        .collect();
-
-    // Create edges - linear connections within each pipeline
-    let mut edges = Vec::new();
-    let mut belt_idx = 0;
-
+    // Connect factories within each pipeline using connect_chain
     for pipeline_idx in 0..num_producers {
         let pipeline_start = pipeline_idx * (num_layers + 1);
+        let pipeline_end = pipeline_start + num_layers + 1;
 
-        // Connect producer to first processor, then each processor to the next
-        for layer in 0..num_layers {
-            let src_factory_id = FactoryId::new((pipeline_start + layer) as u32, 0);
-            let dst_factory_id = FactoryId::new((pipeline_start + layer + 1) as u32, 0);
+        // Create a chain of factory indices for this pipeline
+        let pipeline_indices: Vec<usize> = (pipeline_start..pipeline_end).collect();
 
-            edges.push(GraphEdge::new(
-                BeltId::new(belt_idx, 0),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(src_factory_id),
-                    GraphConnectionKind::Output,
-                    0,
-                ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(dst_factory_id),
-                    GraphConnectionKind::Input,
-                    0,
-                ),
-            ));
-            belt_idx += 1;
-        }
+        // Connect the chain (producer -> proc1 -> proc2 -> ... -> procN)
+        builder = builder.connect_chain(&pipeline_indices);
 
-        // Connect last factory to storage
-        let last_factory_id = FactoryId::new((pipeline_start + num_layers) as u32, 0);
-        edges.push(GraphEdge::new(
-            BeltId::new(belt_idx, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(last_factory_id),
-                GraphConnectionKind::Output,
-                0,
-            ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(pipeline_idx as u32, 0)),
-                GraphConnectionKind::Input,
-                0,
-            ),
-        ));
-        belt_idx += 1;
+        // Connect last factory to its storage
+        let last_factory_idx = pipeline_start + num_layers;
+        builder = builder.connect_factory_to_storage(last_factory_idx, pipeline_idx);
     }
 
-    Segment::with_id(
-        segment_id,
-        belts,
-        factory_arrays,
-        RouterArrays::new(),
-        storages,
-        edges,
-    )
+    builder.build()
 }
 
 fn build_merging_segment(
@@ -319,22 +216,21 @@ fn build_merging_segment(
     num_producers: usize,
     num_layers: usize,
 ) -> Segment {
-    let mut factory_arrays = FactoryArrays::new();
+    let mut builder = SegmentBuilder::new().with_id(segment_id);
 
     // Create merger factories (one for each item type from segments 1 and 2)
     let merger_item_base = 30000 as ItemType;
     for i in 0..num_producers {
         let seg1_input_item = 10000 + (i * 100 + num_layers) as ItemType;
         let seg2_input_item = 20000 + (i * 100 + num_layers) as ItemType;
-        create_multi_input_processor(
-            &mut factory_arrays,
+        builder = builder.factory(multi_input_processor_spec(
             &[seg1_input_item, seg2_input_item],
             &[1, 1],
             merger_item_base + i as ItemType,
             1,
             PROCESSOR_CYCLE_TICKS,
             network_id,
-        );
+        ));
     }
 
     // Create reduction layer: 5 factories, each taking 10 inputs
@@ -347,15 +243,14 @@ fn build_merging_segment(
             .map(|j| merger_item_base + j as ItemType)
             .collect();
         let input_quantities = vec![1; inputs.len()];
-        create_multi_input_processor(
-            &mut factory_arrays,
+        builder = builder.factory(multi_input_processor_spec(
             &inputs,
             &input_quantities,
             reduction_item_base + i as ItemType,
             1,
             ENDGAME_CYCLE_TICKS,
             network_id,
-        );
+        ));
     }
 
     // Final factory: takes all reduction outputs
@@ -364,96 +259,41 @@ fn build_merging_segment(
         .collect();
     let final_output = 50000 as ItemType;
     let final_input_quantities = vec![1; final_inputs.len()];
-    create_multi_input_processor(
-        &mut factory_arrays,
+    builder = builder.factory(multi_input_processor_spec(
         &final_inputs,
         &final_input_quantities,
         final_output,
         1,
         ENDGAME_CYCLE_TICKS,
         network_id,
-    );
-
-    // Belts: mergers to reduction + reduction to final + final to storage
-    let total_belts = num_producers + reduction_count + 1;
-
-    let belts: Vec<Belt> = (0..total_belts)
-        .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
-        .collect();
-
-    let storage = Storage::new(10000, u16::MAX);
-
-    // Create edges
-    let mut edges = Vec::new();
-    let mut belt_idx = 0;
-
-    // Connect mergers to reduction layer
-    let reduction_start_idx = num_producers;
-    for i in 0..num_producers {
-        let merger_id = FactoryId::new(i as u32, 0);
-        let reduction_idx = i / 10;
-        let input_idx = i % 10;
-        let reduction_id = FactoryId::new((reduction_start_idx + reduction_idx) as u32, 0);
-
-        edges.push(GraphEdge::new(
-            BeltId::new(belt_idx, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(merger_id),
-                GraphConnectionKind::Output,
-                0,
-            ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(reduction_id),
-                GraphConnectionKind::Input,
-                input_idx,
-            ),
-        ));
-        belt_idx += 1;
-    }
-
-    // Connect reduction layer to final factory
-    let final_factory_id = FactoryId::new((reduction_start_idx + reduction_count) as u32, 0);
-    for i in 0..reduction_count {
-        let reduction_id = FactoryId::new((reduction_start_idx + i) as u32, 0);
-        edges.push(GraphEdge::new(
-            BeltId::new(belt_idx, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(reduction_id),
-                GraphConnectionKind::Output,
-                0,
-            ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(final_factory_id),
-                GraphConnectionKind::Input,
-                i,
-            ),
-        ));
-        belt_idx += 1;
-    }
-
-    // Connect final factory to storage
-    edges.push(GraphEdge::new(
-        BeltId::new(belt_idx, 0),
-        GraphConnectionHandle::new(
-            GraphNode::Factory(final_factory_id),
-            GraphConnectionKind::Output,
-            0,
-        ),
-        GraphConnectionHandle::new(
-            GraphNode::Storage(StorageId::new(0, 0)),
-            GraphConnectionKind::Input,
-            0,
-        ),
     ));
 
-    Segment::with_id(
-        segment_id,
-        belts,
-        factory_arrays,
-        RouterArrays::new(),
-        vec![storage],
-        edges,
-    )
+    // Add storage
+    builder = builder.storage(10000);
+
+    // Calculate factory indices
+    let merger_start = 0;
+    let reduction_start = merger_start + num_producers;
+    let final_factory_idx = reduction_start + reduction_count;
+    let storage_idx = 0;
+
+    // Connect mergers to reduction layer
+    for i in 0..num_producers {
+        let merger_idx = merger_start + i;
+        let reduction_idx = reduction_start + (i / 10);
+        let input_idx = i % 10;
+        builder = builder.connect_factories(merger_idx, 0, reduction_idx, input_idx);
+    }
+
+    // Connect reduction layer to final factory using connect_many_to_one
+    let reduction_indices: Vec<usize> =
+        (reduction_start..reduction_start + reduction_count).collect();
+    builder = builder.connect_many_to_one(&reduction_indices, final_factory_idx);
+
+    // Connect final factory to storage
+    builder = builder.connect_factory_to_storage(final_factory_idx, storage_idx);
+
+    builder.build()
 }
 
 fn create_segment_power_network(num_factories: usize) -> PowerNetwork {

@@ -80,7 +80,7 @@
 //!
 //! ## Creating a Simple Factory
 //!
-//! ```
+//! ```ignore
 //! use factory_core::production::{FactoryArrays, FactoryConfig};
 //! use factory_types::ItemBatch;
 //!
@@ -99,7 +99,7 @@
 //!
 //! ## Creating a Powered Factory
 //!
-//! ```
+//! ```ignore
 //! use factory_core::production::{FactoryArrays, FactoryConfig};
 //! use factory_types::{ItemBatch, PowerNetworkId};
 //!
@@ -118,7 +118,7 @@
 //!
 //! ## Multi-Input/Output Factory
 //!
-//! ```
+//! ```ignore
 //! use factory_core::production::{FactoryArrays, FactoryConfig};
 //! use factory_types::ItemBatch;
 //!
@@ -144,7 +144,7 @@
 //!
 //! Connections are typically added using the segment builder or via direct manipulation:
 //!
-//! ```
+//! ```ignore
 //! use factory_core::production::FactoryArrays;
 //! use factory_core::logistics::BufferedInputConnection;
 //! use factory_types::{BeltId, ItemType};

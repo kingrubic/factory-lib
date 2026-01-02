@@ -41,3 +41,6 @@ jobs:
       
       - name: Run tests with nextest
         run: cargo nextest run --profile ci --features sanity-check --verbose
+
+      - name: Run doctests
+        run: cargo test --doc --features sanity-check --verbose

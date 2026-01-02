@@ -20,17 +20,11 @@ use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
 use factory_core::execution::CompilationMode;
-use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
-};
 use factory_core::power::{ConstantGeneratorConfig, PowerNetwork, PowerNetworkId};
-use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
-use factory_core::world::World;
-use factory_core::world::graph::{
-    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
-};
-use factory_core::world::segment::Segment;
-use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, StorageId, Ticks};
+use factory_core::utils::SegmentBuilder;
+use factory_core::utils::builders::FactoryBuilder;
+use factory_core::world::{Segment, World};
+use factory_types::{ItemType, SegmentId, Ticks};
 
 // === Item Types ===
 
@@ -46,7 +40,6 @@ const MODULAR_FRAME: ItemType = 7;
 
 const CYCLE_TICKS: Ticks = 10;
 const ENERGY_PER_TICK: u64 = 100;
-const BELT_LENGTH: u32 = ITEM_SIZE * 30;
 const NUM_SEGMENTS: usize = 10;
 
 // Base factory counts per segment (at scale_divisor = 1)
@@ -163,228 +156,74 @@ fn print_help() {
     eprintln!("                               Modular Frames");
 }
 
-// === Factory Creation ===
+// === Factory Specifications ===
 
-fn create_miner(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type: IRON_ORE,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
-    )
+fn miner_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+    FactoryBuilder::source(IRON_ORE, 1, CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .with_buffers(50, 50)
 }
 
-fn create_smelter(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: IRON_ORE,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(50, None)],
-            output_products: vec![ItemBatch {
-                item_type: IRON_INGOT,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
-    )
+fn smelter_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+    FactoryBuilder::processor(vec![(IRON_ORE, 1)], vec![(IRON_INGOT, 1)], CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .with_buffers(50, 50)
 }
 
-fn create_plate_constructor(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
+fn plate_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
     // 3 input connections, each receiving 1 ingot from a different smelter
     // Total: 3 ingots → 2 plates
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![
-                ItemBatch {
-                    item_type: IRON_INGOT,
-                    quantity: 1,
-                },
-                ItemBatch {
-                    item_type: IRON_INGOT,
-                    quantity: 1,
-                },
-                ItemBatch {
-                    item_type: IRON_INGOT,
-                    quantity: 1,
-                },
-            ],
-            input_connections: vec![
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-            ],
-            output_products: vec![ItemBatch {
-                item_type: IRON_PLATE,
-                quantity: 2,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
+    FactoryBuilder::processor(
+        vec![(IRON_INGOT, 1), (IRON_INGOT, 1), (IRON_INGOT, 1)],
+        vec![(IRON_PLATE, 2)],
+        CYCLE_TICKS,
     )
+    .with_power(ENERGY_PER_TICK, network_id)
+    .with_buffers(50, 50)
 }
 
-fn create_rod_constructor(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: IRON_INGOT,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(50, None)],
-            output_products: vec![ItemBatch {
-                item_type: IRON_ROD,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
-    )
+fn rod_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+    FactoryBuilder::processor(vec![(IRON_INGOT, 1)], vec![(IRON_ROD, 1)], CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .with_buffers(50, 50)
 }
 
-fn create_screw_constructor(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![ItemBatch {
-                item_type: IRON_ROD,
-                quantity: 1,
-            }],
-            input_connections: vec![BufferedInputConnection::new(50, None)],
-            output_products: vec![ItemBatch {
-                item_type: SCREW,
-                quantity: 4,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id,
-        },
-    )
+fn screw_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+    FactoryBuilder::processor(vec![(IRON_ROD, 1)], vec![(SCREW, 4)], CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .with_buffers(50, 50)
 }
 
-fn create_rip_assembler(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
+fn rip_assembler_spec(network_id: PowerNetworkId) -> FactoryBuilder {
     // 3 plate inputs (2 plates each from 3 plate constructors = 6 plates)
     // 3 screw inputs (4 screws each from 3 screw constructors = 12 screws)
     // Total: 6 plates + 12 screws → 1 RIP
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements: vec![
-                // 3 plate inputs (indices 0, 1, 2)
-                ItemBatch {
-                    item_type: IRON_PLATE,
-                    quantity: 2,
-                },
-                ItemBatch {
-                    item_type: IRON_PLATE,
-                    quantity: 2,
-                },
-                ItemBatch {
-                    item_type: IRON_PLATE,
-                    quantity: 2,
-                },
-                // 3 screw inputs (indices 3, 4, 5)
-                ItemBatch {
-                    item_type: SCREW,
-                    quantity: 4,
-                },
-                ItemBatch {
-                    item_type: SCREW,
-                    quantity: 4,
-                },
-                ItemBatch {
-                    item_type: SCREW,
-                    quantity: 4,
-                },
-            ],
-            input_connections: vec![
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-                BufferedInputConnection::new(50, None),
-            ],
-            output_products: vec![ItemBatch {
-                item_type: REINFORCED_IRON_PLATE,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK * 2,
-            network_id,
-        },
+    FactoryBuilder::processor(
+        vec![
+            (IRON_PLATE, 2),
+            (IRON_PLATE, 2),
+            (IRON_PLATE, 2),
+            (SCREW, 4),
+            (SCREW, 4),
+            (SCREW, 4),
+        ],
+        vec![(REINFORCED_IRON_PLATE, 1)],
+        CYCLE_TICKS,
     )
+    .with_power(ENERGY_PER_TICK * 2, network_id)
+    .with_buffers(50, 50)
 }
 
-fn create_mf_assembler(arrays: &mut FactoryArrays, network_id: PowerNetworkId) -> FactoryId {
+fn mf_assembler_spec(network_id: PowerNetworkId) -> FactoryBuilder {
     // 3 RIP inputs (1 RIP each from 3 RIP assemblers = 3 RIP)
     // 12 rod inputs (1 rod each from 12 rod constructors = 12 rods)
     // Total: 3 RIP + 12 rods → 2 MF
-    let mut input_requirements = Vec::with_capacity(15);
-    let mut input_connections = Vec::with_capacity(15);
+    let mut inputs = vec![(REINFORCED_IRON_PLATE, 1); 3];
+    inputs.extend(vec![(IRON_ROD, 1); 12]);
 
-    // 3 RIP inputs (indices 0, 1, 2)
-    for _ in 0..3 {
-        input_requirements.push(ItemBatch {
-            item_type: REINFORCED_IRON_PLATE,
-            quantity: 1,
-        });
-        input_connections.push(BufferedInputConnection::new(50, None));
-    }
-
-    // 12 rod inputs (indices 3..15)
-    for _ in 0..12 {
-        input_requirements.push(ItemBatch {
-            item_type: IRON_ROD,
-            quantity: 1,
-        });
-        input_connections.push(BufferedInputConnection::new(50, None));
-    }
-
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
-            input_requirements,
-            input_connections,
-            output_products: vec![ItemBatch {
-                item_type: MODULAR_FRAME,
-                quantity: 2,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        },
-        FactoryPowerParams {
-            energy_per_tick: ENERGY_PER_TICK * 2,
-            network_id,
-        },
-    )
+    FactoryBuilder::processor(inputs, vec![(MODULAR_FRAME, 2)], CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK * 2, network_id)
+        .with_buffers(50, 50)
 }
 
 // === Segment Building ===
@@ -394,20 +233,15 @@ fn scaled(base: usize, divisor: usize) -> usize {
     (base / divisor).max(1)
 }
 
-/// Build a complete production chain segment.
+/// Build a complete production chain segment using SegmentBuilder.
 ///
-/// The segment contains all stages from miners to MF assemblers, with routers
-/// at the branching points (ingot split to plates/rods, rod split to screws/MF).
+/// The segment contains all stages from miners to MF assemblers, with manual
+/// splitting logic for complex resource distribution.
 fn build_segment(
     segment_id: SegmentId,
     network_id: PowerNetworkId,
     scale_divisor: usize,
 ) -> Segment {
-    let mut factory_arrays = FactoryArrays::new();
-    let router_arrays = RouterArrays::new();
-    let mut belts: Vec<Belt> = Vec::new();
-    let mut edges: Vec<GraphEdge> = Vec::new();
-
     // Calculate scaled counts
     let num_miners = scaled(MINERS_PER_SEGMENT, scale_divisor);
     let num_smelters = scaled(SMELTERS_PER_SEGMENT, scale_divisor);
@@ -417,51 +251,51 @@ fn build_segment(
     let num_rip_assemblers = scaled(RIP_ASSEMBLERS_PER_SEGMENT, scale_divisor);
     let num_mf_assemblers = scaled(MF_ASSEMBLERS_PER_SEGMENT, scale_divisor);
 
-    // === Stage 1: Miners (sources) ===
-    let miners: Vec<FactoryId> = (0..num_miners)
-        .map(|_| create_miner(&mut factory_arrays, network_id))
-        .collect();
+    // === Build segment with all factories ===
+    let mut builder = SegmentBuilder::new()
+        .with_id(segment_id)
+        // Stage 1: Miners (indices 0..num_miners)
+        .factories(num_miners, miner_spec(network_id))
+        // Stage 2: Smelters (indices num_miners..num_miners+num_smelters)
+        .factories(num_smelters, smelter_spec(network_id))
+        // Stage 3: Plate and Rod Constructors
+        .factories(num_plate_const, plate_constructor_spec(network_id))
+        .factories(num_rod_const, rod_constructor_spec(network_id))
+        // Stage 4: Screw Constructors
+        .factories(num_screw_const, screw_constructor_spec(network_id))
+        // Stage 5: RIP Assemblers
+        .factories(num_rip_assemblers, rip_assembler_spec(network_id))
+        // Stage 6: MF Assemblers
+        .factories(num_mf_assemblers, mf_assembler_spec(network_id))
+        // Stage 7: Storage
+        .storage(100000);
 
-    // === Stage 2: Smelters ===
-    let smelters: Vec<FactoryId> = (0..num_smelters)
-        .map(|_| create_smelter(&mut factory_arrays, network_id))
-        .collect();
+    // Calculate factory index ranges
+    let miner_start = 0;
+    let smelter_start = miner_start + num_miners;
+    let plate_start = smelter_start + num_smelters;
+    let rod_start = plate_start + num_plate_const;
+    let screw_start = rod_start + num_rod_const;
+    let rip_start = screw_start + num_screw_const;
+    let mf_start = rip_start + num_rip_assemblers;
+    let storage_idx = 0;
 
-    // Connect miners to smelters 1:1 (they have equal counts)
-    for i in 0..num_miners.min(num_smelters) {
-        let belt_id = BeltId::new(belts.len() as u32, 0);
-        belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(GraphEdge::new(
-            belt_id,
-            GraphConnectionHandle::new(
-                GraphNode::Factory(miners[i]),
-                GraphConnectionKind::Output,
-                0,
-            ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(smelters[i]),
-                GraphConnectionKind::Input,
-                0,
-            ),
-        ));
-    }
+    // Create factory index vectors for convenience
+    let miners: Vec<usize> = (miner_start..miner_start + num_miners).collect();
+    let smelters: Vec<usize> = (smelter_start..smelter_start + num_smelters).collect();
+    let plate_constructors: Vec<usize> = (plate_start..plate_start + num_plate_const).collect();
+    let rod_constructors: Vec<usize> = (rod_start..rod_start + num_rod_const).collect();
+    let screw_constructors: Vec<usize> = (screw_start..screw_start + num_screw_const).collect();
+    let rip_assemblers: Vec<usize> = (rip_start..rip_start + num_rip_assemblers).collect();
+    let mf_assemblers: Vec<usize> = (mf_start..mf_start + num_mf_assemblers).collect();
 
-    // === Stage 3: Plate and Rod Constructors ===
-    // Each factory input can only receive from ONE belt, so we use 1:1 connections.
-    // Distribute smelters to plate/rod constructors based on ingot consumption rates.
+    // === Connect miners to smelters 1:1 ===
+    builder = builder.connect_pairwise(&miners, &smelters);
 
-    let plate_constructors: Vec<FactoryId> = (0..num_plate_const)
-        .map(|_| create_plate_constructor(&mut factory_arrays, network_id))
-        .collect();
-
-    let rod_constructors: Vec<FactoryId> = (0..num_rod_const)
-        .map(|_| create_rod_constructor(&mut factory_arrays, network_id))
-        .collect();
-
+    // === Connect smelters to plate/rod constructors (split based on consumption) ===
     // Smelters are split between plate and rod paths based on consumption:
     // - Plates need: num_plate_const * 3 ingots/cycle
     // - Rods need: num_rod_const * 1 ingot/cycle
-    // At full scale: 270*3 = 810 for plates, 630 for rods = 1440 total ✓
     let ingots_for_plates = num_plate_const * 3;
     let ingots_for_rods = num_rod_const;
     let total_ingots = ingots_for_plates + ingots_for_rods;
@@ -469,59 +303,29 @@ fn build_segment(
     let smelters_for_rods = num_smelters - smelters_for_plates;
 
     // Connect up to 3 smelters per plate constructor (inputs 0, 1, 2)
-    // Each plate constructor has 3 input connections, each receiving 1 ingot
-    // But each smelter output can only connect to ONE belt, so we limit to available smelters
     let mut smelter_idx = 0;
-    for &plate_const_id in &plate_constructors {
+    for &plate_idx in &plate_constructors {
         for input_idx in 0..3 {
-            // Stop if we've used all available smelters (no duplicates allowed)
             if smelter_idx >= smelters_for_plates {
                 break;
             }
-            let belt_id = BeltId::new(belts.len() as u32, 0);
-            belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(GraphEdge::new(
-                belt_id,
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(smelters[smelter_idx]),
-                    GraphConnectionKind::Output,
-                    0,
-                ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(plate_const_id),
-                    GraphConnectionKind::Input,
-                    input_idx,
-                ),
-            ));
+            builder = builder.connect_factories(smelters[smelter_idx], 0, plate_idx, input_idx);
             smelter_idx += 1;
         }
     }
 
     // Connect smelters to rod constructors (1:1, round-robin)
-    for (i, &rod_const_id) in rod_constructors.iter().enumerate() {
-        let smelter_idx = smelters_for_plates + (i % smelters_for_rods.max(1));
-        let belt_id = BeltId::new(belts.len() as u32, 0);
-        belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(GraphEdge::new(
-            belt_id,
-            GraphConnectionHandle::new(
-                GraphNode::Factory(smelters[smelter_idx.min(num_smelters - 1)]),
-                GraphConnectionKind::Output,
-                0,
-            ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(rod_const_id),
-                GraphConnectionKind::Input,
-                0,
-            ),
-        ));
+    for (i, &rod_idx) in rod_constructors.iter().enumerate() {
+        let smelter_offset = smelters_for_plates + (i % smelters_for_rods.max(1));
+        builder = builder.connect_factories(
+            smelters[smelter_offset.min(num_smelters - 1)],
+            0,
+            rod_idx,
+            0,
+        );
     }
 
-    // === Stage 4: Screw Constructors ===
-    let screw_constructors: Vec<FactoryId> = (0..num_screw_const)
-        .map(|_| create_screw_constructor(&mut factory_arrays, network_id))
-        .collect();
-
+    // === Connect rod constructors to screw constructors (split based on consumption) ===
     // Rod split based on consumption:
     // - Screws need: num_screw_const * 1 rod/cycle
     // - MF needs: num_mf_assemblers * 12 rods/cycle
@@ -532,169 +336,78 @@ fn build_segment(
     let rod_const_for_mf = num_rod_const - rod_const_for_screws;
 
     // Connect rod constructors to screw constructors (1:1)
-    for (i, &screw_const_id) in screw_constructors.iter().enumerate() {
-        let rod_idx = i % rod_const_for_screws.max(1);
-        let belt_id = BeltId::new(belts.len() as u32, 0);
-        belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(GraphEdge::new(
-            belt_id,
-            GraphConnectionHandle::new(
-                GraphNode::Factory(rod_constructors[rod_idx]),
-                GraphConnectionKind::Output,
-                0,
-            ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(screw_const_id),
-                GraphConnectionKind::Input,
-                0,
-            ),
-        ));
+    for (i, &screw_idx) in screw_constructors.iter().enumerate() {
+        let rod_idx = rod_constructors[i % rod_const_for_screws.max(1)];
+        builder = builder.connect_factories(rod_idx, 0, screw_idx, 0);
     }
 
-    // === Stage 5: RIP Assemblers ===
+    // === Connect plate + screw constructors to RIP assemblers ===
     // Each RIP has 3 plate inputs (0,1,2) and 3 screw inputs (3,4,5)
-    let rip_assemblers: Vec<FactoryId> = (0..num_rip_assemblers)
-        .map(|_| create_rip_assembler(&mut factory_arrays, network_id))
-        .collect();
 
     // Connect up to 3 plate constructors per RIP assembler (inputs 0, 1, 2)
-    // Each plate constructor output can only connect to ONE belt
     let mut plate_idx = 0;
-    for &rip_id in &rip_assemblers {
+    for &rip_idx in &rip_assemblers {
         for input_idx in 0..3 {
             if plate_idx >= num_plate_const {
-                break; // No more plate constructors available
+                break;
             }
-            let belt_id = BeltId::new(belts.len() as u32, 0);
-            belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(GraphEdge::new(
-                belt_id,
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(plate_constructors[plate_idx]),
-                    GraphConnectionKind::Output,
-                    0,
-                ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(rip_id),
-                    GraphConnectionKind::Input,
-                    input_idx,
-                ),
-            ));
+            builder =
+                builder.connect_factories(plate_constructors[plate_idx], 0, rip_idx, input_idx);
             plate_idx += 1;
         }
     }
 
     // Connect up to 3 screw constructors per RIP assembler (inputs 3, 4, 5)
     let mut screw_idx = 0;
-    for &rip_id in &rip_assemblers {
+    for &rip_idx in &rip_assemblers {
         for input_offset in 0..3 {
             if screw_idx >= num_screw_const {
-                break; // No more screw constructors available
+                break;
             }
-            let belt_id = BeltId::new(belts.len() as u32, 0);
-            belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(GraphEdge::new(
-                belt_id,
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(screw_constructors[screw_idx]),
-                    GraphConnectionKind::Output,
-                    0,
-                ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(rip_id),
-                    GraphConnectionKind::Input,
-                    3 + input_offset,
-                ),
-            ));
+            builder = builder.connect_factories(
+                screw_constructors[screw_idx],
+                0,
+                rip_idx,
+                3 + input_offset,
+            );
             screw_idx += 1;
         }
     }
 
-    // === Stage 6: MF Assemblers ===
+    // === Connect RIP assemblers + rod constructors to MF assemblers ===
     // Each MF has 3 RIP inputs (0,1,2) and 12 rod inputs (3..15)
-    let mf_assemblers: Vec<FactoryId> = (0..num_mf_assemblers)
-        .map(|_| create_mf_assembler(&mut factory_arrays, network_id))
-        .collect();
 
     // Connect up to 3 RIP assemblers per MF assembler (inputs 0, 1, 2)
     let mut rip_idx = 0;
-    for &mf_id in &mf_assemblers {
+    for &mf_idx in &mf_assemblers {
         for input_idx in 0..3 {
             if rip_idx >= num_rip_assemblers {
-                break; // No more RIP assemblers available
+                break;
             }
-            let belt_id = BeltId::new(belts.len() as u32, 0);
-            belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(GraphEdge::new(
-                belt_id,
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(rip_assemblers[rip_idx]),
-                    GraphConnectionKind::Output,
-                    0,
-                ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(mf_id),
-                    GraphConnectionKind::Input,
-                    input_idx,
-                ),
-            ));
+            builder = builder.connect_factories(rip_assemblers[rip_idx], 0, mf_idx, input_idx);
             rip_idx += 1;
         }
     }
 
     // Connect up to 12 rod constructors per MF assembler (inputs 3..15)
     let mut rod_mf_idx = 0;
-    for &mf_id in &mf_assemblers {
+    for &mf_idx in &mf_assemblers {
         for input_offset in 0..12 {
             if rod_mf_idx >= rod_const_for_mf {
-                break; // No more rod constructors available for MF
+                break;
             }
-            let rod_idx = rod_const_for_screws + rod_mf_idx;
-            let belt_id = BeltId::new(belts.len() as u32, 0);
-            belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-            edges.push(GraphEdge::new(
-                belt_id,
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(rod_constructors[rod_idx.min(num_rod_const - 1)]),
-                    GraphConnectionKind::Output,
-                    0,
-                ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(mf_id),
-                    GraphConnectionKind::Input,
-                    3 + input_offset,
-                ),
-            ));
+            let rod_idx = rod_constructors[rod_const_for_screws + rod_mf_idx];
+            builder = builder.connect_factories(rod_idx, 0, mf_idx, 3 + input_offset);
             rod_mf_idx += 1;
         }
     }
 
-    // === Stage 7: Storage ===
-    let storages = vec![Storage::new(100000, u16::MAX)];
-
-    // Connect MF assemblers to storage
-    for (i, &mf_id) in mf_assemblers.iter().enumerate() {
-        let belt_id = BeltId::new(belts.len() as u32, 0);
-        belts.push(Belt::new(BELT_LENGTH, ITEM_SIZE));
-        edges.push(GraphEdge::new(
-            belt_id,
-            GraphConnectionHandle::new(GraphNode::Factory(mf_id), GraphConnectionKind::Output, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(0, 0)),
-                GraphConnectionKind::Input,
-                i,
-            ),
-        ));
+    // === Connect MF assemblers to storage ===
+    for &mf_idx in &mf_assemblers {
+        builder = builder.connect_factory_to_storage(mf_idx, storage_idx);
     }
 
-    Segment::with_id(
-        segment_id,
-        belts,
-        factory_arrays,
-        router_arrays,
-        storages,
-        edges,
-    )
+    builder.build()
 }
 
 // === Power Network ===

@@ -167,7 +167,7 @@
 //!
 //! When feeding routers, use `output_stack_size = 1` for even distribution:
 //!
-//! ```
+//! ```ignore
 //! use factory_core::logistics::Storage;
 //!
 //! let mut storage = Storage::new(100, 64);

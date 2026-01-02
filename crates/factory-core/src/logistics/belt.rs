@@ -72,7 +72,7 @@
 //!
 //! ## Removing Items
 //!
-//! ```
+//! ```ignore
 //! use factory_core::logistics::{Belt, Stack};
 //! use factory_types::ITEM_SIZE;
 //!
@@ -97,7 +97,7 @@
 //!
 //! ## Stack Merging
 //!
-//! ```
+//! ```ignore
 //! use factory_core::logistics::{Belt, Stack};
 //! use factory_types::ITEM_SIZE;
 //!

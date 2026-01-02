@@ -9,7 +9,7 @@ use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::{Segment, StorageId};
-use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
+use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
 
 // =============================================================================
 // FactoryBuilder - Compact Factory Description
@@ -677,6 +677,7 @@ impl RouterEdgeSpec {
 /// Fluent builder for constructing Segments.
 #[derive(Default)]
 pub struct SegmentBuilder {
+    segment_id: Option<SegmentId>,
     factories: Vec<FactoryBuilder>,
     storages: Vec<Storage>,
     edges: Vec<EdgeSpec>,
@@ -692,10 +693,39 @@ impl SegmentBuilder {
         Self::default()
     }
 
+    /// Sets the segment ID for this segment.
+    pub fn with_id(mut self, segment_id: SegmentId) -> Self {
+        self.segment_id = Some(segment_id);
+        self
+    }
+
     /// Adds a factory from a spec.
     pub fn factory(mut self, spec: FactoryBuilder) -> Self {
         self.factories.push(spec);
         self
+    }
+
+    /// Adds multiple identical factories from a spec.
+    /// Returns the index of the first factory added.
+    pub fn factories(mut self, count: usize, spec: FactoryBuilder) -> Self {
+        for _ in 0..count {
+            self.factories.push(spec.clone());
+        }
+        self
+    }
+
+    /// Returns the current count of factories.
+    pub fn factory_count(&self) -> usize {
+        self.factories.len()
+    }
+
+    /// Returns the index of the last factory (or None if no factories).
+    pub fn last_factory_index(&self) -> Option<usize> {
+        if self.factories.is_empty() {
+            None
+        } else {
+            Some(self.factories.len() - 1)
+        }
     }
 
     /// Adds a storage with the given capacity.
@@ -760,6 +790,62 @@ impl SegmentBuilder {
             to_factory,
             to_input,
         ))
+    }
+
+    /// Connects factories in a linear chain (output 0 -> input 0).
+    /// For example, connect_chain(&[0, 1, 2]) creates: 0->1, 1->2
+    pub fn connect_chain(mut self, factory_indices: &[usize]) -> Self {
+        for window in factory_indices.windows(2) {
+            self = self.connect_factories(window[0], 0, window[1], 0);
+        }
+        self
+    }
+
+    /// Connects factories pairwise in parallel (1:1 connections, output 0 -> input 0).
+    /// For example, connect_pairwise(&[0, 1], &[2, 3]) creates: 0->2, 1->3
+    /// Panics if the slices have different lengths.
+    pub fn connect_pairwise(mut self, from_indices: &[usize], to_indices: &[usize]) -> Self {
+        assert_eq!(
+            from_indices.len(),
+            to_indices.len(),
+            "connect_pairwise requires equal length slices"
+        );
+        for (from, to) in from_indices.iter().zip(to_indices.iter()) {
+            self = self.connect_factories(*from, 0, *to, 0);
+        }
+        self
+    }
+
+    /// Connects one factory to many factories (fan-out pattern).
+    /// Each connection uses the specified output index from the source factory
+    /// and connects to input 0 of each destination factory.
+    ///
+    /// Example: connect_one_to_many(0, 0, &[1, 2, 3]) creates: 0->1, 0->2, 0->3
+    ///
+    /// Note: The source factory needs multiple output connections configured
+    /// via .with_output_connections(count) on the FactoryBuilder.
+    pub fn connect_one_to_many(
+        mut self,
+        from_idx: usize,
+        from_output: usize,
+        to_indices: &[usize],
+    ) -> Self {
+        for to in to_indices {
+            self = self.connect_factories(from_idx, from_output, *to, 0);
+        }
+        self
+    }
+
+    /// Connects many factories to one factory (fan-in pattern, output 0 -> specified inputs).
+    /// Each source factory's output 0 connects to a sequential input on the destination factory.
+    ///
+    /// Example: connect_many_to_one(&[0, 1, 2], 3) creates:
+    ///   0->3(input 0), 1->3(input 1), 2->3(input 2)
+    pub fn connect_many_to_one(mut self, from_indices: &[usize], to_idx: usize) -> Self {
+        for (input_idx, from) in from_indices.iter().enumerate() {
+            self = self.connect_factories(*from, 0, to_idx, input_idx);
+        }
+        self
     }
 
     /// Adds an explicit belt (returns current belt index for router references).
@@ -883,13 +969,23 @@ impl SegmentBuilder {
         use crate::world::mutation::StorageSpec;
 
         // Create empty segment to mutate
-        let mut segment = Segment::new(
-            vec![],
-            FactoryArrays::new(),
-            RouterArrays::new(),
-            vec![],
-            vec![],
-        );
+        let mut segment = match self.segment_id {
+            Some(id) => Segment::with_id(
+                id,
+                vec![],
+                FactoryArrays::new(),
+                RouterArrays::new(),
+                vec![],
+                vec![],
+            ),
+            None => Segment::new(
+                vec![],
+                FactoryArrays::new(),
+                RouterArrays::new(),
+                vec![],
+                vec![],
+            ),
+        };
 
         // Use mutation API to add factories and storages
         {
