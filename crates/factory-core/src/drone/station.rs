@@ -28,11 +28,62 @@ pub enum SlotMode {
     Disabled,
 }
 
+/// Configuration for a station slot.
+/// Used when configuring an unconfigured slot or reconfiguring an existing slot.
+#[derive(Debug, Clone)]
+pub struct SlotConfiguration {
+    /// Item type filter for this slot.
+    pub item_type: ItemType,
+    /// Mode: supply, demand, or disabled.
+    pub mode: SlotMode,
+    /// Maximum number of items this slot can hold.
+    pub capacity: u32,
+    /// Minimum batch size before shipping.
+    pub min_batch_size: u32,
+}
+
+impl SlotConfiguration {
+    /// Creates a supply slot configuration.
+    pub fn supply(item_type: ItemType, capacity: u32, push_enabled: bool) -> Self {
+        Self {
+            item_type,
+            capacity,
+            mode: SlotMode::Supply { push_enabled },
+            min_batch_size: 1,
+        }
+    }
+
+    /// Creates a demand slot configuration.
+    pub fn demand(item_type: ItemType, capacity: u32) -> Self {
+        Self {
+            item_type,
+            capacity,
+            mode: SlotMode::Demand,
+            min_batch_size: 1,
+        }
+    }
+
+    /// Sets the minimum batch size.
+    pub fn with_min_batch_size(mut self, min_batch_size: u32) -> Self {
+        self.min_batch_size = min_batch_size;
+        self
+    }
+}
+
+/// Result of configuring a slot when items were already present with a different type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplacedItems {
+    /// The item type that was displaced.
+    pub item_type: ItemType,
+    /// The number of items displaced.
+    pub count: u32,
+}
+
 /// Immutable configuration for a station slot.
 #[derive(Debug, Clone)]
 pub struct StationSlotConfig {
-    /// Item type this slot is locked to.
-    pub item_type: ItemType,
+    /// Item type filter. None = unconfigured (rejects all items).
+    pub item_type: Option<ItemType>,
     /// Maximum number of items this slot can hold.
     pub capacity: u32,
     /// Mode: supply or demand.
@@ -46,10 +97,23 @@ pub struct StationSlotConfig {
 }
 
 impl StationSlotConfig {
+    /// Creates an unconfigured slot with the given capacity.
+    /// Unconfigured slots reject all items and do not participate in drone logistics.
+    pub fn unconfigured(capacity: u32) -> Self {
+        Self {
+            item_type: None,
+            capacity,
+            mode: SlotMode::Disabled,
+            min_batch_size: 1,
+            input_connection: None,
+            output_connection: None,
+        }
+    }
+
     /// Creates a new supply slot configuration.
     pub fn supply(item_type: ItemType, capacity: u32, push_enabled: bool) -> Self {
         Self {
-            item_type,
+            item_type: Some(item_type),
             capacity,
             mode: SlotMode::Supply { push_enabled },
             min_batch_size: 1,
@@ -61,7 +125,7 @@ impl StationSlotConfig {
     /// Creates a new demand slot configuration.
     pub fn demand(item_type: ItemType, capacity: u32) -> Self {
         Self {
-            item_type,
+            item_type: Some(item_type),
             capacity,
             mode: SlotMode::Demand,
             min_batch_size: 1,
@@ -74,6 +138,17 @@ impl StationSlotConfig {
     pub fn with_min_batch_size(mut self, min_batch_size: u32) -> Self {
         self.min_batch_size = min_batch_size;
         self
+    }
+
+    /// Returns true if this slot is configured (has an item type filter).
+    pub fn is_configured(&self) -> bool {
+        self.item_type.is_some()
+    }
+
+    /// Returns true if this slot accepts the given item type.
+    /// Unconfigured slots (item_type = None) reject all items.
+    pub fn accepts_item(&self, item: ItemType) -> bool {
+        self.item_type == Some(item)
     }
 
     /// Returns true if this is a supply slot.
@@ -352,6 +427,110 @@ impl StationArrays {
         }
     }
 
+    /// Creates a station with unconfigured slots and returns the GlobalSlotIds.
+    ///
+    /// All slots start unconfigured (no item type filter, disabled mode).
+    /// Use `configure_slot` to configure each slot for supply or demand.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_unconfigured_slots(
+        &mut self,
+        slot_count: usize,
+        coordinates: Coordinates,
+        network_id: DroneNetworkId,
+        total_drones: u16,
+        energy_per_distance: Energy,
+        drone_speed: f32,
+        energy_buffer_capacity: Energy,
+        max_trip_distance: f32,
+    ) -> Vec<factory_types::GlobalSlotId> {
+        // Create unconfigured slot configs
+        let slots: Vec<StationSlotConfig> = (0..slot_count)
+            .map(|_| StationSlotConfig::unconfigured(100)) // default capacity 100
+            .collect();
+
+        let config = StationConfig {
+            slots,
+            total_drones,
+            energy_per_distance,
+            drone_speed,
+            energy_buffer_capacity,
+            max_trip_distance,
+        };
+
+        let station_id = self.add(config, coordinates, network_id);
+
+        // Return GlobalSlotIds for all slots
+        (0..slot_count)
+            .map(|i| factory_types::GlobalSlotId::new(station_id, i as u32))
+            .collect()
+    }
+
+    /// Configures a station slot.
+    ///
+    /// Effects:
+    /// - Sets the item filter (slot will reject items that don't match)
+    /// - Sets the mode (supply/demand)
+    /// - If changing filter with items present, returns displaced items
+    ///
+    /// Note: Belt wake events should be emitted by the caller (World/Segment).
+    pub fn configure_slot(
+        &mut self,
+        slot_id: factory_types::GlobalSlotId,
+        config: SlotConfiguration,
+    ) -> Option<DisplacedItems> {
+        let station_idx = slot_id.station_id.0;
+        let slot_idx = slot_id.slot_index as usize;
+
+        // Get current state to check for displaced items
+        let displaced = {
+            let station_config = self.configs.get(station_idx)?;
+            let slot_config = station_config.slots.get(slot_idx)?;
+            let slot_state = self.slot_states.get(station_idx)?.get(slot_idx)?;
+
+            // Check if we're changing item type and have items
+            if let Some(old_item_type) = slot_config.item_type {
+                if old_item_type != config.item_type && slot_state.item_count > 0 {
+                    Some(DisplacedItems {
+                        item_type: old_item_type,
+                        count: slot_state.item_count,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        // Clear items if displaced
+        if displaced.is_some()
+            && let Some(state) = self.slot_states.get_mut(station_idx)?.get_mut(slot_idx)
+        {
+            state.item_count = 0;
+            state.reserved_incoming = 0;
+            state.reserved_outgoing = 0;
+        }
+
+        // Update slot configuration
+        let station_config = self.configs.get_mut(station_idx)?;
+        let slot_config = station_config.slots.get_mut(slot_idx)?;
+        slot_config.item_type = Some(config.item_type);
+        slot_config.mode = config.mode;
+        slot_config.capacity = config.capacity;
+        slot_config.min_batch_size = config.min_batch_size;
+
+        displaced
+    }
+
+    /// Returns the slot configuration for a station slot (mutable).
+    pub fn slot_config_mut(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+    ) -> Option<&mut StationSlotConfig> {
+        self.configs.get_mut(station_id.0)?.slots.get_mut(slot_id.0)
+    }
+
     // -------------------------------------------------------------------------
     // Hot Path Accessors
     // -------------------------------------------------------------------------
@@ -546,6 +725,7 @@ impl StationArrays {
     // -------------------------------------------------------------------------
 
     /// Finds a demand slot that needs items and has available space.
+    /// Skips unconfigured slots.
     pub fn find_demand_slot_needing_items(
         &self,
         station_id: StationId,
@@ -554,19 +734,24 @@ impl StationArrays {
         let states = self.slot_states.get(station_id.0)?;
 
         for (i, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-demand slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
             if !slot_config.is_demand() {
                 continue;
             }
             let state = &states[i];
             let available_space = state.available_to_receive(slot_config.capacity);
             if available_space >= slot_config.min_batch_size {
-                return Some((StationSlotId(i), slot_config.item_type, available_space));
+                return Some((StationSlotId(i), item_type, available_space));
             }
         }
         None
     }
 
     /// Finds a supply slot with enough items to ship.
+    /// Skips unconfigured slots.
     pub fn find_supply_slot_with_items(
         &self,
         station_id: StationId,
@@ -575,13 +760,17 @@ impl StationArrays {
         let states = self.slot_states.get(station_id.0)?;
 
         for (i, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-supply slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
             if !slot_config.is_supply() {
                 continue;
             }
             let state = &states[i];
             let available = state.available_to_supply();
             if available >= slot_config.min_batch_size {
-                return Some((StationSlotId(i), slot_config.item_type, available));
+                return Some((StationSlotId(i), item_type, available));
             }
         }
         None
@@ -598,7 +787,7 @@ impl StationArrays {
         let states = self.slot_states.get(station_id.0)?;
 
         for (i, slot_config) in config.slots.iter().enumerate() {
-            if !slot_config.is_supply() || slot_config.item_type != item_type {
+            if !slot_config.is_supply() || !slot_config.accepts_item(item_type) {
                 continue;
             }
             let state = &states[i];
@@ -620,7 +809,7 @@ impl StationArrays {
         let states = self.slot_states.get(station_id.0)?;
 
         for (i, slot_config) in config.slots.iter().enumerate() {
-            if !slot_config.is_demand() || slot_config.item_type != item_type {
+            if !slot_config.is_demand() || !slot_config.accepts_item(item_type) {
                 continue;
             }
             let state = &states[i];
@@ -1113,6 +1302,7 @@ impl SegmentStationArrays {
     }
 
     /// Returns demand slots that need items (have space and are in demand mode).
+    /// Skips unconfigured slots.
     pub fn demand_slots_needing(
         &self,
         station_id: SegmentLocalStationId,
@@ -1129,19 +1319,24 @@ impl SegmentStationArrays {
 
         let mut result = Vec::new();
         for (i, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-demand slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
             if !slot_config.is_demand() {
                 continue;
             }
             let state = &states[i];
             let available_space = state.available_to_receive(slot_config.capacity);
             if available_space >= slot_config.min_batch_size {
-                result.push((StationSlotId(i), slot_config.item_type, available_space));
+                result.push((StationSlotId(i), item_type, available_space));
             }
         }
         result
     }
 
     /// Returns supply slots with available items.
+    /// Skips unconfigured slots.
     pub fn supply_slots(
         &self,
         station_id: SegmentLocalStationId,
@@ -1158,13 +1353,17 @@ impl SegmentStationArrays {
 
         let mut result = Vec::new();
         for (i, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-supply slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
             if !slot_config.is_supply() {
                 continue;
             }
             let state = &states[i];
             let available = state.available_to_supply();
             if available > 0 {
-                result.push((StationSlotId(i), slot_config.item_type, available));
+                result.push((StationSlotId(i), item_type, available));
             }
         }
         result

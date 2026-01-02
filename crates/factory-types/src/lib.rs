@@ -469,6 +469,43 @@ pub struct FlightId(pub usize);
 )]
 pub struct StationSlotId(pub usize);
 
+/// Globally unique identifier for a station slot.
+/// Combines station identity with slot index for self-contained slot references.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct GlobalSlotId {
+    pub station_id: StationId,
+    pub slot_index: u32,
+}
+
+impl GlobalSlotId {
+    /// Creates a new global slot ID.
+    #[inline]
+    pub const fn new(station_id: StationId, slot_index: u32) -> Self {
+        Self {
+            station_id,
+            slot_index,
+        }
+    }
+
+    /// Returns the slot index as a StationSlotId.
+    #[inline]
+    pub const fn slot_id(&self) -> StationSlotId {
+        StationSlotId(self.slot_index as usize)
+    }
+}
+
 // =============================================================================
 // Execution IDs
 // =============================================================================

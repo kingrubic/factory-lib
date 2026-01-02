@@ -687,6 +687,10 @@ impl Segment {
 
         let mut slots = Vec::new();
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-demand slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
             if !slot_config.is_demand() {
                 continue;
             }
@@ -695,7 +699,7 @@ impl Segment {
             if let Some(state) = self.station_arrays.slot_state(station_id, slot_id) {
                 let needed = state.space_needed(slot_config.capacity);
                 if needed > 0 {
-                    slots.push((slot_id, slot_config.item_type, needed));
+                    slots.push((slot_id, item_type, needed));
                 }
             }
         }
@@ -749,6 +753,10 @@ impl Segment {
         let network_id = self.station_arrays.network_id(station_id);
 
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-supply slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
             if !slot_config.is_supply() {
                 continue;
             }
@@ -766,7 +774,7 @@ impl Segment {
                     local_id: station_id,
                 },
                 slot_id,
-                item_type: slot_config.item_type,
+                item_type,
                 available,
                 coordinates,
                 network_id,
