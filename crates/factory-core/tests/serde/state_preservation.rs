@@ -93,7 +93,7 @@ fn test_full_state_serialization_roundtrip() {
 
     // Run the segment for several ticks to build up state
     for _ in 0..15 {
-        segment.run();
+        segment.run(&[]);
     }
 
     // Verify some state was accumulated
@@ -163,8 +163,8 @@ fn test_full_state_serialization_roundtrip() {
     let mut restored_copy = restored;
 
     for _ in 0..10 {
-        segment_copy.run();
-        restored_copy.run();
+        segment_copy.run(&[]);
+        restored_copy.run(&[]);
     }
 
     // After running more ticks, both should be in the same state

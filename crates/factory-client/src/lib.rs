@@ -286,8 +286,9 @@ impl Client {
         // TODO: Apply incoming drone flights to local segments
 
         // Run local segment simulation
+        // Client doesn't have local power networks, so pass empty slice
         for segment in self.segments.values_mut() {
-            segment.run();
+            segment.run(&[]);
         }
 
         self.current_tick = tick_data.tick;

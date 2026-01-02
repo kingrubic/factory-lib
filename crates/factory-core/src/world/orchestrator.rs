@@ -13,7 +13,7 @@ use crate::execution::{
 };
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{Coordinates, DroneNetworkId, SegmentId, StationId, Ticks};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
 
 use super::segment::Segment;
@@ -60,7 +60,7 @@ struct NetworkOutputs {
 /// segments can run fully in parallel.
 pub struct World {
     segments: Vec<Arc<Mutex<Segment>>>,
-    power_networks: Vec<Arc<Mutex<PowerNetwork>>>,
+    power_networks: Vec<Arc<RwLock<PowerNetwork>>>,
 
     // Drone logistics
     drone_networks: Vec<Arc<Mutex<DroneNetwork>>>,
@@ -129,7 +129,7 @@ impl World {
                 && let Some(network_arc) = self.power_networks.get(network_id.0)
             {
                 network_arc
-                    .lock()
+                    .write()
                     .unwrap()
                     .register_consumer(config.energy_per_tick);
             }
@@ -143,7 +143,7 @@ impl World {
     /// Adds a power network to the world and returns its ID.
     pub fn add_power_network(&mut self, network: PowerNetwork) -> PowerNetworkId {
         let id = PowerNetworkId(self.power_networks.len());
-        self.power_networks.push(Arc::new(Mutex::new(network)));
+        self.power_networks.push(Arc::new(RwLock::new(network)));
         id
     }
 
@@ -153,7 +153,7 @@ impl World {
     }
 
     /// Returns an Arc to a power network for locking.
-    pub fn power_network(&self, id: PowerNetworkId) -> Option<Arc<Mutex<PowerNetwork>>> {
+    pub fn power_network(&self, id: PowerNetworkId) -> Option<Arc<RwLock<PowerNetwork>>> {
         self.power_networks.get(id.0).cloned()
     }
 
@@ -171,7 +171,7 @@ impl World {
     pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
         self.power_networks
             .get(network_id.0)
-            .map(|n| n.lock().unwrap().satisfaction())
+            .map(|n| n.read().unwrap().satisfaction())
             .unwrap_or(crate::power::POWER_SCALE)
     }
 
@@ -441,7 +441,21 @@ impl World {
         let mut segment = segment_arc.lock().unwrap();
         let mut mutation = segment.begin_mutation();
         f(&mut mutation);
-        Some(mutation.commit())
+        let result = mutation.commit();
+
+        // Process power generator removals
+        if let Ok(ref commit_result) = result {
+            for &(network_id, power_output) in &commit_result.power_generators_offline {
+                if let Some(network_arc) = self.power_networks.get(network_id.0) {
+                    network_arc
+                        .read()
+                        .unwrap()
+                        .report_fuel_offline(power_output);
+                }
+            }
+        }
+
+        Some(result)
     }
 
     /// Removes a segment from the world.
@@ -449,6 +463,7 @@ impl World {
     /// This also:
     /// - Removes all cross-segment edges connected to this segment
     /// - Unregisters factory power consumers from power networks
+    /// - Reports online power generators as going offline
     /// - Invalidates the segment ID (future lookups will return None)
     ///
     /// # Warning
@@ -484,20 +499,33 @@ impl World {
             self.dependency_graph.remove_edge(edge_id);
         }
 
-        // Unregister power consumers from the segment's factories
+        // Unregister power consumers and report generators offline
         {
             let segment = self.segments[segment_id.0].lock().unwrap();
             for i in 0..segment.factory_arrays().len() {
                 let factory_id = crate::production::FactoryId::new(i as u32, 0);
-                if let Some(config) = segment.factory_arrays().config(factory_id)
-                    && config.energy_per_tick > 0
-                    && let Some(network_id) = config.network_id
-                    && let Some(network_arc) = self.power_networks.get(network_id.0)
-                {
-                    network_arc
-                        .lock()
-                        .unwrap()
-                        .unregister_consumer(config.energy_per_tick);
+                if let Some(config) = segment.factory_arrays().config(factory_id) {
+                    // Unregister power consumer
+                    if config.energy_per_tick > 0
+                        && let Some(network_id) = config.network_id
+                        && let Some(network_arc) = self.power_networks.get(network_id.0)
+                    {
+                        network_arc
+                            .write()
+                            .unwrap()
+                            .unregister_consumer(config.energy_per_tick);
+                    }
+                    // Report power generator offline
+                    if let Some(power_output) = config.power_output_per_tick
+                        && let Some(network_id) = config.network_id
+                        && segment.factory_arrays().is_online(factory_id)
+                        && let Some(network_arc) = self.power_networks.get(network_id.0)
+                    {
+                        network_arc
+                            .read()
+                            .unwrap()
+                            .report_fuel_offline(power_output);
+                    }
                 }
             }
         }
@@ -558,7 +586,7 @@ impl World {
                 .power_networks
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| n.lock().unwrap().satisfaction_just_became_available())
+                .filter(|(_, n)| n.read().unwrap().satisfaction_just_became_available())
                 .map(|(idx, _)| PowerNetworkId(idx))
                 .collect();
 
@@ -682,7 +710,7 @@ impl World {
         let satisfactions: Vec<u64> = self
             .power_networks
             .iter()
-            .map(|n| n.lock().unwrap().satisfaction())
+            .map(|n| n.read().unwrap().satisfaction())
             .collect();
 
         // Collect cumulative power delivered for exact power accounting
@@ -690,7 +718,7 @@ impl World {
         let power_delivered: Vec<u64> = self
             .power_networks
             .iter()
-            .map(|n| n.lock().unwrap().power_delivered(current_tick))
+            .map(|n| n.write().unwrap().power_delivered(current_tick))
             .collect();
 
         // Clone Arcs for parallel access
@@ -747,10 +775,24 @@ impl World {
             if self.is_parallel() && wave.len() > 1 {
                 self.run_wave_with_pool(&wave, satisfactions, power_delivered);
             } else {
+                // Lock all networks for read access during segment execution
+                let network_guards: Vec<_> = self
+                    .power_networks
+                    .iter()
+                    .map(|n| n.read().unwrap())
+                    .collect();
+                let network_refs: Vec<&PowerNetwork> =
+                    network_guards.iter().map(|g| &**g).collect();
+
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id.0) {
                         let mut segment = segment_arc.lock().unwrap();
-                        Self::prepare_and_run_segment(&mut segment, satisfactions, power_delivered);
+                        Self::prepare_and_run_segment(
+                            &mut segment,
+                            satisfactions,
+                            power_delivered,
+                            &network_refs,
+                        );
                     }
                 }
             }
@@ -768,6 +810,10 @@ impl World {
     }
 
     /// Runs a wave of segments in parallel using the thread pool.
+    ///
+    /// Each job takes read locks on all power networks for atomic fuel capacity
+    /// updates. Since these are read locks, multiple segments can access the
+    /// same network concurrently for atomic operations.
     fn run_wave_with_pool(
         &self,
         wave: &[SegmentId],
@@ -776,6 +822,7 @@ impl World {
     ) {
         let satisfactions = satisfactions.to_vec();
         let power_delivered = power_delivered.to_vec();
+        let networks = self.power_networks.clone();
 
         let jobs: Vec<_> = wave
             .iter()
@@ -783,9 +830,21 @@ impl World {
             .map(|segment_arc| {
                 let satisfactions = satisfactions.clone();
                 let power_delivered = power_delivered.clone();
+                let networks = networks.clone();
                 move || {
+                    // Each job takes read locks on all networks
+                    let network_guards: Vec<_> =
+                        networks.iter().map(|n| n.read().unwrap()).collect();
+                    let network_refs: Vec<&PowerNetwork> =
+                        network_guards.iter().map(|g| &**g).collect();
+
                     let mut segment = segment_arc.lock().unwrap();
-                    Self::prepare_and_run_segment(&mut segment, &satisfactions, &power_delivered);
+                    Self::prepare_and_run_segment(
+                        &mut segment,
+                        &satisfactions,
+                        &power_delivered,
+                        &network_refs,
+                    );
                 }
             })
             .collect();
@@ -876,10 +935,14 @@ impl World {
     ///
     /// Sets network satisfactions, fills station power buffers, emits wake events,
     /// and runs the segment's execution step.
+    ///
+    /// The `networks` slice contains shared references to power networks for
+    /// atomic fuel capacity updates during factory execution.
     pub fn prepare_and_run_segment(
         segment: &mut Segment,
         satisfactions: &[u64],
         power_delivered: &[u64],
+        networks: &[&PowerNetwork],
     ) {
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
@@ -896,7 +959,7 @@ impl World {
                 });
         }
 
-        segment.run();
+        segment.run(networks);
     }
 
     /// Transfers items from cross-segment edge buffers to destination segments.
@@ -980,7 +1043,7 @@ impl World {
             self.generate_power_networks_parallel();
         } else {
             for network_arc in &self.power_networks {
-                network_arc.lock().unwrap().generate(1);
+                network_arc.write().unwrap().generate(1);
             }
         }
     }
@@ -995,7 +1058,7 @@ impl World {
             .map(|network_arc| {
                 let network_arc = Arc::clone(network_arc);
                 move || {
-                    network_arc.lock().unwrap().generate(1);
+                    network_arc.write().unwrap().generate(1);
                 }
             })
             .collect();
@@ -1191,7 +1254,7 @@ mod tests {
         world
             .power_network(power_network_id)
             .unwrap()
-            .lock()
+            .write()
             .unwrap()
             .add_constant_generator(ConstantGeneratorConfig {
                 output_per_tick: 200,

@@ -11,7 +11,7 @@ use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{
     Belt, BeltEndpoints, BeltId, BeltSleepArrays, RouterArrays, RouterId, RouterPortKind, Storage,
 };
-use crate::power::{PowerNetworkId, StationPowerBuffers};
+use crate::power::{PowerNetwork, PowerNetworkId, StationPowerBuffers};
 use crate::production::{FactoryArrays, FactoryId};
 use crate::utils::PackedBitmap;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
@@ -788,7 +788,10 @@ impl Segment {
     /// 6. Process timed wakes for current_tick → set bits
     /// 7. Execute components in topological layers with batching
     /// 8. Clear wake_bitmap
-    pub fn run(&mut self) {
+    ///
+    /// The `networks` parameter allows power-generating factories to report
+    /// online/offline transitions atomically during execution.
+    pub fn run(&mut self, networks: &[&PowerNetwork]) {
         let _span = trace_span!("segment_run", segment_id = self.id.0).entered();
 
         // Check compilation state and dispatch accordingly
@@ -803,27 +806,27 @@ impl Segment {
                     if let Some(ref mut compiled) = self.compiled_state {
                         compiled.resume();
                     }
-                    self.run_compiled();
+                    self.run_compiled(networks);
                     return;
                 }
                 // Still interrupted, skip execution
                 return;
             } else if compiled.is_running() {
                 // Compiled mode: run compiled execution
-                self.run_compiled();
+                self.run_compiled(networks);
                 return;
             }
         }
 
         // Fall through to interpreted execution
-        self.run_interpreted();
+        self.run_interpreted(networks);
     }
 
     /// Interpreted execution mode (per-tick component execution).
     ///
     /// This is the original run() implementation, used when the segment
     /// is not compiled or has been decompiled.
-    fn run_interpreted(&mut self) {
+    fn run_interpreted(&mut self, networks: &[&PowerNetwork]) {
         let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
@@ -851,7 +854,7 @@ impl Segment {
         self.wake_timed_components_to_bitmap();
 
         // 7. Execute components using batched execution
-        self.run_batched();
+        self.run_batched(networks);
 
         // 8. Clear wake_bitmap (fast packed clear)
         self.wake_bitmap.clear();
@@ -869,7 +872,7 @@ impl Segment {
     /// Assumes wake event processing (deferred → pending → timed) has already been done
     /// by run_interpreted() before this is called. This method only does layer execution
     /// with inter-layer wake event flushing.
-    fn run_batched(&mut self) {
+    fn run_batched(&mut self, networks: &[&PowerNetwork]) {
         let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
 
@@ -879,7 +882,7 @@ impl Segment {
         // Layer-by-Layer Execution
         let num_layers = self.batch_schedule.layers.len();
         for layer_idx in 0..num_layers {
-            self.execute_layer(layer_idx, current_tick);
+            self.execute_layer(layer_idx, current_tick, networks);
 
             // After each layer, flush wake events to enable same-tick reactions
             self.flush_pending_wake_events_to_bitmap();
@@ -897,7 +900,12 @@ impl Segment {
     }
 
     /// Execute all components in a single layer using stable step order.
-    pub(super) fn execute_layer(&mut self, layer_idx: usize, current_tick: Ticks) {
+    pub(super) fn execute_layer(
+        &mut self,
+        layer_idx: usize,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+    ) {
         let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
         // Clone the layer to avoid borrow issues
         let layer = match self.batch_schedule.layers.get(layer_idx) {
@@ -906,13 +914,19 @@ impl Segment {
         };
 
         for step in &layer.steps {
-            self.execute_batch_step(step, current_tick, &layer);
+            self.execute_batch_step(step, current_tick, &layer, networks);
             self.flush_pending_wake_events_to_bitmap();
         }
     }
 
     /// Execute a single batch step.
-    fn execute_batch_step(&mut self, step: &BatchStep, current_tick: Ticks, layer: &BatchLayer) {
+    fn execute_batch_step(
+        &mut self,
+        step: &BatchStep,
+        current_tick: Ticks,
+        layer: &BatchLayer,
+        networks: &[&PowerNetwork],
+    ) {
         let _span = tracing::trace_span!("execute_batch_step").entered();
         match *step {
             BatchStep::BeltBatch(idx) => {
@@ -922,7 +936,7 @@ impl Segment {
             }
             BatchStep::FactoryBatch(idx) => {
                 if let Some(batch) = layer.factory_batches.get(idx) {
-                    self.execute_factory_batch_full(batch, current_tick);
+                    self.execute_factory_batch_full(batch, current_tick, networks);
                 }
             }
             BatchStep::RouterBatch(idx) => {
@@ -931,17 +945,22 @@ impl Segment {
                 }
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
-            BatchStep::Scalar(step) => self.run_step_scalar(step, current_tick),
+            BatchStep::Scalar(step) => self.run_step_scalar(step, current_tick, networks),
             BatchStep::SccBlock(idx) => {
                 if let Some(block) = self.batch_schedule.scc_blocks.get(idx).cloned() {
-                    self.execute_scc_block(&block, current_tick);
+                    self.execute_scc_block(&block, current_tick, networks);
                 }
             }
         }
     }
 
     /// Execute an SCC block (cycle in dependency graph).
-    fn execute_scc_block(&mut self, block: &SccBlock, current_tick: Ticks) {
+    fn execute_scc_block(
+        &mut self,
+        block: &SccBlock,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+    ) {
         let _span = tracing::trace_span!("execute_scc_block").entered();
         for step in &block.steps {
             match *step {
@@ -952,7 +971,7 @@ impl Segment {
                 }
                 BatchStep::FactoryBatch(idx) => {
                     if let Some(batch) = block.factory_batches.get(idx) {
-                        self.execute_factory_batch_full(batch, current_tick);
+                        self.execute_factory_batch_full(batch, current_tick, networks);
                     }
                 }
                 BatchStep::RouterBatch(idx) => {
@@ -964,7 +983,7 @@ impl Segment {
                 BatchStep::Scalar(step) => {
                     self.batch_metrics.scc_components_total += 1;
                     self.batch_metrics.scc_components_scalar += 1;
-                    self.run_step_scalar(step, current_tick);
+                    self.run_step_scalar(step, current_tick, networks);
                 }
                 BatchStep::SccBlock(_) => {} // Nested SCC blocks are not expected
             }
@@ -1109,7 +1128,12 @@ impl Segment {
     }
 
     /// Execute a factory batch with runtime classification.
-    fn execute_factory_batch_full(&mut self, batch: &BatchGroup<FactoryId>, current_tick: Ticks) {
+    fn execute_factory_batch_full(
+        &mut self,
+        batch: &BatchGroup<FactoryId>,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+    ) {
         let _span = tracing::trace_span!("execute_factory_batch_full").entered();
         // Filter to only awake factories (check bitmap)
         let awake_factories: Vec<FactoryId> = batch
@@ -1195,14 +1219,14 @@ impl Segment {
         // 5. Runnable (fast-forward) → run scalar
         for &fid in &classified.runnable {
             if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx);
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks);
             }
         }
 
         // 6. I/O blocked → run scalar (may become unblocked mid-tick)
         for &fid in &classified.io_blocked {
             if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx);
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks);
             }
         }
 
@@ -1390,7 +1414,12 @@ impl Segment {
     }
 
     /// Scalar fallback for a single execution step.
-    fn run_step_scalar(&mut self, step: ExecutionStep, current_tick: Ticks) {
+    fn run_step_scalar(
+        &mut self,
+        step: ExecutionStep,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+    ) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
         let idx = match step {
             ExecutionStep::Node(graph_node) => self.graph_node_order_index(graph_node),
@@ -1411,7 +1440,7 @@ impl Segment {
 
         match step {
             ExecutionStep::Node(graph_node) => {
-                self.run_graph_node_scalar(graph_node, current_tick, idx)
+                self.run_graph_node_scalar(graph_node, current_tick, idx, networks)
             }
             ExecutionStep::Belt(belt_id) => self.run_belt_scalar(belt_id, current_tick, idx),
         }
@@ -1446,7 +1475,13 @@ impl Segment {
     // =========================================================================
 
     /// Runs a single node (factory or storage) for scalar fallback.
-    fn run_node_scalar(&mut self, node_id: NodeId, current_tick: Ticks, _order_idx: usize) {
+    fn run_node_scalar(
+        &mut self,
+        node_id: NodeId,
+        current_tick: Ticks,
+        _order_idx: usize,
+        networks: &[&PowerNetwork],
+    ) {
         let _span = tracing::trace_span!("run_node_scalar").entered();
         match node_id {
             NodeId::Factory(factory_id) => {
@@ -1477,6 +1512,7 @@ impl Segment {
                     &mut self.wake_queue,
                     &upstream_targets,
                     &[], // We'll handle downstream wake via bitmap directly
+                    networks,
                 );
 
                 // If produced items, wake downstream belts (same tick)
@@ -1636,16 +1672,22 @@ impl Segment {
 
     /// Runs a single graph node for scalar fallback.
     /// Dispatches to the appropriate handler based on node type.
-    fn run_graph_node_scalar(&mut self, node: GraphNode, current_tick: Ticks, order_idx: usize) {
+    fn run_graph_node_scalar(
+        &mut self,
+        node: GraphNode,
+        current_tick: Ticks,
+        order_idx: usize,
+        networks: &[&PowerNetwork],
+    ) {
         match node {
             GraphNode::Factory(fid) => {
-                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx)
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks)
             }
             GraphNode::Storage(sid) => {
-                self.run_node_scalar(NodeId::Storage(sid), current_tick, order_idx)
+                self.run_node_scalar(NodeId::Storage(sid), current_tick, order_idx, networks)
             }
             GraphNode::StationSlot(g, s) => {
-                self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx)
+                self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx, networks)
             }
             GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx),
         }

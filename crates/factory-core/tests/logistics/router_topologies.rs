@@ -69,7 +69,7 @@ fn test_1_to_n_split() {
 
     // Run simulation
     for _ in 0..1000 {
-        segment.run();
+        segment.run(&[]);
     }
 
     let s0 = count_items(&segment.storages()[1], ITEM_A);
@@ -105,7 +105,7 @@ fn test_n_to_1_merge() {
         .wake(factory_core::logistics::RouterId::new(0, 0));
 
     for _ in 0..1000 {
-        segment.run();
+        segment.run(&[]);
     }
 
     let a = count_items(&segment.storages()[3], ITEM_A);
@@ -146,7 +146,7 @@ fn test_m_to_n_round_robin() {
         .wake(factory_core::logistics::RouterId::new(0, 0));
 
     for _ in 0..1000 {
-        segment.run();
+        segment.run(&[]);
     }
 
     let o0 =
@@ -223,7 +223,7 @@ fn test_manifold_split() {
     }
 
     for _ in 0..2000 {
-        segment.run();
+        segment.run(&[]);
     }
 
     let s1 = count_items(&segment.storages()[1], ITEM_A);
@@ -293,7 +293,7 @@ fn test_manifold_merge() {
     }
 
     for _ in 0..2000 {
-        segment.run();
+        segment.run(&[]);
     }
 
     let a = count_items(&segment.storages()[4], ITEM_A);

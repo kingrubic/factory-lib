@@ -16,7 +16,7 @@
 //! - [`world::validation`](super::validation) - Flow graph analysis and throughput validation
 //! - [`world::segment`](super::segment) - Core Segment struct and interpreted execution
 
-use crate::power::{POWER_SCALE, PowerConsumerId, PowerNetworkId};
+use crate::power::{POWER_SCALE, PowerConsumerId, PowerNetwork, PowerNetworkId};
 use crate::production::FactoryId;
 use factory_types::Energy;
 use std::collections::HashSet;
@@ -347,7 +347,10 @@ impl Segment {
     /// and throughput is validated at compile time).
     ///
     /// Uses batch execution for cache-efficient SoA access.
-    pub(super) fn run_compiled(&mut self) {
+    ///
+    /// The `networks` parameter allows power-generating factories in entry/exit zones
+    /// to report online/offline transitions atomically.
+    pub(super) fn run_compiled(&mut self, networks: &[&PowerNetwork]) {
         let _phase = tracing::trace_span!("run_compiled").entered();
         // Check network satisfaction - if 0, segment makes no progress
         // Wake will come via NetworkPowerRestored event when satisfaction > 0
@@ -372,7 +375,7 @@ impl Segment {
             let _entry_span = tracing::trace_span!("entry_zone").entered();
             for layer_idx in 0..compiled.entry_zone_end {
                 self.wake_layer_components(layer_idx);
-                self.execute_layer(layer_idx, current_tick);
+                self.execute_layer(layer_idx, current_tick, networks);
                 self.flush_pending_wake_events_to_bitmap();
             }
         }
@@ -428,7 +431,7 @@ impl Segment {
             let num_layers = self.batch_schedule().layers.len();
             for layer_idx in compiled.exit_zone_start..num_layers {
                 self.wake_layer_components(layer_idx);
-                self.execute_layer(layer_idx, current_tick);
+                self.execute_layer(layer_idx, current_tick, networks);
                 self.flush_pending_wake_events_to_bitmap();
             }
         }

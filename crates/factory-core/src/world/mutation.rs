@@ -35,7 +35,7 @@ use crate::production::FactoryConfig;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
-    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, RouterId, StorageId, Ticks,
+    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, RouterId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -258,6 +258,10 @@ pub struct CommitResult {
     pub was_decompiled: bool,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
+    /// Power generators that went offline during removal.
+    /// Each tuple is (network_id, power_output).
+    /// The caller (World) should call `report_fuel_offline` for each.
+    pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
 }
 
 impl CommitResult {
@@ -326,6 +330,9 @@ pub struct FactorySpec {
     pub energy_per_tick: Energy,
     /// Power network this factory belongs to.
     pub network_id: Option<PowerNetworkId>,
+    /// Power capacity contributed to network while running (Watts per tick).
+    /// If Some, this factory generates power while mid-cycle.
+    pub power_output_per_tick: Option<Power>,
     /// Ticks per production cycle (must be >= 1).
     pub ticks_per_cycle: Ticks,
     /// Number of input connection slots.
@@ -349,6 +356,7 @@ impl Default for FactorySpec {
             output_products: vec![],
             energy_per_tick: 0,
             network_id: None,
+            power_output_per_tick: None,
             ticks_per_cycle: 1,
             num_inputs: 0,
             num_outputs: 0,
@@ -403,6 +411,12 @@ impl FactorySpec {
         self
     }
 
+    /// Sets power output per tick for power-generating factories.
+    pub fn with_power_output(mut self, power: Power) -> Self {
+        self.power_output_per_tick = Some(power);
+        self
+    }
+
     /// Converts to FactoryConfig for internal use.
     pub(crate) fn to_config(&self) -> FactoryConfig {
         FactoryConfig {
@@ -410,6 +424,7 @@ impl FactorySpec {
             output_products: self.output_products.clone(),
             energy_per_tick: self.energy_per_tick,
             network_id: self.network_id,
+            power_output_per_tick: self.power_output_per_tick,
         }
     }
 }
@@ -860,6 +875,17 @@ impl<'a> SegmentMutation<'a> {
                     }
 
                     // TODO: Extract items from factory input/output connection buffers
+
+                    // Check for power generator going offline
+                    if let Some(config) = segment.factory_arrays().config(id)
+                        && let Some(power_output) = config.power_output_per_tick
+                        && let Some(network_id) = config.network_id
+                        && segment.factory_arrays().is_online(id)
+                    {
+                        result
+                            .power_generators_offline
+                            .push((network_id, power_output));
+                    }
 
                     segment.factory_arrays_mut().remove(id);
                 }

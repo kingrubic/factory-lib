@@ -7,6 +7,7 @@
 use crate::logistics::BufferedInputConnection;
 use crate::power::generator::{ConstantGeneratorConfig, FuelGeneratorConfig, GeneratorArrays};
 use factory_types::{ConstantGeneratorId, FuelGeneratorId, Power, Ticks};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
 pub const POWER_SCALE: u64 = 1024;
@@ -55,6 +56,13 @@ pub struct PowerNetwork {
 
     /// Tick when power_delivered was last updated.
     last_delivery_tick: Ticks,
+
+    // === Fuel Generator Capacity (from power-generating factories) ===
+    /// Fuel generator capacity contributed by power-generating factories.
+    /// Updated atomically by factories with Release ordering.
+    /// Read during power phase with Acquire ordering.
+    /// This allows multiple segments to update the same network concurrently.
+    fuel_capacity: AtomicU64,
 }
 
 impl PowerNetwork {
@@ -71,6 +79,7 @@ impl PowerNetwork {
             previous_satisfaction: 0, // Start at 0 so first generation triggers wake broadcast
             power_delivered: 0,
             last_delivery_tick: 0,
+            fuel_capacity: AtomicU64::new(0),
         }
     }
 
@@ -212,12 +221,36 @@ impl PowerNetwork {
         self.total_consumption
     }
 
+    // === Fuel Capacity Reporting (for power-generating factories) ===
+
+    /// Called by power-generating factories when they start a cycle.
+    /// IMPORTANT: Takes &self (not &mut self) - atomics don't need mutable borrow.
+    /// This allows multiple segments to update the same network concurrently.
+    pub fn report_fuel_online(&self, capacity: Power) {
+        self.fuel_capacity.fetch_add(capacity, Ordering::Release);
+    }
+
+    /// Called by power-generating factories when they go idle.
+    /// IMPORTANT: Takes &self (not &mut self) for concurrent segment access.
+    pub fn report_fuel_offline(&self, capacity: Power) {
+        self.fuel_capacity.fetch_sub(capacity, Ordering::Release);
+    }
+
+    /// Returns the fuel capacity from power-generating factories.
+    /// Called during power phase with Acquire ordering.
+    pub fn fuel_capacity(&self) -> Power {
+        self.fuel_capacity.load(Ordering::Acquire)
+    }
+
     // === Internal ===
 
     /// Recalculates satisfaction ratio from production and consumption.
     ///
     /// Before changing satisfaction, flushes pending power at the old rate.
     /// This ensures exact power accounting for lazy factory evaluation.
+    ///
+    /// Total production includes both constant generators (from self.total_production)
+    /// and fuel capacity from power-generating factories (from self.fuel_capacity).
     fn recalculate_satisfaction(&mut self) {
         // Flush pending power at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
@@ -231,9 +264,12 @@ impl PowerNetwork {
         if self.total_consumption == 0 {
             self.current_satisfaction = POWER_SCALE; // 100% if no consumption
         } else {
+            // Total production = constant generators + fuel from power-generating factories
+            let fuel = self.fuel_capacity.load(Ordering::Acquire);
+            let total_prod = self.total_production + fuel;
             // satisfaction = (production << 10) / consumption, clamped to 1024
             self.current_satisfaction =
-                ((self.total_production << POWER_SHIFT) / self.total_consumption).min(POWER_SCALE);
+                ((total_prod << POWER_SHIFT) / self.total_consumption).min(POWER_SCALE);
         }
 
         // Update min tracking

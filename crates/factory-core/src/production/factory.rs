@@ -210,9 +210,9 @@
 
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
-use crate::power::{POWER_SHIFT, PowerNetworkId};
+use crate::power::{POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
-use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Ticks};
+use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, Ticks};
 
 // === Wake Wheel Constants ===
 const WHEEL_SIZE: usize = 4096; // Power of 2 for fast modulo
@@ -300,6 +300,10 @@ pub struct FactoryConfig {
     pub energy_per_tick: Energy,
     /// Power network this factory belongs to.
     pub network_id: Option<PowerNetworkId>,
+    /// Power capacity contributed to network while running (Watts per tick).
+    /// If Some, this factory generates power while mid-cycle.
+    /// Uses the same network_id as power consumption.
+    pub power_output_per_tick: Option<Power>,
 }
 
 /// SoA layout for factory hot-path execution data.
@@ -343,6 +347,11 @@ pub struct FactoryArrays {
     /// Power delivered by network when factory was last computed.
     /// Used to compute exact power received during sleep via subtraction.
     last_observed_power: Vec<u64>,
+
+    // === POWER GENERATION TRACKING ===
+    /// Whether factory is currently producing power (mid-cycle with power_output_per_tick).
+    /// Only meaningful for factories with power_output_per_tick.is_some().
+    is_online: Vec<bool>,
 
     // === WAKE WHEEL (secondary index for O(k) wake scanning) ===
     /// Timing wheel for efficient per-tick wake scanning.
@@ -406,6 +415,7 @@ impl FactoryArrays {
             self.output_connections[idx] = output_connections;
             self.configs[idx] = config;
             self.last_observed_power[idx] = 0;
+            self.is_online[idx] = false;
             self.dead_count -= 1;
             FactoryId::new(reuse_idx, generation)
         } else {
@@ -424,6 +434,7 @@ impl FactoryArrays {
             self.output_connections.push(output_connections);
             self.configs.push(config);
             self.last_observed_power.push(0);
+            self.is_online.push(false);
             id
         }
     }
@@ -434,8 +445,12 @@ impl FactoryArrays {
     /// Note: This always appends (no slot reuse) since it's used for
     /// restoring serialized state where indices must be preserved.
     ///
+    /// The `is_online` parameter is for power-generating factories that were
+    /// mid-cycle during serialization. Pass `true` if the factory was online.
+    ///
     /// # Panics
     /// Panics if `ticks_per_cycle` is 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_with_state(
         &mut self,
         config: FactoryConfig,
@@ -444,6 +459,7 @@ impl FactoryArrays {
         output_connections: Vec<BufferedOutputConnection>,
         remaining_ticks_in_cycle: Ticks,
         sleep_state: &SleepState,
+        is_online: bool,
     ) -> FactoryId {
         assert!(
             ticks_per_cycle >= 1,
@@ -463,6 +479,7 @@ impl FactoryArrays {
         self.output_connections.push(output_connections);
         self.configs.push(config);
         self.last_observed_power.push(0);
+        self.is_online.push(is_online);
         // Populate wake wheel for deserialized state
         if let Some(wake_tick) = sleep_state.wake_at_tick {
             self.wake_wheel.insert(wake_tick, id);
@@ -645,6 +662,14 @@ impl FactoryArrays {
         }
     }
 
+    /// Returns whether a power-generating factory is currently online.
+    ///
+    /// For non-power-generating factories, this always returns false.
+    #[inline]
+    pub fn is_online(&self, id: FactoryId) -> bool {
+        self.is_online.get(id.idx()).copied().unwrap_or(false)
+    }
+
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
@@ -805,6 +830,10 @@ impl FactoryArrays {
     ///
     /// Wake targets are provided so the factory can emit wake events for
     /// upstream (when consuming inputs) and downstream (when emitting outputs).
+    ///
+    /// The `networks` parameter is used by power-generating factories to report
+    /// online/offline transitions. Takes `&[&PowerNetwork]` (shared references)
+    /// to allow concurrent atomic updates from multiple segments running in parallel.
     #[allow(clippy::too_many_arguments)]
     pub fn run_lazy(
         &mut self,
@@ -815,6 +844,7 @@ impl FactoryArrays {
         wake_queue: &mut WakeQueue,
         upstream_targets: &[ComponentId],
         downstream_targets: &[ComponentId],
+        networks: &[&PowerNetwork],
     ) -> bool {
         // Get state from SoA
         let is_awake = self.is_awake(id);
@@ -899,6 +929,17 @@ impl FactoryArrays {
 
         // Try to start a new cycle
         if !self.can_start_cycle(id, &config.input_requirements, &config.output_products) {
+            // Going IDLE - report offline if power generator was online
+            let idx = id.idx();
+            if let (Some(power_output), Some(network_id)) =
+                (config.power_output_per_tick, config.network_id)
+                && self.is_online[idx]
+            {
+                self.is_online[idx] = false;
+                if let Some(network) = networks.get(network_id.0) {
+                    network.report_fuel_offline(power_output);
+                }
+            }
             // Sleep until woken by input arrival or output drain
             self.clear_scheduled_wake(id);
             self.set_remaining_ticks_in_cycle(id, 0);
@@ -906,6 +947,19 @@ impl FactoryArrays {
         }
 
         self.consume_inputs(id, &config.input_requirements);
+
+        // Starting cycle - report online if power generator was offline
+        let idx = id.idx();
+        if let (Some(power_output), Some(network_id)) =
+            (config.power_output_per_tick, config.network_id)
+            && !self.is_online[idx]
+        {
+            self.is_online[idx] = true;
+            if let Some(network) = networks.get(network_id.0) {
+                network.report_fuel_online(power_output);
+            }
+        }
+
         // Wake upstream: input connections have space now
         for &target in upstream_targets {
             wake_queue.push(WakeEvent::SpaceAvailable { target });
@@ -1120,6 +1174,7 @@ impl FactoryArrays {
             output_products: core.output_products,
             energy_per_tick: 0,
             network_id: None,
+            power_output_per_tick: None,
         };
         self.add(
             config,
@@ -1141,6 +1196,7 @@ impl FactoryArrays {
             output_products: core.output_products,
             energy_per_tick: power.energy_per_tick,
             network_id: Some(power.network_id),
+            power_output_per_tick: None,
         };
         self.add(
             config,
@@ -1894,6 +1950,7 @@ mod tests {
             &mut wake_queue,
             &[],
             &[],
+            &[], // networks - empty for tests without power generation
         );
     }
 
@@ -2193,6 +2250,7 @@ mod tests {
             output_products: vec![],
             energy_per_tick: 0,
             network_id: None,
+            power_output_per_tick: None,
         };
         let sleep_state = SleepState {
             is_awake: false,
@@ -2206,6 +2264,7 @@ mod tests {
             vec![],
             5, // remaining_ticks
             &sleep_state,
+            false, // is_online
         );
 
         // Process the same bucket tick - entry fires because wake_at_tick <= now
@@ -2230,13 +2289,14 @@ mod tests {
             output_products: vec![],
             energy_per_tick: 0,
             network_id: None,
+            power_output_per_tick: None,
         };
         let sleep_state = SleepState {
             is_awake: false,
             wake_at_tick: Some(100), // Overdue
             last_computed_tick: 95,
         };
-        let fid = arrays.add_with_state(config, 10, vec![], vec![], 5, &sleep_state);
+        let fid = arrays.add_with_state(config, 10, vec![], vec![], 5, &sleep_state, false);
 
         // Processing tick 4196 (same bucket as 100: 4196 & 4095 = 100)
         // The entry (100, fid) is due because 100 <= 4196
@@ -2598,6 +2658,7 @@ mod tests {
             &mut wake_queue,
             &[],
             &[],
+            &[],
         );
 
         // remaining should be 80 - 10 = 70
@@ -2632,6 +2693,7 @@ mod tests {
             &mut wake_queue,
             &[],
             &[],
+            &[],
         );
 
         // No progress made due to truncation (need 4 ticks to accumulate 1 effective)
@@ -2664,6 +2726,7 @@ mod tests {
             POWER_SCALE / 4,
             power_delivered,
             &mut wake_queue,
+            &[],
             &[],
             &[],
         );
@@ -2718,6 +2781,7 @@ mod tests {
             current_satisfaction,
             power_delivered,
             &mut wake_queue,
+            &[],
             &[],
             &[],
         );
