@@ -7,7 +7,7 @@ use factory_core::execution::CompilationMode;
 use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
-use factory_core::power::{ConstantGeneratorConfig, PowerNetwork, PowerNetworkId};
+use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
 use factory_core::world::graph::{
@@ -111,9 +111,7 @@ fn sink_factory(
 fn create_power_network(num_factories: usize) -> PowerNetwork {
     let mut network = PowerNetwork::new();
     let capacity = (num_factories as u64 + 1) * ENERGY_PER_TICK * 2;
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: capacity,
-    });
+    network.add_constant_generator(capacity);
     network
 }
 

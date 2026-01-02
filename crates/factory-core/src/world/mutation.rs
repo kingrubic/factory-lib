@@ -260,7 +260,7 @@ pub struct CommitResult {
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
     /// Each tuple is (network_id, power_output).
-    /// The caller (World) should call `report_fuel_offline` for each.
+    /// The caller (World) should call `report_capacity_offline` for each.
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
 }
 

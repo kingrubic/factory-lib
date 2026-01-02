@@ -4,7 +4,7 @@
 //! For unit tests in source files, use `factory_core::utils::test` instead.
 
 use factory_core::logistics::{BufferedInputConnection, BufferedOutputConnection};
-use factory_core::power::{ConstantGeneratorConfig, PowerNetwork, PowerNetworkId};
+use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_types::{ItemBatch, ItemType, Ticks};
 
@@ -89,8 +89,6 @@ pub fn create_power_network(energy_per_tick: u64, num_factories: usize) -> Power
     let mut network = PowerNetwork::new();
     let required = energy_per_tick * num_factories as u64;
     let with_headroom = required + required / 4; // 25% headroom
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: with_headroom,
-    });
+    network.add_constant_generator(with_headroom);
     network
 }

@@ -32,7 +32,7 @@ use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
-use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
+use factory_core::power::PowerNetwork;
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
 use factory_core::world::graph::{
@@ -393,9 +393,7 @@ fn create_segment_power_network(num_factories: usize) -> PowerNetwork {
     let required_power = (num_factories as u64) * ENERGY_PER_TICK;
     let with_headroom = (required_power as f64 * 1.2) as u64;
 
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: with_headroom,
-    });
+    network.add_constant_generator(with_headroom);
     network
 }
 
@@ -416,9 +414,7 @@ fn stress_test_dense_world() {
     let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
     let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
     let mut power_net_3_network = PowerNetwork::new();
-    power_net_3_network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: seg3_power_with_headroom,
-    });
+    power_net_3_network.add_constant_generator(seg3_power_with_headroom);
     let power_net_3 = world.add_power_network(power_net_3_network);
 
     // Build segments

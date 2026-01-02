@@ -450,7 +450,7 @@ impl World {
                     network_arc
                         .read()
                         .unwrap()
-                        .report_fuel_offline(power_output);
+                        .report_capacity_offline(power_output);
                 }
             }
         }
@@ -524,7 +524,7 @@ impl World {
                         network_arc
                             .read()
                             .unwrap()
-                            .report_fuel_offline(power_output);
+                            .report_capacity_offline(power_output);
                     }
                 }
             }
@@ -578,7 +578,7 @@ impl World {
         // =====================================================================
         {
             let _span = info_span!("power_phase").entered();
-            self.generate_power_networks();
+            self.update_power_networks();
 
             // Broadcast wake events for networks where power just became available (0 → >0)
             // Collect network IDs first to avoid borrow conflict
@@ -1027,38 +1027,39 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
-    // Parallel Power Generation
+    // Power Network Updates
     // -------------------------------------------------------------------------
 
-    /// Generates power for all networks, optionally in parallel.
+    /// Updates all power networks for the current tick, optionally in parallel.
     ///
     /// When the thread pool is enabled and there are 2+ networks,
-    /// uses the thread pool to parallelize generation across networks.
-    fn generate_power_networks(&self) {
+    /// uses the thread pool to parallelize updates across networks.
+    fn update_power_networks(&self) {
         if self.power_networks.is_empty() {
             return;
         }
 
+        let current_tick = self.current_tick;
         if self.is_parallel() && self.power_networks.len() >= 2 {
-            self.generate_power_networks_parallel();
+            self.update_power_networks_parallel(current_tick);
         } else {
             for network_arc in &self.power_networks {
-                network_arc.write().unwrap().generate(1);
+                network_arc.write().unwrap().update(current_tick);
             }
         }
     }
 
-    /// Parallel power generation using the thread pool.
+    /// Parallel power network update using the thread pool.
     ///
     /// Each network is assigned to a worker thread via the pool.
-    fn generate_power_networks_parallel(&self) {
+    fn update_power_networks_parallel(&self, current_tick: Ticks) {
         let jobs: Vec<_> = self
             .power_networks
             .iter()
             .map(|network_arc| {
                 let network_arc = Arc::clone(network_arc);
                 move || {
-                    network_arc.write().unwrap().generate(1);
+                    network_arc.write().unwrap().update(current_tick);
                 }
             })
             .collect();
@@ -1077,7 +1078,7 @@ impl Default for World {
 mod tests {
     use super::*;
     use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, RouterArrays};
-    use crate::power::{ConstantGeneratorConfig, PowerNetwork};
+    use crate::power::PowerNetwork;
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::utils::test::{factories_only_segment, powered_source_factory, source_factory};
     use factory_types::ItemBatch;
@@ -1113,9 +1114,7 @@ mod tests {
 
         // Create power network with enough power
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(ConstantGeneratorConfig {
-            output_per_tick: 200, // 200 J per tick
-        });
+        network.add_constant_generator(200); // 200 J per tick
         let power_network_id = world.add_power_network(network);
 
         // Create a factory that requires power
@@ -1256,9 +1255,7 @@ mod tests {
             .unwrap()
             .write()
             .unwrap()
-            .add_constant_generator(ConstantGeneratorConfig {
-                output_per_tick: 200,
-            });
+            .add_constant_generator(200);
 
         // Run another tick - power should be available, factory should wake and produce
         // (satisfaction transitions from 0 to 100%, triggering broadcast wake)
@@ -1298,9 +1295,7 @@ mod tests {
 
         // Create power network for drone energy
         let mut power_network = PowerNetwork::new();
-        power_network.add_constant_generator(ConstantGeneratorConfig {
-            output_per_tick: 1000,
-        });
+        power_network.add_constant_generator(1000);
         let power_network_id = world.add_power_network(power_network);
 
         // Create drone network
@@ -1414,9 +1409,7 @@ mod tests {
 
         // Create power network
         let mut power_network = PowerNetwork::new();
-        power_network.add_constant_generator(ConstantGeneratorConfig {
-            output_per_tick: 1000,
-        });
+        power_network.add_constant_generator(1000);
         let power_network_id = world.add_power_network(power_network);
 
         // Create drone network
@@ -1859,9 +1852,7 @@ mod tests {
 
         // Create power network
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(ConstantGeneratorConfig {
-            output_per_tick: 200,
-        });
+        network.add_constant_generator(200);
         let power_network_id = world.add_power_network(network);
 
         // Create segment with powered factory

@@ -11,7 +11,7 @@ use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
-use factory_core::power::{ConstantGeneratorConfig, POWER_SCALE, PowerNetwork};
+use factory_core::power::{POWER_SCALE, PowerNetwork};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
 use factory_core::world::graph::{
@@ -105,9 +105,7 @@ fn processor_factory(
 /// Creates a power network for a single segment's factories and drones.
 fn create_segment_power_network() -> PowerNetwork {
     let mut network = PowerNetwork::new();
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: 500,
-    });
+    network.add_constant_generator(500);
     network
 }
 

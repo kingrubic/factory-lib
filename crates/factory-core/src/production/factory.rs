@@ -937,7 +937,7 @@ impl FactoryArrays {
             {
                 self.is_online[idx] = false;
                 if let Some(network) = networks.get(network_id.0) {
-                    network.report_fuel_offline(power_output);
+                    network.report_capacity_offline(power_output);
                 }
             }
             // Sleep until woken by input arrival or output drain
@@ -956,7 +956,7 @@ impl FactoryArrays {
         {
             self.is_online[idx] = true;
             if let Some(network) = networks.get(network_id.0) {
-                network.report_fuel_online(power_output);
+                network.report_capacity_online(power_output);
             }
         }
 

@@ -20,7 +20,7 @@ use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
 use factory_core::execution::CompilationMode;
-use factory_core::power::{ConstantGeneratorConfig, PowerNetwork, PowerNetworkId};
+use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::utils::SegmentBuilder;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::{Segment, World};
@@ -480,9 +480,7 @@ fn create_power_network(total_factories: usize) -> PowerNetwork {
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
 
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: with_headroom,
-    });
+    network.add_constant_generator(with_headroom);
     network
 }
 

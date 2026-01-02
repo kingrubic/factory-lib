@@ -4,7 +4,7 @@
 //! This was a bug where belts connected to storage outputs were not woken
 //! when items arrived in storage.
 
-use factory_core::power::{ConstantGeneratorConfig, PowerNetwork};
+use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::ItemType;
@@ -19,9 +19,7 @@ fn storage_to_factory_flow() {
 
     // Add power network
     let mut network = PowerNetwork::new();
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: 1000,
-    });
+    network.add_constant_generator(1000);
     let network_id = world.add_power_network(network);
 
     // Build segment: source -> storage -> sink
@@ -80,9 +78,7 @@ fn storage_buffers_between_factories() {
 
     // Add power network
     let mut network = PowerNetwork::new();
-    network.add_constant_generator(ConstantGeneratorConfig {
-        output_per_tick: 1000,
-    });
+    network.add_constant_generator(1000);
     let network_id = world.add_power_network(network);
 
     // Build segment: fast source -> storage -> slow sink
