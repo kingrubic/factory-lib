@@ -1,3 +1,164 @@
+//! Conveyor belt system for transporting items in FIFO order.
+//!
+//! Belts are the fundamental transport mechanism in the factory simulation, inspired by
+//! Satisfactory's conveyor belt mechanics. They move items at a constant speed, maintaining
+//! gaps between items, and automatically merge adjacent identical stacks.
+//!
+//! # Core Concepts
+//!
+//! ## Belt Structure
+//!
+//! - **Length**: The physical length of the belt in distance units
+//! - **Speed**: How many distance units items move per tick (typically `ITEM_SIZE` for 1 item/tick)
+//! - **FIFO Queue**: Items always move from back to front
+//! - **Gap Tracking**: Belts track distance between items for efficient movement
+//! - **Stack Merging**: Adjacent identical stacks automatically merge when they collide
+//!
+//! ## Item Movement
+//!
+//! Each belt maintains:
+//! - `empty_space_front`: Distance from front of belt to first item (0 = item at front)
+//! - `empty_space_back`: Distance from last item to back of belt
+//! - `items`: Queue of items with distances between them
+//!
+//! Items move forward each tick based on belt speed. When `empty_space_front` reaches 0,
+//! an item is at the front and ready to be removed by downstream components.
+//!
+//! ## Stack Representation
+//!
+//! Items on belts are represented as `Stack` objects:
+//! - `item_type`: The type of item (e.g., iron ore, copper plate)
+//! - `item_count`: Number of items in this stack (typically 1 for belts)
+//! - `multiplicity`: How many identical stacks (for efficient batch representation)
+//!
+//! Internally, belts use `BeltItem` which adds:
+//! - `next_item_dist`: Distance to the next item on the belt
+//! - `group_size`: Size of contiguous group (for batch operations)
+//!
+//! ## Belt Endpoints
+//!
+//! Belts don't store references to inputs/outputs. Instead, they use the `BeltSource` and
+//! `BeltSink` traits, and endpoints are borrowed during execution via `BeltEndpoints`:
+//!
+//! - **BeltSource**: Provides items to the belt's back (e.g., Storage, RouterBuffer, Factory output)
+//! - **BeltSink**: Receives items from the belt's front (e.g., Storage, RouterBuffer, Factory input)
+//!
+//! This design allows belts to connect to any component implementing these traits.
+//!
+//! # Common Usage Patterns
+//!
+//! ## Basic Belt Creation
+//!
+//! ```
+//! use factory_core::logistics::Belt;
+//! use factory_types::ITEM_SIZE;
+//!
+//! // Create a belt that fits 10 items, moving 1 item per tick
+//! let belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+//! ```
+//!
+//! ## Adding Items
+//!
+//! ```
+//! use factory_core::logistics::{Belt, Stack};
+//! use factory_types::ITEM_SIZE;
+//!
+//! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+//!
+//! // Add items to the back of the belt
+//! let success = belt.add_item(Stack::new(1, 1)); // item_type=1, count=1
+//! assert!(success);
+//! ```
+//!
+//! ## Removing Items
+//!
+//! ```
+//! use factory_core::logistics::{Belt, Stack};
+//! use factory_types::ITEM_SIZE;
+//!
+//! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+//! belt.add_item(Stack::new(1, 1));
+//!
+//! // Run the belt until item reaches front
+//! for _ in 0..5 {
+//!     belt.run();
+//! }
+//!
+//! // Check if item is at front
+//! if let Some((stack, dist)) = belt.peek_front_stack() {
+//!     assert_eq!(stack.item_type, 1);
+//!     assert_eq!(dist, 0); // Item is at the front
+//! }
+//!
+//! // Remove the item from front
+//! let removed = belt.remove_item();
+//! assert!(removed.is_some());
+//! ```
+//!
+//! ## Stack Merging
+//!
+//! ```
+//! use factory_core::logistics::{Belt, Stack};
+//! use factory_types::ITEM_SIZE;
+//!
+//! let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+//!
+//! // Add two items of the same type
+//! belt.add_item(Stack::new(1, 5));
+//! belt.add_item(Stack::new(1, 3));
+//!
+//! // Run until they collide
+//! for _ in 0..10 {
+//!     belt.run();
+//! }
+//!
+//! // Stacks merge automatically
+//! assert_eq!(belt.item_count(), 1); // Only 1 stack now
+//! let (stack, _) = belt.peek_front_stack().unwrap();
+//! assert_eq!(stack.item_count, 8); // 5 + 3 = 8
+//! ```
+//!
+//! # Sleep/Wake Behavior
+//!
+//! Belts participate in the segment's lazy evaluation system to skip execution when idle:
+//!
+//! **Sleep Conditions:**
+//! - Empty belt with no input endpoint → Sleep indefinitely
+//! - Items blocked at front with no output endpoint → Sleep indefinitely
+//!
+//! **Wake Events:**
+//! - `WakeEvent::ItemsArrived` - Input endpoint has new items available
+//! - `WakeEvent::SpaceAvailable` - Output endpoint has space for more items
+//! - Timed wake when items are mid-belt (wake when next item reaches front)
+//!
+//! Sleep state is managed externally in `BeltSleepArrays` (SoA layout) for cache efficiency.
+//!
+//! # Integration with Segment Execution
+//!
+//! Belts are executed during the segment's execution phase:
+//! 1. **Classification**: Belts are classified by state (empty, has items, item at front, etc.)
+//! 2. **Batch Execution**: Similar belts are executed in batches for cache efficiency
+//! 3. **Endpoint I/O**: Belts with endpoints borrow input/output references via `BeltEndpoints`
+//! 4. **Wake Events**: After execution, belts dispatch wake events to connected components
+//!
+//! The segment owns all belts in a `Vec<Belt>` and manages their sleep state separately
+//! in `BeltSleepArrays` for optimal memory layout.
+//!
+//! # Performance Considerations
+//!
+//! - **Gap Tracking**: Efficiently handles long empty stretches without per-unit iteration
+//! - **Stack Merging**: Reduces memory by combining identical adjacent stacks
+//! - **Batch Operations**: `BeltItem.group_size` enables processing contiguous items together
+//! - **SoA Sleep State**: Hot execution data (is_awake, wake_at_tick) stored separately for cache efficiency
+//!
+//! # See Also
+//!
+//! - `Stack`: The item representation used by belts
+//! - `BeltSource` / `BeltSink`: Traits for belt endpoints
+//! - `BeltEndpoints`: Borrowed endpoint references for execution
+//! - `BeltSleepArrays`: SoA storage for belt sleep/wake state
+//! - Integration tests in `factory-core/tests/logistics_tests.rs`
+
 use crate::execution::{SleepState, WakeEvent, WakeQueue};
 use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource};

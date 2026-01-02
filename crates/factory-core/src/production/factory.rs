@@ -1,3 +1,213 @@
+//! Factory production system with cycle-based manufacturing and power integration.
+//!
+//! Factories are the core production buildings in the simulation. They consume input items
+//! and energy over a production cycle, then emit output items when the cycle completes.
+//! Factories participate in the lazy evaluation system, sleeping when waiting for inputs,
+//! outputs, or power.
+//!
+//! # Core Concepts
+//!
+//! ## Production Cycle
+//!
+//! Each factory operates in discrete production cycles:
+//!
+//! 1. **Cycle Start**: Factory checks if all input requirements are available
+//!    - If inputs available: Consume items, start production, schedule wake for completion
+//!    - If inputs missing: Sleep until `WakeEvent::ItemsArrived`
+//! 2. **Mid-Cycle**: Factory sleeps until `wake_at_tick` (cycle completion time)
+//! 3. **Cycle Complete**: Factory produces output items
+//!    - If output space available: Emit items, start next cycle
+//!    - If outputs full: Sleep until `WakeEvent::SpaceAvailable`
+//!
+//! The cycle duration is configured via `ticks_per_cycle` in the factory configuration.
+//!
+//! ## Power Integration
+//!
+//! Factories can be powered or unpowered:
+//!
+//! - **Unpowered Factories**: `network_id = None`, run at full speed always
+//! - **Powered Factories**: `network_id = Some(id)`, run at speed determined by power network satisfaction
+//!
+//! Powered factories:
+//! - Consume `energy_per_tick` Joules per tick from their power network
+//! - Production speed scales with network satisfaction ratio (0.0 to 1.0)
+//! - At 50% satisfaction, a 100-tick cycle takes 200 ticks
+//! - Factories don't buffer power locally - they use network ratios directly
+//!
+//! ## Input/Output Connections
+//!
+//! Factories connect to the logistics system via buffered connections:
+//!
+//! - **BufferedInputConnection**: Single-item buffer receiving from belts/routers
+//! - **BufferedOutputConnection**: Single-item buffer sending to belts/routers
+//!
+//! Multiple connections allow factories to:
+//! - Consume multiple input types (e.g., iron + copper → wire)
+//! - Produce multiple output types (e.g., oil refining → multiple products)
+//! - Support redundant inputs/outputs for throughput
+//!
+//! Connections are stored in `FactoryArrays.input_connections` and `output_connections`.
+//!
+//! # Architecture
+//!
+//! ## FactoryArrays (SoA Storage)
+//!
+//! Factories use Structure-of-Arrays (SoA) for cache-efficient execution:
+//!
+//! **Hot Path** (checked every tick):
+//! - `is_awake`: Wake state flag
+//! - `wake_at_tick`: Scheduled wake time
+//! - `remaining_ticks_in_cycle`: Fast-forward capable cycle progress
+//! - `last_computed_tick`: For lazy observation
+//!
+//! **Warm Path** (accessed during cycle start/complete):
+//! - `cycle_wait_ticks`: Adjusted cycle duration
+//! - `input_connections`: Item input buffers
+//! - `output_connections`: Item output buffers
+//!
+//! **Cold Path** (rarely accessed):
+//! - `configs`: `FactoryConfig` (input requirements, output products, power settings)
+//!
+//! This layout keeps hot data contiguous in memory for efficient batch processing.
+//!
+//! ## Wake Wheel Optimization
+//!
+//! For segments with many factories, `FactoryArrays` uses a timing wheel for O(1)
+//! scheduled wake management instead of O(n) scanning. The wheel activates automatically
+//! when factory count exceeds `WAKE_LIST_THRESHOLD` (1024).
+//!
+//! # Common Usage Patterns
+//!
+//! ## Creating a Simple Factory
+//!
+//! ```
+//! use factory_core::production::{FactoryArrays, FactoryConfig};
+//! use factory_types::ItemBatch;
+//!
+//! let mut factory_arrays = FactoryArrays::new();
+//!
+//! // Create a smelter: 1 ore → 1 ingot, 100 ticks per cycle
+//! let config = FactoryConfig {
+//!     input_requirements: vec![ItemBatch { item_type: 1, quantity: 1 }],  // 1 ore
+//!     output_products: vec![ItemBatch { item_type: 2, quantity: 1 }],     // 1 ingot
+//!     energy_per_tick: 0,  // Unpowered
+//!     network_id: None,
+//! };
+//!
+//! let factory_id = factory_arrays.add(config, 100);
+//! ```
+//!
+//! ## Creating a Powered Factory
+//!
+//! ```
+//! use factory_core::production::{FactoryArrays, FactoryConfig};
+//! use factory_types::{ItemBatch, PowerNetworkId};
+//!
+//! let mut factory_arrays = FactoryArrays::new();
+//!
+//! // Create a powered constructor: 2 iron → 1 frame, 40 ticks, 4 MW
+//! let config = FactoryConfig {
+//!     input_requirements: vec![ItemBatch { item_type: 1, quantity: 2 }],
+//!     output_products: vec![ItemBatch { item_type: 3, quantity: 1 }],
+//!     energy_per_tick: 4_000_000,  // 4 MW (4 million Joules per tick)
+//!     network_id: Some(PowerNetworkId::new(0, 0)),
+//! };
+//!
+//! let factory_id = factory_arrays.add(config, 40);
+//! ```
+//!
+//! ## Multi-Input/Output Factory
+//!
+//! ```
+//! use factory_core::production::{FactoryArrays, FactoryConfig};
+//! use factory_types::ItemBatch;
+//!
+//! let mut factory_arrays = FactoryArrays::new();
+//!
+//! // Assembler: 2 iron plate + 1 copper wire → 1 circuit
+//! let config = FactoryConfig {
+//!     input_requirements: vec![
+//!         ItemBatch { item_type: 1, quantity: 2 },  // Iron plate
+//!         ItemBatch { item_type: 2, quantity: 1 },  // Copper wire
+//!     ],
+//!     output_products: vec![
+//!         ItemBatch { item_type: 3, quantity: 1 },  // Circuit
+//!     ],
+//!     energy_per_tick: 0,
+//!     network_id: None,
+//! };
+//!
+//! let factory_id = factory_arrays.add(config, 60);
+//! ```
+//!
+//! ## Adding Input/Output Connections
+//!
+//! Connections are typically added using the segment builder or via direct manipulation:
+//!
+//! ```
+//! use factory_core::production::FactoryArrays;
+//! use factory_core::logistics::BufferedInputConnection;
+//! use factory_types::{BeltId, ItemType};
+//!
+//! let mut factory_arrays = FactoryArrays::new();
+//! // ... create factory with factory_id ...
+//!
+//! // Add an input connection from a belt
+//! let input_conn = BufferedInputConnection::new(
+//!     BeltId::new(0, 0),  // Source belt
+//!     1,                  // Item type
+//! );
+//! factory_arrays.add_input_connection(factory_id, input_conn);
+//! ```
+//!
+//! # Sleep/Wake Behavior
+//!
+//! Factories participate in lazy evaluation to skip idle execution:
+//!
+//! **Sleep Conditions:**
+//! - Waiting for inputs → Sleep until `WakeEvent::ItemsArrived`
+//! - Waiting for output space → Sleep until `WakeEvent::SpaceAvailable`
+//! - Waiting for power → Sleep until `WakeEvent::PowerAvailable`
+//! - Mid-cycle → Sleep until `wake_at_tick` (cycle completion)
+//!
+//! **Wake Events:**
+//! - `WakeEvent::ItemsArrived` - Input buffer received items
+//! - `WakeEvent::SpaceAvailable` - Output buffer has space
+//! - `WakeEvent::PowerAvailable` - Power network satisfaction improved
+//! - Timed wake at cycle completion
+//!
+//! # Integration with Segment Execution
+//!
+//! Factories are executed as part of the segment's execution flow:
+//!
+//! 1. **Wake Processing**: `wake_timed_factories()` processes scheduled wakes
+//! 2. **Execution**: Awake factories attempt to start/complete cycles
+//! 3. **Input Consumption**: Pull items from input connections
+//! 4. **Output Production**: Push items to output connections
+//! 5. **Wake Events**: Dispatch events to connected components (belts, routers)
+//!
+//! The `World` orchestrates power distribution before segment execution:
+//! 1. Power networks generate energy
+//! 2. Energy distributed to segments (into station buffers)
+//! 3. Segments run independently using network satisfaction ratios
+//!
+//! # Performance Considerations
+//!
+//! - **SoA Layout**: Hot execution data stored contiguously for cache efficiency
+//! - **Wake Wheel**: O(1) wake scheduling for large factory counts (>1024)
+//! - **Lazy Evaluation**: Factories only execute when they can make progress
+//! - **Batch Processing**: Similar factories can be processed in batches
+//! - **Power Accounting**: No per-factory power buffers, uses network ratios directly
+//!
+//! # See Also
+//!
+//! - `FactoryArrays`: SoA storage for factories (in this module)
+//! - `FactoryConfig`: Factory configuration data
+//! - `BufferedInputConnection` / `BufferedOutputConnection`: Connection types
+//! - `PowerNetworkId`: Power network identification
+//! - `WakeQueue`: Wake event dispatch system
+//! - Integration tests in `factory-core/tests/production_tests.rs`
+
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
 use crate::power::{POWER_SHIFT, PowerNetworkId};

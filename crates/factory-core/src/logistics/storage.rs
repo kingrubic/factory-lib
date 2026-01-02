@@ -1,3 +1,235 @@
+//! Item storage containers with configurable capacity and stack limits.
+//!
+//! Storage provides flexible item containment with FIFO/LIFO extraction modes, per-item-type
+//! stack limits, and configurable output batch sizes. Storage acts as both a `BeltSource`
+//! and `BeltSink`, allowing it to integrate seamlessly with the belt and router systems.
+//!
+//! # Core Concepts
+//!
+//! ## Storage Structure
+//!
+//! Storage containers manage items in slots, where each slot contains a stack of a single item type:
+//!
+//! - **Capacity**: Maximum number of item slots (not individual items)
+//! - **Stack Limits**: Maximum items per stack (configurable per item type)
+//! - **Mode**: FIFO (first-in-first-out) or LIFO (last-in-first-out) extraction
+//! - **Output Stack Size**: How many items to bundle per stack when extracting
+//!
+//! ## Slot-Based Storage
+//!
+//! Unlike belts which track items with gaps, storage uses a slot-based model:
+//! - Each slot holds one `Stack` (item type + count + multiplicity)
+//! - Slots are stored in a `VecDeque` for efficient front/back access
+//! - Items of the same type can occupy multiple slots if they exceed stack limits
+//! - Partial stacks at slot boundaries are emitted during extraction
+//!
+//! ## Storage Modes
+//!
+//! **FIFO Mode** (default):
+//! - Push items to back
+//! - Pull items from front
+//! - Items are extracted in the order they were added
+//! - Common for queue-like behavior
+//!
+//! **LIFO Mode**:
+//! - Push items to back
+//! - Pull items from back
+//! - Most recently added items are extracted first
+//! - Useful for stack-like behavior
+//!
+//! ## Stack Limits
+//!
+//! Storage enforces maximum stack sizes:
+//! - **Default Limit**: Applied to all item types unless overridden
+//! - **Per-Item Limits**: Custom limits for specific item types via `set_item_stack_limit()`
+//! - When pushing items exceeding the limit, multiple slots are created
+//! - Prevents overly large stacks that could cause throughput issues
+//!
+//! ## Output Stack Size
+//!
+//! The `output_stack_size` controls how items are batched during extraction:
+//! - Default: 1 (compatible with router round-robin distribution)
+//! - Configurable via `set_output_stack_size()`
+//! - Affects `pull_for_belt()` but not direct `pull()` calls
+//! - Smaller sizes enable finer-grained distribution across router outputs
+//!
+//! # Common Usage Patterns
+//!
+//! ## Basic Storage Creation
+//!
+//! ```
+//! use factory_core::logistics::Storage;
+//!
+//! // Create storage with 100 slots, max 64 items per stack
+//! let storage = Storage::new(100, 64);
+//!
+//! assert_eq!(storage.capacity(), 100);
+//! assert_eq!(storage.free_slots(), 100);
+//! assert_eq!(storage.default_stack_limit(), 64);
+//! ```
+//!
+//! ## Adding Items
+//!
+//! ```
+//! use factory_core::logistics::Storage;
+//!
+//! let mut storage = Storage::new(10, 64);
+//!
+//! // Add 100 items of type 1
+//! let leftover = storage.push(1, 100);
+//! assert_eq!(leftover, 0); // All items stored
+//!
+//! // Storage created 2 slots: [64 items] [36 items]
+//! assert_eq!(storage.used_slots(), 2);
+//! assert_eq!(storage.item_count(1), 100);
+//! ```
+//!
+//! ## Removing Items (FIFO)
+//!
+//! ```
+//! use factory_core::logistics::{Storage, StorageMode};
+//!
+//! let mut storage = Storage::new(10, 64);
+//! storage.push(1, 50);
+//! storage.push(2, 30);
+//!
+//! // Pull 2 stacks of size 10 (FIFO mode)
+//! let stacks = storage.pull(2, 10);
+//! assert_eq!(stacks.len(), 2);
+//!
+//! // First stack: 10 items of type 1
+//! assert_eq!(stacks[0].item_type, 1);
+//! assert_eq!(stacks[0].item_count, 10);
+//!
+//! // Second stack: 10 items of type 1
+//! assert_eq!(stacks[1].item_type, 1);
+//! assert_eq!(stacks[1].item_count, 10);
+//!
+//! // 30 items of type 1 remain, plus 30 items of type 2
+//! assert_eq!(storage.item_count(1), 30);
+//! assert_eq!(storage.item_count(2), 30);
+//! ```
+//!
+//! ## LIFO Mode
+//!
+//! ```
+//! use factory_core::logistics::{Storage, StorageMode};
+//!
+//! let mut storage = Storage::new(10, 64);
+//! storage.set_mode(StorageMode::Lifo);
+//!
+//! storage.push(1, 20);
+//! storage.push(2, 15);
+//!
+//! // Pull from back (most recently added)
+//! let stacks = storage.pull(1, 10);
+//! assert_eq!(stacks[0].item_type, 2); // Type 2 was added last
+//! assert_eq!(stacks[0].item_count, 10);
+//! ```
+//!
+//! ## Custom Stack Limits
+//!
+//! ```
+//! use factory_core::logistics::Storage;
+//!
+//! let mut storage = Storage::new(10, 64);
+//!
+//! // Set custom limit for item type 1
+//! storage.set_item_stack_limit(1, 10);
+//!
+//! // Pushing 25 items creates 3 slots: [10] [10] [5]
+//! storage.push(1, 25);
+//! assert_eq!(storage.used_slots(), 3);
+//! ```
+//!
+//! ## Integration with Belts and Routers
+//!
+//! Storage implements `BeltSource` and `BeltSink`, so it can connect to belts:
+//!
+//! ```
+//! use factory_core::logistics::{Storage, Belt, Stack};
+//! use factory_core::logistics::buffer::{BeltSource, BeltSink};
+//! use factory_types::ITEM_SIZE;
+//!
+//! let mut storage = Storage::new(100, 64);
+//! storage.push(1, 50);
+//!
+//! let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+//!
+//! // Pull items from storage to belt
+//! let stacks = storage.pull_for_belt(5);
+//! for stack in stacks {
+//!     belt.add_item(stack);
+//! }
+//! ```
+//!
+//! ## Output Stack Size for Routers
+//!
+//! When feeding routers, use `output_stack_size = 1` for even distribution:
+//!
+//! ```
+//! use factory_core::logistics::Storage;
+//!
+//! let mut storage = Storage::new(100, 64);
+//! storage.set_output_stack_size(1); // Default, but shown for clarity
+//!
+//! storage.push(1, 100);
+//!
+//! // Each pull returns single-item stacks
+//! let stacks = storage.pull_for_belt(10);
+//! assert_eq!(stacks.len(), 10);
+//! for stack in stacks {
+//!     assert_eq!(stack.item_count, 1);
+//! }
+//! ```
+//!
+//! # Integration with Segment Execution
+//!
+//! Storage integrates with the segment's execution system:
+//!
+//! - **As BeltSink**: Belts and routers can push items into storage
+//! - **As BeltSource**: Belts can pull items from storage
+//! - **Wake Events**: Storage doesn't actively wake - connected belts/routers handle flow
+//! - **Capacity Limits**: Storage reports available space via `max_acceptable_stacks()`
+//!
+//! Storage is used as endpoints in the segment graph, typically connected via edges.
+//!
+//! # Performance Considerations
+//!
+//! - **VecDeque**: Efficient front/back access for FIFO/LIFO operations
+//! - **Stack Merging**: Pushes attempt to merge with the back slot when possible
+//! - **Slot Cleanup**: Empty slots are removed automatically during pull operations
+//! - **Partial Stacks**: Emitted at slot boundaries to maintain type homogeneity
+//!
+//! # Common Patterns
+//!
+//! **Buffer between production stages:**
+//! ```text
+//! Factory → Belt → Storage → Belt → Factory
+//! ```
+//!
+//! **Multi-output distribution:**
+//! ```text
+//! Storage → Router → [Belt → Factory 1]
+//!                   [Belt → Factory 2]
+//!                   [Belt → Factory 3]
+//! ```
+//!
+//! **Input aggregation:**
+//! ```text
+//! [Factory 1 → Belt] → Router → Storage → Belt → Factory
+//! [Factory 2 → Belt] ↗
+//! [Factory 3 → Belt] ↗
+//! ```
+//!
+//! # See Also
+//!
+//! - `Stack`: The item representation used in storage slots
+//! - `BeltSource` / `BeltSink`: Traits for belt integration
+//! - `StorageMode`: FIFO vs LIFO extraction modes
+//! - `Router`: For distributing storage outputs to multiple destinations
+//! - Integration tests in `factory-core/tests/logistics_tests.rs`
+
 use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use factory_types::ItemType;
