@@ -2,6 +2,8 @@
 //!
 //! These builders are suitable for use outside of tests, e.g., in game/simulation code.
 
+use std::collections::HashMap;
+
 use crate::logistics::{
     Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
 };
@@ -243,7 +245,7 @@ impl FactoryBuilder {
 // =============================================================================
 
 /// Compact node reference for edge specifications.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeSpec {
     Factory(usize),
     Storage(usize),
@@ -556,6 +558,8 @@ impl RouterConnectionKind {
 pub struct RouterEdgeSpec {
     /// Source: either a node (Factory/Storage) or router index.
     pub from_node: Option<NodeSpec>,
+    /// Source node output index (for node→router edges). If None, uses 0.
+    pub from_node_output_idx: Option<usize>,
     /// Source router index (if source is a router).
     pub from_router: Option<usize>,
     /// Connection kind for the router endpoint.
@@ -564,6 +568,8 @@ pub struct RouterEdgeSpec {
     pub router_idx: usize,
     /// Destination node (if dest is a node).
     pub to_node: Option<NodeSpec>,
+    /// Destination node input index (for router→node edges). If None, auto-assigns.
+    pub to_node_input_idx: Option<usize>,
     /// Destination router connection kind (for router-to-router edges).
     pub to_router_connection: Option<RouterConnectionKind>,
     /// Belt length.
@@ -585,10 +591,12 @@ impl RouterEdgeSpec {
         );
         Self {
             from_node: Some(from),
+            from_node_output_idx: None,
             from_router: None,
             router_connection: connection,
             router_idx,
             to_node: None,
+            to_node_input_idx: None,
             to_router_connection: None,
             belt_length: ITEM_SIZE,
             belt_speed: ITEM_SIZE,
@@ -596,6 +604,7 @@ impl RouterEdgeSpec {
     }
 
     /// Creates an edge from a router output to a node.
+    /// Input index auto-assigns (increments for each call to same factory).
     pub fn router_to_node(
         router_idx: usize,
         connection: RouterConnectionKind,
@@ -607,10 +616,37 @@ impl RouterEdgeSpec {
         );
         Self {
             from_node: None,
+            from_node_output_idx: None,
             from_router: Some(router_idx),
             router_connection: connection,
             router_idx,
             to_node: Some(to),
+            to_node_input_idx: None, // Auto-assign during build
+            to_router_connection: None,
+            belt_length: ITEM_SIZE,
+            belt_speed: ITEM_SIZE,
+        }
+    }
+
+    /// Creates an edge from a router output to a specific node input index.
+    pub fn router_to_node_input(
+        router_idx: usize,
+        connection: RouterConnectionKind,
+        to: NodeSpec,
+        input_idx: usize,
+    ) -> Self {
+        assert!(
+            !connection.is_input(),
+            "router_to_node_input requires an output connection kind"
+        );
+        Self {
+            from_node: None,
+            from_node_output_idx: None,
+            from_router: Some(router_idx),
+            router_connection: connection,
+            router_idx,
+            to_node: Some(to),
+            to_node_input_idx: Some(input_idx), // Explicit index
             to_router_connection: None,
             belt_length: ITEM_SIZE,
             belt_speed: ITEM_SIZE,
@@ -636,10 +672,12 @@ impl RouterEdgeSpec {
         );
         Self {
             from_node: None,
+            from_node_output_idx: None,
             from_router: Some(from_router_idx),
             router_connection: from_connection,
             router_idx: to_router_idx,
             to_node: None,
+            to_node_input_idx: None,
             to_router_connection: Some(to_connection),
             belt_length: ITEM_SIZE,
             belt_speed: ITEM_SIZE,
@@ -914,6 +952,7 @@ impl SegmentBuilder {
     ///
     /// Creates a belt from the router's output to the factory's input.
     /// The belt will be created automatically.
+    /// Input index auto-assigns (increments for each call to the same factory).
     pub fn connect_router_to_factory(
         self,
         router_idx: usize,
@@ -924,6 +963,25 @@ impl SegmentBuilder {
             router_idx,
             connection,
             NodeSpec::Factory(factory_idx),
+        ))
+    }
+
+    /// Connects a router output to a specific factory input index.
+    ///
+    /// Creates a belt from the router's output to the factory's input.
+    /// Use this when you need explicit control over which input index to connect to.
+    pub fn connect_router_to_factory_input(
+        self,
+        router_idx: usize,
+        connection: RouterConnectionKind,
+        factory_idx: usize,
+        input_idx: usize,
+    ) -> Self {
+        self.router_edge(RouterEdgeSpec::router_to_node_input(
+            router_idx,
+            connection,
+            NodeSpec::Factory(factory_idx),
+            input_idx,
         ))
     }
 
@@ -1140,6 +1198,9 @@ impl SegmentBuilder {
                 }
             };
 
+            // Track auto-assigned input indices for each node
+            let mut node_input_counters: HashMap<NodeSpec, usize> = HashMap::new();
+
             // Second pass: Create belts and proper GraphEdges
             for edge_spec in &self.router_edges {
                 let belt_id = segment.add_belt(edge_spec.create_belt());
@@ -1196,16 +1257,17 @@ impl SegmentBuilder {
                     let from_node = edge_spec
                         .from_node
                         .expect("RouterEdgeSpec with input connection must have from_node");
+                    let output_idx = edge_spec.from_node_output_idx.unwrap_or(0);
                     let source = match from_node {
                         NodeSpec::Factory(idx) => GraphConnectionHandle::new(
                             GraphNode::Factory(FactoryId::new(idx as u32, 0)),
                             GraphConnectionKind::Output,
-                            0,
+                            output_idx,
                         ),
                         NodeSpec::Storage(idx) => GraphConnectionHandle::new(
                             GraphNode::Storage(StorageId::new(idx as u32, 0)),
                             GraphConnectionKind::Output,
-                            0,
+                            output_idx,
                         ),
                         NodeSpec::Router(_) => {
                             panic!("Use router_to_router() for Router source nodes")
@@ -1238,16 +1300,25 @@ impl SegmentBuilder {
                         edge_spec.router_connection.to_graph_kind(),
                         port_index,
                     );
+
+                    // Get input index: explicit or auto-assigned
+                    let input_idx = edge_spec.to_node_input_idx.unwrap_or_else(|| {
+                        let counter = node_input_counters.entry(to_node).or_insert(0);
+                        let idx = *counter;
+                        *counter += 1;
+                        idx
+                    });
+
                     let dest = match to_node {
                         NodeSpec::Factory(idx) => GraphConnectionHandle::new(
                             GraphNode::Factory(FactoryId::new(idx as u32, 0)),
                             GraphConnectionKind::Input,
-                            0,
+                            input_idx,
                         ),
                         NodeSpec::Storage(idx) => GraphConnectionHandle::new(
                             GraphNode::Storage(StorageId::new(idx as u32, 0)),
                             GraphConnectionKind::Input,
-                            0,
+                            input_idx,
                         ),
                         NodeSpec::Router(_) => {
                             panic!("Use router_to_router() for Router destination nodes")

@@ -233,15 +233,23 @@ fn scaled(base: usize, divisor: usize) -> usize {
     (base / divisor).max(1)
 }
 
-/// Build a complete production chain segment using SegmentBuilder.
+/// Build a complete production chain segment using SegmentBuilder with routers.
 ///
-/// The segment contains all stages from miners to MF assemblers, with manual
-/// splitting logic for complex resource distribution.
+/// The segment uses routers at each merge/split point for proper load balancing:
+/// - Router 0: Smelters → Plate Constructors (ingot distribution)
+/// - Router 1: Smelters → Rod Constructors (ingot distribution)
+/// - Router 2: Rod Constructors → Screw Constructors (rod distribution)
+/// - Router 3: Rod Constructors → MF Assemblers (rod distribution)
+/// - Router 4: Plate Constructors → RIP Assemblers (plate distribution)
+/// - Router 5: Screw Constructors → RIP Assemblers (screw distribution)
+/// - Router 6: RIP Assemblers → MF Assemblers (RIP distribution)
 fn build_segment(
     segment_id: SegmentId,
     network_id: PowerNetworkId,
     scale_divisor: usize,
 ) -> Segment {
+    use factory_core::utils::RouterConnectionKind;
+
     // Calculate scaled counts
     let num_miners = scaled(MINERS_PER_SEGMENT, scale_divisor);
     let num_smelters = scaled(SMELTERS_PER_SEGMENT, scale_divisor);
@@ -289,116 +297,170 @@ fn build_segment(
     let rip_assemblers: Vec<usize> = (rip_start..rip_start + num_rip_assemblers).collect();
     let mf_assemblers: Vec<usize> = (mf_start..mf_start + num_mf_assemblers).collect();
 
+    // Router indices (allocated sequentially)
+    let router_ingot_to_plates = 0;
+    let router_ingot_to_rods = 1;
+    let router_rods_to_screws = 2;
+    let router_rods_to_mf = 3;
+    let router_plates_to_rip = 4;
+    let router_screws_to_rip = 5;
+    let router_rip_to_mf = 6;
+
     // === Connect miners to smelters 1:1 ===
     builder = builder.connect_pairwise(&miners, &smelters);
 
-    // === Connect smelters to plate/rod constructors (split based on consumption) ===
-    // Smelters are split between plate and rod paths based on consumption:
-    // - Plates need: num_plate_const * 3 ingots/cycle
-    // - Rods need: num_rod_const * 1 ingot/cycle
+    // === Router 0 & 1: Smelters → Plate/Rod Constructors ===
+    // Split smelters between two routers based on consumption ratios
     let ingots_for_plates = num_plate_const * 3;
     let ingots_for_rods = num_rod_const;
     let total_ingots = ingots_for_plates + ingots_for_rods;
     let smelters_for_plates = (num_smelters * ingots_for_plates) / total_ingots.max(1);
-    let smelters_for_rods = num_smelters - smelters_for_plates;
 
-    // Connect up to 3 smelters per plate constructor (inputs 0, 1, 2)
-    let mut smelter_idx = 0;
-    for &plate_idx in &plate_constructors {
-        for input_idx in 0..3 {
-            if smelter_idx >= smelters_for_plates {
-                break;
-            }
-            builder = builder.connect_factories(smelters[smelter_idx], 0, plate_idx, input_idx);
-            smelter_idx += 1;
-        }
-    }
-
-    // Connect smelters to rod constructors (1:1, round-robin)
-    for (i, &rod_idx) in rod_constructors.iter().enumerate() {
-        let smelter_offset = smelters_for_plates + (i % smelters_for_rods.max(1));
-        builder = builder.connect_factories(
-            smelters[smelter_offset.min(num_smelters - 1)],
-            0,
-            rod_idx,
-            0,
+    // Connect first batch of smelters to ingot→plates router (Router 0)
+    for &smelter_idx in smelters.iter().take(smelters_for_plates) {
+        builder = builder.connect_factory_to_router(
+            smelter_idx,
+            router_ingot_to_plates,
+            RouterConnectionKind::RrInput,
         );
     }
 
-    // === Connect rod constructors to screw constructors (split based on consumption) ===
-    // Rod split based on consumption:
-    // - Screws need: num_screw_const * 1 rod/cycle
-    // - MF needs: num_mf_assemblers * 12 rods/cycle
+    // Connect plates router to all plate constructor inputs (3 inputs each)
+    for &plate_idx in &plate_constructors {
+        for _input_idx in 0..3 {
+            builder = builder.connect_router_to_factory(
+                router_ingot_to_plates,
+                RouterConnectionKind::RrOutput,
+                plate_idx,
+            );
+        }
+    }
+
+    // Connect remaining smelters to ingot→rods router (Router 1)
+    for &smelter_idx in smelters.iter().skip(smelters_for_plates) {
+        builder = builder.connect_factory_to_router(
+            smelter_idx,
+            router_ingot_to_rods,
+            RouterConnectionKind::RrInput,
+        );
+    }
+
+    // Connect rods router to all rod constructor inputs
+    for &rod_idx in &rod_constructors {
+        builder = builder.connect_router_to_factory(
+            router_ingot_to_rods,
+            RouterConnectionKind::RrOutput,
+            rod_idx,
+        );
+    }
+
+    // === Router 2 & 3: Rod Constructors → Screw Constructors / MF Assemblers ===
+    // Split rod constructors between two routers based on consumption
     let rods_for_screws = num_screw_const;
     let rods_for_mf = num_mf_assemblers * 12;
     let total_rods = rods_for_screws + rods_for_mf;
     let rod_const_for_screws = (num_rod_const * rods_for_screws) / total_rods.max(1);
-    let rod_const_for_mf = num_rod_const - rod_const_for_screws;
 
-    // Connect rod constructors to screw constructors (1:1)
-    for (i, &screw_idx) in screw_constructors.iter().enumerate() {
-        let rod_idx = rod_constructors[i % rod_const_for_screws.max(1)];
-        builder = builder.connect_factories(rod_idx, 0, screw_idx, 0);
+    // Connect first batch of rod constructors to rod→screws router (Router 2)
+    for &rod_idx in rod_constructors.iter().take(rod_const_for_screws) {
+        builder = builder.connect_factory_to_router(
+            rod_idx,
+            router_rods_to_screws,
+            RouterConnectionKind::RrInput,
+        );
     }
 
-    // === Connect plate + screw constructors to RIP assemblers ===
-    // Each RIP has 3 plate inputs (0,1,2) and 3 screw inputs (3,4,5)
-
-    // Connect up to 3 plate constructors per RIP assembler (inputs 0, 1, 2)
-    let mut plate_idx = 0;
-    for &rip_idx in &rip_assemblers {
-        for input_idx in 0..3 {
-            if plate_idx >= num_plate_const {
-                break;
-            }
-            builder =
-                builder.connect_factories(plate_constructors[plate_idx], 0, rip_idx, input_idx);
-            plate_idx += 1;
-        }
+    // Connect screws router to all screw constructor inputs
+    for &screw_idx in &screw_constructors {
+        builder = builder.connect_router_to_factory(
+            router_rods_to_screws,
+            RouterConnectionKind::RrOutput,
+            screw_idx,
+        );
     }
 
-    // Connect up to 3 screw constructors per RIP assembler (inputs 3, 4, 5)
-    let mut screw_idx = 0;
-    for &rip_idx in &rip_assemblers {
-        for input_offset in 0..3 {
-            if screw_idx >= num_screw_const {
-                break;
-            }
-            builder = builder.connect_factories(
-                screw_constructors[screw_idx],
-                0,
-                rip_idx,
-                3 + input_offset,
+    // Connect remaining rod constructors to rod→MF router (Router 3)
+    for &rod_idx in rod_constructors.iter().skip(rod_const_for_screws) {
+        builder = builder.connect_factory_to_router(
+            rod_idx,
+            router_rods_to_mf,
+            RouterConnectionKind::RrInput,
+        );
+    }
+
+    // Connect MF rod router to MF assembler rod inputs (12 inputs each, indices 3..15)
+    for &mf_idx in &mf_assemblers {
+        for input_idx in 3..15 {
+            builder = builder.connect_router_to_factory_input(
+                router_rods_to_mf,
+                RouterConnectionKind::RrOutput,
+                mf_idx,
+                input_idx,
             );
-            screw_idx += 1;
         }
     }
 
-    // === Connect RIP assemblers + rod constructors to MF assemblers ===
-    // Each MF has 3 RIP inputs (0,1,2) and 12 rod inputs (3..15)
+    // === Router 4: Plate Constructors → RIP Assemblers ===
+    // Connect all plate constructors to plates router
+    for &plate_idx in &plate_constructors {
+        builder = builder.connect_factory_to_router(
+            plate_idx,
+            router_plates_to_rip,
+            RouterConnectionKind::RrInput,
+        );
+    }
 
-    // Connect up to 3 RIP assemblers per MF assembler (inputs 0, 1, 2)
-    let mut rip_idx = 0;
+    // Connect plates router to RIP assembler plate inputs (3 inputs each, indices 0,1,2)
+    for &rip_idx in &rip_assemblers {
+        for _input_idx in 0..3 {
+            builder = builder.connect_router_to_factory(
+                router_plates_to_rip,
+                RouterConnectionKind::RrOutput,
+                rip_idx,
+            );
+        }
+    }
+
+    // === Router 5: Screw Constructors → RIP Assemblers ===
+    // Connect all screw constructors to screws router
+    for &screw_idx in &screw_constructors {
+        builder = builder.connect_factory_to_router(
+            screw_idx,
+            router_screws_to_rip,
+            RouterConnectionKind::RrInput,
+        );
+    }
+
+    // Connect screws router to RIP assembler screw inputs (3 inputs each, indices 3,4,5)
+    for &rip_idx in &rip_assemblers {
+        for _input_offset in 0..3 {
+            builder = builder.connect_router_to_factory(
+                router_screws_to_rip,
+                RouterConnectionKind::RrOutput,
+                rip_idx,
+            );
+        }
+    }
+
+    // === Router 6: RIP Assemblers → MF Assemblers ===
+    // Connect all RIP assemblers to RIP router
+    for &rip_idx in &rip_assemblers {
+        builder = builder.connect_factory_to_router(
+            rip_idx,
+            router_rip_to_mf,
+            RouterConnectionKind::RrInput,
+        );
+    }
+
+    // Connect RIP router to MF assembler RIP inputs (3 inputs each, indices 0,1,2)
     for &mf_idx in &mf_assemblers {
         for input_idx in 0..3 {
-            if rip_idx >= num_rip_assemblers {
-                break;
-            }
-            builder = builder.connect_factories(rip_assemblers[rip_idx], 0, mf_idx, input_idx);
-            rip_idx += 1;
-        }
-    }
-
-    // Connect up to 12 rod constructors per MF assembler (inputs 3..15)
-    let mut rod_mf_idx = 0;
-    for &mf_idx in &mf_assemblers {
-        for input_offset in 0..12 {
-            if rod_mf_idx >= rod_const_for_mf {
-                break;
-            }
-            let rod_idx = rod_constructors[rod_const_for_screws + rod_mf_idx];
-            builder = builder.connect_factories(rod_idx, 0, mf_idx, 3 + input_offset);
-            rod_mf_idx += 1;
+            builder = builder.connect_router_to_factory_input(
+                router_rip_to_mf,
+                RouterConnectionKind::RrOutput,
+                mf_idx,
+                input_idx,
+            );
         }
     }
 
