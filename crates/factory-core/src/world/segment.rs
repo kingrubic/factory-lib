@@ -8,7 +8,7 @@ use crate::execution::{
 };
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::connection_buffer::ConnectionBufferArrays;
+use crate::logistics::connection_buffer::{BufferRef, ConnectionBufferArrays};
 use crate::logistics::{
     Belt, BeltEndpoints, BeltId, BeltSleepArrays, RouterArrays, RouterId, RouterPortKind, Storage,
 };
@@ -1528,8 +1528,8 @@ impl Segment {
                 // Get power delivered for this factory's network
                 let power_delivered = self.factory_power_delivered(factory_id);
 
-                // Run the factory with satisfaction-based efficiency
-                let produced = self.factory_arrays.run_lazy(
+                // Run the factory with satisfaction-based efficiency using pool-based I/O
+                let produced = self.factory_arrays.run_lazy_with_pool(
                     factory_id,
                     current_tick,
                     satisfaction,
@@ -1538,6 +1538,7 @@ impl Segment {
                     &upstream_targets,
                     &[], // We'll handle downstream wake via bitmap directly
                     networks,
+                    &mut self.connection_buffers,
                 );
 
                 // If produced items, wake downstream belts (same tick)
@@ -1589,14 +1590,59 @@ impl Segment {
         let graph_edge = graph_edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
 
         let endpoints = if let Some(ref edge) = graph_edge {
-            endpoints_for_graph_edge(
-                edge,
-                self.id,
-                &mut self.factory_arrays,
-                &mut self.storages,
-                &mut self.station_arrays,
-                &mut self.router_arrays,
-            )
+            // Router edges still use the old method because router execution
+            // uses RouterArrays.input_buffers/output_buffers, not the pool.
+            // TODO: Migrate router buffers to pool for full unification.
+            if edge.involves_router() {
+                endpoints_for_graph_edge(
+                    edge,
+                    self.id,
+                    &mut self.factory_arrays,
+                    &mut self.storages,
+                    &mut self.station_arrays,
+                    &mut self.router_arrays,
+                )
+            } else {
+                // Check if pool buffers are valid AND if factories are configured to use them.
+                // This ensures belts and factories use the same method (pool vs fallback).
+                // If a factory is involved but doesn't have buffer_ids populated, we must
+                // fall back to the old method for belts too, otherwise items go to pool
+                // but factories read from old connections.
+                let pool_valid = match (edge.from_buffer, edge.to_buffer) {
+                    (BufferRef::Pool(id), _) => self.connection_buffers.is_valid(id),
+                    (_, BufferRef::Pool(id)) => self.connection_buffers.is_valid(id),
+                    _ => true, // Storage-to-Storage doesn't use pool
+                };
+
+                // Check if any involved factories have buffer IDs populated
+                let factories_use_pool = match (&edge.from.node, &edge.to.node) {
+                    (GraphNode::Factory(fid), _) => {
+                        !self.factory_arrays.output_buffer_ids(*fid).is_empty()
+                    }
+                    (_, GraphNode::Factory(fid)) => {
+                        !self.factory_arrays.input_buffer_ids(*fid).is_empty()
+                    }
+                    _ => true, // No factories involved, pool is fine
+                };
+
+                if pool_valid && factories_use_pool {
+                    endpoints_for_graph_edge_from_pool(
+                        edge,
+                        &mut self.connection_buffers,
+                        &mut self.storages,
+                    )
+                } else {
+                    // Fall back to old method for backward compatibility
+                    endpoints_for_graph_edge(
+                        edge,
+                        self.id,
+                        &mut self.factory_arrays,
+                        &mut self.storages,
+                        &mut self.station_arrays,
+                        &mut self.router_arrays,
+                    )
+                }
+            }
         } else {
             BeltEndpoints {
                 input: None,
@@ -3326,6 +3372,50 @@ fn storage_pair_endpoints<'a>(
 // =============================================================================
 // GraphEdge-based endpoint resolution (unified router support)
 // =============================================================================
+
+/// Simplified endpoint resolution using the shared buffer pool.
+///
+/// This function resolves belt endpoints in ~15 lines instead of 200+ by using
+/// the `BufferRef` stored in `GraphEdge.from_buffer` and `to_buffer`. All buffers
+/// (except Storage which acts as direct source/sink) are looked up from the
+/// `ConnectionBufferArrays` pool.
+///
+/// Storage nodes are special: they act as direct BeltSource/BeltSink without
+/// a buffer wrapper, so they use `BufferRef::Storage(StorageId)`.
+fn endpoints_for_graph_edge_from_pool<'a>(
+    edge: &GraphEdge,
+    pool: &'a mut ConnectionBufferArrays,
+    storages: &'a mut [Storage],
+) -> BeltEndpoints<'a> {
+    match (edge.from_buffer, edge.to_buffer) {
+        // Both in pool - need safe pair access
+        (BufferRef::Pool(from_id), BufferRef::Pool(to_id)) => {
+            let (source, sink) = pool.get_pair_mut(from_id, to_id);
+            BeltEndpoints {
+                input: source.map(|b| b as &mut dyn BeltSource),
+                output: sink.map(|b| b as &mut dyn BeltSink),
+            }
+        }
+        // Both storage - need safe pair access
+        (BufferRef::Storage(from_id), BufferRef::Storage(to_id)) => {
+            storage_pair_endpoints(storages, from_id, to_id)
+        }
+        // Pool -> Storage - disjoint borrows
+        (BufferRef::Pool(from_id), BufferRef::Storage(to_id)) => BeltEndpoints {
+            input: pool.source_mut(from_id),
+            output: storages
+                .get_mut(to_id.idx())
+                .map(|s| s as &mut dyn BeltSink),
+        },
+        // Storage -> Pool - disjoint borrows
+        (BufferRef::Storage(from_id), BufferRef::Pool(to_id)) => BeltEndpoints {
+            input: storages
+                .get_mut(from_id.idx())
+                .map(|s| s as &mut dyn BeltSource),
+            output: pool.sink_mut(to_id),
+        },
+    }
+}
 
 /// Helper to build endpoints for a belt based on GraphEdge connections.
 ///

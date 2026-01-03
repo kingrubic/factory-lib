@@ -1042,6 +1042,183 @@ impl FactoryArrays {
         true
     }
 
+    /// Lazy execution using the shared buffer pool for I/O operations.
+    ///
+    /// This is the future-facing version that uses `ConnectionBufferArrays`
+    /// instead of per-factory connection storage. It enables the simplified
+    /// `endpoints_for_graph_edge` implementation.
+    ///
+    /// Falls back to old connection-based I/O if buffer IDs are not populated
+    /// (for backward compatibility with tests that don't use SegmentBuilder).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_lazy_with_pool(
+        &mut self,
+        id: FactoryId,
+        current_tick: Ticks,
+        satisfaction: u64,
+        network_power_delivered: u64,
+        wake_queue: &mut WakeQueue,
+        upstream_targets: &[ComponentId],
+        downstream_targets: &[ComponentId],
+        networks: &[&PowerNetwork],
+        pool: &mut ConnectionBufferArrays,
+    ) -> bool {
+        // Check if pool buffers are available. If not, fall back to old method.
+        // This happens when factories are created without using SegmentBuilder.
+        let use_pool =
+            !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty();
+
+        if !use_pool {
+            return self.run_lazy(
+                id,
+                current_tick,
+                satisfaction,
+                network_power_delivered,
+                wake_queue,
+                upstream_targets,
+                downstream_targets,
+                networks,
+            );
+        }
+
+        // Get state from SoA
+        let is_awake = self.is_awake(id);
+        let wake_at_tick = self.wake_at_tick(id);
+        let mut remaining = self.remaining_ticks_in_cycle(id);
+
+        // Fast path 1: mid-cycle sleeping until a specific tick
+        if !is_awake
+            && remaining > 0
+            && let Some(wake_tick) = wake_at_tick
+            && current_tick < wake_tick
+        {
+            return false; // Mid-cycle, skip execution until wake tick
+        }
+
+        // Fast path 2: idle, waiting for event (inputs/outputs)
+        if !is_awake && remaining == 0 && wake_at_tick.is_none() {
+            return false; // Idle, waiting for wake event
+        }
+
+        // Fast-forward remaining_ticks_in_cycle using exact power accounting.
+        let was_mid_cycle = remaining > 0;
+        if remaining > 0 {
+            let last_observed = self.last_observed_power(id);
+            let power_received = network_power_delivered.saturating_sub(last_observed);
+            let effective_elapsed = power_received >> POWER_SHIFT;
+            remaining = remaining.saturating_sub(effective_elapsed);
+        }
+
+        // Clear awake flag (we're processing now)
+        self.clear_awake(id);
+        self.mark_computed(id, current_tick);
+        self.set_last_observed_power(id, network_power_delivered);
+
+        // Get config for cycle operations
+        let config = match self.config(id) {
+            Some(c) => c.clone(),
+            None => {
+                self.set_remaining_ticks_in_cycle(id, remaining);
+                return false;
+            }
+        };
+
+        // If we fast-forwarded to completion, emit outputs
+        if was_mid_cycle && remaining == 0 {
+            self.emit_outputs_to_pool(id, &config.output_products, pool);
+            for &target in downstream_targets {
+                wake_queue.push(WakeEvent::ItemsArrived { target });
+            }
+            self.clear_scheduled_wake(id);
+            self.set_remaining_ticks_in_cycle(id, 0);
+            self.schedule_wake(id, current_tick + 1);
+            return true;
+        }
+
+        if remaining > 0 {
+            // Scale current tick's work by satisfaction
+            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+            remaining = remaining.saturating_sub(tick_progress);
+
+            if remaining == 0 {
+                // Cycle completes; push products to outputs
+                self.emit_outputs_to_pool(id, &config.output_products, pool);
+                for &target in downstream_targets {
+                    wake_queue.push(WakeEvent::ItemsArrived { target });
+                }
+                self.clear_scheduled_wake(id);
+                self.set_remaining_ticks_in_cycle(id, 0);
+                self.schedule_wake(id, current_tick + 1);
+                return true;
+            } else {
+                // Still mid-cycle: sleep until cycle completes
+                self.schedule_wake(id, current_tick + remaining);
+                self.set_remaining_ticks_in_cycle(id, remaining);
+                return false;
+            }
+        }
+
+        // Try to start a new cycle using pool
+        if !self.can_start_cycle_from_pool(
+            id,
+            &config.input_requirements,
+            &config.output_products,
+            pool,
+        ) {
+            // Going IDLE - report offline if power generator was online
+            let idx = id.idx();
+            if let (Some(power_output), Some(network_id)) =
+                (config.power_output_per_tick, config.network_id)
+                && self.is_online[idx]
+            {
+                self.is_online[idx] = false;
+                if let Some(network) = networks.get(network_id.0) {
+                    network.report_capacity_offline(power_output);
+                }
+            }
+            // Sleep until woken by input arrival or output drain
+            self.clear_scheduled_wake(id);
+            self.set_remaining_ticks_in_cycle(id, 0);
+            return false;
+        }
+
+        self.consume_inputs_from_pool(id, &config.input_requirements, pool);
+
+        // Starting cycle - report online if power generator was offline
+        let idx = id.idx();
+        if let (Some(power_output), Some(network_id)) =
+            (config.power_output_per_tick, config.network_id)
+            && !self.is_online[idx]
+        {
+            self.is_online[idx] = true;
+            if let Some(network) = networks.get(network_id.0) {
+                network.report_capacity_online(power_output);
+            }
+        }
+
+        // Wake upstream: input connections have space now
+        for &target in upstream_targets {
+            wake_queue.push(WakeEvent::SpaceAvailable { target });
+        }
+
+        remaining = self.cycle_wait_ticks(id);
+
+        if remaining == 0 {
+            // 1-tick cycle: emit immediately
+            self.emit_outputs_to_pool(id, &config.output_products, pool);
+            for &target in downstream_targets {
+                wake_queue.push(WakeEvent::ItemsArrived { target });
+            }
+            self.clear_scheduled_wake(id);
+        } else {
+            // Multi-tick cycle: sleep until near completion
+            self.schedule_wake(id, current_tick + remaining);
+        }
+
+        self.set_remaining_ticks_in_cycle(id, remaining);
+        true
+    }
+
     /// Checks if a factory can start a new production cycle.
     /// Returns true if inputs are available and outputs have space.
     ///

@@ -134,8 +134,9 @@ fn factories_are_awake_only_when_needed() {
     let segment = build_production_segment(network_id);
     let segment_id = world.add_segment(segment);
 
-    // Run a few ticks to let the system stabilize
-    for _ in 0..20 {
+    // Run enough ticks to let the system stabilize and produce items
+    // With 5-tick cycles and multiple hops, production takes ~30+ ticks to reach storage
+    for _ in 0..50 {
         world.run();
     }
 
