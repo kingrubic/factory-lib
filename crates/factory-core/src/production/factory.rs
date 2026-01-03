@@ -209,7 +209,9 @@
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
-use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, ConnectionBufferId};
+use crate::logistics::{
+    BufferedInputConnection, BufferedOutputConnection, ConnectionBufferArrays, ConnectionBufferId,
+};
 use crate::power::{POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
 use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, Ticks};
@@ -1174,6 +1176,194 @@ impl FactoryArrays {
                 if remaining == 0 {
                     break;
                 }
+
+                if !connection.can_take_item_type(product.item_type) {
+                    continue;
+                }
+
+                let capacity = connection.max_acceptable_item_count() as u32;
+                if capacity == 0 {
+                    continue;
+                }
+
+                let mut to_give = remaining.min(capacity);
+                while to_give > 0 {
+                    let chunk = to_give.min(u16::MAX as u32) as u16;
+                    let leftover = connection.inc_item_count(product.item_type, chunk);
+                    let added = chunk as u32 - leftover as u32;
+                    remaining = remaining.saturating_sub(added);
+                    to_give = to_give.saturating_sub(added);
+
+                    if leftover > 0 {
+                        break;
+                    }
+                }
+            }
+
+            debug_assert!(
+                remaining == 0,
+                "outputs were validated before emitting; unexpected blockage"
+            );
+        }
+    }
+
+    // === Pool-based methods ===
+    // These methods use the shared ConnectionBufferArrays pool instead of
+    // per-factory connection storage. They are the future-facing API that
+    // enables simplified endpoint resolution.
+
+    /// Checks if a factory can start a new cycle using buffers from the pool.
+    ///
+    /// Returns true if inputs are available in pool buffers and outputs have space.
+    pub fn can_start_cycle_from_pool(
+        &self,
+        id: FactoryId,
+        input_requirements: &[ItemBatch],
+        output_products: &[ItemBatch],
+        pool: &ConnectionBufferArrays,
+    ) -> bool {
+        // Get buffer IDs
+        let input_ids = self.input_buffer_ids(id);
+        let output_ids = self.output_buffer_ids(id);
+
+        // Aggregate requirements by item type
+        let mut required_by_type: [(ItemType, u32); 8] = [(0, 0); 8];
+        let mut required_count = 0usize;
+
+        for req in input_requirements {
+            if let Some(entry) = required_by_type[..required_count]
+                .iter_mut()
+                .find(|(t, _)| *t == req.item_type)
+            {
+                entry.1 += req.quantity;
+            } else if required_count < 8 {
+                required_by_type[required_count] = (req.item_type, req.quantity);
+                required_count += 1;
+            }
+        }
+
+        // Check inputs available
+        for &(item_type, needed) in &required_by_type[..required_count] {
+            let available: u32 = input_ids
+                .iter()
+                .filter_map(|&id| pool.get(id))
+                .filter_map(|buf| buf.as_input())
+                .filter(|c| c.current_item_type() == Some(item_type))
+                .map(|c| c.buffered_item_count() as u32)
+                .sum();
+            if available < needed {
+                return false;
+            }
+        }
+
+        // Aggregate output products by item type
+        let mut produced_by_type: [(ItemType, u32); 8] = [(0, 0); 8];
+        let mut produced_count = 0usize;
+
+        for product in output_products {
+            if let Some(entry) = produced_by_type[..produced_count]
+                .iter_mut()
+                .find(|(t, _)| *t == product.item_type)
+            {
+                entry.1 += product.quantity;
+            } else if produced_count < 8 {
+                produced_by_type[produced_count] = (product.item_type, product.quantity);
+                produced_count += 1;
+            }
+        }
+
+        // Check output space
+        for &(item_type, quantity) in &produced_by_type[..produced_count] {
+            let capacity: u32 = output_ids
+                .iter()
+                .filter_map(|&id| pool.get(id))
+                .filter_map(|buf| buf.as_output())
+                .filter(|c| c.can_take_item_type(item_type))
+                .map(|c| c.max_acceptable_item_count() as u32)
+                .sum();
+            if capacity < quantity {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// Consumes input items from the factory's buffers in the pool.
+    pub fn consume_inputs_from_pool(
+        &self,
+        id: FactoryId,
+        input_requirements: &[ItemBatch],
+        pool: &mut ConnectionBufferArrays,
+    ) {
+        let input_ids = self.input_buffer_ids(id);
+
+        for req in input_requirements {
+            let mut remaining = req.quantity;
+            for &buffer_id in input_ids {
+                if remaining == 0 {
+                    break;
+                }
+
+                let Some(buffer) = pool.get_mut(buffer_id) else {
+                    continue;
+                };
+                let Some(connection) = buffer.as_input_mut() else {
+                    continue;
+                };
+
+                if connection.current_item_type() != Some(req.item_type) {
+                    continue;
+                }
+
+                let available = connection.buffered_item_count() as u32;
+                if available == 0 {
+                    continue;
+                }
+
+                let mut to_take = available.min(remaining);
+                while to_take > 0 {
+                    let chunk = to_take.min(u16::MAX as u32) as u16;
+                    let leftover = connection.dec_item_count(chunk);
+                    let removed = chunk as u32 - leftover as u32;
+                    remaining = remaining.saturating_sub(removed);
+                    to_take = to_take.saturating_sub(removed);
+
+                    if leftover > 0 {
+                        break;
+                    }
+                }
+            }
+
+            debug_assert!(
+                remaining == 0,
+                "inputs were validated before consuming; unexpected shortage"
+            );
+        }
+    }
+
+    /// Emits output products to the factory's buffers in the pool.
+    pub fn emit_outputs_to_pool(
+        &self,
+        id: FactoryId,
+        output_products: &[ItemBatch],
+        pool: &mut ConnectionBufferArrays,
+    ) {
+        let output_ids = self.output_buffer_ids(id);
+
+        for product in output_products {
+            let mut remaining = product.quantity;
+            for &buffer_id in output_ids {
+                if remaining == 0 {
+                    break;
+                }
+
+                let Some(buffer) = pool.get_mut(buffer_id) else {
+                    continue;
+                };
+                let Some(connection) = buffer.as_output_mut() else {
+                    continue;
+                };
 
                 if !connection.can_take_item_type(product.item_type) {
                     continue;
