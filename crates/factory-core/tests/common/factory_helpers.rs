@@ -3,9 +3,9 @@
 //! These provide convenient factory configurations commonly used in tests.
 //! For unit tests in source files, use `factory_core::utils::test` instead.
 
-use factory_core::logistics::{BufferedInputConnection, BufferedOutputConnection};
 use factory_core::power::{PowerNetwork, PowerNetworkId};
-use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use factory_core::production::factory::FactoryConfig;
+use factory_core::production::{FactoryArrays, FactoryId};
 use factory_types::{ItemBatch, ItemType, Ticks};
 
 /// Creates a source factory with two outputs (for splitting to two processors).
@@ -19,24 +19,18 @@ pub fn source_factory_dual_output(
     energy_per_tick: u64,
     network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![],
-            input_connections: vec![],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity,
             }],
-            output_connections: vec![
-                BufferedOutputConnection::new(20, 1, None),
-                BufferedOutputConnection::new(20, 1, None),
-            ],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 
@@ -52,8 +46,8 @@ pub fn processor_factory_dual_input(
     energy_per_tick: u64,
     network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![
                 ItemBatch {
                     item_type: input1_type,
@@ -64,21 +58,15 @@ pub fn processor_factory_dual_input(
                     quantity: 1,
                 },
             ],
-            input_connections: vec![
-                BufferedInputConnection::new(20, None),
-                BufferedInputConnection::new(20, None),
-            ],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity: 1,
             }],
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 

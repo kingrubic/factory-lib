@@ -9,10 +9,10 @@
 //! This should trigger a bug in the belt code under certain conditions.
 
 use factory_core::logistics::{
-    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, ConnectionBufferArrays, RouterArrays, Storage,
 };
-use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId};
+use factory_core::production::factory::FactoryConfig;
+use factory_core::production::{FactoryArrays, FactoryId};
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
@@ -111,17 +111,19 @@ fn build_dense_segment() -> Segment {
         let input_buffer = pool.allocate_input(20, Some(vec![item_type]));
         processor_input_buffers.push(input_buffer);
 
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type,
-                quantity: 1,
-            }],
-            // Batch execution uses old connections for factory I/O
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        });
+        factory_arrays.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![],
+                output_products: vec![ItemBatch {
+                    item_type,
+                    quantity: 1,
+                }],
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            CYCLE_TICKS,
+        );
     }
 
     // Allocate output buffer for processor (for belt endpoints)
@@ -135,21 +137,19 @@ fn build_dense_segment() -> Segment {
         })
         .collect();
 
-    // Batch execution uses old connections for factory I/O
-    let input_connections: Vec<BufferedInputConnection> = (1..=NUM_PRODUCERS as u16)
-        .map(|item_type| BufferedInputConnection::new(20, Some(vec![item_type])))
-        .collect();
-
-    let processor_id = factory_arrays.add_factory(FactoryCoreParams {
-        input_requirements,
-        input_connections,
-        output_products: vec![ItemBatch {
-            item_type: 100, // Output item
-            quantity: 1,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-        ticks_per_cycle: CYCLE_TICKS,
-    });
+    let processor_id = factory_arrays.add_from_config(
+        FactoryConfig {
+            input_requirements,
+            output_products: vec![ItemBatch {
+                item_type: 100, // Output item
+                quantity: 1,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        CYCLE_TICKS,
+    );
 
     // Set factory buffer IDs (for pool-based execution path)
     #[allow(clippy::needless_range_loop)]
@@ -242,17 +242,19 @@ fn build_dense_segment_with_speeds() -> Segment {
         let input_buffer = pool.allocate_input(20, Some(vec![item_type]));
         processor_input_buffers.push(input_buffer);
 
-        factory_arrays.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![],
-            output_products: vec![ItemBatch {
-                item_type,
-                quantity: 1,
-            }],
-            // Batch execution uses old connections for factory I/O
-            output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-            ticks_per_cycle: CYCLE_TICKS,
-        });
+        factory_arrays.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![],
+                output_products: vec![ItemBatch {
+                    item_type,
+                    quantity: 1,
+                }],
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            CYCLE_TICKS,
+        );
     }
 
     // Allocate output buffer for processor (for belt endpoints)
@@ -266,21 +268,19 @@ fn build_dense_segment_with_speeds() -> Segment {
         })
         .collect();
 
-    // Batch execution uses old connections for factory I/O
-    let input_connections: Vec<BufferedInputConnection> = (1..=NUM_PRODUCERS as u16)
-        .map(|item_type| BufferedInputConnection::new(20, Some(vec![item_type])))
-        .collect();
-
-    let processor_id = factory_arrays.add_factory(FactoryCoreParams {
-        input_requirements,
-        input_connections,
-        output_products: vec![ItemBatch {
-            item_type: 100, // Output item
-            quantity: 1,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
-        ticks_per_cycle: CYCLE_TICKS,
-    });
+    let processor_id = factory_arrays.add_from_config(
+        FactoryConfig {
+            input_requirements,
+            output_products: vec![ItemBatch {
+                item_type: 100, // Output item
+                quantity: 1,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        CYCLE_TICKS,
+    );
 
     // Set factory buffer IDs (for pool-based execution path)
     #[allow(clippy::needless_range_loop)]

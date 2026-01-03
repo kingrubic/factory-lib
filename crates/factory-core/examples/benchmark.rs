@@ -329,10 +329,13 @@ fn collect_stats(
         .sum();
     let seg1_factory_outputs: u32 = (0..seg1_factories)
         .map(|i| {
+            let fid = FactoryId::new(i as u32, 0);
             seg1_guard
                 .factory_arrays()
-                .output_connections(FactoryId::new(i as u32, 0))
+                .output_buffer_ids(fid)
                 .iter()
+                .filter_map(|&buf_id| seg1_guard.connection_buffers().get(buf_id))
+                .filter_map(|buf| buf.as_output())
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
         })
@@ -353,10 +356,13 @@ fn collect_stats(
         .sum();
     let seg2_factory_outputs: u32 = (0..seg2_factories)
         .map(|i| {
+            let fid = FactoryId::new(i as u32, 0);
             seg2_guard
                 .factory_arrays()
-                .output_connections(FactoryId::new(i as u32, 0))
+                .output_buffer_ids(fid)
                 .iter()
+                .filter_map(|&buf_id| seg2_guard.connection_buffers().get(buf_id))
+                .filter_map(|buf| buf.as_output())
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
         })
@@ -379,20 +385,26 @@ fn collect_stats(
     let seg3_factory_count = seg3_guard.factory_arrays().len();
     let seg3_factory_inputs: u32 = (0..seg3_factory_count)
         .map(|i| {
+            let fid = FactoryId::new(i as u32, 0);
             seg3_guard
                 .factory_arrays()
-                .input_connections(FactoryId::new(i as u32, 0))
+                .input_buffer_ids(fid)
                 .iter()
+                .filter_map(|&buf_id| seg3_guard.connection_buffers().get(buf_id))
+                .filter_map(|buf| buf.as_input())
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
         })
         .sum();
     let seg3_factory_outputs: u32 = (0..seg3_factory_count)
         .map(|i| {
+            let fid = FactoryId::new(i as u32, 0);
             seg3_guard
                 .factory_arrays()
-                .output_connections(FactoryId::new(i as u32, 0))
+                .output_buffer_ids(fid)
                 .iter()
+                .filter_map(|&buf_id| seg3_guard.connection_buffers().get(buf_id))
+                .filter_map(|buf| buf.as_output())
                 .map(|c| c.buffered_item_count() as u32)
                 .sum::<u32>()
         })

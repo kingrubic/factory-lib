@@ -1177,11 +1177,12 @@ impl Segment {
 
         // === Phase 1: Classify using FactoryArrays::classify_batch() ===
         let classify_factories_span = tracing::trace_span!("classify_factories").entered();
-        let classified =
-            self.factory_arrays
-                .classify_batch(&awake_factories, current_tick, |fid| {
-                    self.factory_satisfaction(fid)
-                });
+        let classified = self.factory_arrays.classify_batch(
+            &awake_factories,
+            current_tick,
+            |fid| self.factory_satisfaction(fid),
+            &self.connection_buffers,
+        );
         classify_factories_span.exit();
 
         // Record metrics
@@ -2956,21 +2957,11 @@ impl Segment {
     ) {
         match to_node {
             BufferedNodeId::Factory(fid) => {
-                // Try pool buffer first (new path)
                 let buffer_ids = self.factory_arrays.input_buffer_ids(fid);
                 if let Some(&buffer_id) = buffer_ids.get(to_input_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(input_buffer) = buffer.as_input_mut()
                     && input_buffer.accept_stack(&stack)
-                {
-                    // Wake the factory since it received input
-                    self.factory_arrays.wake(fid);
-                    return;
-                }
-
-                // Fall back to old connection path for legacy segments
-                if let Some(conn) = self.factory_arrays.input_connection_mut(fid, to_input_idx)
-                    && conn.accept_stack(&stack)
                 {
                     // Wake the factory since it received input
                     self.factory_arrays.wake(fid);
@@ -3001,21 +2992,11 @@ impl Segment {
     ) -> Option<crate::logistics::Stack> {
         match from_node {
             BufferedNodeId::Factory(fid) => {
-                // Try pool buffer first (new path)
                 let buffer_ids = self.factory_arrays.output_buffer_ids(fid);
                 if let Some(&buffer_id) = buffer_ids.get(from_output_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(output_buffer) = buffer.as_output_mut()
                     && let Some(stack) = output_buffer.take_output_stack()
-                {
-                    return Some(stack);
-                }
-
-                // Fall back to old connection path for legacy segments
-                if let Some(conn) = self
-                    .factory_arrays
-                    .output_connection_mut(fid, from_output_idx)
-                    && let Some(stack) = conn.take_output_stack()
                 {
                     return Some(stack);
                 }

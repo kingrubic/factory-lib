@@ -5,11 +5,10 @@
 use std::collections::HashMap;
 
 use crate::logistics::connection_buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
-};
+use crate::logistics::{Belt, BeltId, RouterArrays, Storage};
 use crate::power::PowerNetworkId;
-use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use crate::production::factory::FactoryConfig;
+use crate::production::{FactoryArrays, FactoryId};
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::{Segment, StorageId};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
@@ -26,7 +25,7 @@ pub struct FactoryPowerSpec {
 }
 
 /// Compact specification for a factory.
-/// Converts to `FactoryCoreParams` with sensible defaults.
+/// Converts to `FactoryConfig` with sensible defaults.
 #[derive(Debug, Clone)]
 pub struct FactoryBuilder {
     /// Items consumed per cycle: `Vec<(item_type, quantity)>`
@@ -123,8 +122,8 @@ impl FactoryBuilder {
         self
     }
 
-    /// Converts to `FactoryCoreParams`.
-    pub fn to_core_params(&self) -> FactoryCoreParams {
+    /// Converts to `FactoryConfig`.
+    pub fn to_config(&self) -> FactoryConfig {
         let input_requirements: Vec<ItemBatch> = self
             .inputs
             .iter()
@@ -133,19 +132,6 @@ impl FactoryBuilder {
                 quantity,
             })
             .collect();
-
-        // Create input connections with filters based on requirements
-        let input_connections: Vec<BufferedInputConnection> = if self.inputs.is_empty() {
-            vec![]
-        } else {
-            // One connection per input type, with filter
-            self.inputs
-                .iter()
-                .map(|&(item_type, _)| {
-                    BufferedInputConnection::new(self.input_buffer, Some(vec![item_type]))
-                })
-                .collect()
-        };
 
         let output_products: Vec<ItemBatch> = self
             .outputs
@@ -156,39 +142,18 @@ impl FactoryBuilder {
             })
             .collect();
 
-        let output_connections: Vec<BufferedOutputConnection> = if self.outputs.is_empty() {
-            vec![]
-        } else {
-            let count = self.output_connection_count.unwrap_or(1);
-            (0..count)
-                .map(|_| {
-                    BufferedOutputConnection::new(self.output_buffer, self.output_stack_size, None)
-                })
-                .collect()
-        };
-
-        FactoryCoreParams {
+        FactoryConfig {
             input_requirements,
-            input_connections,
             output_products,
-            output_connections,
-            ticks_per_cycle: self.cycle_ticks,
+            energy_per_tick: self.power.map(|p| p.energy_per_tick).unwrap_or(0),
+            network_id: self.power.map(|p| p.network_id),
+            power_output_per_tick: None,
         }
     }
 
     /// Adds this factory to a `FactoryArrays` and returns the ID.
     pub fn add_to(&self, arrays: &mut FactoryArrays) -> FactoryId {
-        let core = self.to_core_params();
-        match &self.power {
-            Some(power) => arrays.add_factory_with_power(
-                core,
-                FactoryPowerParams {
-                    energy_per_tick: power.energy_per_tick,
-                    network_id: power.network_id,
-                },
-            ),
-            None => arrays.add_factory(core),
-        }
+        arrays.add_from_config(self.to_config(), self.cycle_ticks)
     }
 
     /// Converts to `mutation::FactorySpec` for use with `SegmentMutation`.
@@ -1580,15 +1545,14 @@ mod tests {
     }
 
     #[test]
-    fn factory_builder_to_core_params() {
+    fn factory_builder_to_config() {
         let spec = FactoryBuilder::processor(vec![(1, 2), (2, 3)], vec![(3, 1)], 5);
-        let core = spec.to_core_params();
+        let config = spec.to_config();
 
-        assert_eq!(core.input_requirements.len(), 2);
-        assert_eq!(core.input_connections.len(), 2);
-        assert_eq!(core.output_products.len(), 1);
-        assert_eq!(core.output_connections.len(), 1);
-        assert_eq!(core.ticks_per_cycle, 5);
+        assert_eq!(config.input_requirements.len(), 2);
+        assert_eq!(config.output_products.len(), 1);
+        assert_eq!(config.energy_per_tick, 0);
+        assert!(config.network_id.is_none());
     }
 
     #[test]

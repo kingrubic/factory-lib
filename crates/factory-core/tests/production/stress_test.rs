@@ -30,11 +30,11 @@
 
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
-    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::power::PowerNetwork;
-use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use factory_core::production::factory::FactoryConfig;
+use factory_core::production::{FactoryArrays, FactoryId};
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
@@ -57,21 +57,18 @@ fn create_producer(
     output_type: ItemType,
     network_id: factory_core::power::PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![],
-            input_connections: vec![],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity: 1,
             }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: PRODUCER_CYCLE_TICKS,
-        },
-        FactoryPowerParams {
             energy_per_tick: ENERGY_PER_TICK,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        PRODUCER_CYCLE_TICKS,
     )
 }
 
@@ -83,24 +80,21 @@ fn create_linear_processor(
     cycle_ticks: Ticks,
     network_id: factory_core::power::PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![ItemBatch {
                 item_type: input_type,
                 quantity: 1,
             }],
-            input_connections: vec![BufferedInputConnection::new(50, None)],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity: 1,
             }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick: ENERGY_PER_TICK,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 
@@ -123,26 +117,18 @@ fn create_multi_input_processor(
         })
         .collect();
 
-    let input_connections: Vec<BufferedInputConnection> = input_types
-        .iter()
-        .map(|_| BufferedInputConnection::new(100, None))
-        .collect();
-
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements,
-            input_connections,
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity: output_quantity,
             }],
-            output_connections: vec![BufferedOutputConnection::new(50, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick: ENERGY_PER_TICK * 2,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 

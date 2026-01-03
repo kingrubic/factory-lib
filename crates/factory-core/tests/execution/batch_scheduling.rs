@@ -8,10 +8,10 @@
 
 use factory_core::execution::{BatchStep, BatchType};
 use factory_core::logistics::{
-    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
-use factory_core::production::{FactoryArrays, FactoryConfig, FactoryId};
+use factory_core::production::factory::FactoryConfig;
+use factory_core::production::{FactoryArrays, FactoryId};
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
@@ -27,7 +27,7 @@ fn create_linear_chain() -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
     // Source factory (produces item type 1)
-    factory_arrays.add(
+    factory_arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![ItemBatch {
@@ -39,12 +39,10 @@ fn create_linear_chain() -> Segment {
             power_output_per_tick: None,
         },
         10, // ticks_per_cycle
-        vec![],
-        vec![BufferedOutputConnection::new(20, 1, None)],
     );
 
     // Processor factory (consumes type 1, produces type 2)
-    factory_arrays.add(
+    factory_arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![ItemBatch {
                 item_type: 1,
@@ -59,8 +57,6 @@ fn create_linear_chain() -> Segment {
             power_output_per_tick: None,
         },
         10, // ticks_per_cycle
-        vec![BufferedInputConnection::new(20, None)],
-        vec![BufferedOutputConnection::new(20, 1, None)],
     );
 
     let belts = vec![
@@ -121,7 +117,7 @@ fn create_parallel_chains() -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
     // Chain 1: Factory0 -> Belt0 -> Storage0
-    factory_arrays.add(
+    factory_arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![ItemBatch {
@@ -133,12 +129,10 @@ fn create_parallel_chains() -> Segment {
             power_output_per_tick: None,
         },
         10,
-        vec![],
-        vec![BufferedOutputConnection::new(20, 1, None)],
     );
 
     // Chain 2: Factory1 -> Belt1 -> Storage1
-    factory_arrays.add(
+    factory_arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![ItemBatch {
@@ -150,8 +144,6 @@ fn create_parallel_chains() -> Segment {
             power_output_per_tick: None,
         },
         10,
-        vec![],
-        vec![BufferedOutputConnection::new(20, 1, None)],
     );
 
     let belts = vec![
@@ -211,7 +203,7 @@ fn create_independent_belts() -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory0 -> Belt0 -> Storage0
-    factory_arrays.add(
+    factory_arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![ItemBatch {
@@ -223,12 +215,10 @@ fn create_independent_belts() -> Segment {
             power_output_per_tick: None,
         },
         10,
-        vec![],
-        vec![BufferedOutputConnection::new(20, 1, None)],
     );
 
     // Factory1 -> Belt1 -> Storage1
-    factory_arrays.add(
+    factory_arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![ItemBatch {
@@ -240,8 +230,6 @@ fn create_independent_belts() -> Segment {
             power_output_per_tick: None,
         },
         10,
-        vec![],
-        vec![BufferedOutputConnection::new(20, 1, None)],
     );
 
     let belts = vec![

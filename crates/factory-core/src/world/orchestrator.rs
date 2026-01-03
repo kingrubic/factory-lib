@@ -1157,11 +1157,10 @@ impl Default for World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::{
-        BufferedInputConnection, BufferedOutputConnection, ConnectionBufferArrays, RouterArrays,
-    };
+    use crate::logistics::{ConnectionBufferArrays, RouterArrays};
     use crate::power::PowerNetwork;
-    use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+    use crate::production::factory::FactoryConfig;
+    use crate::production::{FactoryArrays, FactoryId};
     use crate::utils::test::{factories_only_segment, powered_source_factory, source_factory};
     use factory_types::ItemBatch;
 
@@ -1254,17 +1253,20 @@ mod tests {
         world.run();
 
         // Factory should NOT have produced output (stalled due to no power)
-        assert_eq!(
-            world
-                .segment(segment_id)
+        // Check pool buffer for factory output (batch execution uses pool)
+        {
+            let segment_lock = world.segment(segment_id).unwrap();
+            let segment = segment_lock.lock().unwrap();
+            let fid = FactoryId::new(0, 0);
+            let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
+            let output_buffer = segment
+                .connection_buffers()
+                .get(output_buffer_id)
                 .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(FactoryId::new(0, 0))[0]
-                .buffered_item_count(),
-            0
-        );
+                .as_output()
+                .unwrap();
+            assert_eq!(output_buffer.buffered_item_count(), 0);
+        }
     }
 
     #[test]
@@ -1277,29 +1279,35 @@ mod tests {
 
         // Create a factory that requires power
         let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_factory_with_power(
-            FactoryCoreParams {
+        let mut pool = ConnectionBufferArrays::new();
+
+        // Allocate pool buffer for factory output
+        let output_buffer_id = pool.allocate_output(10, 1, None);
+
+        factory_arrays.add_from_config(
+            FactoryConfig {
                 input_requirements: vec![],
-                input_connections: vec![BufferedInputConnection::new(10, None)],
                 output_products: vec![ItemBatch {
                     item_type: 1,
                     quantity: 2,
                 }],
-                output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-                ticks_per_cycle: 1,
-            },
-            FactoryPowerParams {
                 energy_per_tick: 100,
-                network_id: power_network_id,
+                network_id: Some(power_network_id),
+                power_output_per_tick: None,
             },
+            1,
         );
+
+        // Set output buffer ID on factory
+        let fid = FactoryId::new(0, 0);
+        factory_arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         let segment = Segment::new(
             vec![],
             factory_arrays,
             RouterArrays::new(),
             vec![],
-            ConnectionBufferArrays::new(),
+            pool,
             vec![],
         );
 
@@ -1308,19 +1316,25 @@ mod tests {
         // Run for 1 tick - no power, factory should stall (satisfaction = 0)
         world.run();
 
+        // Helper to get output buffer item count from pool
+        let get_output_count = |world: &World| -> u16 {
+            let seg = world.segment(segment_id).unwrap();
+            let guard = seg.lock().unwrap();
+            let buffer_ids = guard.factory_arrays().output_buffer_ids(fid);
+            if let Some(&buf_id) = buffer_ids.first() {
+                guard
+                    .connection_buffers()
+                    .get(buf_id)
+                    .and_then(|b| b.as_output())
+                    .map(|o| o.buffered_item_count())
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        };
+
         // Factory should NOT have produced (no power)
-        let fid = FactoryId::new(0, 0);
-        assert_eq!(
-            world
-                .segment(segment_id)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(fid)[0]
-                .buffered_item_count(),
-            0
-        );
+        assert_eq!(get_output_count(&world), 0);
 
         // Factory should be sleeping (not awake, waiting for power)
         assert!(
@@ -1356,14 +1370,7 @@ mod tests {
 
         // Factory should have produced output (power arrived, factory woke)
         assert_eq!(
-            world
-                .segment(segment_id)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(fid)[0]
-                .buffered_item_count(),
+            get_output_count(&world),
             2,
             "Factory should produce after power becomes available"
         );
@@ -1620,17 +1627,20 @@ mod tests {
         // Allocate pool buffers for factory
         let output_buffer_id = pool_0.allocate_output(10, 1, None);
 
-        factory_arrays_0.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
-        factory_arrays_0.set_output_buffer_ids(FactoryId::new(0, 0), vec![output_buffer_id]);
+        let fid = factory_arrays_0.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 5,
+                }],
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            1,
+        );
+        factory_arrays_0.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         let segment_0 = Segment::new(
             vec![],
@@ -1728,28 +1738,34 @@ mod tests {
 
         // Create two independent segments with factories
         let mut factory_arrays_0 = FactoryArrays::new();
-        factory_arrays_0.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        factory_arrays_0.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            1,
+        );
 
         let mut factory_arrays_1 = FactoryArrays::new();
-        factory_arrays_1.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 2,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        factory_arrays_1.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![],
+                output_products: vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 2,
+                }],
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            1,
+        );
 
         let segment_0 = Segment::new(
             vec![],
@@ -1903,23 +1919,29 @@ mod tests {
 
         // Segment 0: Factory that produces items
         let mut factory_arrays_0 = FactoryArrays::new();
-        factory_arrays_0.add_factory(FactoryCoreParams {
-            input_requirements: vec![],
-            input_connections: vec![BufferedInputConnection::new(10, None)],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: 1,
-        });
+        let mut pool_0 = ConnectionBufferArrays::new();
+        let output_buf = pool_0.allocate_output(10, 1, None);
+        let fid = factory_arrays_0.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![],
+                output_products: vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 5,
+                }],
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            1,
+        );
+        factory_arrays_0.set_output_buffer_ids(fid, vec![output_buf]);
 
         let segment_0 = Segment::new(
             vec![],
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
-            ConnectionBufferArrays::new(),
+            pool_0,
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);

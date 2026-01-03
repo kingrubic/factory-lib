@@ -4,11 +4,11 @@
 //! use the builders in `utils::builders`.
 
 use crate::logistics::{
-    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use crate::power::PowerNetworkId;
-use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
+use crate::production::factory::FactoryConfig;
+use crate::production::{FactoryArrays, FactoryId};
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::{Segment, StorageId};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
@@ -30,16 +30,19 @@ pub fn source_factory(
     quantity: u32,
     cycle_ticks: Ticks,
 ) -> FactoryId {
-    arrays.add_factory(FactoryCoreParams {
-        input_requirements: vec![],
-        input_connections: vec![],
-        output_products: vec![ItemBatch {
-            item_type: output_type,
-            quantity,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-        ticks_per_cycle: cycle_ticks,
-    })
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![],
+            output_products: vec![ItemBatch {
+                item_type: output_type,
+                quantity,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        cycle_ticks,
+    )
 }
 
 /// Creates a sink factory (consumes items, no outputs).
@@ -49,16 +52,19 @@ pub fn sink_factory(
     quantity: u32,
     cycle_ticks: Ticks,
 ) -> FactoryId {
-    arrays.add_factory(FactoryCoreParams {
-        input_requirements: vec![ItemBatch {
-            item_type: input_type,
-            quantity,
-        }],
-        input_connections: vec![BufferedInputConnection::new(10, Some(vec![input_type]))],
-        output_products: vec![],
-        output_connections: vec![],
-        ticks_per_cycle: cycle_ticks,
-    })
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![ItemBatch {
+                item_type: input_type,
+                quantity,
+            }],
+            output_products: vec![],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        cycle_ticks,
+    )
 }
 
 /// Creates a processing factory (1 input type -> 1 output type).
@@ -70,42 +76,50 @@ pub fn processor_factory(
     output_qty: u32,
     cycle_ticks: Ticks,
 ) -> FactoryId {
-    arrays.add_factory(FactoryCoreParams {
-        input_requirements: vec![ItemBatch {
-            item_type: input_type,
-            quantity: input_qty,
-        }],
-        input_connections: vec![BufferedInputConnection::new(10, Some(vec![input_type]))],
-        output_products: vec![ItemBatch {
-            item_type: output_type,
-            quantity: output_qty,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-        ticks_per_cycle: cycle_ticks,
-    })
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![ItemBatch {
+                item_type: input_type,
+                quantity: input_qty,
+            }],
+            output_products: vec![ItemBatch {
+                item_type: output_type,
+                quantity: output_qty,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        cycle_ticks,
+    )
 }
 
 /// Creates a source factory with custom buffer capacity.
+/// Note: Buffer capacity is now handled by pool allocation in factories_only_segment.
 pub fn source_factory_with_buffer(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u32,
     cycle_ticks: Ticks,
-    buffer_capacity: u16,
+    _buffer_capacity: u16,
 ) -> FactoryId {
-    arrays.add_factory(FactoryCoreParams {
-        input_requirements: vec![],
-        input_connections: vec![],
-        output_products: vec![ItemBatch {
-            item_type: output_type,
-            quantity,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(buffer_capacity, 1, None)],
-        ticks_per_cycle: cycle_ticks,
-    })
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![],
+            output_products: vec![ItemBatch {
+                item_type: output_type,
+                quantity,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        cycle_ticks,
+    )
 }
 
 /// Creates a processing factory with custom buffer capacity.
+/// Note: Buffer capacity is now handled by pool allocation in factories_only_segment.
 #[allow(clippy::too_many_arguments)]
 pub fn processor_factory_with_buffer(
     arrays: &mut FactoryArrays,
@@ -114,21 +128,24 @@ pub fn processor_factory_with_buffer(
     output_type: ItemType,
     output_qty: u32,
     cycle_ticks: Ticks,
-    buffer_capacity: u16,
+    _buffer_capacity: u16,
 ) -> FactoryId {
-    arrays.add_factory(FactoryCoreParams {
-        input_requirements: vec![ItemBatch {
-            item_type: input_type,
-            quantity: input_qty,
-        }],
-        input_connections: vec![BufferedInputConnection::new(buffer_capacity, None)],
-        output_products: vec![ItemBatch {
-            item_type: output_type,
-            quantity: output_qty,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(buffer_capacity, 1, None)],
-        ticks_per_cycle: cycle_ticks,
-    })
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![ItemBatch {
+                item_type: input_type,
+                quantity: input_qty,
+            }],
+            output_products: vec![ItemBatch {
+                item_type: output_type,
+                quantity: output_qty,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        cycle_ticks,
+    )
 }
 
 /// Creates a dual-input processing factory (2 input types -> 1 output type).
@@ -143,28 +160,28 @@ pub fn dual_input_processor_factory(
     output_qty: u32,
     cycle_ticks: Ticks,
 ) -> FactoryId {
-    arrays.add_factory(FactoryCoreParams {
-        input_requirements: vec![
-            ItemBatch {
-                item_type: input1_type,
-                quantity: input1_qty,
-            },
-            ItemBatch {
-                item_type: input2_type,
-                quantity: input2_qty,
-            },
-        ],
-        input_connections: vec![
-            BufferedInputConnection::new(10, None),
-            BufferedInputConnection::new(10, None),
-        ],
-        output_products: vec![ItemBatch {
-            item_type: output_type,
-            quantity: output_qty,
-        }],
-        output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-        ticks_per_cycle: cycle_ticks,
-    })
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![
+                ItemBatch {
+                    item_type: input1_type,
+                    quantity: input1_qty,
+                },
+                ItemBatch {
+                    item_type: input2_type,
+                    quantity: input2_qty,
+                },
+            ],
+            output_products: vec![ItemBatch {
+                item_type: output_type,
+                quantity: output_qty,
+            }],
+            energy_per_tick: 0,
+            network_id: None,
+            power_output_per_tick: None,
+        },
+        cycle_ticks,
+    )
 }
 
 /// Creates a powered source factory.
@@ -176,21 +193,18 @@ pub fn powered_source_factory(
     energy_per_tick: Energy,
     network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![],
-            input_connections: vec![],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity,
             }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 
@@ -206,24 +220,21 @@ pub fn powered_processor_factory(
     energy_per_tick: Energy,
     network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![ItemBatch {
                 item_type: input_type,
                 quantity: input_qty,
             }],
-            input_connections: vec![BufferedInputConnection::new(10, Some(vec![input_type]))],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity: output_qty,
             }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 
@@ -236,21 +247,18 @@ pub fn powered_sink_factory(
     energy_per_tick: Energy,
     network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![ItemBatch {
                 item_type: input_type,
                 quantity,
             }],
-            input_connections: vec![BufferedInputConnection::new(10, Some(vec![input_type]))],
             output_products: vec![],
-            output_connections: vec![],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 
@@ -268,8 +276,8 @@ pub fn powered_dual_input_processor_factory(
     energy_per_tick: Energy,
     network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_factory_with_power(
-        FactoryCoreParams {
+    arrays.add_from_config(
+        FactoryConfig {
             input_requirements: vec![
                 ItemBatch {
                     item_type: input1_type,
@@ -280,21 +288,15 @@ pub fn powered_dual_input_processor_factory(
                     quantity: input2_qty,
                 },
             ],
-            input_connections: vec![
-                BufferedInputConnection::new(10, None),
-                BufferedInputConnection::new(10, None),
-            ],
             output_products: vec![ItemBatch {
                 item_type: output_type,
                 quantity: output_qty,
             }],
-            output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
-            ticks_per_cycle: cycle_ticks,
-        },
-        FactoryPowerParams {
             energy_per_tick,
-            network_id,
+            network_id: Some(network_id),
+            power_output_per_tick: None,
         },
+        cycle_ticks,
     )
 }
 
@@ -403,37 +405,42 @@ pub fn empty_segment() -> Segment {
 }
 
 /// Creates a segment with just factories (no belts or edges).
-/// Allocates pool buffers to match the factory connections.
+/// Allocates pool buffers based on factory config (one buffer per input/output requirement).
 pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
     let mut pool = ConnectionBufferArrays::new();
 
-    // For each factory, allocate pool buffers matching its old connections
-    for idx in 0..factory_arrays.len() {
-        let fid = FactoryId::new(idx as u32, 0);
+    // First pass: collect counts for each factory (to avoid borrow issues)
+    let counts: Vec<_> = (0..factory_arrays.len())
+        .map(|idx| {
+            let fid = FactoryId::new(idx as u32, 0);
+            factory_arrays
+                .config(fid)
+                .map(|config| {
+                    (
+                        fid,
+                        config.input_requirements.len(),
+                        config.output_products.len(),
+                    )
+                })
+                .unwrap_or((fid, 0, 0))
+        })
+        .collect();
 
-        // Allocate output buffers
-        let output_conns = factory_arrays.output_connections(fid);
-        let output_buffer_ids: Vec<_> = output_conns
-            .iter()
-            .map(|conn| {
-                pool.allocate_output(
-                    conn.item_limit(),
-                    conn.output_stack_size(),
-                    conn.item_filter().map(|f| f.to_vec()),
-                )
-            })
-            .collect();
-        factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
+    // Second pass: allocate pool buffers and set IDs
+    for (fid, input_count, output_count) in counts {
+        if output_count > 0 {
+            let output_buffer_ids: Vec<_> = (0..output_count)
+                .map(|_| pool.allocate_output(10, 1, None))
+                .collect();
+            factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
+        }
 
-        // Allocate input buffers
-        let input_conns = factory_arrays.input_connections(fid);
-        let input_buffer_ids: Vec<_> = input_conns
-            .iter()
-            .map(|conn| {
-                pool.allocate_input(conn.item_limit(), conn.item_filter().map(|f| f.to_vec()))
-            })
-            .collect();
-        factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
+        if input_count > 0 {
+            let input_buffer_ids: Vec<_> = (0..input_count)
+                .map(|_| pool.allocate_input(10, None))
+                .collect();
+            factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
+        }
     }
 
     Segment::new(

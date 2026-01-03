@@ -237,12 +237,14 @@ impl Segment {
             }
 
             // Check available items by type (filtering by current_item_type)
-            let input_conns = self.factory_arrays.input_connections(fid);
+            let input_ids = self.factory_arrays.input_buffer_ids(fid);
             let mut missing_inputs: Vec<(ItemType, u32, u32)> = Vec::new();
 
             for (&item_type, &needed) in &required_by_type {
-                let available: u32 = input_conns
+                let available: u32 = input_ids
                     .iter()
+                    .filter_map(|&id| self.connection_buffers.get(id))
+                    .filter_map(|buf| buf.as_input())
                     .filter(|c| c.current_item_type() == Some(item_type))
                     .map(|c| c.buffered_item_count() as u32)
                     .sum();
@@ -400,8 +402,11 @@ impl Segment {
                 .complete_compiled_source_batch(&classified.cycle_complete, current_tick);
 
             // Idle factories: try to start new cycle (consume inputs if available)
-            self.factory_arrays
-                .start_compiled_source_batch(&classified.idle, current_tick);
+            self.factory_arrays.start_compiled_source_batch(
+                &classified.idle,
+                current_tick,
+                &mut self.connection_buffers,
+            );
         }
 
         // === 3. Run Exit Factories ===
@@ -519,12 +524,20 @@ impl Segment {
                 // Check if input connection now has enough items
                 match node {
                     NodeId::Factory(factory_id) => {
-                        if let Some(conn) = self
+                        if let Some(&buf_id) = self
                             .factory_arrays
-                            .input_connections(*factory_id)
+                            .input_buffer_ids(*factory_id)
                             .get(*conn_idx)
                         {
-                            conn.buffered_item_count() as u32 >= *needed
+                            if let Some(conn) = self
+                                .connection_buffers
+                                .get(buf_id)
+                                .and_then(|b| b.as_input())
+                            {
+                                conn.buffered_item_count() as u32 >= *needed
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
@@ -550,12 +563,20 @@ impl Segment {
                 // Check if output connection now has space
                 match node {
                     NodeId::Factory(factory_id) => {
-                        if let Some(conn) = self
+                        if let Some(&buf_id) = self
                             .factory_arrays
-                            .output_connections(*factory_id)
+                            .output_buffer_ids(*factory_id)
                             .get(*conn_idx)
                         {
-                            conn.max_acceptable_item_count() as u32 >= *blocked
+                            if let Some(conn) = self
+                                .connection_buffers
+                                .get(buf_id)
+                                .and_then(|b| b.as_output())
+                            {
+                                conn.max_acceptable_item_count() as u32 >= *blocked
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
