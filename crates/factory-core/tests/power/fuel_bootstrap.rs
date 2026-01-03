@@ -1,0 +1,180 @@
+//! Tests for fuel generator power bootstrap.
+//!
+//! These tests verify that fuel generators can bootstrap a power network
+//! from zero satisfaction when fuel arrives.
+
+use factory_core::power::{POWER_SCALE, PowerNetwork};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
+use factory_types::ItemType;
+
+// Item type constants
+const FUEL: ItemType = 100;
+const ITEM_A: ItemType = 1;
+
+// Power constants
+const GENERATOR_POWER_OUTPUT: u64 = 500;
+const CONSUMER_ENERGY_PER_TICK: u64 = 100;
+
+// Timing
+const GENERATOR_CYCLE_TICKS: u64 = 5;
+const CONSUMER_CYCLE_TICKS: u64 = 5;
+
+/// Tests that a fuel generator enables powered factories to run.
+///
+/// Setup:
+/// - Storage 0: pre-populated with FUEL
+/// - Factory 0: fuel generator (consumes FUEL, produces power, no item outputs)
+/// - Factory 1: consumer (produces ITEM_A, needs power)
+/// - Storage 1: collects output from consumer
+///
+/// Expected behavior:
+/// 1. Initially satisfaction = 0 (no power production)
+/// 2. Fuel travels through belt to generator
+/// 3. Generator starts cycle → reports capacity online → satisfaction jumps to 100%
+/// 4. Consumer factory starts producing
+#[test]
+fn fuel_generator_enables_powered_factories() {
+    let mut world = World::new();
+
+    // Create power network with NO constant generators
+    let network = PowerNetwork::new();
+    let network_id = world.add_power_network(network);
+
+    // Build segment:
+    // Storage0(fuel) → FuelGenerator → Network ← Consumer → Storage1
+    let segment = SegmentBuilder::new()
+        // Storage 0: fuel source (100 fuel items - enough for the full test)
+        .storage_with_items(FUEL, 100)
+        // Factory 0: fuel generator - consumes fuel, produces power
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
+                .with_power(0, network_id) // 0 energy consumption (runs on fuel)
+                .with_power_output(GENERATOR_POWER_OUTPUT),
+        )
+        // Factory 1: consumer - produces items, needs power
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
+                .with_power(CONSUMER_ENERGY_PER_TICK, network_id),
+        )
+        // Storage 1: output collection
+        .storage(1000)
+        // Connect: Storage0 → FuelGenerator (input 0)
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Consumer → Storage1
+        .connect_factory_to_storage(1, 1)
+        .build();
+
+    let segment_id = world.add_segment(segment);
+
+    // Track intermediate states
+    let mut saw_zero_satisfaction = false;
+    let mut saw_full_satisfaction = false;
+
+    // Initial state: no power yet
+    let initial_satisfaction = world.power_satisfaction(network_id);
+    if initial_satisfaction == 0 {
+        saw_zero_satisfaction = true;
+    }
+
+    // Run simulation and track satisfaction progression
+    for tick in 0..100 {
+        world.run();
+        let satisfaction = world.power_satisfaction(network_id);
+
+        if tick < 5 && satisfaction == 0 {
+            saw_zero_satisfaction = true;
+        }
+        if satisfaction == POWER_SCALE {
+            saw_full_satisfaction = true;
+        }
+    }
+
+    // Verify intermediate states
+    assert!(
+        saw_zero_satisfaction,
+        "Should have started with zero satisfaction (no power production)"
+    );
+    assert!(
+        saw_full_satisfaction,
+        "Should have reached 100% satisfaction once fuel generator started"
+    );
+
+    // Verify final state
+    let final_satisfaction = world.power_satisfaction(network_id);
+    assert_eq!(
+        final_satisfaction, POWER_SCALE,
+        "Final satisfaction should be 100%"
+    );
+
+    // Verify consumer produced items
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[1]
+        .total_item_count();
+    assert!(
+        storage_items > 0,
+        "Consumer should have produced items once power was available, got {}",
+        storage_items
+    );
+}
+
+/// Tests that without fuel, there is no power and no production.
+#[test]
+fn no_power_without_fuel() {
+    let mut world = World::new();
+
+    // Create power network with NO constant generators
+    let network = PowerNetwork::new();
+    let network_id = world.add_power_network(network);
+
+    // Build segment same as above but with EMPTY fuel storage
+    let segment = SegmentBuilder::new()
+        // Storage 0: EMPTY fuel source
+        .storage(1000)
+        // Factory 0: fuel generator - consumes fuel, produces power
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
+                .with_power(0, network_id)
+                .with_power_output(GENERATOR_POWER_OUTPUT),
+        )
+        // Factory 1: consumer - produces items, needs power
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
+                .with_power(CONSUMER_ENERGY_PER_TICK, network_id),
+        )
+        // Storage 1: output collection
+        .storage(1000)
+        // Connect: Storage0 → FuelGenerator (input 0)
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Consumer → Storage1
+        .connect_factory_to_storage(1, 1)
+        .build();
+
+    let segment_id = world.add_segment(segment);
+
+    // Run simulation
+    for _ in 0..50 {
+        world.run();
+
+        // Satisfaction should always be 0 (no fuel = no power)
+        let satisfaction = world.power_satisfaction(network_id);
+        assert_eq!(satisfaction, 0, "Satisfaction should remain 0 without fuel");
+    }
+
+    // Verify no items were produced
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[1]
+        .total_item_count();
+    assert_eq!(
+        storage_items, 0,
+        "No items should be produced without power"
+    );
+}

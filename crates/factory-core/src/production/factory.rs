@@ -208,7 +208,7 @@
 
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
-use crate::power::{POWER_SHIFT, PowerNetwork, PowerNetworkId};
+use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
 use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, Ticks};
 
@@ -667,6 +667,16 @@ impl FactoryArrays {
         self.is_online.get(id.idx()).copied().unwrap_or(false)
     }
 
+    /// Sets whether a power-generating factory is currently online.
+    ///
+    /// Used by the batched execution path to track power generator state.
+    #[inline]
+    pub fn set_online(&mut self, id: FactoryId, online: bool) {
+        if let Some(slot) = self.is_online.get_mut(id.idx()) {
+            *slot = online;
+        }
+    }
+
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
@@ -906,8 +916,19 @@ impl FactoryArrays {
                 self.schedule_wake(id, current_tick + 1);
                 return true;
             } else {
-                // Still mid-cycle: sleep until cycle completes
-                self.schedule_wake(id, current_tick + remaining);
+                // Still mid-cycle: sleep until expected completion based on current satisfaction
+                // At partial satisfaction, we need more real ticks to accumulate enough power.
+                // expected_ticks = remaining * POWER_SCALE / satisfaction (ceiled)
+                let expected_ticks = if satisfaction >= POWER_SCALE {
+                    remaining
+                } else if satisfaction > 0 {
+                    let scaled = remaining * POWER_SCALE;
+                    scaled.div_ceil(satisfaction)
+                } else {
+                    // Zero satisfaction - but we shouldn't get here with remaining > 0
+                    remaining
+                };
+                self.schedule_wake(id, current_tick + expected_ticks);
                 self.set_remaining_ticks_in_cycle(id, remaining);
                 return false;
             }
@@ -966,8 +987,18 @@ impl FactoryArrays {
             }
             self.clear_scheduled_wake(id);
         } else {
-            // Multi-tick cycle: sleep until near completion
-            self.schedule_wake(id, current_tick + remaining);
+            // Multi-tick cycle: sleep until expected completion based on current satisfaction
+            // At partial satisfaction, we need more real ticks to accumulate enough power.
+            let expected_ticks = if satisfaction >= POWER_SCALE {
+                remaining
+            } else if satisfaction > 0 {
+                let scaled = remaining * POWER_SCALE;
+                scaled.div_ceil(satisfaction)
+            } else {
+                // Zero satisfaction - will be woken by PowerAvailable event
+                remaining
+            };
+            self.schedule_wake(id, current_tick + expected_ticks);
         }
 
         self.set_remaining_ticks_in_cycle(id, remaining);
@@ -1331,20 +1362,29 @@ impl FactoryArrays {
     ) -> FactoryBatchClassification {
         use FactoryBatchClassification::*;
 
-        // 1. Check power - covers both zero satisfaction AND brownout
-        let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
-        if tick_progress == 0 {
-            return NoPower; // No progress possible (zero power or brownout)
+        // 1. True zero power - absolutely no progress possible
+        if satisfaction == 0 {
+            return NoPower;
         }
 
-        // 2. Check for fast-forward case (multiple ticks elapsed since last run)
+        // 2. Calculate instantaneous tick progress
+        let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+
+        // 3. Partial power (0 < satisfaction < POWER_SCALE) needs scalar path for accumulation
+        // At partial satisfaction, factories accumulate power over multiple ticks.
+        // The scalar path handles this via last_observed_power tracking.
+        if tick_progress == 0 {
+            return Runnable; // Use scalar path for power accumulation
+        }
+
+        // 4. Check for fast-forward case (multiple ticks elapsed since last run)
         let last_computed = self.last_computed_tick(fid);
         if current_tick.saturating_sub(last_computed) > 1 {
             // Need scalar path to handle accumulated time correctly
             return Runnable;
         }
 
-        // 3. Check remaining ticks
+        // 5. Check remaining ticks
         let remaining = self.remaining_ticks_in_cycle(fid);
 
         if remaining == 0 {
@@ -1355,12 +1395,12 @@ impl FactoryArrays {
             return IOBlocked; // Waiting for inputs or output space
         }
 
-        // 4. Check if cycle completes this tick
+        // 6. Check if cycle completes this tick
         if remaining <= tick_progress {
             return CycleCompleting;
         }
 
-        // 5. Mid-cycle, just need to decrement
+        // 7. Mid-cycle, just need to decrement
         MidCycleUnblocked
     }
 
@@ -2937,8 +2977,6 @@ mod tests {
 
     #[test]
     fn classify_no_power() {
-        use crate::power::POWER_SCALE;
-
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
         let buffers = ConnectionBufferArrays::new();
@@ -2947,14 +2985,32 @@ mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99);
 
+        // True zero satisfaction -> NoPower
         let classification = arrays.classify_single(fid, 100, 0, &buffers);
         assert_eq!(classification, FactoryBatchClassification::NoPower);
+    }
 
-        // Also test brownout (satisfaction > 0 but tick_progress == 0)
-        // Satisfaction of 512 (50%) >> 10 = 0, so no progress - treated as NoPower
-        let brownout_classification =
-            arrays.classify_single(fid, 100, POWER_SCALE / 2 - 1, &buffers);
-        assert_eq!(brownout_classification, FactoryBatchClassification::NoPower);
+    #[test]
+    fn classify_partial_power_uses_scalar_path() {
+        use crate::power::POWER_SCALE;
+
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory_legacy(&mut arrays, 10);
+        let buffers = ConnectionBufferArrays::new();
+
+        // Set up mid-cycle state with partial power
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 99);
+
+        // Partial satisfaction (50%) -> Runnable (scalar path for power accumulation)
+        // At 50% satisfaction, tick_progress = 512 >> 10 = 0, but factories can
+        // accumulate power over multiple ticks, so we use the scalar path.
+        let partial_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2, &buffers);
+        assert_eq!(partial_classification, FactoryBatchClassification::Runnable);
+
+        // Even lower satisfaction (just above zero) -> still Runnable
+        let low_classification = arrays.classify_single(fid, 100, 1, &buffers);
+        assert_eq!(low_classification, FactoryBatchClassification::Runnable);
     }
 
     #[test]

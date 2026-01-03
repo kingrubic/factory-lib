@@ -44,6 +44,8 @@ pub struct FactoryBuilder {
     pub output_connection_count: Option<usize>,
     /// Optional power requirements
     pub power: Option<FactoryPowerSpec>,
+    /// Optional power output (for fuel generators that produce power)
+    pub power_output: Option<Energy>,
 }
 
 impl FactoryBuilder {
@@ -58,6 +60,7 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power: None,
+            power_output: None,
         }
     }
 
@@ -76,6 +79,7 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power: None,
+            power_output: None,
         }
     }
 
@@ -90,6 +94,7 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power: None,
+            power_output: None,
         }
     }
 
@@ -122,6 +127,17 @@ impl FactoryBuilder {
         self
     }
 
+    /// Sets power output per tick (for fuel generators that produce power).
+    ///
+    /// A fuel generator typically has:
+    /// - `energy_per_tick: 0` (doesn't consume power)
+    /// - `power_output > 0` (produces power for the network)
+    /// - Input requirements (fuel items)
+    pub fn with_power_output(mut self, power_output: Energy) -> Self {
+        self.power_output = Some(power_output);
+        self
+    }
+
     /// Converts to `FactoryConfig`.
     pub fn to_config(&self) -> FactoryConfig {
         let input_requirements: Vec<ItemBatch> = self
@@ -147,7 +163,7 @@ impl FactoryBuilder {
             output_products,
             energy_per_tick: self.power.map(|p| p.energy_per_tick).unwrap_or(0),
             network_id: self.power.map(|p| p.network_id),
-            power_output_per_tick: None,
+            power_output_per_tick: self.power_output,
         }
     }
 
@@ -195,7 +211,7 @@ impl FactoryBuilder {
             output_products,
             energy_per_tick: self.power.map(|p| p.energy_per_tick).unwrap_or(0),
             network_id: self.power.map(|p| p.network_id),
-            power_output_per_tick: None,
+            power_output_per_tick: self.power_output,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
             num_outputs: if self.outputs.is_empty() { 0 } else { 1 },

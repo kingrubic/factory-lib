@@ -80,3 +80,33 @@ pub fn create_power_network(energy_per_tick: u64, num_factories: usize) -> Power
     network.add_constant_generator(with_headroom);
     network
 }
+
+/// Creates a fuel generator factory that consumes fuel and produces power.
+///
+/// A fuel generator:
+/// - Consumes `quantity` items of `fuel_type` per cycle
+/// - Produces `power_output` power units per tick for the network
+/// - Does NOT consume power itself (energy_per_tick = 0)
+/// - Has NO item outputs (just produces power)
+pub fn fuel_generator(
+    arrays: &mut FactoryArrays,
+    fuel_type: ItemType,
+    quantity: u32,
+    cycle_ticks: Ticks,
+    power_output: u64,
+    network_id: PowerNetworkId,
+) -> FactoryId {
+    arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![ItemBatch {
+                item_type: fuel_type,
+                quantity,
+            }],
+            output_products: vec![], // No item outputs - just power
+            energy_per_tick: 0,      // Doesn't consume power
+            network_id: Some(network_id),
+            power_output_per_tick: Some(power_output),
+        },
+        cycle_ticks,
+    )
+}

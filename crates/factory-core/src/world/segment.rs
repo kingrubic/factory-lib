@@ -940,7 +940,6 @@ impl Segment {
 
         for step in &layer.steps {
             self.execute_batch_step(step, current_tick, &layer, networks);
-            self.flush_pending_wake_events_to_bitmap();
         }
     }
 
@@ -1245,6 +1244,20 @@ impl Segment {
             current_tick,
             &mut self.connection_buffers,
         );
+
+        // 4b. Report power capacity online for fuel generators that started
+        for &fid in &starting_result.started {
+            if let Some(config) = self.factory_arrays.config(fid)
+                && let Some(power_output) = config.power_output_per_tick
+                && let Some(network_id) = config.network_id
+                && !self.factory_arrays.is_online(fid)
+            {
+                self.factory_arrays.set_online(fid, true);
+                if let Some(network) = networks.get(network_id.0) {
+                    network.report_capacity_online(power_output);
+                }
+            }
+        }
 
         // 5. Runnable (fast-forward) → run scalar
         for &fid in &classified.runnable {
@@ -1887,10 +1900,14 @@ impl Segment {
     /// Returns the satisfaction ratio for a factory's power network.
     ///
     /// Returns POWER_SCALE (100%) if the factory has no power requirement.
+    /// A factory requires power only if `energy_per_tick > 0` AND it has a `network_id`.
+    /// Fuel generators (energy_per_tick = 0, but with network_id to report power output)
+    /// run at full speed regardless of network satisfaction.
     pub fn factory_satisfaction(&self, factory_id: FactoryId) -> u64 {
         use crate::power::POWER_SCALE;
 
         if let Some(config) = self.factory_arrays.config(factory_id)
+            && config.energy_per_tick > 0
             && let Some(network_id) = config.network_id
         {
             return self
