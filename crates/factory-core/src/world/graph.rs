@@ -5,6 +5,7 @@
 //! only includes production/storage nodes for the wire format, `GraphNode` includes
 //! routers as first-class citizens.
 
+use crate::logistics::connection_buffer::BufferRef;
 use crate::logistics::{BeltId, RouterId};
 use crate::production::FactoryId;
 use factory_types::{GlobalStationId, NodeId, StationSlotId, StorageId};
@@ -165,6 +166,12 @@ pub struct GraphEdge {
     pub from: GraphConnectionHandle,
     /// The destination connection (where items go to).
     pub to: GraphConnectionHandle,
+    /// Buffer reference for the source (BeltSource side).
+    /// Points to the unified buffer pool or a Storage.
+    pub from_buffer: BufferRef,
+    /// Buffer reference for the destination (BeltSink side).
+    /// Points to the unified buffer pool or a Storage.
+    pub to_buffer: BufferRef,
     /// Component to wake when items arrive at belt front (downstream consumer).
     pub wake_on_front_item: GraphNode,
     /// Component to wake when space opens at belt back (upstream producer).
@@ -173,12 +180,20 @@ pub struct GraphEdge {
 
 impl GraphEdge {
     /// Creates a new graph edge with wake targets derived from endpoints.
-    pub fn new(belt: BeltId, from: GraphConnectionHandle, to: GraphConnectionHandle) -> Self {
+    pub fn new(
+        belt: BeltId,
+        from: GraphConnectionHandle,
+        to: GraphConnectionHandle,
+        from_buffer: BufferRef,
+        to_buffer: BufferRef,
+    ) -> Self {
         let (wake_on_front_item, wake_on_back_space) = Self::derive_wake_targets(&from, &to);
         Self {
             belt,
             from,
             to,
+            from_buffer,
+            to_buffer,
             wake_on_front_item,
             wake_on_back_space,
         }
@@ -209,6 +224,12 @@ impl GraphEdge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logistics::ConnectionBufferId;
+
+    // Helper to create dummy buffer refs for tests
+    fn dummy_buffer_ref(idx: u32) -> BufferRef {
+        BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+    }
 
     #[test]
     fn graph_node_from_node_id() {
@@ -244,7 +265,13 @@ mod tests {
             GraphConnectionKind::Input,
             0,
         );
-        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
+        let edge = GraphEdge::new(
+            BeltId::new(0, 0),
+            from,
+            to,
+            dummy_buffer_ref(0),
+            dummy_buffer_ref(1),
+        );
 
         // wake_on_front_item should be the destination
         assert_eq!(
@@ -270,7 +297,13 @@ mod tests {
             GraphConnectionKind::RouterPriorityInput,
             0,
         );
-        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
+        let edge = GraphEdge::new(
+            BeltId::new(0, 0),
+            from,
+            to,
+            dummy_buffer_ref(0),
+            dummy_buffer_ref(1),
+        );
 
         assert!(edge.is_router_to_router());
         assert!(edge.involves_router());

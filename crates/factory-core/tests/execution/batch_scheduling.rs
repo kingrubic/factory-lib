@@ -8,7 +8,8 @@
 
 use factory_core::execution::{BatchStep, BatchType};
 use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::production::{FactoryArrays, FactoryConfig, FactoryId};
 use factory_core::world::graph::{
@@ -16,6 +17,10 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{ITEM_SIZE, ItemBatch, SegmentId, StorageId};
+
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 
 /// Creates a simple linear chain: Factory0 -> Belt0 -> Factory1 -> Belt1 -> Storage0
 fn create_linear_chain() -> Segment {
@@ -79,6 +84,8 @@ fn create_linear_chain() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         // Factory1 output -> Belt1 -> Storage0 input
         GraphEdge::new(
@@ -93,6 +100,8 @@ fn create_linear_chain() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -102,6 +111,7 @@ fn create_linear_chain() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         storages,
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -164,6 +174,8 @@ fn create_parallel_chains() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -177,6 +189,8 @@ fn create_parallel_chains() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(1),
+            BufferRef::Storage(StorageId::new(1, 0)),
         ),
     ];
 
@@ -186,6 +200,7 @@ fn create_parallel_chains() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         storages,
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -249,6 +264,8 @@ fn create_independent_belts() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -262,6 +279,8 @@ fn create_independent_belts() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(1),
+            BufferRef::Storage(StorageId::new(1, 0)),
         ),
     ];
 
@@ -271,6 +290,7 @@ fn create_independent_belts() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         storages,
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -422,6 +442,7 @@ fn test_empty_segment_has_empty_schedule() {
         FactoryArrays::new(),
         RouterArrays::new(),
         vec![],
+        ConnectionBufferArrays::new(),
         vec![],
     );
 

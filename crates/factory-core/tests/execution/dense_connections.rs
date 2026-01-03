@@ -9,9 +9,14 @@
 //! This should trigger a bug in the belt code under certain conditions.
 
 use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId};
+
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
@@ -157,10 +162,13 @@ fn build_dense_segment() -> Segment {
                 GraphConnectionKind::Input,
                 producer_idx,
             ),
+            dummy_pool_ref(producer_idx as u32 * 2),
+            dummy_pool_ref(producer_idx as u32 * 2 + 1),
         ));
     }
 
     // Add edge from processor to storage
+    let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u32, 0),
         GraphConnectionHandle::new(
@@ -169,10 +177,12 @@ fn build_dense_segment() -> Segment {
             0,
         ),
         GraphConnectionHandle::new(
-            GraphNode::Storage(StorageId::new(0, 0)),
+            GraphNode::Storage(storage_id),
             GraphConnectionKind::Input,
             0,
         ),
+        dummy_pool_ref(NUM_PRODUCERS as u32 * 2),
+        BufferRef::Storage(storage_id),
     ));
 
     Segment::new(
@@ -180,6 +190,7 @@ fn build_dense_segment() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -262,10 +273,13 @@ fn build_dense_segment_with_speeds() -> Segment {
                 GraphConnectionKind::Input,
                 producer_idx,
             ),
+            dummy_pool_ref(producer_idx as u32 * 2),
+            dummy_pool_ref(producer_idx as u32 * 2 + 1),
         ));
     }
 
     // Add edge from processor to storage
+    let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u32, 0),
         GraphConnectionHandle::new(
@@ -274,10 +288,12 @@ fn build_dense_segment_with_speeds() -> Segment {
             0,
         ),
         GraphConnectionHandle::new(
-            GraphNode::Storage(StorageId::new(0, 0)),
+            GraphNode::Storage(storage_id),
             GraphConnectionKind::Input,
             0,
         ),
+        dummy_pool_ref(NUM_PRODUCERS as u32 * 2),
+        BufferRef::Storage(storage_id),
     ));
 
     Segment::new(
@@ -285,6 +301,7 @@ fn build_dense_segment_with_speeds() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         edges,
     )
 }

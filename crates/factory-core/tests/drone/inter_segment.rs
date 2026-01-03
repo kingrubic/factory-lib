@@ -9,9 +9,14 @@
 
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::power::{POWER_SCALE, PowerNetwork};
+
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
 use factory_core::world::graph::{
@@ -175,6 +180,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         // Source 2 → Processor input 1
         GraphEdge::new(
@@ -189,6 +196,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 1,
             ),
+            dummy_pool_ref(2),
+            dummy_pool_ref(3),
         ),
         // Processor → Storage
         GraphEdge::new(
@@ -203,6 +212,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(4),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -212,6 +223,7 @@ fn build_producer_segment_with_supplier(
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         edges,
     );
 
@@ -253,6 +265,7 @@ fn build_demander_segment(
         FactoryArrays::new(),
         RouterArrays::new(),
         vec![Storage::new(1000, u16::MAX)],
+        ConnectionBufferArrays::new(),
         vec![],
     );
 

@@ -1,7 +1,8 @@
 //! Basic roundtrip serialization tests.
 
 use factory_core::logistics::{
-    Belt, BufferedInputConnection, BufferedOutputConnection, RouterArrays, RouterId, Storage,
+    Belt, BufferRef, BufferedInputConnection, BufferedOutputConnection, ConnectionBufferArrays,
+    ConnectionBufferId, RouterArrays, RouterId, Storage,
 };
 use factory_core::power::PowerNetworkId;
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
@@ -12,10 +13,16 @@ use factory_core::world::segment::Segment;
 use factory_core::world::serde::SegmentSchema;
 use factory_types::{BeltId, ITEM_SIZE, ItemBatch, StorageId};
 
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
+
 /// Creates a simple segment for testing: storage -> factory -> storage
 fn create_simple_segment() -> Segment {
     let input_storage = Storage::new(100, 64);
     let output_storage = Storage::new(100, 64);
+    let input_storage_id = StorageId::new(0, 0);
+    let output_storage_id = StorageId::new(1, 0);
 
     let mut factory_arrays = FactoryArrays::new();
     factory_arrays.add_factory(FactoryCoreParams {
@@ -41,7 +48,7 @@ fn create_simple_segment() -> Segment {
         GraphEdge::new(
             BeltId::new(0, 0),
             GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(0, 0)),
+                GraphNode::Storage(input_storage_id),
                 GraphConnectionKind::Output,
                 0,
             ),
@@ -50,6 +57,8 @@ fn create_simple_segment() -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            BufferRef::Storage(input_storage_id),
+            dummy_pool_ref(0),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -59,10 +68,12 @@ fn create_simple_segment() -> Segment {
                 0,
             ),
             GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(1, 0)),
+                GraphNode::Storage(output_storage_id),
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(1),
+            BufferRef::Storage(output_storage_id),
         ),
     ];
 
@@ -71,6 +82,7 @@ fn create_simple_segment() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![input_storage, output_storage],
+        ConnectionBufferArrays::new(),
         graph_edges,
     )
 }
@@ -125,7 +137,14 @@ fn test_factory_power_settings_roundtrip() {
         },
     );
 
-    let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+    let segment = Segment::new(
+        vec![],
+        factory_arrays,
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
 
     // Serialize to YAML
     let yaml = segment.to_yaml().expect("should serialize");
@@ -175,7 +194,14 @@ fn test_factory_without_power_roundtrip() {
         ticks_per_cycle: 5,
     });
 
-    let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+    let segment = Segment::new(
+        vec![],
+        factory_arrays,
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
 
     // Serialize to YAML
     let yaml = segment.to_yaml().expect("should serialize");
@@ -216,7 +242,14 @@ fn test_router_config_roundtrip() {
     router_arrays.add_buffer_only(1, 0, 0, 2);
 
     let factory_arrays = FactoryArrays::new();
-    let segment = Segment::new(belts, factory_arrays, router_arrays, vec![], vec![]);
+    let segment = Segment::new(
+        belts,
+        factory_arrays,
+        router_arrays,
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
 
     // Serialize to YAML
     let yaml = segment.to_yaml().expect("should serialize");

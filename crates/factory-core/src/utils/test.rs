@@ -4,13 +4,20 @@
 //! use the builders in `utils::builders`.
 
 use crate::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::{Segment, StorageId};
 use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
+
+/// Creates a dummy buffer reference for testing.
+/// Uses a simple incrementing index; generation is always 0.
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 
 // =============================================================================
 // Factory Creation Shortcuts
@@ -301,6 +308,7 @@ pub fn edge_factory_to_storage(
     factory_idx: usize,
     storage_idx: usize,
 ) -> GraphEdge {
+    let storage_id = StorageId::new(storage_idx as u32, 0);
     GraphEdge::new(
         belt_id,
         GraphConnectionHandle::new(
@@ -309,10 +317,12 @@ pub fn edge_factory_to_storage(
             0,
         ),
         GraphConnectionHandle::new(
-            GraphNode::Storage(StorageId::new(storage_idx as u32, 0)),
+            GraphNode::Storage(storage_id),
             GraphConnectionKind::Input,
             0,
         ),
+        dummy_pool_ref(0),              // Factory output buffer
+        BufferRef::Storage(storage_id), // Storage is its own sink
     )
 }
 
@@ -323,10 +333,11 @@ pub fn edge_storage_to_factory(
     factory_idx: usize,
     input_idx: usize,
 ) -> GraphEdge {
+    let storage_id = StorageId::new(storage_idx as u32, 0);
     GraphEdge::new(
         belt_id,
         GraphConnectionHandle::new(
-            GraphNode::Storage(StorageId::new(storage_idx as u32, 0)),
+            GraphNode::Storage(storage_id),
             GraphConnectionKind::Output,
             0,
         ),
@@ -335,6 +346,8 @@ pub fn edge_storage_to_factory(
             GraphConnectionKind::Input,
             input_idx,
         ),
+        BufferRef::Storage(storage_id), // Storage is its own source
+        dummy_pool_ref(0),              // Factory input buffer
     )
 }
 
@@ -358,6 +371,8 @@ pub fn edge_factory_to_factory(
             GraphConnectionKind::Input,
             to_input,
         ),
+        dummy_pool_ref(0), // Factory output buffer
+        dummy_pool_ref(1), // Factory input buffer
     )
 }
 
@@ -382,13 +397,21 @@ pub fn empty_segment() -> Segment {
         FactoryArrays::new(),
         RouterArrays::new(),
         vec![],
+        ConnectionBufferArrays::new(),
         vec![],
     )
 }
 
 /// Creates a segment with just factories (no belts or edges).
 pub fn factories_only_segment(factory_arrays: FactoryArrays) -> Segment {
-    Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![])
+    Segment::new(
+        vec![],
+        factory_arrays,
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    )
 }
 
 /// Creates a simple source->storage segment.
@@ -410,6 +433,7 @@ pub fn source_to_storage_segment(
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         vec![graph_edge],
     )
 }
@@ -433,6 +457,7 @@ pub fn storage_to_sink_segment(
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         vec![graph_edge],
     )
 }
@@ -463,6 +488,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         graph_edges,
     )
 }

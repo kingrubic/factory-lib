@@ -432,7 +432,7 @@ pub fn process_return_arrivals(
 mod tests {
     use super::*;
     use crate::drone::station::{StationConfig, StationSlotConfig};
-    use crate::logistics::RouterArrays;
+    use crate::logistics::{ConnectionBufferArrays, RouterArrays};
     use crate::production::FactoryArrays;
     use crate::world::segment::Segment;
     use factory_types::{Coordinates, SegmentId};
@@ -447,6 +447,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let mut segments = vec![segment];
@@ -534,6 +535,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let mut segments = vec![segment];
@@ -664,6 +666,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let mut segments = vec![segment];
@@ -723,6 +726,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let mut segments = vec![segment];
@@ -786,6 +790,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let mut segments = vec![segment];

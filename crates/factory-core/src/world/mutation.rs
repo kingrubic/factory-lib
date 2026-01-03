@@ -29,7 +29,9 @@
 //! let result = mutation.commit()?;
 //! ```
 
-use crate::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection, Stack, Storage};
+use crate::logistics::{
+    Belt, BufferRef, BufferedInputConnection, BufferedOutputConnection, Stack, Storage,
+};
 use crate::power::PowerNetworkId;
 use crate::production::FactoryConfig;
 use crate::world::Segment;
@@ -38,6 +40,11 @@ use factory_types::{
     BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, RouterId, StorageId, Ticks,
 };
 use std::collections::HashMap;
+
+/// Default buffer limit for factory inputs/outputs when created via mutation API.
+const DEFAULT_BUFFER_LIMIT: u16 = 100;
+/// Default output stack size for factory outputs when created via mutation API.
+const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
 
 // =============================================================================
 // Pending ID Types
@@ -809,6 +816,38 @@ impl<'a> SegmentMutation<'a> {
             let belt = Belt::new(spec.belt_length, spec.belt_speed);
             let belt_id = segment.add_belt(belt);
 
+            // Allocate buffer for source (from) based on node type
+            let from_buffer = match from_node {
+                NodeId::Storage(id) => BufferRef::Storage(id),
+                NodeId::Factory(_) | NodeId::StationSlot(_, _) => {
+                    let id = segment.connection_buffers_mut().allocate_output(
+                        DEFAULT_BUFFER_LIMIT,
+                        DEFAULT_OUTPUT_STACK_SIZE,
+                        None,
+                    );
+                    BufferRef::Pool(id)
+                }
+                NodeId::Router(_) => {
+                    let id = segment.connection_buffers_mut().allocate_router();
+                    BufferRef::Pool(id)
+                }
+            };
+
+            // Allocate buffer for destination (to) based on node type
+            let to_buffer = match to_node {
+                NodeId::Storage(id) => BufferRef::Storage(id),
+                NodeId::Factory(_) | NodeId::StationSlot(_, _) => {
+                    let id = segment
+                        .connection_buffers_mut()
+                        .allocate_input(DEFAULT_BUFFER_LIMIT, None);
+                    BufferRef::Pool(id)
+                }
+                NodeId::Router(_) => {
+                    let id = segment.connection_buffers_mut().allocate_router();
+                    BufferRef::Pool(id)
+                }
+            };
+
             // Create graph edge
             let from_graph_node: GraphNode = from_node.into();
             let to_graph_node: GraphNode = to_node.into();
@@ -824,6 +863,8 @@ impl<'a> SegmentMutation<'a> {
                     GraphConnectionKind::Input,
                     spec.to_index,
                 ),
+                from_buffer,
+                to_buffer,
             );
 
             segment.add_graph_edge(graph_edge);
@@ -1130,6 +1171,7 @@ mod tests {
             Default::default(),
             Default::default(),
             vec![],
+            Default::default(),
             vec![],
         )
     }

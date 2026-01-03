@@ -616,6 +616,7 @@ impl World {
             crate::production::FactoryArrays::new(),
             crate::logistics::RouterArrays::new(),
             vec![],
+            crate::logistics::ConnectionBufferArrays::new(),
             vec![],
         );
         self.segments[segment_id.0] = Arc::new(Mutex::new(empty_segment));
@@ -1156,7 +1157,9 @@ impl Default for World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, RouterArrays};
+    use crate::logistics::{
+        BufferedInputConnection, BufferedOutputConnection, ConnectionBufferArrays, RouterArrays,
+    };
     use crate::power::PowerNetwork;
     use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
     use crate::utils::test::{factories_only_segment, powered_source_factory, source_factory};
@@ -1287,7 +1290,14 @@ mod tests {
             },
         );
 
-        let segment = Segment::new(vec![], factory_arrays, RouterArrays::new(), vec![], vec![]);
+        let segment = Segment::new(
+            vec![],
+            factory_arrays,
+            RouterArrays::new(),
+            vec![],
+            ConnectionBufferArrays::new(),
+            vec![],
+        );
 
         let segment_id = world.add_segment(segment);
 
@@ -1387,6 +1397,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_id = world.add_segment(segment);
@@ -1501,6 +1512,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);
@@ -1511,6 +1523,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_1_id = world.add_segment(segment_1);
@@ -1614,6 +1627,7 @@ mod tests {
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);
@@ -1625,6 +1639,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![storage],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_1_id = world.add_segment(segment_1);
@@ -1726,6 +1741,7 @@ mod tests {
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_1 = Segment::new(
@@ -1733,6 +1749,7 @@ mod tests {
             factory_arrays_1,
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
 
@@ -1758,6 +1775,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_id = world.add_segment(segment);
@@ -1886,6 +1904,7 @@ mod tests {
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);
@@ -1897,6 +1916,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![storage],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_1_id = world.add_segment(segment_1);
@@ -1982,6 +2002,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_id = world.add_segment(segment);
@@ -2031,6 +2052,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_id = world.add_segment(segment);
@@ -2090,6 +2112,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_id = world.add_segment(segment);
@@ -2172,6 +2195,7 @@ mod tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
         let segment_id = world.add_segment(segment);

@@ -1,10 +1,14 @@
 //! Tests for full state serialization with runtime state preservation.
 
 use factory_core::logistics::{
-    Belt, BeltEndpoints, BufferedInputConnection, BufferedOutputConnection, RouterArrays, RouterId,
-    Stack, Storage,
+    Belt, BeltEndpoints, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, RouterId, Stack, Storage,
 };
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId};
+
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
@@ -67,6 +71,8 @@ fn test_full_state_serialization_roundtrip() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -80,6 +86,8 @@ fn test_full_state_serialization_roundtrip() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -88,6 +96,7 @@ fn test_full_state_serialization_roundtrip() {
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         graph_edges,
     );
 
@@ -208,7 +217,14 @@ fn test_router_state_serialization_roundtrip() {
     router_arrays.add_buffer_only_with_state(0, 2, 0, 2, 1, 1, true);
 
     let factory_arrays = FactoryArrays::new();
-    let segment = Segment::new(belts, factory_arrays, router_arrays, vec![], vec![]);
+    let segment = Segment::new(
+        belts,
+        factory_arrays,
+        router_arrays,
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
 
     // Serialize
     let yaml = segment.to_yaml().expect("should serialize");
@@ -244,6 +260,7 @@ fn test_belt_items_serialization_roundtrip() {
         factory_arrays,
         RouterArrays::new(),
         vec![],
+        ConnectionBufferArrays::new(),
         vec![],
     );
 
@@ -313,6 +330,7 @@ fn test_storage_contents_serialization_roundtrip() {
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         vec![],
     );
 

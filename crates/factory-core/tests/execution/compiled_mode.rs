@@ -5,7 +5,8 @@
 
 use factory_core::execution::CompilationMode;
 use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
@@ -26,6 +27,10 @@ const ITEM_C: ItemType = 3;
 const CYCLE_TICKS: Ticks = 10;
 const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: u32 = ITEM_SIZE * 10; // 10 tick transit
+
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 
 /// Creates a source factory (no inputs, produces items).
 fn source_factory(
@@ -153,6 +158,8 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         // Processor output → Sink input
         GraphEdge::new(
@@ -167,6 +174,8 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            dummy_pool_ref(3),
         ),
     ];
 
@@ -175,6 +184,7 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![], // No storage
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -287,6 +297,8 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         // Processor → Storage
         GraphEdge::new(
@@ -301,6 +313,8 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -309,6 +323,7 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
         factory_arrays,
         RouterArrays::new(),
         vec![output_storage],
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -420,6 +435,8 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         // Processor output → Storage
         GraphEdge::new(
@@ -434,6 +451,8 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -442,6 +461,7 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![output_storage],
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -562,6 +582,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -575,6 +597,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
         // Chain 2: Source2 → Proc2 → Storage
         GraphEdge::new(
@@ -589,6 +613,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(3),
+            dummy_pool_ref(4),
         ),
         GraphEdge::new(
             BeltId::new(3, 0),
@@ -602,6 +628,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(5),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -610,6 +638,7 @@ fn compiled_mode_with_multiple_exit_factories() {
         factory_arrays,
         RouterArrays::new(),
         vec![output_storage],
+        ConnectionBufferArrays::new(),
         edges,
     );
     let segment_id = world.add_segment(segment);
@@ -647,6 +676,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(0),
+            dummy_pool_ref(1),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -660,6 +691,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(2),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
             BeltId::new(2, 0),
@@ -673,6 +706,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(3),
+            dummy_pool_ref(4),
         ),
         GraphEdge::new(
             BeltId::new(3, 0),
@@ -686,6 +721,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(5),
+            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -694,6 +731,7 @@ fn compiled_mode_with_multiple_exit_factories() {
         factory_arrays2,
         RouterArrays::new(),
         vec![output_storage2],
+        ConnectionBufferArrays::new(),
         edges2,
     );
     let segment_id2 = world2.add_segment(segment2);

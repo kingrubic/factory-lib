@@ -3,6 +3,7 @@
 pub mod belt;
 pub mod buffer;
 pub mod buffered_connection;
+pub mod connection_buffer;
 pub mod router;
 pub mod stack;
 pub mod storage;
@@ -14,6 +15,9 @@ pub use belt::{
 };
 pub use buffer::{BeltSink, BeltSource, Buffer};
 pub use buffered_connection::{BufferedInputConnection, BufferedOutputConnection};
+pub use connection_buffer::{
+    BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
+};
 pub use router::{
     Router, RouterArrays, RouterBatchClassification, RouterBuffer, RouterClassificationResult,
     RouterConnectionArrays, RouterConnectionId, RouterPortKind,

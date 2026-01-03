@@ -5,8 +5,8 @@
 
 use crate::execution::SleepState;
 use crate::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, RouterId,
-    Storage, StorageMode,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, RouterArrays, RouterId, Storage, StorageMode,
 };
 use crate::power::PowerNetworkId;
 use crate::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
@@ -1343,8 +1343,54 @@ impl SegmentSchema {
             Err(SegmentSerdeError::NodeNotFound(name.to_string()))
         };
 
+        // Helper to allocate buffer based on graph node type
+        // Uses default buffer sizes for deserialization (100 limit, 10 stack size)
+        const DEFAULT_BUFFER_LIMIT: u16 = 100;
+        const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
+
+        let allocate_from_buffer =
+            |node: &GraphNode, buffers: &mut ConnectionBufferArrays| -> BufferRef {
+                match node {
+                    GraphNode::Storage(id) => BufferRef::Storage(*id),
+                    GraphNode::Factory(_) | GraphNode::StationSlot(_, _) => {
+                        let id = buffers.allocate_output(
+                            DEFAULT_BUFFER_LIMIT,
+                            DEFAULT_OUTPUT_STACK_SIZE,
+                            None,
+                        );
+                        BufferRef::Pool(id)
+                    }
+                    GraphNode::Router(_) => {
+                        let id = buffers.allocate_router();
+                        BufferRef::Pool(id)
+                    }
+                }
+            };
+
+        let allocate_to_buffer =
+            |node: &GraphNode, buffers: &mut ConnectionBufferArrays| -> BufferRef {
+                match node {
+                    GraphNode::Storage(id) => BufferRef::Storage(*id),
+                    GraphNode::Factory(_) | GraphNode::StationSlot(_, _) => {
+                        let id = buffers.allocate_input(DEFAULT_BUFFER_LIMIT, None);
+                        BufferRef::Pool(id)
+                    }
+                    GraphNode::Router(_) => {
+                        let id = buffers.allocate_router();
+                        BufferRef::Pool(id)
+                    }
+                }
+            };
+
         // Create segment with empty graph_edges (we'll add them below)
-        let mut segment = Segment::new(belts, factory_arrays, router_arrays, storages, vec![]);
+        let mut segment = Segment::new(
+            belts,
+            factory_arrays,
+            router_arrays,
+            storages,
+            ConnectionBufferArrays::new(),
+            vec![],
+        );
 
         // Convert legacy edges to GraphEdge format (for backward compatibility)
         for edge_schema in &self.edges {
@@ -1368,10 +1414,15 @@ impl SegmentSchema {
                 ConnectionKindSchema::Output => GraphConnectionKind::Output,
             };
 
+            let from_buffer = allocate_from_buffer(&from_node, segment.connection_buffers_mut());
+            let to_buffer = allocate_to_buffer(&to_node, segment.connection_buffers_mut());
+
             let graph_edge = GraphEdge::new(
                 BeltId::new(*belt_idx as u32, 0),
                 GraphConnectionHandle::new(from_node, from_kind, edge_schema.from.index),
                 GraphConnectionHandle::new(to_node, to_kind, edge_schema.to.index),
+                from_buffer,
+                to_buffer,
             );
             segment.add_graph_edge(graph_edge);
         }
@@ -1385,6 +1436,9 @@ impl SegmentSchema {
             let from_node = resolve_graph_node(&graph_edge_schema.from.node)?;
             let to_node = resolve_graph_node(&graph_edge_schema.to.node)?;
 
+            let from_buffer = allocate_from_buffer(&from_node, segment.connection_buffers_mut());
+            let to_buffer = allocate_to_buffer(&to_node, segment.connection_buffers_mut());
+
             let graph_edge = GraphEdge::new(
                 BeltId::new(*belt_idx as u32, 0),
                 GraphConnectionHandle::new(
@@ -1397,6 +1451,8 @@ impl SegmentSchema {
                     graph_edge_schema.to.kind.into(),
                     graph_edge_schema.to.index,
                 ),
+                from_buffer,
+                to_buffer,
             );
             segment.add_graph_edge(graph_edge);
         }

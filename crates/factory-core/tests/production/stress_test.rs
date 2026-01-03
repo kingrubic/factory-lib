@@ -30,7 +30,8 @@
 
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
-    Belt, BeltId, BufferedInputConnection, BufferedOutputConnection, RouterArrays, Storage,
+    Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
+    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::power::PowerNetwork;
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
@@ -49,6 +50,10 @@ const PROCESSOR_CYCLE_TICKS: Ticks = 10;
 const ENDGAME_CYCLE_TICKS: Ticks = 15;
 const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: u32 = ITEM_SIZE * 30;
+
+fn dummy_pool_ref(idx: u32) -> BufferRef {
+    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+}
 
 /// Creates a producer factory that requires no inputs and produces one output type.
 fn create_producer(
@@ -214,12 +219,15 @@ fn build_linear_pipeline_segment(
                     GraphConnectionKind::Input,
                     0,
                 ),
+                dummy_pool_ref(belt_idx * 2),
+                dummy_pool_ref(belt_idx * 2 + 1),
             ));
             belt_idx += 1;
         }
 
         // Connect last factory (Layer 10) to storage
         let last_factory_id = FactoryId::new((pipeline_start + NUM_LAYERS) as u32, 0);
+        let storage_id = StorageId::new(pipeline_idx as u32, 0);
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
             GraphConnectionHandle::new(
@@ -228,10 +236,12 @@ fn build_linear_pipeline_segment(
                 0,
             ),
             GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(pipeline_idx as u32, 0)),
+                GraphNode::Storage(storage_id),
                 GraphConnectionKind::Input,
                 0,
             ),
+            dummy_pool_ref(belt_idx * 2),
+            BufferRef::Storage(storage_id),
         ));
         belt_idx += 1;
     }
@@ -242,6 +252,7 @@ fn build_linear_pipeline_segment(
         factory_arrays,
         RouterArrays::new(),
         storages,
+        ConnectionBufferArrays::new(),
         edges,
     )
 }
@@ -338,6 +349,8 @@ fn build_merging_segment(
                 GraphConnectionKind::Input,
                 input_idx,
             ),
+            dummy_pool_ref(belt_idx * 2),
+            dummy_pool_ref(belt_idx * 2 + 1),
         ));
         belt_idx += 1;
     }
@@ -358,11 +371,14 @@ fn build_merging_segment(
                 GraphConnectionKind::Input,
                 i,
             ),
+            dummy_pool_ref(belt_idx * 2),
+            dummy_pool_ref(belt_idx * 2 + 1),
         ));
         belt_idx += 1;
     }
 
     // Connect final factory to storage
+    let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
         BeltId::new(belt_idx, 0),
         GraphConnectionHandle::new(
@@ -371,10 +387,12 @@ fn build_merging_segment(
             0,
         ),
         GraphConnectionHandle::new(
-            GraphNode::Storage(StorageId::new(0, 0)),
+            GraphNode::Storage(storage_id),
             GraphConnectionKind::Input,
             0,
         ),
+        dummy_pool_ref(belt_idx * 2),
+        BufferRef::Storage(storage_id),
     ));
 
     Segment::with_id(
@@ -383,6 +401,7 @@ fn build_merging_segment(
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
+        ConnectionBufferArrays::new(),
         edges,
     )
 }

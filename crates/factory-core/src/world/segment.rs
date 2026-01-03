@@ -8,6 +8,7 @@ use crate::execution::{
 };
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::connection_buffer::ConnectionBufferArrays;
 use crate::logistics::{
     Belt, BeltEndpoints, BeltId, BeltSleepArrays, RouterArrays, RouterId, RouterPortKind, Storage,
 };
@@ -37,6 +38,8 @@ pub struct Segment {
     pub(super) power_buffers: StationPowerBuffers,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
+    /// Unified connection buffer pool for all belt endpoints.
+    pub(super) connection_buffers: ConnectionBufferArrays,
     /// SoA belt sleep/wake state (parallel arrays for hot-path performance).
     pub(super) belt_sleep_arrays: BeltSleepArrays,
     /// Current simulation tick (for lazy evaluation scheduling).
@@ -131,6 +134,7 @@ impl Segment {
         factory_arrays: FactoryArrays,
         router_arrays: RouterArrays,
         storages: Vec<Storage>,
+        connection_buffers: ConnectionBufferArrays,
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
         // Build belt-to-graph-edge index
@@ -156,6 +160,7 @@ impl Segment {
             router_arrays,
             power_buffers,
             factory_arrays,
+            connection_buffers,
             belt_sleep_arrays,
             current_tick: 0,
             wake_queue: WakeQueue::new(),
@@ -206,6 +211,7 @@ impl Segment {
         factory_arrays: FactoryArrays,
         router_arrays: RouterArrays,
         storages: Vec<Storage>,
+        connection_buffers: ConnectionBufferArrays,
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
         Self::with_id(
@@ -214,6 +220,7 @@ impl Segment {
             factory_arrays,
             router_arrays,
             storages,
+            connection_buffers,
             graph_edges,
         )
     }
@@ -249,6 +256,16 @@ impl Segment {
     /// Returns a mutable reference to the router arrays in this segment.
     pub fn router_arrays_mut(&mut self) -> &mut RouterArrays {
         &mut self.router_arrays
+    }
+
+    /// Returns a mutable reference to the connection buffer pool.
+    pub fn connection_buffers_mut(&mut self) -> &mut ConnectionBufferArrays {
+        &mut self.connection_buffers
+    }
+
+    /// Returns a reference to the connection buffer pool.
+    pub fn connection_buffers(&self) -> &ConnectionBufferArrays {
+        &self.connection_buffers
     }
 
     /// Returns a reference to the storages in this segment.
@@ -3766,10 +3783,18 @@ fn endpoints_for_graph_edge_both<'a>(
 mod station_slot_belt_tests {
     use super::*;
     use crate::drone::station::{StationConfig, StationSlotConfig};
-    use crate::logistics::{Belt, BufferedInputConnection, BufferedOutputConnection};
+    use crate::logistics::{
+        Belt, BufferRef, BufferedInputConnection, BufferedOutputConnection, ConnectionBufferArrays,
+        ConnectionBufferId,
+    };
     use crate::production::{FactoryArrays, FactoryCoreParams};
     use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
     use factory_types::ItemBatch;
+
+    /// Creates a dummy buffer reference for testing.
+    fn dummy_pool_ref(idx: u32) -> BufferRef {
+        BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+    }
 
     /// Helper to create a station slot config with input connection.
     fn demand_slot_with_input(item_type: ItemType, capacity: u32) -> StationSlotConfig {
@@ -3809,6 +3834,7 @@ mod station_slot_belt_tests {
             factory_arrays,
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![], // edges added below
         );
 
@@ -3827,6 +3853,8 @@ mod station_slot_belt_tests {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+            from_buffer: dummy_pool_ref(0),
+            to_buffer: dummy_pool_ref(1),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
@@ -3857,12 +3885,14 @@ mod station_slot_belt_tests {
         ]);
 
         let segment_id = SegmentId(0);
+        let storage_id = StorageId::new(0, 0);
         let mut segment = Segment::with_id(
             segment_id,
             vec![Belt::new(1000, 128)],
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![Storage::new(1000, 64)], // Storage 0
+            ConnectionBufferArrays::new(),
             vec![],
         );
 
@@ -3876,11 +3906,13 @@ mod station_slot_belt_tests {
 
         // Create GraphEdge from station slot output to storage input
         let from_node = GraphNode::StationSlot(global_station_id, StationSlotId(0));
-        let to_node = GraphNode::Storage(StorageId::new(0, 0));
+        let to_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+            from_buffer: dummy_pool_ref(0),
+            to_buffer: BufferRef::Storage(storage_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
@@ -3917,6 +3949,7 @@ mod station_slot_belt_tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
 
@@ -3935,6 +3968,8 @@ mod station_slot_belt_tests {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+            from_buffer: dummy_pool_ref(0),
+            to_buffer: dummy_pool_ref(1),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
@@ -3970,6 +4005,7 @@ mod station_slot_belt_tests {
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![],
+            ConnectionBufferArrays::new(),
             vec![],
         );
 
@@ -3994,6 +4030,8 @@ mod station_slot_belt_tests {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+            from_buffer: dummy_pool_ref(0),
+            to_buffer: dummy_pool_ref(1),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
@@ -4024,12 +4062,14 @@ mod station_slot_belt_tests {
         let segment_id = SegmentId(0);
         let other_segment_id = SegmentId(1);
 
+        let storage_id = StorageId::new(0, 0);
         let mut segment = Segment::with_id(
             segment_id,
             vec![Belt::new(1000, 128)],
             FactoryArrays::new(),
             RouterArrays::new(),
             vec![Storage::new(1000, 64)],
+            ConnectionBufferArrays::new(),
             vec![],
         );
 
@@ -4041,11 +4081,13 @@ mod station_slot_belt_tests {
 
         // GraphEdge from foreign station slot to local storage
         let from_node = GraphNode::StationSlot(foreign_station_id, StationSlotId(0));
-        let to_node = GraphNode::Storage(StorageId::new(0, 0));
+        let to_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+            from_buffer: dummy_pool_ref(0),
+            to_buffer: BufferRef::Storage(storage_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
