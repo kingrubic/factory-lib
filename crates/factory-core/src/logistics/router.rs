@@ -222,7 +222,7 @@ pub struct RouterClassificationResult {
 /// assert!(router_arrays.uses_buffer_model(splitter));
 /// assert!(router_arrays.uses_buffer_model(merger));
 /// ```
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct RouterArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.

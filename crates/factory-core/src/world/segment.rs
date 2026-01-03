@@ -121,6 +121,53 @@ pub struct Segment {
     router_belt_destinations: HashMap<BeltId, GraphNode>,
 }
 
+impl PartialEq for Segment {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare core execution state (functionally identical)
+        // Skip derived/cached data like indices, order, batch schedules, etc.
+        // Note: We skip comparing id because two segments can be functionally
+        // identical even with different IDs (used for determinism testing)
+
+        // Core time
+        self.current_tick == other.current_tick
+
+            // Primary state: belts and storages
+            && self.belts == other.belts
+            && self.storages == other.storages
+
+            // SoA execution state
+            && self.factory_arrays == other.factory_arrays
+            && self.router_arrays == other.router_arrays
+            && self.belt_sleep_arrays == other.belt_sleep_arrays
+
+            // Connection buffers (buffered items between components)
+            && self.connection_buffers == other.connection_buffers
+
+            // Power state
+            && self.power_buffers == other.power_buffers
+            && self.network_satisfactions == other.network_satisfactions
+            && self.network_power_delivered == other.network_power_delivered
+
+            // Wake queue (pending events affect execution)
+            && self.wake_queue == other.wake_queue
+
+            // Drone logistics state
+            && self.station_arrays == other.station_arrays
+            && self.drone_queues == other.drone_queues
+            && self.pending_requests == other.pending_requests
+
+            // Note: We intentionally skip:
+            // - execution_order, wake_bitmap, order_dirty (derived from topology)
+            // - *_to_order_index maps (cached indices)
+            // - batch_schedule, batch_metrics (execution optimization, not state)
+            // - factory_to_upstream_belts, factory_to_downstream_belts (cached)
+            // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
+            // - station_slot_* maps (cached topology)
+            // - router_belt_sources, router_belt_destinations (cached topology)
+            // - compiled_state (compilation is deterministic given same input state)
+    }
+}
+
 impl Segment {
     /// Creates a new segment with an assigned ID.
     ///

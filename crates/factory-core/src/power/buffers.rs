@@ -18,7 +18,7 @@ pub enum PowerConsumerType {
 ///
 /// Stations accumulate energy based on network satisfaction and consume it per-trip.
 /// Factories no longer use power buffers; they use network satisfaction directly.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct StationPowerBuffers {
     /// Current energy in each station's buffer (Joules).
     energy_buffers: Vec<Energy>,

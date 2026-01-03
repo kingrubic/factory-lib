@@ -29,6 +29,11 @@ impl Stack {
 
 impl PartialEq for Stack {
     fn eq(&self, other: &Self) -> bool {
+        // Note: We intentionally do NOT compare multiplicity here.
+        // This is semantic equality - two stacks are "the same kind" if they have
+        // the same item_type and item_count, regardless of multiplicity.
+        // This is used for belt merging logic and other operations.
+        // For full equality including multiplicity, compare all fields manually.
         self.item_type == other.item_type && self.item_count == other.item_count
     }
 }

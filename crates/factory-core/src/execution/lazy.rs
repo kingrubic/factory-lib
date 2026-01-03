@@ -83,7 +83,7 @@ impl From<GraphNode> for ComponentId {
 }
 
 /// Tracks lazy evaluation state for a component.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SleepState {
     /// If Some, component is sleeping until this tick (or wake event).
     pub wake_at_tick: Option<Ticks>,
@@ -192,6 +192,30 @@ pub struct WakeQueue {
     pending: Vec<WakeEvent>,
     /// Deferred events for future ticks (min-heap by tick).
     deferred: BinaryHeap<DeferredWake>,
+}
+
+impl PartialEq for WakeQueue {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare pending events (order matters)
+        if self.pending != other.pending {
+            return false;
+        }
+
+        // Compare deferred events (heap order doesn't matter, just contents)
+        if self.deferred.len() != other.deferred.len() {
+            return false;
+        }
+
+        // Convert both heaps to sorted vectors for comparison
+        let mut self_deferred: Vec<_> = self.deferred.clone().into_sorted_vec();
+        let mut other_deferred: Vec<_> = other.deferred.clone().into_sorted_vec();
+
+        // Reverse because into_sorted_vec gives max-heap order (we use min-heap)
+        self_deferred.reverse();
+        other_deferred.reverse();
+
+        self_deferred == other_deferred
+    }
 }
 
 impl WakeQueue {

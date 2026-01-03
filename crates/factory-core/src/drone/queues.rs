@@ -16,7 +16,7 @@ use factory_types::{RequestId, SegmentLocalStationId, Ticks};
 pub const CAPACITY_BROADCAST_INTERVAL: Ticks = 10;
 
 /// Tracks a pending logistics request for rejection handling.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PendingRequest {
     /// The station that made this request.
     pub station_id: SegmentLocalStationId,
@@ -35,7 +35,7 @@ pub struct PendingRequest {
 /// - At sync barrier: swap all buffers with `std::mem::swap`
 ///
 /// This design enables true parallel execution with `std::thread::scope` without any locks.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct DroneQueues {
     // === OUTGOING (Segments write current tick) ===
     /// Logistics requests to network (current tick).

@@ -279,10 +279,23 @@ struct BeltItem {
     group_size: u32,
 }
 
+impl PartialEq for BeltItem {
+    fn eq(&self, other: &Self) -> bool {
+        // For BeltItem equality, we need to compare ALL fields including stack.multiplicity.
+        // We can't use Stack's PartialEq because it intentionally skips multiplicity
+        // for semantic "same kind" comparisons used in belt merging.
+        self.stack.item_type == other.stack.item_type
+            && self.stack.item_count == other.stack.item_count
+            && self.stack.multiplicity == other.stack.multiplicity
+            && self.next_item_dist == other.next_item_dist
+            && self.group_size == other.group_size
+    }
+}
+
 /// Models a Satisfactory-style conveyor belt that primarily supports pushing items on the back
 /// and popping them from the front in FIFO order. Random access is intentionally deprioritized
 /// because the belt is expected to be consumed from its ends.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Belt {
     length: u32,
     speed: u32,
@@ -1940,7 +1953,7 @@ mod tests {
 
 /// SoA storage for belt sleep/wake state.
 /// Indexed by BeltId.0 (dense indices within segment).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct BeltSleepArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.

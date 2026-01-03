@@ -28,7 +28,7 @@ pub struct CachedCapacity {
 /// Owned by DroneNetwork, not segments. Updated at sync barrier from segment
 /// capacity broadcasts. The network uses this cache to match demand requests
 /// to the closest suppliers with sufficient capacity.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct SupplierCache {
     /// Map: (ItemType, GlobalStationId, SlotId) → CachedCapacity
     /// Key includes slot_id to distinguish multiple supply slots for same item type.

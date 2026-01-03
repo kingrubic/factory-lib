@@ -246,7 +246,7 @@ pub enum StorageMode {
 /// A storage container that holds item stacks with configurable stack limits.
 /// Items can be pushed in and pulled out in configurable batch sizes.
 /// Supports both FIFO and LIFO extraction modes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Storage {
     /// Maximum number of item slots in the storage.
     capacity: u32,

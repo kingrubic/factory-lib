@@ -94,7 +94,7 @@ pub trait BeltSource {
 /// them to output buffers. Stacks always have `multiplicity=1`.
 ///
 /// Implements `BeltSink` only (receives from belts).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InputStackBuffer {
     stack: Option<Stack>,
 }
@@ -176,7 +176,7 @@ impl BeltSink for InputStackBuffer {
 /// Stacks always have `multiplicity=1`.
 ///
 /// Implements `BeltSource` only (provides to belts).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutputStackBuffer {
     stack: Option<Stack>,
 }
@@ -259,7 +259,7 @@ impl BeltSource for OutputStackBuffer {
 
 /// Internal shared state for item buffers.
 /// Both input and output buffers use the same buffering logic.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct ItemBufferState {
     item_limit: u16,
     item_filter: Option<Vec<ItemType>>,
@@ -462,7 +462,7 @@ impl ItemBufferState {
 ///
 /// Receives items from belts and accumulates them until factories
 /// pull them for production. Implements `BeltSink` only.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InputItemBuffer {
     state: ItemBufferState,
 }
@@ -619,7 +619,7 @@ impl BeltSink for InputItemBuffer {
 ///
 /// Factories push items here, and belts pull them for transport.
 /// Implements `BeltSource` only.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputItemBuffer {
     state: ItemBufferState,
     output_stack_size: u16,
@@ -983,7 +983,7 @@ pub enum BufferRef {
 /// - `OutputStack`: Single-stack passthrough output (BeltSource only)
 /// - `InputItem`: Batching input with item limit (BeltSink only)
 /// - `OutputItem`: Batching output with output stack size (BeltSource only)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConnectionBuffer {
     /// Router input buffer: single-stack passthrough, BeltSink only.
     InputStack(InputStackBuffer),
@@ -1143,7 +1143,7 @@ impl BeltSource for ConnectionBuffer {
 ///
 /// Provides O(1) buffer access by ID, enabling simplified endpoint resolution
 /// and future parallel belt execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConnectionBufferArrays {
     /// The actual buffer storage.
     buffers: Vec<ConnectionBuffer>,

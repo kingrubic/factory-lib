@@ -80,7 +80,7 @@ pub struct DisplacedItems {
 }
 
 /// Immutable configuration for a station slot.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StationSlotConfig {
     /// Item type filter. None = unconfigured (rejects all items).
     pub item_type: Option<ItemType>,
@@ -180,7 +180,7 @@ impl StationSlotConfig {
 }
 
 /// Mutable runtime state for a station slot.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StationSlotState {
     /// Current number of items in this slot.
     pub item_count: u32,
@@ -249,7 +249,7 @@ impl StationSlotState {
 // =============================================================================
 
 /// Immutable configuration for a logistics station.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StationConfig {
     /// Slot configurations for this station.
     pub slots: Vec<StationSlotConfig>,
@@ -940,7 +940,7 @@ mod tests {
 ///
 /// Stations are OWNED by segments in the parallel architecture.
 /// This enables each segment to process its stations without shared mutable state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
     /// Is this station awake (has pending work)?

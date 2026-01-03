@@ -12,7 +12,7 @@
 /// - 8x memory reduction (1 bit vs 1 byte per component)
 /// - Fast clearing via `memset` (single cache line touch per 512 bits)
 /// - Fast population count via `popcount` intrinsics
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PackedBitmap {
     data: Vec<u64>,
     len: usize,

@@ -194,7 +194,7 @@ fn segment_determinism_with_power_and_routers() {
     let mut segment_b = build_complex_segment(SegmentId(1), network_id);
 
     // Verify initial state is identical
-    compare_segment_state(&segment_a, &segment_b);
+    assert!(segment_a == segment_b, "Initial segment states differ");
 
     // Run both segments for many ticks
     let tick_count = 200;
@@ -209,12 +209,12 @@ fn segment_determinism_with_power_and_routers() {
 
         // Compare state every 10 ticks to avoid excessive overhead
         if tick % 10 == 0 || tick == tick_count - 1 {
-            compare_segment_state(&segment_a, &segment_b);
+            assert!(segment_a == segment_b, "Segment states diverged at tick {}", tick);
         }
     }
 
     // Final verification
-    compare_segment_state(&segment_a, &segment_b);
+    assert!(segment_a == segment_b, "Final segment states differ");
 
     // Verify that some production actually happened
     let product_count_a = segment_a.storages()[3].total_item_count();
@@ -256,7 +256,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
     let mut segment_b = build_segment(SegmentId(1));
 
     // Verify initial state
-    compare_segment_state(&segment_a, &segment_b);
+    assert!(segment_a == segment_b, "Initial segment states differ");
 
     // Run for 100 ticks
     for _ in 0..100 {
@@ -268,7 +268,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
     }
 
     // Final comparison
-    compare_segment_state(&segment_a, &segment_b);
+    assert!(segment_a == segment_b, "Final segment states differ");
 
     // Verify production happened
     let output_a = segment_a.storages()[1].total_item_count();
@@ -314,7 +314,7 @@ fn segment_determinism_router_distribution() {
     let mut segment_a = build_segment(SegmentId(0));
     let mut segment_b = build_segment(SegmentId(1));
 
-    compare_segment_state(&segment_a, &segment_b);
+    assert!(segment_a == segment_b, "Initial segment states differ");
 
     // Run for 150 ticks
     for tick in 0..150 {
@@ -325,9 +325,9 @@ fn segment_determinism_router_distribution() {
         segment_b.run(&[&network]);
 
         if tick % 10 == 0 {
-            compare_segment_state(&segment_a, &segment_b);
+            assert!(segment_a == segment_b, "Segment states diverged at tick {}", tick);
         }
     }
 
-    compare_segment_state(&segment_a, &segment_b);
+    assert!(segment_a == segment_b, "Final segment states differ");
 }

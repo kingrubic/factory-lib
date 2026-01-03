@@ -228,7 +228,7 @@ pub const WAKE_LIST_THRESHOLD: usize = 1024;
 /// All wakes go through this wheel - event wakes are timed wakes for `now + 1`.
 /// The SoA `wake_at_tick` field remains the source of truth; the wheel is a
 /// secondary index for efficient per-tick scanning.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WakeWheel {
     buckets: Box<[Vec<(Ticks, FactoryId)>; WHEEL_SIZE]>,
 }
@@ -288,7 +288,7 @@ impl WakeWheel {
 
 /// Immutable configuration data for a factory.
 /// Separated from hot execution state for cache efficiency in SoA layouts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FactoryConfig {
     /// Items consumed per production cycle.
     pub input_requirements: Vec<ItemBatch>,
@@ -306,7 +306,7 @@ pub struct FactoryConfig {
 
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct FactoryArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.
