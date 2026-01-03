@@ -209,7 +209,7 @@
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
 use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
-use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+use crate::logistics::{BufferedInputConnection, BufferedOutputConnection, ConnectionBufferId};
 use crate::power::{POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
 use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, Ticks};
@@ -338,6 +338,11 @@ pub struct FactoryArrays {
     input_connections: Vec<Vec<BufferedInputConnection>>,
     /// Output belt connections receiving items from factories.
     output_connections: Vec<Vec<BufferedOutputConnection>>,
+    /// Buffer IDs for input connections (into the shared ConnectionBufferArrays pool).
+    /// Used for optimized endpoint resolution and future parallel execution.
+    input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
+    /// Buffer IDs for output connections (into the shared ConnectionBufferArrays pool).
+    output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
 
     // === COLD PATH (construction, rarely accessed) ===
     /// Factory configurations (input requirements, output production, energy config)
@@ -413,6 +418,8 @@ impl FactoryArrays {
             self.cycle_wait_ticks[idx] = ticks_per_cycle - 1;
             self.input_connections[idx] = input_connections;
             self.output_connections[idx] = output_connections;
+            self.input_buffer_ids[idx] = Vec::new();
+            self.output_buffer_ids[idx] = Vec::new();
             self.configs[idx] = config;
             self.last_observed_power[idx] = 0;
             self.is_online[idx] = false;
@@ -432,6 +439,8 @@ impl FactoryArrays {
             self.cycle_wait_ticks.push(ticks_per_cycle - 1);
             self.input_connections.push(input_connections);
             self.output_connections.push(output_connections);
+            self.input_buffer_ids.push(Vec::new());
+            self.output_buffer_ids.push(Vec::new());
             self.configs.push(config);
             self.last_observed_power.push(0);
             self.is_online.push(false);
@@ -749,6 +758,54 @@ impl FactoryArrays {
             .get_mut(to_factory.idx())
             .and_then(|conns| conns.get_mut(to_input_idx));
         (output, input)
+    }
+
+    // === Buffer ID Accessors (for ConnectionBufferArrays pool) ===
+
+    /// Returns the input buffer IDs for a factory.
+    pub fn input_buffer_ids(&self, id: FactoryId) -> &[ConnectionBufferId] {
+        self.input_buffer_ids
+            .get(id.idx())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the output buffer IDs for a factory.
+    pub fn output_buffer_ids(&self, id: FactoryId) -> &[ConnectionBufferId] {
+        self.output_buffer_ids
+            .get(id.idx())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Sets the input buffer IDs for a factory.
+    /// Used by SegmentBuilder after allocating buffers in the pool.
+    pub fn set_input_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
+        if let Some(slot) = self.input_buffer_ids.get_mut(id.idx()) {
+            *slot = ids;
+        }
+    }
+
+    /// Sets the output buffer IDs for a factory.
+    /// Used by SegmentBuilder after allocating buffers in the pool.
+    pub fn set_output_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
+        if let Some(slot) = self.output_buffer_ids.get_mut(id.idx()) {
+            *slot = ids;
+        }
+    }
+
+    /// Adds an input buffer ID to a factory's list.
+    pub fn add_input_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
+        if let Some(ids) = self.input_buffer_ids.get_mut(id.idx()) {
+            ids.push(buffer_id);
+        }
+    }
+
+    /// Adds an output buffer ID to a factory's list.
+    pub fn add_output_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
+        if let Some(ids) = self.output_buffer_ids.get_mut(id.idx()) {
+            ids.push(buffer_id);
+        }
     }
 
     /// Drains factories that should wake at the current tick using the wake wheel or scan.

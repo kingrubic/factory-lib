@@ -1466,6 +1466,49 @@ impl SegmentBuilder {
                  Use RouterEdgeSpec with connect_*_to_router() and connect_router_to_*() methods."
             );
         }
+
+        // Populate factory buffer IDs in FactoryArrays from the allocated buffers.
+        // Group buffer IDs by factory index, then set them on the factory.
+        {
+            // Process output buffers
+            let mut factory_outputs: HashMap<usize, Vec<(usize, ConnectionBufferId)>> =
+                HashMap::new();
+            for ((factory_idx, conn_idx), buffer_id) in factory_output_buffers {
+                factory_outputs
+                    .entry(factory_idx)
+                    .or_default()
+                    .push((conn_idx, buffer_id));
+            }
+            for (factory_idx, mut buffers) in factory_outputs {
+                // Sort by connection index to maintain order
+                buffers.sort_by_key(|(idx, _)| *idx);
+                let ids: Vec<ConnectionBufferId> = buffers.into_iter().map(|(_, id)| id).collect();
+                let factory_id = FactoryId::new(factory_idx as u32, 0);
+                segment
+                    .factory_arrays_mut()
+                    .set_output_buffer_ids(factory_id, ids);
+            }
+
+            // Process input buffers
+            let mut factory_inputs: HashMap<usize, Vec<(usize, ConnectionBufferId)>> =
+                HashMap::new();
+            for ((factory_idx, conn_idx), buffer_id) in factory_input_buffers {
+                factory_inputs
+                    .entry(factory_idx)
+                    .or_default()
+                    .push((conn_idx, buffer_id));
+            }
+            for (factory_idx, mut buffers) in factory_inputs {
+                // Sort by connection index to maintain order
+                buffers.sort_by_key(|(idx, _)| *idx);
+                let ids: Vec<ConnectionBufferId> = buffers.into_iter().map(|(_, id)| id).collect();
+                let factory_id = FactoryId::new(factory_idx as u32, 0);
+                segment
+                    .factory_arrays_mut()
+                    .set_input_buffer_ids(factory_id, ids);
+            }
+        }
+
         // Mark execution order dirty to recompute after all modifications
         segment.mark_order_dirty();
 
@@ -1516,6 +1559,70 @@ mod tests {
         assert_eq!(segment.factory_count(), 1);
         assert_eq!(segment.storages().len(), 1);
         assert_eq!(segment.belts().len(), 1);
+    }
+
+    #[test]
+    fn segment_builder_populates_factory_buffer_ids() {
+        // Create a chain: Source Factory 0 -> Processor Factory 1 -> Storage
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 5)) // Factory 0: produces item type 1
+            .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 5)) // Factory 1
+            .storage(100)
+            .connect_factories(0, 0, 1, 0) // Factory 0 output 0 -> Factory 1 input 0
+            .connect_factory_to_storage(1, 0)
+            .build();
+
+        let fid0 = FactoryId::new(0, 0);
+        let fid1 = FactoryId::new(1, 0);
+
+        // Factory 0 has 1 output buffer (connection to Factory 1)
+        let output_ids_0 = segment.factory_arrays().output_buffer_ids(fid0);
+        assert_eq!(
+            output_ids_0.len(),
+            1,
+            "Factory 0 should have 1 output buffer ID"
+        );
+
+        // Factory 1 has 1 input buffer (from Factory 0) and 1 output buffer (to Storage)
+        let input_ids_1 = segment.factory_arrays().input_buffer_ids(fid1);
+        let output_ids_1 = segment.factory_arrays().output_buffer_ids(fid1);
+        assert_eq!(
+            input_ids_1.len(),
+            1,
+            "Factory 1 should have 1 input buffer ID"
+        );
+        assert_eq!(
+            output_ids_1.len(),
+            1,
+            "Factory 1 should have 1 output buffer ID"
+        );
+
+        // Verify the buffers are valid in the pool
+        assert!(
+            segment.connection_buffers().is_valid(output_ids_0[0]),
+            "Factory 0 output buffer should be valid"
+        );
+        assert!(
+            segment.connection_buffers().is_valid(input_ids_1[0]),
+            "Factory 1 input buffer should be valid"
+        );
+        assert!(
+            segment.connection_buffers().is_valid(output_ids_1[0]),
+            "Factory 1 output buffer should be valid"
+        );
+
+        // Verify buffer types: outputs are Output variant, inputs are Input variant
+        let output_buf_0 = segment.connection_buffers().get(output_ids_0[0]).unwrap();
+        assert!(
+            output_buf_0.as_output().is_some(),
+            "Factory 0 output buffer should be Output variant"
+        );
+
+        let input_buf_1 = segment.connection_buffers().get(input_ids_1[0]).unwrap();
+        assert!(
+            input_buf_1.as_input().is_some(),
+            "Factory 1 input buffer should be Input variant"
+        );
     }
 
     #[test]
