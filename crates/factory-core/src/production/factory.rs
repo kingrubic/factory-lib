@@ -334,10 +334,10 @@ pub struct FactoryArrays {
     /// Ticks to wait after starting a cycle (= user-facing ticks_per_cycle - 1).
     /// Stored adjusted so cycle start doesn't need subtraction.
     cycle_wait_ticks: Vec<Ticks>,
-    /// Buffer IDs for input connections (into the shared ConnectionBufferArrays pool).
+    /// Buffer IDs for input connections (into the shared ConnectionBufferArrays).
     /// Used for optimized endpoint resolution and future parallel execution.
     input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
-    /// Buffer IDs for output connections (into the shared ConnectionBufferArrays pool).
+    /// Buffer IDs for output connections (into the shared ConnectionBufferArrays).
     output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
 
     // === COLD PATH (construction, rarely accessed) ===
@@ -388,7 +388,7 @@ impl FactoryArrays {
     /// incremented generation. Otherwise, a new slot is appended.
     ///
     /// After creation, set buffer IDs via `set_input_buffer_ids` and
-    /// `set_output_buffer_ids` to enable pool-based execution.
+    /// `set_output_buffer_ids` to enable buffer-based execution.
     ///
     /// # Panics
     /// Panics if `ticks_per_cycle` is 0.
@@ -444,7 +444,7 @@ impl FactoryArrays {
     /// restoring serialized state where indices must be preserved.
     ///
     /// After creation, set buffer IDs via `set_input_buffer_ids` and
-    /// `set_output_buffer_ids` to enable pool-based execution.
+    /// `set_output_buffer_ids` to enable buffer-based execution.
     ///
     /// The `is_online` parameter is for power-generating factories that were
     /// mid-cycle during serialization. Pass `true` if the factory was online.
@@ -687,7 +687,7 @@ impl FactoryArrays {
         self.configs.get(id.idx())
     }
 
-    // === Buffer ID Accessors (for ConnectionBufferArrays pool) ===
+    // === Buffer ID Accessors (for ConnectionBufferArrays) ===
 
     /// Returns the input buffer IDs for a factory.
     pub fn input_buffer_ids(&self, id: FactoryId) -> &[ConnectionBufferId] {
@@ -706,7 +706,7 @@ impl FactoryArrays {
     }
 
     /// Sets the input buffer IDs for a factory.
-    /// Used by SegmentBuilder after allocating buffers in the pool.
+    /// Used by SegmentBuilder after allocating buffers in the buffer arrays.
     pub fn set_input_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
         if let Some(slot) = self.input_buffer_ids.get_mut(id.idx()) {
             *slot = ids;
@@ -714,7 +714,7 @@ impl FactoryArrays {
     }
 
     /// Sets the output buffer IDs for a factory.
-    /// Used by SegmentBuilder after allocating buffers in the pool.
+    /// Used by SegmentBuilder after allocating buffers in the buffer arrays.
     pub fn set_output_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
         if let Some(slot) = self.output_buffer_ids.get_mut(id.idx()) {
             *slot = ids;
@@ -809,7 +809,7 @@ impl FactoryArrays {
     /// Uses `ConnectionBufferArrays` for I/O operations. All factories must have
     /// their buffer IDs populated (via SegmentBuilder, mutations, or manual setup).
     #[allow(clippy::too_many_arguments)]
-    pub fn run_lazy_with_pool(
+    pub fn run_lazy(
         &mut self,
         id: FactoryId,
         current_tick: Ticks,
@@ -819,20 +819,20 @@ impl FactoryArrays {
         upstream_targets: &[ComponentId],
         downstream_targets: &[ComponentId],
         networks: &[&PowerNetwork],
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) -> bool {
-        // All factories must have pool buffer IDs set.
+        // All factories must have buffer IDs set.
         // Factories should be created via SegmentBuilder, mutations with edges,
         // or have buffer IDs populated manually after creation.
-        let has_pool_buffers =
+        let has_buffer_ids =
             !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty();
 
-        if !has_pool_buffers {
+        if !has_buffer_ids {
             // Factory has no buffer IDs - this is a configuration error.
             // Skip execution rather than panic to be graceful in production.
             tracing::warn!(
                 factory = ?id,
-                "Factory has no pool buffer IDs, skipping execution. \
+                "Factory has no buffer IDs, skipping execution. \
                  Use SegmentBuilder or set buffer IDs manually."
             );
             return false;
@@ -882,7 +882,7 @@ impl FactoryArrays {
 
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
-            self.emit_outputs_to_pool(id, &config.output_products, pool);
+            self.emit_outputs(id, &config.output_products, buffers);
             for &target in downstream_targets {
                 wake_queue.push(WakeEvent::ItemsArrived { target });
             }
@@ -899,7 +899,7 @@ impl FactoryArrays {
 
             if remaining == 0 {
                 // Cycle completes; push products to outputs
-                self.emit_outputs_to_pool(id, &config.output_products, pool);
+                self.emit_outputs(id, &config.output_products, buffers);
                 for &target in downstream_targets {
                     wake_queue.push(WakeEvent::ItemsArrived { target });
                 }
@@ -915,12 +915,12 @@ impl FactoryArrays {
             }
         }
 
-        // Try to start a new cycle using pool
-        if !self.can_start_cycle_from_pool(
+        // Try to start a new cycle using buffers
+        if !self.can_start_cycle(
             id,
             &config.input_requirements,
             &config.output_products,
-            pool,
+            buffers,
         ) {
             // Going IDLE - report offline if power generator was online
             let idx = id.idx();
@@ -939,7 +939,7 @@ impl FactoryArrays {
             return false;
         }
 
-        self.consume_inputs_from_pool(id, &config.input_requirements, pool);
+        self.consume_inputs(id, &config.input_requirements, buffers);
 
         // Starting cycle - report online if power generator was offline
         let idx = id.idx();
@@ -962,7 +962,7 @@ impl FactoryArrays {
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately
-            self.emit_outputs_to_pool(id, &config.output_products, pool);
+            self.emit_outputs(id, &config.output_products, buffers);
             for &target in downstream_targets {
                 wake_queue.push(WakeEvent::ItemsArrived { target });
             }
@@ -977,17 +977,17 @@ impl FactoryArrays {
     }
 
     // === Pool-based I/O methods ===
-    // These methods use the shared ConnectionBufferArrays pool for I/O operations.
+    // These methods use the shared ConnectionBufferArrays for I/O operations.
 
-    /// Checks if a factory can start a new cycle using buffers from the pool.
+    /// Checks if a factory can start a new cycle using connection buffers.
     ///
-    /// Returns true if inputs are available in pool buffers and outputs have space.
-    pub fn can_start_cycle_from_pool(
+    /// Returns true if inputs are available in connection buffers and outputs have space.
+    pub fn can_start_cycle(
         &self,
         id: FactoryId,
         input_requirements: &[ItemBatch],
         output_products: &[ItemBatch],
-        pool: &ConnectionBufferArrays,
+        buffers: &ConnectionBufferArrays,
     ) -> bool {
         // Get buffer IDs
         let input_ids = self.input_buffer_ids(id);
@@ -1013,7 +1013,7 @@ impl FactoryArrays {
         for &(item_type, needed) in &required_by_type[..required_count] {
             let available: u32 = input_ids
                 .iter()
-                .filter_map(|&id| pool.get(id))
+                .filter_map(|&id| buffers.get(id))
                 .filter_map(|buf| buf.as_input())
                 .filter(|c| c.current_item_type() == Some(item_type))
                 .map(|c| c.buffered_item_count() as u32)
@@ -1043,7 +1043,7 @@ impl FactoryArrays {
         for &(item_type, quantity) in &produced_by_type[..produced_count] {
             let capacity: u32 = output_ids
                 .iter()
-                .filter_map(|&id| pool.get(id))
+                .filter_map(|&id| buffers.get(id))
                 .filter_map(|buf| buf.as_output())
                 .filter(|c| c.can_take_item_type(item_type))
                 .map(|c| c.max_acceptable_item_count() as u32)
@@ -1056,12 +1056,12 @@ impl FactoryArrays {
         true
     }
 
-    /// Consumes input items from the factory's buffers in the pool.
-    pub fn consume_inputs_from_pool(
+    /// Consumes input items from the factory's buffers in the buffer arrays.
+    pub fn consume_inputs(
         &self,
         id: FactoryId,
         input_requirements: &[ItemBatch],
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) {
         let input_ids = self.input_buffer_ids(id);
 
@@ -1072,7 +1072,7 @@ impl FactoryArrays {
                     break;
                 }
 
-                let Some(buffer) = pool.get_mut(buffer_id) else {
+                let Some(buffer) = buffers.get_mut(buffer_id) else {
                     continue;
                 };
                 let Some(connection) = buffer.as_input_mut() else {
@@ -1109,12 +1109,12 @@ impl FactoryArrays {
         }
     }
 
-    /// Emits output products to the factory's buffers in the pool.
-    pub fn emit_outputs_to_pool(
+    /// Emits output products to the factory's buffers in the buffer arrays.
+    pub fn emit_outputs(
         &self,
         id: FactoryId,
         output_products: &[ItemBatch],
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) {
         let output_ids = self.output_buffer_ids(id);
 
@@ -1125,7 +1125,7 @@ impl FactoryArrays {
                     break;
                 }
 
-                let Some(buffer) = pool.get_mut(buffer_id) else {
+                let Some(buffer) = buffers.get_mut(buffer_id) else {
                     continue;
                 };
                 let Some(connection) = buffer.as_output_mut() else {
@@ -1168,7 +1168,7 @@ impl FactoryArrays {
     ///
     /// This is the primary method for creating factories. After creation, set
     /// buffer IDs via `set_input_buffer_ids` and `set_output_buffer_ids` to
-    /// enable pool-based execution.
+    /// enable buffer-based execution.
     ///
     /// # Arguments
     /// * `config` - Factory configuration (inputs, outputs, power)
@@ -1177,7 +1177,7 @@ impl FactoryArrays {
     /// # Example
     /// ```ignore
     /// let mut factory_arrays = FactoryArrays::new();
-    /// let mut pool = ConnectionBufferArrays::new();
+    /// let mut buffers = ConnectionBufferArrays::new();
     ///
     /// let config = FactoryConfig {
     ///     input_requirements: vec![ItemBatch { item_type: 1, quantity: 2 }],
@@ -1188,9 +1188,9 @@ impl FactoryArrays {
     /// };
     /// let id = factory_arrays.add_from_config(config, 10);
     ///
-    /// // Allocate pool buffers and set IDs
-    /// let input_buf = pool.allocate_input(10, Some(vec![1]));
-    /// let output_buf = pool.allocate_output(10, 3, None);
+    /// // Allocate connection buffers and set IDs
+    /// let input_buf = buffers.allocate_input(10, Some(vec![1]));
+    /// let output_buf = buffers.allocate_output(10, 3, None);
     /// factory_arrays.set_input_buffer_ids(id, vec![input_buf]);
     /// factory_arrays.set_output_buffer_ids(id, vec![output_buf]);
     /// ```
@@ -1329,7 +1329,7 @@ impl FactoryArrays {
         fid: FactoryId,
         current_tick: Ticks,
         satisfaction: u64,
-        pool: &ConnectionBufferArrays,
+        buffers: &ConnectionBufferArrays,
     ) -> FactoryBatchClassification {
         use FactoryBatchClassification::*;
 
@@ -1351,7 +1351,7 @@ impl FactoryArrays {
 
         if remaining == 0 {
             // Cycle complete, try to start new one
-            if self.can_start_cycle_from_config(fid, pool) {
+            if self.can_start_cycle_from_config(fid, buffers) {
                 return CycleStarting;
             }
             return IOBlocked; // Waiting for inputs or output space
@@ -1376,13 +1376,13 @@ impl FactoryArrays {
         factory_ids: &[FactoryId],
         current_tick: Ticks,
         satisfaction_fn: impl Fn(FactoryId) -> u64,
-        pool: &ConnectionBufferArrays,
+        buffers: &ConnectionBufferArrays,
     ) -> FactoryClassificationResult {
         let mut result = FactoryClassificationResult::default();
 
         for &fid in factory_ids {
             let satisfaction = satisfaction_fn(fid);
-            match self.classify_single(fid, current_tick, satisfaction, pool) {
+            match self.classify_single(fid, current_tick, satisfaction, buffers) {
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
                 FactoryBatchClassification::MidCycleUnblocked => {
                     result.mid_cycle.push((fid, satisfaction));
@@ -1406,7 +1406,7 @@ impl FactoryArrays {
         factory_ids: &[FactoryId],
         satisfaction_fn: impl Fn(FactoryId) -> u64,
         state: &mut BulkClassificationState,
-        pool: &ConnectionBufferArrays,
+        buffers: &ConnectionBufferArrays,
     ) {
         state.clear();
 
@@ -1438,7 +1438,7 @@ impl FactoryArrays {
 
             // Only check can_start if remaining == 0 (otherwise it's irrelevant)
             let can_start = if remaining == 0 {
-                self.can_start_cycle_from_config(fid, pool)
+                self.can_start_cycle_from_config(fid, buffers)
             } else {
                 false
             };
@@ -1509,30 +1509,30 @@ impl FactoryArrays {
         current_tick: Ticks,
         satisfaction_fn: impl Fn(FactoryId) -> u64,
         state: &mut BulkClassificationState,
-        pool: &ConnectionBufferArrays,
+        buffers: &ConnectionBufferArrays,
     ) -> FactoryClassificationResult {
-        self.gather_bulk_state(factory_ids, satisfaction_fn, state, pool);
+        self.gather_bulk_state(factory_ids, satisfaction_fn, state, buffers);
         Self::classify_from_bulk_state(state, current_tick)
     }
 
     /// Check if factory can start a new cycle by reading config internally.
     ///
     /// This is a convenience method that gets input_requirements and output_products
-    /// from the factory's stored configuration. Uses pool buffers for I/O checking.
+    /// from the factory's stored configuration. Uses connection buffers for I/O checking.
     pub fn can_start_cycle_from_config(
         &self,
         fid: FactoryId,
-        pool: &ConnectionBufferArrays,
+        buffers: &ConnectionBufferArrays,
     ) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
             None => return false,
         };
-        self.can_start_cycle_from_pool(
+        self.can_start_cycle(
             fid,
             &config.input_requirements,
             &config.output_products,
-            pool,
+            buffers,
         )
     }
 
@@ -1675,7 +1675,7 @@ impl FactoryArrays {
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) -> Vec<FactoryId> {
         let _span = tracing::trace_span!("run_completing_batch").entered();
         let mut produced = Vec::with_capacity(factories.len());
@@ -1684,7 +1684,7 @@ impl FactoryArrays {
             self.set_remaining_ticks_in_cycle(fid, 0);
 
             if let Some(config) = self.config(fid).cloned() {
-                self.emit_outputs_to_pool(fid, &config.output_products, pool);
+                self.emit_outputs(fid, &config.output_products, buffers);
                 produced.push(fid);
             }
 
@@ -1705,7 +1705,7 @@ impl FactoryArrays {
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) -> StartingBatchResult {
         let _span = tracing::trace_span!("run_starting_batch").entered();
         let mut result = StartingBatchResult::default();
@@ -1717,19 +1717,19 @@ impl FactoryArrays {
                 continue;
             };
 
-            // Re-check can start using pool (conditions may have changed since classification)
-            if !self.can_start_cycle_from_pool(
+            // Re-check can start using buffers (conditions may have changed since classification)
+            if !self.can_start_cycle(
                 fid,
                 &config.input_requirements,
                 &config.output_products,
-                pool,
+                buffers,
             ) {
                 self.clear_awake(fid);
                 continue;
             }
 
-            // Consume inputs from pool
-            self.consume_inputs_from_pool(fid, &config.input_requirements, pool);
+            // Consume inputs from buffers
+            self.consume_inputs(fid, &config.input_requirements, buffers);
 
             // Start cycle
             let remaining = self.cycle_wait_ticks(fid);
@@ -1738,7 +1738,7 @@ impl FactoryArrays {
 
             if remaining == 0 {
                 // 1-tick cycle: emit immediately
-                self.emit_outputs_to_pool(fid, &config.output_products, pool);
+                self.emit_outputs(fid, &config.output_products, buffers);
                 self.clear_scheduled_wake(fid);
                 self.schedule_wake(fid, current_tick + 1);
                 result.produced_immediate.push(fid);
@@ -1871,13 +1871,13 @@ impl FactoryArrays {
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) {
         for &fid in factories {
             if let Some(config) = self.config(fid).cloned() {
                 // Source: check inputs only, ignore output space
-                if self.can_start_cycle_from_pool(fid, &config.input_requirements, &[], pool) {
-                    self.consume_inputs_from_pool(fid, &config.input_requirements, pool);
+                if self.can_start_cycle(fid, &config.input_requirements, &[], buffers) {
+                    self.consume_inputs(fid, &config.input_requirements, buffers);
                     // Start new cycle
                     self.set_remaining_ticks_in_cycle(fid, self.cycle_wait_ticks(fid));
                 }
@@ -1897,12 +1897,12 @@ impl FactoryArrays {
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
-        pool: &mut ConnectionBufferArrays,
+        buffers: &mut ConnectionBufferArrays,
     ) {
         for &fid in factories {
             if let Some(config) = self.config(fid).cloned() {
-                // Emit outputs from completed cycle (using pool buffers)
-                self.emit_outputs_to_pool(fid, &config.output_products, pool);
+                // Emit outputs from completed cycle (using connection buffers)
+                self.emit_outputs(fid, &config.output_products, buffers);
             }
 
             // Leave remaining = 0 so factory is "idle" next tick (matches interpreted mode)
@@ -1947,22 +1947,22 @@ mod tests {
     const INPUT_TYPE: ItemType = 1;
     const OUTPUT_TYPE: ItemType = 2;
 
-    /// Test fixture containing factory arrays and pool buffers.
+    /// Test fixture containing factory arrays and buffer arrays.
     struct TestFixture {
         arrays: FactoryArrays,
-        pool: ConnectionBufferArrays,
+        buffers: ConnectionBufferArrays,
     }
 
     impl TestFixture {
         fn new() -> Self {
             Self {
                 arrays: FactoryArrays::new(),
-                pool: ConnectionBufferArrays::new(),
+                buffers: ConnectionBufferArrays::new(),
             }
         }
     }
 
-    /// Creates a sample factory with pool-based buffers.
+    /// Creates a sample factory with buffer-based connections.
     /// Returns (factory_id, input_buffer_id, output_buffer_id).
     fn sample_factory(
         fixture: &mut TestFixture,
@@ -1984,9 +1984,9 @@ mod tests {
 
         let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
 
-        // Allocate pool buffers
-        let input_buf = fixture.pool.allocate_input(10, None);
-        let output_buf = fixture.pool.allocate_output(10, 3, None);
+        // Allocate connection buffers
+        let input_buf = fixture.buffers.allocate_input(10, None);
+        let output_buf = fixture.buffers.allocate_output(10, 3, None);
 
         // Set buffer IDs on factory
         fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
@@ -1995,13 +1995,13 @@ mod tests {
         (fid, input_buf, output_buf)
     }
 
-    /// Helper to run a factory for one tick using run_lazy_with_pool at 100% power.
+    /// Helper to run a factory for one tick using run_lazy at 100% power.
     fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
         use crate::power::POWER_SCALE;
         let mut wake_queue = WakeQueue::new();
         // Cumulative power at 100% = tick * POWER_SCALE
         let power_delivered = tick * POWER_SCALE;
-        fixture.arrays.run_lazy_with_pool(
+        fixture.arrays.run_lazy(
             id,
             tick,
             POWER_SCALE,
@@ -2010,11 +2010,11 @@ mod tests {
             &[],
             &[],
             &[], // networks - empty for tests without power generation
-            &mut fixture.pool,
+            &mut fixture.buffers,
         );
     }
 
-    // === Legacy helper for tests that don't need pool I/O ===
+    // === Legacy helper for tests that don't need buffer I/O ===
     // Uses add_from_config for tests that only exercise non-I/O behavior
     // (e.g., wake wheel tests, power accounting tests)
 
@@ -2047,18 +2047,18 @@ mod tests {
             run_tick(&mut fixture, fid, tick);
         }
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
-        assert!(fixture.pool.get(output_buf).unwrap().is_empty());
+        assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
 
         // Add inputs but limit output capacity so we cannot start.
         fixture
-            .pool
+            .buffers
             .get_mut(input_buf)
             .unwrap()
             .as_input_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
         fixture
-            .pool
+            .buffers
             .get_mut(output_buf)
             .unwrap()
             .as_output_mut()
@@ -2074,7 +2074,7 @@ mod tests {
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
         assert_eq!(
             fixture
-                .pool
+                .buffers
                 .get(input_buf)
                 .unwrap()
                 .as_input()
@@ -2082,7 +2082,7 @@ mod tests {
                 .buffered_item_count(),
             2
         );
-        assert!(fixture.pool.get(output_buf).unwrap().is_empty());
+        assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
     }
 
     #[test]
@@ -2090,7 +2090,7 @@ mod tests {
         let mut fixture = TestFixture::new();
         let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 3);
         fixture
-            .pool
+            .buffers
             .get_mut(input_buf)
             .unwrap()
             .as_input_mut()
@@ -2104,10 +2104,10 @@ mod tests {
         // The factory started cycle on tick 0, set remaining = cycle_wait_ticks = 2
         // It sleeps through tick 1 waiting for wake at tick 2
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 2);
-        assert!(fixture.pool.get(output_buf).unwrap().is_empty());
+        assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
         assert_eq!(
             fixture
-                .pool
+                .buffers
                 .get(input_buf)
                 .unwrap()
                 .as_input()
@@ -2121,7 +2121,7 @@ mod tests {
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
         assert_eq!(
             fixture
-                .pool
+                .buffers
                 .get(output_buf)
                 .unwrap()
                 .as_output()
@@ -2137,7 +2137,7 @@ mod tests {
         let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 2);
         // Enough inputs for two cycles.
         fixture
-            .pool
+            .buffers
             .get_mut(input_buf)
             .unwrap()
             .as_input_mut()
@@ -2151,7 +2151,7 @@ mod tests {
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
         assert_eq!(
             fixture
-                .pool
+                .buffers
                 .get(output_buf)
                 .unwrap()
                 .as_output()
@@ -2159,7 +2159,7 @@ mod tests {
                 .buffered_item_count(),
             6
         );
-        assert!(fixture.pool.get(input_buf).unwrap().is_empty());
+        assert!(fixture.buffers.get(input_buf).unwrap().is_empty());
     }
 
     // === WakeWheel Tests ===
@@ -2779,7 +2779,7 @@ mod tests {
         // At 50% power, 20 elapsed ticks should give 10 effective ticks
         // power_received = 20 * 512 = 10240, effective = 10240 >> 10 = 10
         let power_delivered = 20 * (POWER_SCALE / 2);
-        let _ = fixture.arrays.run_lazy_with_pool(
+        let _ = fixture.arrays.run_lazy(
             fid,
             20,
             POWER_SCALE / 2,
@@ -2788,7 +2788,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &mut fixture.pool,
+            &mut fixture.buffers,
         );
 
         // remaining should be 80 - 10 = 70
@@ -2815,7 +2815,7 @@ mod tests {
         // At 25% power (256/1024), 1 elapsed tick gives 0 effective ticks
         // power_received = 256, effective = 256 >> 10 = 0
         let power_delivered = POWER_SCALE / 4;
-        let _ = fixture.arrays.run_lazy_with_pool(
+        let _ = fixture.arrays.run_lazy(
             fid,
             1,
             POWER_SCALE / 4,
@@ -2824,7 +2824,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &mut fixture.pool,
+            &mut fixture.buffers,
         );
 
         // No progress made due to truncation (need 4 ticks to accumulate 1 effective)
@@ -2851,7 +2851,7 @@ mod tests {
         // At 25% power (256/1024), 4 elapsed ticks gives 1 effective tick
         // power_received = 4 * 256 = 1024, effective = 1024 >> 10 = 1
         let power_delivered = 4 * (POWER_SCALE / 4);
-        let _ = fixture.arrays.run_lazy_with_pool(
+        let _ = fixture.arrays.run_lazy(
             fid,
             4,
             POWER_SCALE / 4,
@@ -2860,7 +2860,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &mut fixture.pool,
+            &mut fixture.buffers,
         );
 
         // 1 effective tick of progress: 80 - 1 = 79
@@ -2907,7 +2907,7 @@ mod tests {
         let current_satisfaction = POWER_SCALE / 2;
 
         // Run at tick 100
-        let _ = fixture.arrays.run_lazy_with_pool(
+        let _ = fixture.arrays.run_lazy(
             fid,
             100,
             current_satisfaction,
@@ -2916,7 +2916,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &mut fixture.pool,
+            &mut fixture.buffers,
         );
 
         // effective_ticks = 76800 >> 10 = 75
@@ -2943,18 +2943,19 @@ mod tests {
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let pool = ConnectionBufferArrays::new();
+        let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state but zero power
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99);
 
-        let classification = arrays.classify_single(fid, 100, 0, &pool);
+        let classification = arrays.classify_single(fid, 100, 0, &buffers);
         assert_eq!(classification, FactoryBatchClassification::NoPower);
 
         // Also test brownout (satisfaction > 0 but tick_progress == 0)
         // Satisfaction of 512 (50%) >> 10 = 0, so no progress - treated as NoPower
-        let brownout_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2 - 1, &pool);
+        let brownout_classification =
+            arrays.classify_single(fid, 100, POWER_SCALE / 2 - 1, &buffers);
         assert_eq!(brownout_classification, FactoryBatchClassification::NoPower);
     }
 
@@ -2964,13 +2965,13 @@ mod tests {
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let pool = ConnectionBufferArrays::new();
+        let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state: remaining = 5, full power
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99); // Last computed was tick 99, now is tick 100
 
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &pool);
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
         assert_eq!(
             classification,
             FactoryBatchClassification::MidCycleUnblocked
@@ -2983,18 +2984,18 @@ mod tests {
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let pool = ConnectionBufferArrays::new();
+        let buffers = ConnectionBufferArrays::new();
 
         // Set up completing state: remaining = 1, full power (tick_progress = 1)
         arrays.set_remaining_ticks_in_cycle(fid, 1);
         arrays.mark_computed(fid, 99);
 
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &pool);
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
         assert_eq!(classification, FactoryBatchClassification::CycleCompleting);
 
         // Also test when remaining == tick_progress
         arrays.set_remaining_ticks_in_cycle(fid, 2);
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE * 2, &pool);
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE * 2, &buffers);
         assert_eq!(classification, FactoryBatchClassification::CycleCompleting);
     }
 
@@ -3009,18 +3010,19 @@ mod tests {
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 0);
         fixture.arrays.mark_computed(fid, 99);
 
-        // Add inputs to satisfy requirements (using pool buffer)
+        // Add inputs to satisfy requirements (using connection buffer)
         fixture
-            .pool
+            .buffers
             .get_mut(input_buf)
             .unwrap()
             .as_input_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let classification = fixture
-            .arrays
-            .classify_single(fid, 100, POWER_SCALE, &fixture.pool);
+        let classification =
+            fixture
+                .arrays
+                .classify_single(fid, 100, POWER_SCALE, &fixture.buffers);
         assert_eq!(classification, FactoryBatchClassification::CycleStarting);
     }
 
@@ -3035,9 +3037,10 @@ mod tests {
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 0);
         fixture.arrays.mark_computed(fid, 99);
 
-        let classification = fixture
-            .arrays
-            .classify_single(fid, 100, POWER_SCALE, &fixture.pool);
+        let classification =
+            fixture
+                .arrays
+                .classify_single(fid, 100, POWER_SCALE, &fixture.buffers);
         assert_eq!(classification, FactoryBatchClassification::IOBlocked);
     }
 
@@ -3047,13 +3050,13 @@ mod tests {
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let pool = ConnectionBufferArrays::new();
+        let buffers = ConnectionBufferArrays::new();
 
         // Set up fast-forward case: last_computed is 5 ticks ago
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 95); // Current tick is 100, so elapsed = 5 > 1
 
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &pool);
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
         assert_eq!(classification, FactoryBatchClassification::Runnable);
     }
 
@@ -3084,7 +3087,7 @@ mod tests {
         fixture.arrays.mark_computed(fid2, 99);
         fixture.arrays.wake(fid2);
         fixture
-            .pool
+            .buffers
             .get_mut(input_buf2)
             .unwrap()
             .as_input_mut()
@@ -3100,7 +3103,7 @@ mod tests {
         let result =
             fixture
                 .arrays
-                .classify_batch(&factory_ids, 100, |_| POWER_SCALE, &fixture.pool);
+                .classify_batch(&factory_ids, 100, |_| POWER_SCALE, &fixture.buffers);
 
         assert_eq!(result.mid_cycle.len(), 1);
         assert_eq!(result.mid_cycle[0].0, fid0);
@@ -3123,7 +3126,7 @@ mod tests {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let pool = ConnectionBufferArrays::new(); // Empty pool - we're testing mid-cycle, not I/O
+        let buffers = ConnectionBufferArrays::new(); // Empty buffers - we're testing mid-cycle, not I/O
         let fid = sample_factory_legacy(&mut arrays, 10);
 
         // Set up mid-cycle state but factory is asleep
@@ -3134,7 +3137,7 @@ mod tests {
         arrays.clear_awake(fid);
 
         let factory_ids = vec![fid];
-        let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE, &pool);
+        let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE, &buffers);
 
         // Factory is classified based on state, regardless of is_awake flag
         // With remaining=5 and full power, it's mid-cycle unblocked
@@ -3182,18 +3185,18 @@ mod tests {
     #[test]
     fn run_completing_batch_emits_outputs() {
         let mut arrays = FactoryArrays::new();
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
 
-        // Allocate output buffer in pool and set on factory
-        let output_buffer_id = pool.allocate_output(20, 1, None);
+        // Allocate output buffer and set on factory
+        let output_buffer_id = buffers.allocate_output(20, 1, None);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         // Set up completing state
         arrays.set_remaining_ticks_in_cycle(fid, 1);
         arrays.wake(fid);
 
-        let produced = arrays.run_completing_batch(&[fid], 100, &mut pool);
+        let produced = arrays.run_completing_batch(&[fid], 100, &mut buffers);
 
         // Should have produced output
         assert_eq!(produced.len(), 1);
@@ -3202,8 +3205,8 @@ mod tests {
         // Remaining should be 0
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
 
-        // Output buffer in pool should have products
-        let output_buffer = pool.get(output_buffer_id).unwrap().as_output().unwrap();
+        // Output buffer should have products
+        let output_buffer = buffers.get(output_buffer_id).unwrap().as_output().unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
         // Factory should be asleep with wake scheduled
@@ -3214,34 +3217,35 @@ mod tests {
     #[test]
     fn run_starting_batch_consumes_inputs() {
         let mut arrays = FactoryArrays::new();
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 5); // 5-tick cycle
 
-        // Allocate input and output buffers in pool
-        let input_buffer_id = pool.allocate_input(20, Some(vec![INPUT_TYPE]));
-        let output_buffer_id = pool.allocate_output(20, 1, None);
+        // Allocate input and output buffers
+        let input_buffer_id = buffers.allocate_input(20, Some(vec![INPUT_TYPE]));
+        let output_buffer_id = buffers.allocate_output(20, 1, None);
         arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         // Set up starting state
         arrays.set_remaining_ticks_in_cycle(fid, 0);
         arrays.wake(fid);
-        // Add inputs to pool buffer
-        pool.get_mut(input_buffer_id)
+        // Add inputs to buffer
+        buffers
+            .get_mut(input_buffer_id)
             .unwrap()
             .as_input_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let result = arrays.run_starting_batch(&[fid], 100, &mut pool);
+        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
 
         // Should have started
         assert_eq!(result.started.len(), 1);
         assert_eq!(result.started[0], fid);
         assert!(result.produced_immediate.is_empty()); // 5-tick cycle, not immediate
 
-        // Input buffer in pool should be empty
-        let input_buffer = pool.get(input_buffer_id).unwrap().as_input().unwrap();
+        // Input buffer should be empty
+        let input_buffer = buffers.get(input_buffer_id).unwrap().as_input().unwrap();
         assert_eq!(input_buffer.buffered_item_count(), 0);
 
         // Remaining should be cycle_wait_ticks = 4
@@ -3255,26 +3259,27 @@ mod tests {
     #[test]
     fn run_starting_batch_one_tick_cycle_produces_immediately() {
         let mut arrays = FactoryArrays::new();
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 1); // 1-tick cycle
 
-        // Allocate input and output buffers in pool
-        let input_buffer_id = pool.allocate_input(20, Some(vec![INPUT_TYPE]));
-        let output_buffer_id = pool.allocate_output(20, 1, None);
+        // Allocate input and output buffers
+        let input_buffer_id = buffers.allocate_input(20, Some(vec![INPUT_TYPE]));
+        let output_buffer_id = buffers.allocate_output(20, 1, None);
         arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         // Set up starting state
         arrays.set_remaining_ticks_in_cycle(fid, 0);
         arrays.wake(fid);
-        // Add inputs to pool buffer
-        pool.get_mut(input_buffer_id)
+        // Add inputs to buffer
+        buffers
+            .get_mut(input_buffer_id)
             .unwrap()
             .as_input_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let result = arrays.run_starting_batch(&[fid], 100, &mut pool);
+        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
 
         // Should have started AND produced immediately
         assert_eq!(result.started.len(), 1);
@@ -3284,8 +3289,8 @@ mod tests {
         // Remaining should be 0 (1-tick cycle completes immediately)
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
 
-        // Output buffer in pool should have products
-        let output_buffer = pool.get(output_buffer_id).unwrap().as_output().unwrap();
+        // Output buffer should have products
+        let output_buffer = buffers.get(output_buffer_id).unwrap().as_output().unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
         // Factory should be asleep with wake scheduled for next cycle attempt
@@ -3296,21 +3301,21 @@ mod tests {
     #[test]
     fn run_starting_batch_skips_if_cannot_start() {
         let mut arrays = FactoryArrays::new();
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 5);
 
-        // Allocate input and output buffers in pool (but don't add inputs)
-        let input_buffer_id = pool.allocate_input(20, Some(vec![INPUT_TYPE]));
-        let output_buffer_id = pool.allocate_output(20, 1, None);
+        // Allocate input and output buffers (but don't add inputs)
+        let input_buffer_id = buffers.allocate_input(20, Some(vec![INPUT_TYPE]));
+        let output_buffer_id = buffers.allocate_output(20, 1, None);
         arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         // Set up starting state but without inputs
         arrays.set_remaining_ticks_in_cycle(fid, 0);
         arrays.wake(fid);
-        // No inputs added to pool buffer!
+        // No inputs added to buffer!
 
-        let result = arrays.run_starting_batch(&[fid], 100, &mut pool);
+        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
 
         // Should NOT have started (no inputs)
         assert!(result.started.is_empty());

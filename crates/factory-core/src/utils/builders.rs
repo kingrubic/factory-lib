@@ -1081,7 +1081,7 @@ impl SegmentBuilder {
                 NodeSpec::Factory(idx) => {
                     let key = (idx, edge_spec.from_index);
                     if let Some(&id) = factory_output_buffers.get(&key) {
-                        BufferRef::Pool(id)
+                        BufferRef::Buffer(id)
                     } else {
                         // Get factory spec to determine buffer params
                         let factory_spec = &self.factories[idx];
@@ -1091,13 +1091,13 @@ impl SegmentBuilder {
                             None,
                         );
                         factory_output_buffers.insert(key, id);
-                        BufferRef::Pool(id)
+                        BufferRef::Buffer(id)
                     }
                 }
                 NodeSpec::Router(_) => {
                     // Router outputs use passthrough buffers
                     let id = segment.connection_buffers_mut().allocate_router();
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
             };
 
@@ -1107,7 +1107,7 @@ impl SegmentBuilder {
                 NodeSpec::Factory(idx) => {
                     let key = (idx, edge_spec.to_index);
                     if let Some(&id) = factory_input_buffers.get(&key) {
-                        BufferRef::Pool(id)
+                        BufferRef::Buffer(id)
                     } else {
                         // Get factory spec to determine buffer params
                         let factory_spec = &self.factories[idx];
@@ -1115,13 +1115,13 @@ impl SegmentBuilder {
                             .connection_buffers_mut()
                             .allocate_input(factory_spec.input_buffer, None);
                         factory_input_buffers.insert(key, id);
-                        BufferRef::Pool(id)
+                        BufferRef::Buffer(id)
                     }
                 }
                 NodeSpec::Router(_) => {
                     // Router inputs use passthrough buffers
                     let id = segment.connection_buffers_mut().allocate_router();
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
             };
 
@@ -1303,8 +1303,8 @@ impl SegmentBuilder {
                             to_buffer_id,
                         );
 
-                        let from_buf = BufferRef::Pool(from_buffer_id);
-                        let to_buf = BufferRef::Pool(to_buffer_id);
+                        let from_buf = BufferRef::Buffer(from_buffer_id);
+                        let to_buf = BufferRef::Buffer(to_buffer_id);
 
                         (source, dest, from_buf, to_buf)
                     } else if edge_spec.router_connection.is_input() {
@@ -1328,7 +1328,7 @@ impl SegmentBuilder {
                             NodeSpec::Factory(idx) => {
                                 let key = (idx, output_idx);
                                 let buf = if let Some(&id) = factory_output_buffers.get(&key) {
-                                    BufferRef::Pool(id)
+                                    BufferRef::Buffer(id)
                                 } else {
                                     let factory_spec = &self.factories[idx];
                                     let id = segment.connection_buffers_mut().allocate_output(
@@ -1337,7 +1337,7 @@ impl SegmentBuilder {
                                         None,
                                     );
                                     factory_output_buffers.insert(key, id);
-                                    BufferRef::Pool(id)
+                                    BufferRef::Buffer(id)
                                 };
                                 (
                                     GraphConnectionHandle::new(
@@ -1376,7 +1376,7 @@ impl SegmentBuilder {
                             to_buffer_id,
                         );
 
-                        let to_buf = BufferRef::Pool(to_buffer_id);
+                        let to_buf = BufferRef::Buffer(to_buffer_id);
 
                         (source, dest, from_buf, to_buf)
                     } else {
@@ -1411,7 +1411,7 @@ impl SegmentBuilder {
                             from_buffer_id,
                         );
 
-                        let from_buf = BufferRef::Pool(from_buffer_id);
+                        let from_buf = BufferRef::Buffer(from_buffer_id);
 
                         // Get input index: explicit or auto-assigned
                         let input_idx = edge_spec.to_node_input_idx.unwrap_or_else(|| {
@@ -1425,14 +1425,14 @@ impl SegmentBuilder {
                             NodeSpec::Factory(idx) => {
                                 let key = (idx, input_idx);
                                 let buf = if let Some(&id) = factory_input_buffers.get(&key) {
-                                    BufferRef::Pool(id)
+                                    BufferRef::Buffer(id)
                                 } else {
                                     let factory_spec = &self.factories[idx];
                                     let id = segment
                                         .connection_buffers_mut()
                                         .allocate_input(factory_spec.input_buffer, None);
                                     factory_input_buffers.insert(key, id);
-                                    BufferRef::Pool(id)
+                                    BufferRef::Buffer(id)
                                 };
                                 (
                                     GraphConnectionHandle::new(

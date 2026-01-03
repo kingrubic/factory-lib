@@ -187,8 +187,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src1_out),
-            BufferRef::Pool(proc_in0),
+            BufferRef::Buffer(src1_out),
+            BufferRef::Buffer(proc_in0),
         ),
         // Source 2 → Processor input 1
         GraphEdge::new(
@@ -203,8 +203,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 1,
             ),
-            BufferRef::Pool(src2_out),
-            BufferRef::Pool(proc_in1),
+            BufferRef::Buffer(src2_out),
+            BufferRef::Buffer(proc_in1),
         ),
         // Processor → Storage
         GraphEdge::new(
@@ -219,7 +219,7 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc_out),
+            BufferRef::Buffer(proc_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];

@@ -167,10 +167,10 @@ pub struct GraphEdge {
     /// The destination connection (where items go to).
     pub to: GraphConnectionHandle,
     /// Buffer reference for the source (BeltSource side).
-    /// Points to the unified buffer pool or a Storage.
+    /// Points to the connection buffer arrays or a Storage.
     pub from_buffer: BufferRef,
     /// Buffer reference for the destination (BeltSink side).
-    /// Points to the unified buffer pool or a Storage.
+    /// Points to the connection buffer arrays or a Storage.
     pub to_buffer: BufferRef,
     /// Component to wake when items arrive at belt front (downstream consumer).
     pub wake_on_front_item: GraphNode,
@@ -228,7 +228,7 @@ mod tests {
 
     // Helper to create dummy buffer refs for tests
     fn dummy_buffer_ref(idx: u32) -> BufferRef {
-        BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+        BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
     }
 
     #[test]

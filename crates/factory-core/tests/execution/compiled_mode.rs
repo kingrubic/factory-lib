@@ -158,8 +158,8 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src_out),
-            BufferRef::Pool(proc_in),
+            BufferRef::Buffer(src_out),
+            BufferRef::Buffer(proc_in),
         ),
         // Processor output → Sink input
         GraphEdge::new(
@@ -174,8 +174,8 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc_out),
-            BufferRef::Pool(sink_in),
+            BufferRef::Buffer(proc_out),
+            BufferRef::Buffer(sink_in),
         ),
     ];
 
@@ -308,8 +308,8 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src_out),
-            BufferRef::Pool(proc_in),
+            BufferRef::Buffer(src_out),
+            BufferRef::Buffer(proc_in),
         ),
         // Processor → Storage
         GraphEdge::new(
@@ -324,7 +324,7 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc_out),
+            BufferRef::Buffer(proc_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -457,8 +457,8 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src_out),
-            BufferRef::Pool(proc_in),
+            BufferRef::Buffer(src_out),
+            BufferRef::Buffer(proc_in),
         ),
         // Processor output → Storage
         GraphEdge::new(
@@ -473,7 +473,7 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc_out),
+            BufferRef::Buffer(proc_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -621,8 +621,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src1_out),
-            BufferRef::Pool(proc1_in),
+            BufferRef::Buffer(src1_out),
+            BufferRef::Buffer(proc1_in),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -636,7 +636,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc1_out),
+            BufferRef::Buffer(proc1_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
         // Chain 2: Source2 → Proc2 → Storage
@@ -652,8 +652,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src2_out),
-            BufferRef::Pool(proc2_in),
+            BufferRef::Buffer(src2_out),
+            BufferRef::Buffer(proc2_in),
         ),
         GraphEdge::new(
             BeltId::new(3, 0),
@@ -667,7 +667,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc2_out),
+            BufferRef::Buffer(proc2_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -733,8 +733,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src1_out_2),
-            BufferRef::Pool(proc1_in_2),
+            BufferRef::Buffer(src1_out_2),
+            BufferRef::Buffer(proc1_in_2),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -748,7 +748,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc1_out_2),
+            BufferRef::Buffer(proc1_out_2),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
@@ -763,8 +763,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(src2_out_2),
-            BufferRef::Pool(proc2_in_2),
+            BufferRef::Buffer(src2_out_2),
+            BufferRef::Buffer(proc2_in_2),
         ),
         GraphEdge::new(
             BeltId::new(3, 0),
@@ -778,7 +778,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(proc2_out_2),
+            BufferRef::Buffer(proc2_out_2),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];

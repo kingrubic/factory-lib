@@ -15,8 +15,8 @@ use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, Ticks};
 
 /// Creates a dummy buffer reference for testing.
 /// Uses a simple incrementing index; generation is always 0.
-fn dummy_pool_ref(idx: u32) -> BufferRef {
-    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
+fn dummy_buffer_ref(idx: u32) -> BufferRef {
+    BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
 }
 
 // =============================================================================
@@ -323,7 +323,7 @@ pub fn edge_factory_to_storage(
             GraphConnectionKind::Input,
             0,
         ),
-        dummy_pool_ref(0),              // Factory output buffer
+        dummy_buffer_ref(0),            // Factory output buffer
         BufferRef::Storage(storage_id), // Storage is its own sink
     )
 }
@@ -349,7 +349,7 @@ pub fn edge_storage_to_factory(
             input_idx,
         ),
         BufferRef::Storage(storage_id), // Storage is its own source
-        dummy_pool_ref(0),              // Factory input buffer
+        dummy_buffer_ref(0),            // Factory input buffer
     )
 }
 
@@ -373,8 +373,8 @@ pub fn edge_factory_to_factory(
             GraphConnectionKind::Input,
             to_input,
         ),
-        dummy_pool_ref(0), // Factory output buffer
-        dummy_pool_ref(1), // Factory input buffer
+        dummy_buffer_ref(0), // Factory output buffer
+        dummy_buffer_ref(1), // Factory input buffer
     )
 }
 

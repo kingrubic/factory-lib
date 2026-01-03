@@ -1,4 +1,4 @@
-//! Unified connection buffer pool for all belt endpoint connections.
+//! Unified connection buffer storage for all belt endpoint connections.
 //!
 //! This module provides a centralized SoA storage for connection buffers,
 //! eliminating the M×N borrow complexity in endpoint resolution and enabling
@@ -13,7 +13,7 @@
 //!
 //! # Usage
 //!
-//! Edges store `BufferRef` which points either to the pool or to Storage (special case).
+//! Edges store `BufferRef` which points either to the buffer arrays or to Storage (special case).
 //! Endpoint resolution becomes a simple index lookup instead of 25+ match arms.
 
 use crate::logistics::Stack;
@@ -23,12 +23,12 @@ use crate::logistics::router::RouterBuffer;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{ItemType, StorageId};
 
-/// Unique identifier for a connection buffer in the pool.
+/// Unique identifier for a connection buffer in the buffer arrays.
 ///
 /// Uses generational indexing for safe slot reuse after removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ConnectionBufferId {
-    /// Slot index into the buffer pool.
+    /// Slot index into the buffer arrays.
     pub index: u32,
     /// Generation counter for stale ID detection.
     pub generation: u32,
@@ -49,11 +49,11 @@ impl ConnectionBufferId {
 
 /// Reference to a belt endpoint buffer.
 ///
-/// Either points to the unified buffer pool or to a Storage (special case).
+/// Either points to the connection buffer arrays or to a Storage (special case).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferRef {
-    /// Buffer in the unified pool.
-    Pool(ConnectionBufferId),
+    /// Buffer in the connection buffer arrays.
+    Buffer(ConnectionBufferId),
     /// Storage acting directly as source/sink (no buffer).
     Storage(StorageId),
 }
@@ -222,7 +222,7 @@ impl Default for ConnectionBufferArrays {
 }
 
 impl ConnectionBufferArrays {
-    /// Creates an empty buffer pool.
+    /// Creates an empty buffer arrays storage.
     pub fn new() -> Self {
         Self {
             buffers: Vec::new(),
@@ -232,7 +232,7 @@ impl ConnectionBufferArrays {
         }
     }
 
-    /// Creates a buffer pool with pre-allocated capacity.
+    /// Creates buffer arrays with pre-allocated capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             buffers: Vec::with_capacity(capacity),
@@ -242,12 +242,12 @@ impl ConnectionBufferArrays {
         }
     }
 
-    /// Returns the number of live buffers in the pool.
+    /// Returns the number of live buffers.
     pub fn len(&self) -> usize {
         self.buffers.len() - self.free_list.len()
     }
 
-    /// Returns true if the pool has no live buffers.
+    /// Returns true if there are no live buffers.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -407,79 +407,79 @@ mod tests {
 
     #[test]
     fn allocate_and_access_buffers() {
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
 
-        let router_id = pool.allocate_router();
-        let input_id = pool.allocate_input(10, None);
-        let output_id = pool.allocate_output(10, 5, None);
+        let router_id = buffers.allocate_router();
+        let input_id = buffers.allocate_input(10, None);
+        let output_id = buffers.allocate_output(10, 5, None);
 
-        assert_eq!(pool.len(), 3);
-        assert!(pool.is_valid(router_id));
-        assert!(pool.is_valid(input_id));
-        assert!(pool.is_valid(output_id));
+        assert_eq!(buffers.len(), 3);
+        assert!(buffers.is_valid(router_id));
+        assert!(buffers.is_valid(input_id));
+        assert!(buffers.is_valid(output_id));
 
         // Check variants
-        assert!(pool.get(router_id).unwrap().as_router().is_some());
-        assert!(pool.get(input_id).unwrap().as_input().is_some());
-        assert!(pool.get(output_id).unwrap().as_output().is_some());
+        assert!(buffers.get(router_id).unwrap().as_router().is_some());
+        assert!(buffers.get(input_id).unwrap().as_input().is_some());
+        assert!(buffers.get(output_id).unwrap().as_output().is_some());
     }
 
     #[test]
     fn remove_and_reuse_slots() {
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
 
-        let id1 = pool.allocate_router();
-        let id2 = pool.allocate_router();
-        assert_eq!(pool.len(), 2);
+        let id1 = buffers.allocate_router();
+        let id2 = buffers.allocate_router();
+        assert_eq!(buffers.len(), 2);
 
         // Remove first
-        assert!(pool.remove(id1));
-        assert_eq!(pool.len(), 1);
-        assert!(!pool.is_valid(id1));
-        assert!(pool.is_valid(id2));
+        assert!(buffers.remove(id1));
+        assert_eq!(buffers.len(), 1);
+        assert!(!buffers.is_valid(id1));
+        assert!(buffers.is_valid(id2));
 
         // Allocate reuses slot
-        let id3 = pool.allocate_router();
-        assert_eq!(pool.len(), 2);
+        let id3 = buffers.allocate_router();
+        assert_eq!(buffers.len(), 2);
         assert_eq!(id3.index, id1.index);
         assert_ne!(id3.generation, id1.generation);
 
         // Old ID still invalid
-        assert!(!pool.is_valid(id1));
-        assert!(pool.is_valid(id3));
+        assert!(!buffers.is_valid(id1));
+        assert!(buffers.is_valid(id3));
     }
 
     #[test]
     fn get_pair_mut_distinct_indices() {
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
 
-        let id1 = pool.allocate_router();
-        let id2 = pool.allocate_input(10, None);
+        let id1 = buffers.allocate_router();
+        let id2 = buffers.allocate_input(10, None);
 
-        let (buf1, buf2) = pool.get_pair_mut(id1, id2);
+        let (buf1, buf2) = buffers.get_pair_mut(id1, id2);
         assert!(buf1.is_some());
         assert!(buf2.is_some());
     }
 
     #[test]
     fn get_pair_mut_same_index_returns_none() {
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
 
-        let id1 = pool.allocate_router();
+        let id1 = buffers.allocate_router();
 
-        let (buf1, buf2) = pool.get_pair_mut(id1, id1);
+        let (buf1, buf2) = buffers.get_pair_mut(id1, id1);
         assert!(buf1.is_none());
         assert!(buf2.is_none());
     }
 
     #[test]
     fn belt_sink_source_dispatch() {
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
 
         // Router works as both
-        let router_id = pool.allocate_router();
+        let router_id = buffers.allocate_router();
         {
-            let router = pool.get_mut(router_id).unwrap();
+            let router = buffers.get_mut(router_id).unwrap();
             let stack = Stack::new(1, 5);
             assert_eq!(router.max_acceptable_stacks(&stack), 1);
             assert!(router.accept_stack(&stack));
@@ -487,9 +487,9 @@ mod tests {
         }
 
         // Input works as sink only
-        let input_id = pool.allocate_input(10, None);
+        let input_id = buffers.allocate_input(10, None);
         {
-            let input = pool.get_mut(input_id).unwrap();
+            let input = buffers.get_mut(input_id).unwrap();
             let stack = Stack::new(1, 5);
             assert!(input.max_acceptable_stacks(&stack) > 0);
             assert!(input.accept_stack(&stack));
@@ -498,9 +498,9 @@ mod tests {
         }
 
         // Output works as source only
-        let output_id = pool.allocate_output(10, 5, None);
+        let output_id = buffers.allocate_output(10, 5, None);
         {
-            let output = pool.get_mut(output_id).unwrap();
+            let output = buffers.get_mut(output_id).unwrap();
             let stack = Stack::new(1, 5);
             // max_acceptable_stacks returns 0 for Output (not a sink)
             assert_eq!(output.max_acceptable_stacks(&stack), 0);

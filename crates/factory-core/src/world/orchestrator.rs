@@ -1176,7 +1176,7 @@ mod tests {
         let segment_id = world.add_segment(segment);
         world.run();
 
-        // Check pool buffer for factory output (batch execution uses pool)
+        // Check connection buffer for factory output
         let segment_lock = world.segment(segment_id).unwrap();
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
@@ -1211,7 +1211,7 @@ mod tests {
         world.run();
 
         // Factory should have produced output (satisfaction = 100%)
-        // Check pool buffer for factory output (batch execution uses pool)
+        // Check connection buffer for factory output
         {
             let segment_lock = world.segment(segment_id).unwrap();
             let segment = segment_lock.lock().unwrap();
@@ -1253,7 +1253,7 @@ mod tests {
         world.run();
 
         // Factory should NOT have produced output (stalled due to no power)
-        // Check pool buffer for factory output (batch execution uses pool)
+        // Check connection buffer for factory output
         {
             let segment_lock = world.segment(segment_id).unwrap();
             let segment = segment_lock.lock().unwrap();
@@ -1279,10 +1279,10 @@ mod tests {
 
         // Create a factory that requires power
         let mut factory_arrays = FactoryArrays::new();
-        let mut pool = ConnectionBufferArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
 
-        // Allocate pool buffer for factory output
-        let output_buffer_id = pool.allocate_output(10, 1, None);
+        // Allocate buffer for factory output
+        let output_buffer_id = buffers.allocate_output(10, 1, None);
 
         factory_arrays.add_from_config(
             FactoryConfig {
@@ -1307,7 +1307,7 @@ mod tests {
             factory_arrays,
             RouterArrays::new(),
             vec![],
-            pool,
+            buffers,
             vec![],
         );
 
@@ -1316,7 +1316,7 @@ mod tests {
         // Run for 1 tick - no power, factory should stall (satisfaction = 0)
         world.run();
 
-        // Helper to get output buffer item count from pool
+        // Helper to get output buffer item count
         let get_output_count = |world: &World| -> u16 {
             let seg = world.segment(segment_id).unwrap();
             let guard = seg.lock().unwrap();
@@ -1622,10 +1622,10 @@ mod tests {
 
         // Segment 0: Factory that produces item type 1
         let mut factory_arrays_0 = FactoryArrays::new();
-        let mut pool_0 = ConnectionBufferArrays::new();
+        let mut buffers_0 = ConnectionBufferArrays::new();
 
-        // Allocate pool buffers for factory
-        let output_buffer_id = pool_0.allocate_output(10, 1, None);
+        // Allocate connection buffers for factory
+        let output_buffer_id = buffers_0.allocate_output(10, 1, None);
 
         let fid = factory_arrays_0.add_from_config(
             FactoryConfig {
@@ -1647,7 +1647,7 @@ mod tests {
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
-            pool_0,
+            buffers_0,
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);
@@ -1919,8 +1919,8 @@ mod tests {
 
         // Segment 0: Factory that produces items
         let mut factory_arrays_0 = FactoryArrays::new();
-        let mut pool_0 = ConnectionBufferArrays::new();
-        let output_buf = pool_0.allocate_output(10, 1, None);
+        let mut buffers_0 = ConnectionBufferArrays::new();
+        let output_buf = buffers_0.allocate_output(10, 1, None);
         let fid = factory_arrays_0.add_from_config(
             FactoryConfig {
                 input_requirements: vec![],
@@ -1941,7 +1941,7 @@ mod tests {
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
-            pool_0,
+            buffers_0,
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);
@@ -2002,7 +2002,7 @@ mod tests {
         world.run();
 
         // Factory should have produced (power available)
-        // Check pool buffer for factory output (batch execution uses pool)
+        // Check connection buffer for factory output
         {
             let segment_lock = world.segment(segment_id).unwrap();
             let segment = segment_lock.lock().unwrap();

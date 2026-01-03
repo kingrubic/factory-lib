@@ -188,8 +188,8 @@ fn build_dense_segment() -> Segment {
                 GraphConnectionKind::Input,
                 producer_idx,
             ),
-            BufferRef::Pool(producer_output_buffers[producer_idx]),
-            BufferRef::Pool(processor_input_buffers[producer_idx]),
+            BufferRef::Buffer(producer_output_buffers[producer_idx]),
+            BufferRef::Buffer(processor_input_buffers[producer_idx]),
         ));
     }
 
@@ -207,7 +207,7 @@ fn build_dense_segment() -> Segment {
             GraphConnectionKind::Input,
             0,
         ),
-        BufferRef::Pool(processor_output_buffer),
+        BufferRef::Buffer(processor_output_buffer),
         BufferRef::Storage(storage_id),
     ));
 
@@ -329,8 +329,8 @@ fn build_dense_segment_with_speeds() -> Segment {
                 GraphConnectionKind::Input,
                 producer_idx,
             ),
-            BufferRef::Pool(producer_output_buffers[producer_idx]),
-            BufferRef::Pool(processor_input_buffers[producer_idx]),
+            BufferRef::Buffer(producer_output_buffers[producer_idx]),
+            BufferRef::Buffer(processor_input_buffers[producer_idx]),
         ));
     }
 
@@ -348,7 +348,7 @@ fn build_dense_segment_with_speeds() -> Segment {
             GraphConnectionKind::Input,
             0,
         ),
-        BufferRef::Pool(processor_output_buffer),
+        BufferRef::Buffer(processor_output_buffer),
         BufferRef::Storage(storage_id),
     ));
 

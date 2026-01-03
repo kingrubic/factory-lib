@@ -38,7 +38,7 @@ pub struct Segment {
     pub(super) power_buffers: StationPowerBuffers,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
-    /// Unified connection buffer pool for all belt endpoints.
+    /// Unified connection buffer arrays for all belt endpoints.
     pub(super) connection_buffers: ConnectionBufferArrays,
     /// SoA belt sleep/wake state (parallel arrays for hot-path performance).
     pub(super) belt_sleep_arrays: BeltSleepArrays,
@@ -258,12 +258,12 @@ impl Segment {
         &mut self.router_arrays
     }
 
-    /// Returns a mutable reference to the connection buffer pool.
+    /// Returns a mutable reference to the connection buffer arrays.
     pub fn connection_buffers_mut(&mut self) -> &mut ConnectionBufferArrays {
         &mut self.connection_buffers
     }
 
-    /// Returns a reference to the connection buffer pool.
+    /// Returns a reference to the connection buffer arrays.
     pub fn connection_buffers(&self) -> &ConnectionBufferArrays {
         &self.connection_buffers
     }
@@ -1534,8 +1534,8 @@ impl Segment {
                 // Get power delivered for this factory's network
                 let power_delivered = self.factory_power_delivered(factory_id);
 
-                // Run the factory with satisfaction-based efficiency using pool-based I/O
-                let produced = self.factory_arrays.run_lazy_with_pool(
+                // Run the factory with satisfaction-based efficiency using buffer-based I/O
+                let produced = self.factory_arrays.run_lazy(
                     factory_id,
                     current_tick,
                     satisfaction,
@@ -1596,14 +1596,10 @@ impl Segment {
         let graph_edge = graph_edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
 
         let endpoints = if let Some(ref edge) = graph_edge {
-            // All edges now use the unified pool-based endpoint resolution.
+            // All edges now use the unified buffer-based endpoint resolution.
             // Factory, Router, and Station buffers are all stored in ConnectionBufferArrays.
             // Storage nodes are special: they act as direct source/sink without a buffer wrapper.
-            endpoints_for_graph_edge_from_pool(
-                edge,
-                &mut self.connection_buffers,
-                &mut self.storages,
-            )
+            endpoints_for_graph_edge(edge, &mut self.connection_buffers, &mut self.storages)
         } else {
             BeltEndpoints {
                 input: None,
@@ -3239,24 +3235,24 @@ fn storage_pair_endpoints<'a>(
 // GraphEdge-based endpoint resolution (unified router support)
 // =============================================================================
 
-/// Simplified endpoint resolution using the shared buffer pool.
+/// Simplified endpoint resolution using the shared buffer arrays.
 ///
 /// This function resolves belt endpoints in ~15 lines instead of 200+ by using
 /// the `BufferRef` stored in `GraphEdge.from_buffer` and `to_buffer`. All buffers
 /// (except Storage which acts as direct source/sink) are looked up from the
-/// `ConnectionBufferArrays` pool.
+/// `ConnectionBufferArrays`.
 ///
 /// Storage nodes are special: they act as direct BeltSource/BeltSink without
 /// a buffer wrapper, so they use `BufferRef::Storage(StorageId)`.
-fn endpoints_for_graph_edge_from_pool<'a>(
+fn endpoints_for_graph_edge<'a>(
     edge: &GraphEdge,
-    pool: &'a mut ConnectionBufferArrays,
+    buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
 ) -> BeltEndpoints<'a> {
     match (edge.from_buffer, edge.to_buffer) {
-        // Both in pool - need safe pair access
-        (BufferRef::Pool(from_id), BufferRef::Pool(to_id)) => {
-            let (source, sink) = pool.get_pair_mut(from_id, to_id);
+        // Both in buffers - need safe pair access
+        (BufferRef::Buffer(from_id), BufferRef::Buffer(to_id)) => {
+            let (source, sink) = buffers.get_pair_mut(from_id, to_id);
             BeltEndpoints {
                 input: source.map(|b| b as &mut dyn BeltSource),
                 output: sink.map(|b| b as &mut dyn BeltSink),
@@ -3266,35 +3262,35 @@ fn endpoints_for_graph_edge_from_pool<'a>(
         (BufferRef::Storage(from_id), BufferRef::Storage(to_id)) => {
             storage_pair_endpoints(storages, from_id, to_id)
         }
-        // Pool -> Storage - disjoint borrows
-        (BufferRef::Pool(from_id), BufferRef::Storage(to_id)) => BeltEndpoints {
-            input: pool.source_mut(from_id),
+        // Buffer -> Storage - disjoint borrows
+        (BufferRef::Buffer(from_id), BufferRef::Storage(to_id)) => BeltEndpoints {
+            input: buffers.source_mut(from_id),
             output: storages
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
         },
-        // Storage -> Pool - disjoint borrows
-        (BufferRef::Storage(from_id), BufferRef::Pool(to_id)) => BeltEndpoints {
+        // Storage -> Buffer - disjoint borrows
+        (BufferRef::Storage(from_id), BufferRef::Buffer(to_id)) => BeltEndpoints {
             input: storages
                 .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource),
-            output: pool.sink_mut(to_id),
+            output: buffers.sink_mut(to_id),
         },
     }
 }
 
 #[cfg(test)]
-mod pool_endpoint_tests {
+mod buffer_endpoint_tests {
     use super::*;
     use crate::logistics::{BufferRef, ConnectionBufferArrays, ConnectionBufferId, Storage};
     use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 
     #[test]
-    fn test_pool_to_pool_endpoints() {
-        // Test that two pool buffers can be resolved via endpoints_for_graph_edge_from_pool
-        let mut pool = ConnectionBufferArrays::new();
-        let from_id = pool.allocate_output(10, 1, None);
-        let to_id = pool.allocate_input(10, None);
+    fn test_buffer_to_buffer_endpoints() {
+        // Test that two buffers can be resolved via endpoints_for_graph_edge
+        let mut buffers = ConnectionBufferArrays::new();
+        let from_id = buffers.allocate_output(10, 1, None);
+        let to_id = buffers.allocate_input(10, None);
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));
@@ -3302,24 +3298,24 @@ mod pool_endpoint_tests {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            from_buffer: BufferRef::Pool(from_id),
-            to_buffer: BufferRef::Pool(to_id),
+            from_buffer: BufferRef::Buffer(from_id),
+            to_buffer: BufferRef::Buffer(to_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge_from_pool(&edge, &mut pool, &mut storages);
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
         assert!(endpoints.input.is_some(), "from_buffer should resolve");
         assert!(endpoints.output.is_some(), "to_buffer should resolve");
     }
 
     #[test]
-    fn test_pool_to_storage_endpoints() {
-        // Test mixed pool and storage endpoints
-        let mut pool = ConnectionBufferArrays::new();
-        let from_id = pool.allocate_output(10, 1, None);
+    fn test_buffer_to_storage_endpoints() {
+        // Test mixed buffer and storage endpoints
+        let mut buffers = ConnectionBufferArrays::new();
+        let from_id = buffers.allocate_output(10, 1, None);
 
         let storage_id = StorageId::new(0, 0);
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
@@ -3328,24 +3324,24 @@ mod pool_endpoint_tests {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            from_buffer: BufferRef::Pool(from_id),
+            from_buffer: BufferRef::Buffer(from_id),
             to_buffer: BufferRef::Storage(storage_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
 
         let mut storages = vec![Storage::new(1000, 64)];
-        let endpoints = endpoints_for_graph_edge_from_pool(&edge, &mut pool, &mut storages);
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
-        assert!(endpoints.input.is_some(), "pool buffer should resolve");
+        assert!(endpoints.input.is_some(), "buffer should resolve");
         assert!(endpoints.output.is_some(), "storage should resolve");
     }
 
     #[test]
-    fn test_storage_to_pool_endpoints() {
-        // Test storage source to pool sink
-        let mut pool = ConnectionBufferArrays::new();
-        let to_id = pool.allocate_input(10, None);
+    fn test_storage_to_buffer_endpoints() {
+        // Test storage source to buffer sink
+        let mut buffers = ConnectionBufferArrays::new();
+        let to_id = buffers.allocate_input(10, None);
 
         let storage_id = StorageId::new(0, 0);
         let from_node = GraphNode::Storage(storage_id);
@@ -3355,22 +3351,22 @@ mod pool_endpoint_tests {
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
             from_buffer: BufferRef::Storage(storage_id),
-            to_buffer: BufferRef::Pool(to_id),
+            to_buffer: BufferRef::Buffer(to_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
 
         let mut storages = vec![Storage::new(1000, 64)];
-        let endpoints = endpoints_for_graph_edge_from_pool(&edge, &mut pool, &mut storages);
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
         assert!(endpoints.input.is_some(), "storage should resolve");
-        assert!(endpoints.output.is_some(), "pool buffer should resolve");
+        assert!(endpoints.output.is_some(), "buffer should resolve");
     }
 
     #[test]
     fn test_storage_to_storage_endpoints() {
         // Test storage to storage (via split_at_mut internally)
-        let pool = ConnectionBufferArrays::new();
+        let buffers = ConnectionBufferArrays::new();
 
         let from_storage_id = StorageId::new(0, 0);
         let to_storage_id = StorageId::new(1, 0);
@@ -3387,8 +3383,8 @@ mod pool_endpoint_tests {
         };
 
         let mut storages = vec![Storage::new(1000, 64), Storage::new(1000, 64)];
-        let mut pool = pool;
-        let endpoints = endpoints_for_graph_edge_from_pool(&edge, &mut pool, &mut storages);
+        let mut buffers = buffers;
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
         assert!(endpoints.input.is_some(), "from storage should resolve");
         assert!(endpoints.output.is_some(), "to storage should resolve");
@@ -3397,9 +3393,9 @@ mod pool_endpoint_tests {
     #[test]
     fn test_router_buffer_endpoints() {
         // Test that router buffers resolve correctly
-        let mut pool = ConnectionBufferArrays::new();
-        let from_id = pool.allocate_router();
-        let to_id = pool.allocate_router();
+        let mut buffers = ConnectionBufferArrays::new();
+        let from_id = buffers.allocate_router();
+        let to_id = buffers.allocate_router();
 
         let from_node = GraphNode::Router(RouterId::new(0, 0));
         let to_node = GraphNode::Router(RouterId::new(1, 0));
@@ -3411,14 +3407,14 @@ mod pool_endpoint_tests {
                 0,
             ),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::RouterPriorityInput, 0),
-            from_buffer: BufferRef::Pool(from_id),
-            to_buffer: BufferRef::Pool(to_id),
+            from_buffer: BufferRef::Buffer(from_id),
+            to_buffer: BufferRef::Buffer(to_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge_from_pool(&edge, &mut pool, &mut storages);
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
         assert!(
             endpoints.input.is_some(),
@@ -3431,9 +3427,9 @@ mod pool_endpoint_tests {
     }
 
     #[test]
-    fn test_invalid_pool_id_returns_none() {
-        // Test that invalid pool IDs return None
-        let mut pool = ConnectionBufferArrays::new();
+    fn test_invalid_buffer_id_returns_none() {
+        // Test that invalid buffer IDs return None
+        let mut buffers = ConnectionBufferArrays::new();
         let invalid_id = ConnectionBufferId::new(999, 0); // Non-existent
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
@@ -3442,23 +3438,23 @@ mod pool_endpoint_tests {
             belt: BeltId::new(0, 0),
             from: GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
             to: GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            from_buffer: BufferRef::Pool(invalid_id),
-            to_buffer: BufferRef::Pool(invalid_id),
+            from_buffer: BufferRef::Buffer(invalid_id),
+            to_buffer: BufferRef::Buffer(invalid_id),
             wake_on_front_item: to_node,
             wake_on_back_space: from_node,
         };
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge_from_pool(&edge, &mut pool, &mut storages);
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
         // Invalid IDs should return None
         assert!(
             endpoints.input.is_none(),
-            "invalid pool ID should return None"
+            "invalid buffer ID should return None"
         );
         assert!(
             endpoints.output.is_none(),
-            "invalid pool ID should return None"
+            "invalid buffer ID should return None"
         );
     }
 }

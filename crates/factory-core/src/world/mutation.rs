@@ -812,7 +812,7 @@ impl<'a> SegmentMutation<'a> {
                         .entry(fid)
                         .or_default()
                         .push((spec.from_index, id));
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
                     let id = segment.connection_buffers_mut().allocate_output(
@@ -820,11 +820,11 @@ impl<'a> SegmentMutation<'a> {
                         DEFAULT_OUTPUT_STACK_SIZE,
                         None,
                     );
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
                 NodeId::Router(_) => {
                     let id = segment.connection_buffers_mut().allocate_router();
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
             };
 
@@ -840,17 +840,17 @@ impl<'a> SegmentMutation<'a> {
                         .entry(fid)
                         .or_default()
                         .push((spec.to_index, id));
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
                     let id = segment
                         .connection_buffers_mut()
                         .allocate_input(DEFAULT_BUFFER_LIMIT, None);
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
                 NodeId::Router(_) => {
                     let id = segment.connection_buffers_mut().allocate_router();
-                    BufferRef::Pool(id)
+                    BufferRef::Buffer(id)
                 }
             };
 

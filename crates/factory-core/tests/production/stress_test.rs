@@ -229,8 +229,8 @@ fn build_linear_pipeline_segment(
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Pool(src_output_buf),
-                BufferRef::Pool(dst_input_buf),
+                BufferRef::Buffer(src_output_buf),
+                BufferRef::Buffer(dst_input_buf),
             ));
             belt_idx += 1;
         }
@@ -253,7 +253,7 @@ fn build_linear_pipeline_segment(
                 GraphConnectionKind::Input,
                 0,
             ),
-            BufferRef::Pool(last_output_buf),
+            BufferRef::Buffer(last_output_buf),
             BufferRef::Storage(storage_id),
         ));
         belt_idx += 1;
@@ -397,8 +397,8 @@ fn build_merging_segment(
                 GraphConnectionKind::Input,
                 input_idx,
             ),
-            BufferRef::Pool(src_output_buf),
-            BufferRef::Pool(dst_input_buf),
+            BufferRef::Buffer(src_output_buf),
+            BufferRef::Buffer(dst_input_buf),
         ));
         belt_idx += 1;
     }
@@ -426,8 +426,8 @@ fn build_merging_segment(
                 GraphConnectionKind::Input,
                 i,
             ),
-            BufferRef::Pool(src_output_buf),
-            BufferRef::Pool(dst_input_buf),
+            BufferRef::Buffer(src_output_buf),
+            BufferRef::Buffer(dst_input_buf),
         ));
         belt_idx += 1;
     }
@@ -447,7 +447,7 @@ fn build_merging_segment(
             GraphConnectionKind::Input,
             0,
         ),
-        BufferRef::Pool(final_output_buf),
+        BufferRef::Buffer(final_output_buf),
         BufferRef::Storage(storage_id),
     ));
 
