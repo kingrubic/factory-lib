@@ -7,7 +7,7 @@
 //! # Architecture
 //!
 //! - **RouterArrays**: SoA storage for router configuration and state (segment-local)
-//! - **RouterConnectionArrays**: SoA storage for connection buffers (single-item per connection)
+//! - **ConnectionBufferArrays**: Unified pool for all connection buffers (in segment)
 //! - **RouterBuffer**: Single-item buffer for each router connection
 //! - **Router**: Temporary execution type for buffer-to-buffer routing
 //! - Routers are event-driven (no timed wakes) and sleep when inputs are empty or outputs are full
@@ -128,6 +128,7 @@
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
 use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::connection_buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, Stack};
 use crate::utils::PackedBitmap;
 use factory_types::{ItemType, RouterId};
@@ -250,197 +251,6 @@ impl BeltSource for RouterBuffer {
     }
 }
 
-/// Unique identifier for a router connection buffer slot.
-///
-/// Uses generational indexing for stable IDs across removals:
-/// - `index`: Slot index into connection arrays
-/// - `generation`: Incremented on slot reuse to detect stale IDs
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct RouterConnectionId {
-    /// Slot index into connection arrays.
-    pub index: u32,
-    /// Generation counter for stale ID detection.
-    pub generation: u32,
-}
-
-impl RouterConnectionId {
-    /// Creates a new router connection ID.
-    #[inline]
-    pub const fn new(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-
-    /// Returns the slot index as usize for array indexing.
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.index as usize
-    }
-}
-
-/// SoA storage for router connection buffers.
-///
-/// Stores input and output buffers for all routers in a segment. Each buffer
-/// holds at most one stack, enabling proper edge connections to router nodes.
-#[derive(Debug, Default, Clone)]
-pub struct RouterConnectionArrays {
-    // === TOMBSTONE TRACKING ===
-    /// Whether each slot is alive.
-    is_alive: PackedBitmap,
-    /// Generation counter per slot.
-    generations: Vec<u32>,
-    /// Number of dead slots.
-    dead_count: usize,
-    /// Free list for slot reuse.
-    free_list: Vec<u32>,
-
-    // === BUFFER DATA ===
-    /// The actual buffer content (one stack per slot).
-    buffers: Vec<RouterBuffer>,
-    /// Owning router for each buffer.
-    owner_router: Vec<RouterId>,
-}
-
-impl RouterConnectionArrays {
-    /// Creates a new empty connection arrays structure.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns the number of connection slots (including dead slots).
-    pub fn len(&self) -> usize {
-        self.buffers.len()
-    }
-
-    /// Returns true if there are no connection slots.
-    pub fn is_empty(&self) -> bool {
-        self.buffers.is_empty()
-    }
-
-    /// Returns the number of alive connections.
-    pub fn alive_count(&self) -> usize {
-        self.len().saturating_sub(self.dead_count)
-    }
-
-    /// Adds a new connection buffer for a router.
-    ///
-    /// Returns the connection ID for the new buffer.
-    pub fn add(&mut self, owner: RouterId) -> RouterConnectionId {
-        if let Some(reuse_idx) = self.free_list.pop() {
-            // Reuse a tombstoned slot
-            let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
-            self.is_alive.set(idx);
-            self.buffers[idx] = RouterBuffer::new();
-            self.owner_router[idx] = owner;
-            self.dead_count -= 1;
-            RouterConnectionId::new(reuse_idx, generation)
-        } else {
-            // Append new slot
-            let idx = self.buffers.len();
-            self.is_alive.resize(idx + 1);
-            self.is_alive.set(idx);
-            self.generations.push(0);
-            self.buffers.push(RouterBuffer::new());
-            self.owner_router.push(owner);
-            RouterConnectionId::new(idx as u32, 0)
-        }
-    }
-
-    /// Returns whether a connection ID is valid (alive with matching generation).
-    #[inline]
-    pub fn is_valid(&self, id: RouterConnectionId) -> bool {
-        let idx = id.idx();
-        if idx >= self.generations.len() {
-            return false;
-        }
-        self.is_alive.get(idx) && self.generations[idx] == id.generation
-    }
-
-    /// Removes a connection, marking it as a tombstone.
-    ///
-    /// Returns `true` if removed, `false` if the ID was invalid.
-    pub fn remove(&mut self, id: RouterConnectionId) -> bool {
-        if !self.is_valid(id) {
-            return false;
-        }
-        let idx = id.idx();
-        self.is_alive.clear_bit(idx);
-        self.buffers[idx] = RouterBuffer::new(); // Clear the buffer
-        self.dead_count += 1;
-        self.free_list.push(id.index);
-        true
-    }
-
-    /// Returns true if the buffer at this connection is empty.
-    #[inline]
-    pub fn is_empty_at(&self, id: RouterConnectionId) -> bool {
-        self.buffers
-            .get(id.idx())
-            .map(|b| b.is_empty())
-            .unwrap_or(true)
-    }
-
-    /// Returns true if the buffer at this connection has an item.
-    #[inline]
-    pub fn has_item_at(&self, id: RouterConnectionId) -> bool {
-        self.buffers
-            .get(id.idx())
-            .map(|b| b.has_item())
-            .unwrap_or(false)
-    }
-
-    /// Peeks at the buffer content without removing.
-    #[inline]
-    pub fn peek(&self, id: RouterConnectionId) -> Option<&Stack> {
-        self.buffers.get(id.idx()).and_then(|b| b.peek())
-    }
-
-    /// Takes the stack from a buffer.
-    #[inline]
-    pub fn take(&mut self, id: RouterConnectionId) -> Option<Stack> {
-        self.buffers.get_mut(id.idx()).and_then(|b| b.take())
-    }
-
-    /// Puts a stack into a buffer.
-    ///
-    /// Returns `true` if accepted, `false` if the buffer was full.
-    #[inline]
-    pub fn put(&mut self, id: RouterConnectionId, stack: Stack) -> bool {
-        self.buffers
-            .get_mut(id.idx())
-            .map(|b| b.put(stack))
-            .unwrap_or(false)
-    }
-
-    /// Returns a reference to the buffer at this connection.
-    #[inline]
-    pub fn buffer(&self, id: RouterConnectionId) -> Option<&RouterBuffer> {
-        if !self.is_valid(id) {
-            return None;
-        }
-        self.buffers.get(id.idx())
-    }
-
-    /// Returns a mutable reference to the buffer at this connection.
-    #[inline]
-    pub fn buffer_mut(&mut self, id: RouterConnectionId) -> Option<&mut RouterBuffer> {
-        if !self.is_valid(id) {
-            return None;
-        }
-        self.buffers.get_mut(id.idx())
-    }
-
-    /// Returns the owning router for a connection.
-    #[inline]
-    pub fn owner(&self, id: RouterConnectionId) -> Option<RouterId> {
-        if !self.is_valid(id) {
-            return None;
-        }
-        self.owner_router.get(id.idx()).copied()
-    }
-}
-
 // =============================================================================
 // Router Execution Types
 // =============================================================================
@@ -538,18 +348,14 @@ pub struct RouterArrays {
     output_rr_indices: Vec<usize>,
 
     // === BUFFER STORAGE (graph-unified model) ===
-    /// Connection IDs for priority input buffers.
-    priority_input_connections: Vec<Vec<RouterConnectionId>>,
-    /// Connection IDs for round-robin input buffers.
-    rr_input_connections: Vec<Vec<RouterConnectionId>>,
-    /// Connection IDs for priority output buffers.
-    priority_output_connections: Vec<Vec<RouterConnectionId>>,
-    /// Connection IDs for round-robin output buffers.
-    rr_output_connections: Vec<Vec<RouterConnectionId>>,
-    /// SoA storage for all input connection buffers (shared across routers).
-    input_buffers: RouterConnectionArrays,
-    /// SoA storage for all output connection buffers (shared across routers).
-    output_buffers: RouterConnectionArrays,
+    /// Connection IDs for priority input buffers (stored in segment's ConnectionBufferArrays).
+    priority_input_connections: Vec<Vec<ConnectionBufferId>>,
+    /// Connection IDs for round-robin input buffers (stored in segment's ConnectionBufferArrays).
+    rr_input_connections: Vec<Vec<ConnectionBufferId>>,
+    /// Connection IDs for priority output buffers (stored in segment's ConnectionBufferArrays).
+    priority_output_connections: Vec<Vec<ConnectionBufferId>>,
+    /// Connection IDs for round-robin output buffers (stored in segment's ConnectionBufferArrays).
+    rr_output_connections: Vec<Vec<ConnectionBufferId>>,
 }
 
 impl RouterArrays {
@@ -570,9 +376,9 @@ impl RouterArrays {
 
     /// Adds a router with the specified connection counts.
     ///
-    /// Unlike `add()`, this creates a router with only connection buffers and
-    /// NO belt IDs. This is for the pure buffer model where belts connect to
-    /// router buffers via GraphEdges.
+    /// This creates a router that will use the segment's `ConnectionBufferArrays` pool.
+    /// Connection buffer IDs should be assigned later via `set_port_connections` after
+    /// allocating buffers from the pool.
     ///
     /// Returns the RouterId for the new router.
     pub fn add_buffer_only(
@@ -589,29 +395,72 @@ impl RouterArrays {
         self.generations.push(0);
         self.is_awake.push(true); // Start awake
 
-        // Create connection buffers (no belt IDs)
-        let priority_input_conns: Vec<_> = (0..num_priority_inputs)
-            .map(|_| self.input_buffers.add(id))
-            .collect();
-        let rr_input_conns: Vec<_> = (0..num_rr_inputs)
-            .map(|_| self.input_buffers.add(id))
-            .collect();
-        let priority_output_conns: Vec<_> = (0..num_priority_outputs)
-            .map(|_| self.output_buffers.add(id))
-            .collect();
-        let rr_output_conns: Vec<_> = (0..num_rr_outputs)
-            .map(|_| self.output_buffers.add(id))
-            .collect();
-
-        self.priority_input_connections.push(priority_input_conns);
-        self.rr_input_connections.push(rr_input_conns);
-        self.priority_output_connections.push(priority_output_conns);
-        self.rr_output_connections.push(rr_output_conns);
+        // Pre-allocate connection ID vectors (to be populated later)
+        self.priority_input_connections
+            .push(vec![ConnectionBufferId::default(); num_priority_inputs]);
+        self.rr_input_connections
+            .push(vec![ConnectionBufferId::default(); num_rr_inputs]);
+        self.priority_output_connections
+            .push(vec![ConnectionBufferId::default(); num_priority_outputs]);
+        self.rr_output_connections
+            .push(vec![ConnectionBufferId::default(); num_rr_outputs]);
 
         self.input_rr_indices.push(0);
         self.output_rr_indices.push(0);
 
         id
+    }
+
+    /// Sets the connection buffer ID for a specific router port.
+    ///
+    /// This is called by SegmentBuilder after allocating router buffers from the pool.
+    pub fn set_port_connection(
+        &mut self,
+        router_id: RouterId,
+        port: crate::utils::builders::RouterPort,
+        port_index: usize,
+        buffer_id: ConnectionBufferId,
+    ) {
+        use crate::utils::builders::RouterPort;
+        let idx = router_id.idx();
+        match port {
+            RouterPort::PriorityInput => {
+                if let Some(slot) = self
+                    .priority_input_connections
+                    .get_mut(idx)
+                    .and_then(|conns| conns.get_mut(port_index))
+                {
+                    *slot = buffer_id;
+                }
+            }
+            RouterPort::RrInput => {
+                if let Some(slot) = self
+                    .rr_input_connections
+                    .get_mut(idx)
+                    .and_then(|conns| conns.get_mut(port_index))
+                {
+                    *slot = buffer_id;
+                }
+            }
+            RouterPort::PriorityOutput => {
+                if let Some(slot) = self
+                    .priority_output_connections
+                    .get_mut(idx)
+                    .and_then(|conns| conns.get_mut(port_index))
+                {
+                    *slot = buffer_id;
+                }
+            }
+            RouterPort::RrOutput => {
+                if let Some(slot) = self
+                    .rr_output_connections
+                    .get_mut(idx)
+                    .and_then(|conns| conns.get_mut(port_index))
+                {
+                    *slot = buffer_id;
+                }
+            }
+        }
     }
 
     /// Adds a buffer-only router with explicit state (for deserialization).
@@ -633,24 +482,15 @@ impl RouterArrays {
         self.generations.push(0);
         self.is_awake.push(is_awake);
 
-        // Create connection buffers
-        let priority_input_conns: Vec<_> = (0..num_priority_inputs)
-            .map(|_| self.input_buffers.add(id))
-            .collect();
-        let rr_input_conns: Vec<_> = (0..num_rr_inputs)
-            .map(|_| self.input_buffers.add(id))
-            .collect();
-        let priority_output_conns: Vec<_> = (0..num_priority_outputs)
-            .map(|_| self.output_buffers.add(id))
-            .collect();
-        let rr_output_conns: Vec<_> = (0..num_rr_outputs)
-            .map(|_| self.output_buffers.add(id))
-            .collect();
-
-        self.priority_input_connections.push(priority_input_conns);
-        self.rr_input_connections.push(rr_input_conns);
-        self.priority_output_connections.push(priority_output_conns);
-        self.rr_output_connections.push(rr_output_conns);
+        // Pre-allocate connection ID vectors (to be populated later)
+        self.priority_input_connections
+            .push(vec![ConnectionBufferId::default(); num_priority_inputs]);
+        self.rr_input_connections
+            .push(vec![ConnectionBufferId::default(); num_rr_inputs]);
+        self.priority_output_connections
+            .push(vec![ConnectionBufferId::default(); num_priority_outputs]);
+        self.rr_output_connections
+            .push(vec![ConnectionBufferId::default(); num_rr_outputs]);
 
         self.input_rr_indices.push(input_rr_index);
         self.output_rr_indices.push(output_rr_index);
@@ -666,7 +506,7 @@ impl RouterArrays {
         id: RouterId,
         port: crate::utils::builders::RouterPort,
         port_index: usize,
-    ) -> Option<RouterConnectionId> {
+    ) -> Option<ConnectionBufferId> {
         use crate::utils::builders::RouterPort;
         let idx = id.idx();
         match port {
@@ -703,34 +543,33 @@ impl RouterArrays {
 
     /// Removes a router, marking it as a tombstone.
     ///
-    /// Returns `true` if the router was removed, `false` if the ID was invalid.
+    /// Returns the connection buffer IDs if the router was removed (so the caller
+    /// can remove them from the pool), or `None` if the ID was invalid.
     /// The slot will be reused by future `add()` calls.
-    /// Also removes all associated connection buffers.
-    pub fn remove(&mut self, id: RouterId) -> bool {
+    pub fn remove(&mut self, id: RouterId) -> Option<Vec<ConnectionBufferId>> {
         if !self.is_valid(id) {
-            return false;
+            return None;
         }
         let idx = id.idx();
 
-        // Remove connection buffers
-        for &conn_id in &self.priority_input_connections[idx] {
-            self.input_buffers.remove(conn_id);
-        }
-        for &conn_id in &self.rr_input_connections[idx] {
-            self.input_buffers.remove(conn_id);
-        }
-        for &conn_id in &self.priority_output_connections[idx] {
-            self.output_buffers.remove(conn_id);
-        }
-        for &conn_id in &self.rr_output_connections[idx] {
-            self.output_buffers.remove(conn_id);
-        }
+        // Collect all connection buffer IDs for caller to remove from pool
+        let mut buffer_ids = Vec::new();
+        buffer_ids.extend(self.priority_input_connections[idx].iter().copied());
+        buffer_ids.extend(self.rr_input_connections[idx].iter().copied());
+        buffer_ids.extend(self.priority_output_connections[idx].iter().copied());
+        buffer_ids.extend(self.rr_output_connections[idx].iter().copied());
+
+        // Clear connection lists
+        self.priority_input_connections[idx].clear();
+        self.rr_input_connections[idx].clear();
+        self.priority_output_connections[idx].clear();
+        self.rr_output_connections[idx].clear();
 
         self.is_alive.clear_bit(idx);
         self.is_awake[idx] = false;
         self.dead_count += 1;
         self.free_list.push(id.index);
-        true
+        Some(buffer_ids)
     }
 
     /// Returns the number of tombstoned (dead) slots.
@@ -772,7 +611,7 @@ impl RouterArrays {
     // === Connection Buffer Accessors ===
 
     /// Returns the priority input connection IDs for a router.
-    pub fn priority_input_connections(&self, id: RouterId) -> &[RouterConnectionId] {
+    pub fn priority_input_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
         self.priority_input_connections
             .get(id.idx())
             .map(|v| v.as_slice())
@@ -780,7 +619,7 @@ impl RouterArrays {
     }
 
     /// Returns the round-robin input connection IDs for a router.
-    pub fn rr_input_connections(&self, id: RouterId) -> &[RouterConnectionId] {
+    pub fn rr_input_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
         self.rr_input_connections
             .get(id.idx())
             .map(|v| v.as_slice())
@@ -788,7 +627,7 @@ impl RouterArrays {
     }
 
     /// Returns the priority output connection IDs for a router.
-    pub fn priority_output_connections(&self, id: RouterId) -> &[RouterConnectionId] {
+    pub fn priority_output_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
         self.priority_output_connections
             .get(id.idx())
             .map(|v| v.as_slice())
@@ -796,7 +635,7 @@ impl RouterArrays {
     }
 
     /// Returns the round-robin output connection IDs for a router.
-    pub fn rr_output_connections(&self, id: RouterId) -> &[RouterConnectionId] {
+    pub fn rr_output_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
         self.rr_output_connections
             .get(id.idx())
             .map(|v| v.as_slice())
@@ -807,7 +646,7 @@ impl RouterArrays {
     pub fn all_input_connections(
         &self,
         id: RouterId,
-    ) -> impl Iterator<Item = RouterConnectionId> + '_ {
+    ) -> impl Iterator<Item = ConnectionBufferId> + '_ {
         self.priority_input_connections(id)
             .iter()
             .copied()
@@ -818,87 +657,11 @@ impl RouterArrays {
     pub fn all_output_connections(
         &self,
         id: RouterId,
-    ) -> impl Iterator<Item = RouterConnectionId> + '_ {
+    ) -> impl Iterator<Item = ConnectionBufferId> + '_ {
         self.priority_output_connections(id)
             .iter()
             .copied()
             .chain(self.rr_output_connections(id).iter().copied())
-    }
-
-    /// Returns a reference to the input buffers storage.
-    pub fn input_buffers(&self) -> &RouterConnectionArrays {
-        &self.input_buffers
-    }
-
-    /// Returns a mutable reference to the input buffers storage.
-    pub fn input_buffers_mut(&mut self) -> &mut RouterConnectionArrays {
-        &mut self.input_buffers
-    }
-
-    /// Returns a reference to the output buffers storage.
-    pub fn output_buffers(&self) -> &RouterConnectionArrays {
-        &self.output_buffers
-    }
-
-    /// Returns a mutable reference to the output buffers storage.
-    pub fn output_buffers_mut(&mut self) -> &mut RouterConnectionArrays {
-        &mut self.output_buffers
-    }
-
-    /// Returns mutable references to both input and output buffer storages.
-    ///
-    /// This enables simultaneous mutable access to both buffer pools, which is
-    /// safe because they are stored in separate fields.
-    pub fn buffers_mut(&mut self) -> (&mut RouterConnectionArrays, &mut RouterConnectionArrays) {
-        (&mut self.input_buffers, &mut self.output_buffers)
-    }
-
-    /// Returns mutable references to both an output buffer and an input buffer
-    /// from potentially different routers.
-    ///
-    /// This is safe because `output_buffers` and `input_buffers` are separate fields.
-    /// Used for router-to-router connections where we need simultaneous access
-    /// to both endpoints.
-    pub fn connection_pair_mut(
-        &mut self,
-        from_router: RouterId,
-        from_port_kind: RouterPortKind,
-        from_index: usize,
-        to_router: RouterId,
-        to_port_kind: RouterPortKind,
-        to_index: usize,
-    ) -> (Option<&mut RouterBuffer>, Option<&mut RouterBuffer>) {
-        // Look up connection IDs first (immutable borrows via slices)
-        let from_conn_id = match from_port_kind {
-            RouterPortKind::Priority => self
-                .priority_output_connections(from_router)
-                .get(from_index)
-                .copied(),
-            RouterPortKind::RoundRobin => self
-                .rr_output_connections(from_router)
-                .get(from_index)
-                .copied(),
-        };
-        let to_conn_id = match to_port_kind {
-            RouterPortKind::Priority => self
-                .priority_input_connections(to_router)
-                .get(to_index)
-                .copied(),
-            RouterPortKind::RoundRobin => {
-                self.rr_input_connections(to_router).get(to_index).copied()
-            }
-        };
-
-        // Destructure to borrow different fields independently
-        let Self {
-            input_buffers,
-            output_buffers,
-            ..
-        } = self;
-
-        let output = from_conn_id.and_then(|cid| output_buffers.buffer_mut(cid));
-        let input = to_conn_id.and_then(|cid| input_buffers.buffer_mut(cid));
-        (output, input)
     }
 
     /// Returns the current round-robin indices (input, output).
@@ -937,18 +700,24 @@ impl RouterArrays {
     }
 
     /// Returns true if any input buffer has an item.
-    pub fn any_input_buffer_has_item(&self, id: RouterId) -> bool {
-        let check_conn =
-            |conn_id: &RouterConnectionId| -> bool { self.input_buffers.has_item_at(*conn_id) };
+    pub fn any_input_buffer_has_item(&self, id: RouterId, pool: &ConnectionBufferArrays) -> bool {
+        let check_conn = |conn_id: &ConnectionBufferId| -> bool {
+            pool.get(*conn_id)
+                .map(|b| b.as_router().is_some_and(|r| r.has_item()))
+                .unwrap_or(false)
+        };
 
         self.priority_input_connections(id).iter().any(check_conn)
             || self.rr_input_connections(id).iter().any(check_conn)
     }
 
     /// Returns true if any output buffer has space (is empty).
-    pub fn any_output_buffer_has_space(&self, id: RouterId) -> bool {
-        let check_conn =
-            |conn_id: &RouterConnectionId| -> bool { self.output_buffers.is_empty_at(*conn_id) };
+    pub fn any_output_buffer_has_space(&self, id: RouterId, pool: &ConnectionBufferArrays) -> bool {
+        let check_conn = |conn_id: &ConnectionBufferId| -> bool {
+            pool.get(*conn_id)
+                .map(|b| b.as_router().is_some_and(|r| r.is_empty()))
+                .unwrap_or(false)
+        };
 
         self.priority_output_connections(id).iter().any(check_conn)
             || self.rr_output_connections(id).iter().any(check_conn)
@@ -959,14 +728,19 @@ impl RouterArrays {
     /// Classify a single router for batch execution.
     ///
     /// Routers use buffer-model classification, checking connection buffer state.
-    pub fn classify_single(&self, id: RouterId, is_batchable: bool) -> RouterBatchClassification {
+    pub fn classify_single(
+        &self,
+        id: RouterId,
+        is_batchable: bool,
+        pool: &ConnectionBufferArrays,
+    ) -> RouterBatchClassification {
         if !is_batchable {
             return RouterBatchClassification::NeedsScalar;
         }
 
         // Buffer-model routers: check buffer state
-        let has_input = self.any_input_buffer_has_item(id);
-        let has_output_space = self.any_output_buffer_has_space(id);
+        let has_input = self.any_input_buffer_has_item(id, pool);
+        let has_output_space = self.any_output_buffer_has_space(id, pool);
 
         if has_input && has_output_space {
             RouterBatchClassification::NeedsScalar
@@ -980,11 +754,12 @@ impl RouterArrays {
         &self,
         router_ids: &[RouterId],
         is_batchable_fn: impl Fn(RouterId) -> bool,
+        pool: &ConnectionBufferArrays,
     ) -> RouterClassificationResult {
         let mut result = RouterClassificationResult::default();
 
         for &rid in router_ids {
-            match self.classify_single(rid, is_batchable_fn(rid)) {
+            match self.classify_single(rid, is_batchable_fn(rid), pool) {
                 RouterBatchClassification::HasWork => result.has_work.push(rid),
                 RouterBatchClassification::NoWork => result.no_work.push(rid),
                 RouterBatchClassification::NeedsScalar => result.needs_scalar.push(rid),
@@ -1155,7 +930,11 @@ impl RouterArrays {
     /// input buffers to output buffers following the same priority/RR logic.
     ///
     /// Returns `true` if any items were routed.
-    pub fn execute_buffer_routing(&mut self, id: RouterId) -> bool {
+    pub fn execute_buffer_routing(
+        &mut self,
+        id: RouterId,
+        pool: &mut ConnectionBufferArrays,
+    ) -> bool {
         let idx = id.idx();
         if idx >= self.is_alive.len() || !self.is_alive.get(idx) {
             return false;
@@ -1186,8 +965,9 @@ impl RouterArrays {
 
         // Phase 1: Priority inputs → Priority outputs → RR outputs
         for &input_conn in &priority_inputs {
-            if let Some(stack) = self.input_buffers.take(input_conn) {
-                if self.try_assign_buffer_to_outputs(
+            if let Some(stack) = Self::take_from_router_buffer(pool, input_conn) {
+                if Self::try_assign_buffer_to_outputs(
+                    pool,
                     &stack,
                     &priority_outputs,
                     &rr_outputs,
@@ -1196,7 +976,7 @@ impl RouterArrays {
                     routed_any = true;
                 } else {
                     // Put the stack back if we couldn't route it
-                    self.input_buffers.put(input_conn, stack);
+                    Self::put_to_router_buffer(pool, input_conn, stack);
                 }
             }
         }
@@ -1204,12 +984,12 @@ impl RouterArrays {
         // Phase 2: RR inputs → Priority outputs (fill remaining priority space)
         if !priority_outputs.is_empty() {
             for &input_conn in &rr_inputs {
-                if let Some(stack) = self.input_buffers.take(input_conn) {
-                    if self.try_assign_buffer_to_priority(&stack, &priority_outputs) {
+                if let Some(stack) = Self::take_from_router_buffer(pool, input_conn) {
+                    if Self::try_assign_buffer_to_priority(pool, &stack, &priority_outputs) {
                         routed_any = true;
                     } else {
                         // Put the stack back if we couldn't route it
-                        self.input_buffers.put(input_conn, stack);
+                        Self::put_to_router_buffer(pool, input_conn, stack);
                     }
                 }
             }
@@ -1219,12 +999,12 @@ impl RouterArrays {
         if !rr_inputs.is_empty() && !rr_outputs.is_empty() {
             for _ in 0..rr_inputs.len() {
                 let input_conn = rr_inputs[input_rr_idx];
-                if let Some(stack) = self.input_buffers.take(input_conn) {
-                    if self.try_assign_buffer_rr(&stack, &rr_outputs, &mut output_rr_idx) {
+                if let Some(stack) = Self::take_from_router_buffer(pool, input_conn) {
+                    if Self::try_assign_buffer_rr(pool, &stack, &rr_outputs, &mut output_rr_idx) {
                         routed_any = true;
                     } else {
                         // Put the stack back if we couldn't route it
-                        self.input_buffers.put(input_conn, stack);
+                        Self::put_to_router_buffer(pool, input_conn, stack);
                     }
                 }
                 input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
@@ -1235,31 +1015,61 @@ impl RouterArrays {
         routed_any
     }
 
+    /// Takes a stack from a router buffer in the pool.
+    fn take_from_router_buffer(
+        pool: &mut ConnectionBufferArrays,
+        conn_id: ConnectionBufferId,
+    ) -> Option<Stack> {
+        pool.get_mut(conn_id)
+            .and_then(|b| b.as_router_mut())
+            .and_then(|r| r.take())
+    }
+
+    /// Puts a stack into a router buffer in the pool.
+    fn put_to_router_buffer(
+        pool: &mut ConnectionBufferArrays,
+        conn_id: ConnectionBufferId,
+        stack: Stack,
+    ) -> bool {
+        pool.get_mut(conn_id)
+            .and_then(|b| b.as_router_mut())
+            .map(|r| r.put(stack))
+            .unwrap_or(false)
+    }
+
+    /// Checks if a router buffer in the pool is empty.
+    fn is_router_buffer_empty(pool: &ConnectionBufferArrays, conn_id: ConnectionBufferId) -> bool {
+        pool.get(conn_id)
+            .and_then(|b| b.as_router())
+            .map(|r| r.is_empty())
+            .unwrap_or(true)
+    }
+
     /// Try to assign a stack to priority output buffers first, then RR output buffers.
     fn try_assign_buffer_to_outputs(
-        &mut self,
+        pool: &mut ConnectionBufferArrays,
         stack: &Stack,
-        priority_outputs: &[RouterConnectionId],
-        rr_outputs: &[RouterConnectionId],
+        priority_outputs: &[ConnectionBufferId],
+        rr_outputs: &[ConnectionBufferId],
         output_rr_idx: &mut usize,
     ) -> bool {
-        if self.try_assign_buffer_to_priority(stack, priority_outputs) {
+        if Self::try_assign_buffer_to_priority(pool, stack, priority_outputs) {
             return true;
         }
-        self.try_assign_buffer_rr(stack, rr_outputs, output_rr_idx)
+        Self::try_assign_buffer_rr(pool, stack, rr_outputs, output_rr_idx)
     }
 
     /// Try to assign a stack to priority output buffers (in order).
     fn try_assign_buffer_to_priority(
-        &mut self,
+        pool: &mut ConnectionBufferArrays,
         stack: &Stack,
-        priority_outputs: &[RouterConnectionId],
+        priority_outputs: &[ConnectionBufferId],
     ) -> bool {
         for &output_conn in priority_outputs {
-            if self.output_buffers.is_empty_at(output_conn) {
+            if Self::is_router_buffer_empty(pool, output_conn) {
                 // Create a new stack with multiplicity=1 for the buffer
                 let buffer_stack = Stack::new(stack.item_type, stack.item_count);
-                if self.output_buffers.put(output_conn, buffer_stack) {
+                if Self::put_to_router_buffer(pool, output_conn, buffer_stack) {
                     return true;
                 }
             }
@@ -1269,9 +1079,9 @@ impl RouterArrays {
 
     /// Try to assign a stack to RR output buffers using round-robin.
     fn try_assign_buffer_rr(
-        &mut self,
+        pool: &mut ConnectionBufferArrays,
         stack: &Stack,
-        rr_outputs: &[RouterConnectionId],
+        rr_outputs: &[ConnectionBufferId],
         output_rr_idx: &mut usize,
     ) -> bool {
         let len = rr_outputs.len();
@@ -1284,9 +1094,9 @@ impl RouterArrays {
         for offset in 0..len {
             let idx = (*output_rr_idx + offset) % len;
             let output_conn = rr_outputs[idx];
-            if self.output_buffers.is_empty_at(output_conn) {
+            if Self::is_router_buffer_empty(pool, output_conn) {
                 let buffer_stack = Stack::new(stack.item_type, stack.item_count);
-                if self.output_buffers.put(output_conn, buffer_stack) {
+                if Self::put_to_router_buffer(pool, output_conn, buffer_stack) {
                     *output_rr_idx = (idx + 1) % len;
                     return true;
                 }

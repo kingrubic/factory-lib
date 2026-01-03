@@ -10,13 +10,9 @@
 
 use factory_core::logistics::{
     Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    ConnectionBufferArrays, RouterArrays, Storage,
 };
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId};
-
-fn dummy_pool_ref(idx: u32) -> BufferRef {
-    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
-}
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
@@ -97,10 +93,24 @@ fn dense_connection_various_belt_speeds() {
 /// No power requirements - factories run freely.
 fn build_dense_segment() -> Segment {
     let mut factory_arrays = FactoryArrays::new();
+    let mut pool = ConnectionBufferArrays::new();
+
+    // Track buffer IDs for each producer's output
+    let mut producer_output_buffers = Vec::new();
+    // Track buffer IDs for processor's inputs
+    let mut processor_input_buffers = Vec::new();
 
     // Create NUM_PRODUCERS source factories (item types 1..=50)
     // No power requirements
     for item_type in 1..=NUM_PRODUCERS as u16 {
+        // Allocate output buffer for this producer (for belt endpoints)
+        let output_buffer = pool.allocate_output(20, 1, None);
+        producer_output_buffers.push(output_buffer);
+
+        // Allocate input buffer for processor (for belt endpoints)
+        let input_buffer = pool.allocate_input(20, Some(vec![item_type]));
+        processor_input_buffers.push(input_buffer);
+
         factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
@@ -108,10 +118,14 @@ fn build_dense_segment() -> Segment {
                 item_type,
                 quantity: 1,
             }],
+            // Batch execution uses old connections for factory I/O
             output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
             ticks_per_cycle: CYCLE_TICKS,
         });
     }
+
+    // Allocate output buffer for processor (for belt endpoints)
+    let processor_output_buffer = pool.allocate_output(20, 1, None);
 
     // Create 1 processor factory that needs all 50 inputs
     let input_requirements: Vec<ItemBatch> = (1..=NUM_PRODUCERS as u16)
@@ -121,11 +135,12 @@ fn build_dense_segment() -> Segment {
         })
         .collect();
 
+    // Batch execution uses old connections for factory I/O
     let input_connections: Vec<BufferedInputConnection> = (1..=NUM_PRODUCERS as u16)
         .map(|item_type| BufferedInputConnection::new(20, Some(vec![item_type])))
         .collect();
 
-    factory_arrays.add_factory(FactoryCoreParams {
+    let processor_id = factory_arrays.add_factory(FactoryCoreParams {
         input_requirements,
         input_connections,
         output_products: vec![ItemBatch {
@@ -135,6 +150,17 @@ fn build_dense_segment() -> Segment {
         output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
         ticks_per_cycle: CYCLE_TICKS,
     });
+
+    // Set factory buffer IDs (for pool-based execution path)
+    #[allow(clippy::needless_range_loop)]
+    // producer_idx is used for both indexing and FactoryId creation
+    for producer_idx in 0..NUM_PRODUCERS {
+        let producer_id = FactoryId::new(producer_idx as u32, 0);
+        factory_arrays
+            .set_output_buffer_ids(producer_id, vec![producer_output_buffers[producer_idx]]);
+    }
+    factory_arrays.set_input_buffer_ids(processor_id, processor_input_buffers.clone());
+    factory_arrays.set_output_buffer_ids(processor_id, vec![processor_output_buffer]);
 
     // Create belts - one for each producer -> processor connection, plus one for output
     let mut belts: Vec<Belt> = (0..NUM_PRODUCERS)
@@ -162,8 +188,8 @@ fn build_dense_segment() -> Segment {
                 GraphConnectionKind::Input,
                 producer_idx,
             ),
-            dummy_pool_ref(producer_idx as u32 * 2),
-            dummy_pool_ref(producer_idx as u32 * 2 + 1),
+            BufferRef::Pool(producer_output_buffers[producer_idx]),
+            BufferRef::Pool(processor_input_buffers[producer_idx]),
         ));
     }
 
@@ -181,7 +207,7 @@ fn build_dense_segment() -> Segment {
             GraphConnectionKind::Input,
             0,
         ),
-        dummy_pool_ref(NUM_PRODUCERS as u32 * 2),
+        BufferRef::Pool(processor_output_buffer),
         BufferRef::Storage(storage_id),
     ));
 
@@ -190,7 +216,7 @@ fn build_dense_segment() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }
@@ -199,9 +225,23 @@ fn build_dense_segment() -> Segment {
 /// No power requirements - factories run freely.
 fn build_dense_segment_with_speeds() -> Segment {
     let mut factory_arrays = FactoryArrays::new();
+    let mut pool = ConnectionBufferArrays::new();
+
+    // Track buffer IDs for each producer's output
+    let mut producer_output_buffers = Vec::new();
+    // Track buffer IDs for processor's inputs
+    let mut processor_input_buffers = Vec::new();
 
     // Create NUM_PRODUCERS source factories (item types 1..=50)
     for item_type in 1..=NUM_PRODUCERS as u16 {
+        // Allocate output buffer for this producer (for belt endpoints)
+        let output_buffer = pool.allocate_output(20, 1, None);
+        producer_output_buffers.push(output_buffer);
+
+        // Allocate input buffer for processor (for belt endpoints)
+        let input_buffer = pool.allocate_input(20, Some(vec![item_type]));
+        processor_input_buffers.push(input_buffer);
+
         factory_arrays.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![],
@@ -209,10 +249,14 @@ fn build_dense_segment_with_speeds() -> Segment {
                 item_type,
                 quantity: 1,
             }],
+            // Batch execution uses old connections for factory I/O
             output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
             ticks_per_cycle: CYCLE_TICKS,
         });
     }
+
+    // Allocate output buffer for processor (for belt endpoints)
+    let processor_output_buffer = pool.allocate_output(20, 1, None);
 
     // Create 1 processor factory that needs all 50 inputs
     let input_requirements: Vec<ItemBatch> = (1..=NUM_PRODUCERS as u16)
@@ -222,11 +266,12 @@ fn build_dense_segment_with_speeds() -> Segment {
         })
         .collect();
 
+    // Batch execution uses old connections for factory I/O
     let input_connections: Vec<BufferedInputConnection> = (1..=NUM_PRODUCERS as u16)
         .map(|item_type| BufferedInputConnection::new(20, Some(vec![item_type])))
         .collect();
 
-    factory_arrays.add_factory(FactoryCoreParams {
+    let processor_id = factory_arrays.add_factory(FactoryCoreParams {
         input_requirements,
         input_connections,
         output_products: vec![ItemBatch {
@@ -236,6 +281,17 @@ fn build_dense_segment_with_speeds() -> Segment {
         output_connections: vec![BufferedOutputConnection::new(20, 1, None)],
         ticks_per_cycle: CYCLE_TICKS,
     });
+
+    // Set factory buffer IDs (for pool-based execution path)
+    #[allow(clippy::needless_range_loop)]
+    // producer_idx is used for both indexing and FactoryId creation
+    for producer_idx in 0..NUM_PRODUCERS {
+        let producer_id = FactoryId::new(producer_idx as u32, 0);
+        factory_arrays
+            .set_output_buffer_ids(producer_id, vec![producer_output_buffers[producer_idx]]);
+    }
+    factory_arrays.set_input_buffer_ids(processor_id, processor_input_buffers.clone());
+    factory_arrays.set_output_buffer_ids(processor_id, vec![processor_output_buffer]);
 
     // Create belts with DIFFERENT SPEEDS - this tests various timing scenarios
     // Note: Belt speed cannot exceed ITEM_SIZE due to router throughput limits
@@ -273,8 +329,8 @@ fn build_dense_segment_with_speeds() -> Segment {
                 GraphConnectionKind::Input,
                 producer_idx,
             ),
-            dummy_pool_ref(producer_idx as u32 * 2),
-            dummy_pool_ref(producer_idx as u32 * 2 + 1),
+            BufferRef::Pool(producer_output_buffers[producer_idx]),
+            BufferRef::Pool(processor_input_buffers[producer_idx]),
         ));
     }
 
@@ -292,7 +348,7 @@ fn build_dense_segment_with_speeds() -> Segment {
             GraphConnectionKind::Input,
             0,
         ),
-        dummy_pool_ref(NUM_PRODUCERS as u32 * 2),
+        BufferRef::Pool(processor_output_buffer),
         BufferRef::Storage(storage_id),
     ));
 
@@ -301,7 +357,7 @@ fn build_dense_segment_with_speeds() -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }

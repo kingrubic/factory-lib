@@ -6,7 +6,7 @@
 use factory_core::execution::CompilationMode;
 use factory_core::logistics::{
     Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    ConnectionBufferArrays, RouterArrays, Storage,
 };
 use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
@@ -27,10 +27,6 @@ const ITEM_C: ItemType = 3;
 const CYCLE_TICKS: Ticks = 10;
 const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: u32 = ITEM_SIZE * 10; // 10 tick transit
-
-fn dummy_pool_ref(idx: u32) -> BufferRef {
-    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
-}
 
 /// Creates a source factory (no inputs, produces items).
 fn source_factory(
@@ -129,13 +125,13 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source (produces A)
-    let _source = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
+    let source = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
 
     // Factory 1: Processor (A → B)
-    let _processor = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
+    let processor = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
 
     // Factory 2: Sink (consumes B)
-    let _sink = sink_factory(&mut factory_arrays, ITEM_B, 1, network_id);
+    let sink = sink_factory(&mut factory_arrays, ITEM_B, 1, network_id);
 
     // Create belts
     let belts = vec![
@@ -143,7 +139,20 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
         Belt::new(BELT_LENGTH, ITEM_SIZE), // Processor → Sink
     ];
 
-    // Create edges
+    // Allocate real buffers in the pool
+    let mut pool = ConnectionBufferArrays::new();
+    let src_out = pool.allocate_output(50, 1, None);
+    let proc_in = pool.allocate_input(50, None);
+    let proc_out = pool.allocate_output(50, 1, None);
+    let sink_in = pool.allocate_input(50, None);
+
+    // Set factory buffer IDs
+    factory_arrays.set_output_buffer_ids(source, vec![src_out]);
+    factory_arrays.set_input_buffer_ids(processor, vec![proc_in]);
+    factory_arrays.set_output_buffer_ids(processor, vec![proc_out]);
+    factory_arrays.set_input_buffer_ids(sink, vec![sink_in]);
+
+    // Create edges with real buffer refs
     let edges = vec![
         // Source output → Processor input
         GraphEdge::new(
@@ -158,8 +167,8 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(0),
-            dummy_pool_ref(1),
+            BufferRef::Pool(src_out),
+            BufferRef::Pool(proc_in),
         ),
         // Processor output → Sink input
         GraphEdge::new(
@@ -174,8 +183,8 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(2),
-            dummy_pool_ref(3),
+            BufferRef::Pool(proc_out),
+            BufferRef::Pool(sink_in),
         ),
     ];
 
@@ -184,7 +193,7 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![], // No storage
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }
@@ -268,10 +277,10 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source (produces A)
-    let _source = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
+    let source = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
 
     // Factory 1: Processor (A → B)
-    let _processor = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
+    let processor = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
 
     // Create belts
     let belts = vec![
@@ -282,7 +291,18 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
     // Create output storage
     let output_storage = Storage::new(1000, u16::MAX);
 
-    // Create edges
+    // Allocate real buffers in the pool
+    let mut pool = ConnectionBufferArrays::new();
+    let src_out = pool.allocate_output(50, 1, None);
+    let proc_in = pool.allocate_input(50, None);
+    let proc_out = pool.allocate_output(50, 1, None);
+
+    // Set factory buffer IDs
+    factory_arrays.set_output_buffer_ids(source, vec![src_out]);
+    factory_arrays.set_input_buffer_ids(processor, vec![proc_in]);
+    factory_arrays.set_output_buffer_ids(processor, vec![proc_out]);
+
+    // Create edges with real buffer refs
     let edges = vec![
         // Source → Processor
         GraphEdge::new(
@@ -297,8 +317,8 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(0),
-            dummy_pool_ref(1),
+            BufferRef::Pool(src_out),
+            BufferRef::Pool(proc_in),
         ),
         // Processor → Storage
         GraphEdge::new(
@@ -313,7 +333,7 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(2),
+            BufferRef::Pool(proc_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -323,7 +343,7 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
         factory_arrays,
         RouterArrays::new(),
         vec![output_storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }
@@ -406,10 +426,10 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source (produces A)
-    let _source = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
+    let source = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
 
     // Factory 1: Processor (A → B)
-    let _processor = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
+    let processor = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
 
     // Create belts
     let belts = vec![
@@ -420,7 +440,18 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
     // Create output storage
     let output_storage = Storage::new(10000, u16::MAX);
 
-    // Create edges
+    // Allocate real buffers in the pool
+    let mut pool = ConnectionBufferArrays::new();
+    let src_out = pool.allocate_output(50, 1, None);
+    let proc_in = pool.allocate_input(50, None);
+    let proc_out = pool.allocate_output(50, 1, None);
+
+    // Set factory buffer IDs
+    factory_arrays.set_output_buffer_ids(source, vec![src_out]);
+    factory_arrays.set_input_buffer_ids(processor, vec![proc_in]);
+    factory_arrays.set_output_buffer_ids(processor, vec![proc_out]);
+
+    // Create edges with real buffer refs
     let edges = vec![
         // Source output → Processor input
         GraphEdge::new(
@@ -435,8 +466,8 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(0),
-            dummy_pool_ref(1),
+            BufferRef::Pool(src_out),
+            BufferRef::Pool(proc_in),
         ),
         // Processor output → Storage
         GraphEdge::new(
@@ -451,7 +482,7 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(2),
+            BufferRef::Pool(proc_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -461,7 +492,7 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
         factory_arrays,
         RouterArrays::new(),
         vec![output_storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }
@@ -545,16 +576,16 @@ fn compiled_mode_with_multiple_exit_factories() {
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source 1 (produces ITEM_A)
-    source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
+    let source1 = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
 
     // Factory 1: Processor 1 (A → B)
-    processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
+    let proc1 = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_B, 1, network_id);
 
     // Factory 2: Source 2 (produces ITEM_A)
-    source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
+    let source2 = source_factory(&mut factory_arrays, ITEM_A, 1, network_id);
 
     // Factory 3: Processor 2 (A → C)
-    processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_C, 1, network_id);
+    let proc2 = processor_factory(&mut factory_arrays, ITEM_A, 1, ITEM_C, 1, network_id);
 
     // Create belts
     let belts = vec![
@@ -567,7 +598,24 @@ fn compiled_mode_with_multiple_exit_factories() {
     // Create output storage
     let output_storage = Storage::new(10000, u16::MAX);
 
-    // Create edges
+    // Allocate real buffers in the pool
+    let mut pool = ConnectionBufferArrays::new();
+    let src1_out = pool.allocate_output(50, 1, None);
+    let proc1_in = pool.allocate_input(50, None);
+    let proc1_out = pool.allocate_output(50, 1, None);
+    let src2_out = pool.allocate_output(50, 1, None);
+    let proc2_in = pool.allocate_input(50, None);
+    let proc2_out = pool.allocate_output(50, 1, None);
+
+    // Set factory buffer IDs
+    factory_arrays.set_output_buffer_ids(source1, vec![src1_out]);
+    factory_arrays.set_input_buffer_ids(proc1, vec![proc1_in]);
+    factory_arrays.set_output_buffer_ids(proc1, vec![proc1_out]);
+    factory_arrays.set_output_buffer_ids(source2, vec![src2_out]);
+    factory_arrays.set_input_buffer_ids(proc2, vec![proc2_in]);
+    factory_arrays.set_output_buffer_ids(proc2, vec![proc2_out]);
+
+    // Create edges with real buffer refs
     let edges = vec![
         // Chain 1: Source1 → Proc1 → Storage
         GraphEdge::new(
@@ -582,8 +630,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(0),
-            dummy_pool_ref(1),
+            BufferRef::Pool(src1_out),
+            BufferRef::Pool(proc1_in),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -597,7 +645,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(2),
+            BufferRef::Pool(proc1_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
         // Chain 2: Source2 → Proc2 → Storage
@@ -613,8 +661,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(3),
-            dummy_pool_ref(4),
+            BufferRef::Pool(src2_out),
+            BufferRef::Pool(proc2_in),
         ),
         GraphEdge::new(
             BeltId::new(3, 0),
@@ -628,7 +676,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(5),
+            BufferRef::Pool(proc2_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -638,7 +686,7 @@ fn compiled_mode_with_multiple_exit_factories() {
         factory_arrays,
         RouterArrays::new(),
         vec![output_storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     );
     let segment_id = world.add_segment(segment);
@@ -651,10 +699,10 @@ fn compiled_mode_with_multiple_exit_factories() {
     let network_id2 = world2.add_power_network(create_power_network(4));
 
     let mut factory_arrays2 = FactoryArrays::new();
-    source_factory(&mut factory_arrays2, ITEM_A, 1, network_id2);
-    processor_factory(&mut factory_arrays2, ITEM_A, 1, ITEM_B, 1, network_id2);
-    source_factory(&mut factory_arrays2, ITEM_A, 1, network_id2);
-    processor_factory(&mut factory_arrays2, ITEM_A, 1, ITEM_C, 1, network_id2);
+    let source1_2 = source_factory(&mut factory_arrays2, ITEM_A, 1, network_id2);
+    let proc1_2 = processor_factory(&mut factory_arrays2, ITEM_A, 1, ITEM_B, 1, network_id2);
+    let source2_2 = source_factory(&mut factory_arrays2, ITEM_A, 1, network_id2);
+    let proc2_2 = processor_factory(&mut factory_arrays2, ITEM_A, 1, ITEM_C, 1, network_id2);
 
     let belts2 = vec![
         Belt::new(BELT_LENGTH, ITEM_SIZE),
@@ -663,6 +711,24 @@ fn compiled_mode_with_multiple_exit_factories() {
         Belt::new(BELT_LENGTH, ITEM_SIZE),
     ];
     let output_storage2 = Storage::new(10000, u16::MAX);
+
+    // Allocate real buffers in the pool
+    let mut pool2 = ConnectionBufferArrays::new();
+    let src1_out_2 = pool2.allocate_output(50, 1, None);
+    let proc1_in_2 = pool2.allocate_input(50, None);
+    let proc1_out_2 = pool2.allocate_output(50, 1, None);
+    let src2_out_2 = pool2.allocate_output(50, 1, None);
+    let proc2_in_2 = pool2.allocate_input(50, None);
+    let proc2_out_2 = pool2.allocate_output(50, 1, None);
+
+    // Set factory buffer IDs
+    factory_arrays2.set_output_buffer_ids(source1_2, vec![src1_out_2]);
+    factory_arrays2.set_input_buffer_ids(proc1_2, vec![proc1_in_2]);
+    factory_arrays2.set_output_buffer_ids(proc1_2, vec![proc1_out_2]);
+    factory_arrays2.set_output_buffer_ids(source2_2, vec![src2_out_2]);
+    factory_arrays2.set_input_buffer_ids(proc2_2, vec![proc2_in_2]);
+    factory_arrays2.set_output_buffer_ids(proc2_2, vec![proc2_out_2]);
+
     let edges2 = vec![
         GraphEdge::new(
             BeltId::new(0, 0),
@@ -676,8 +742,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(0),
-            dummy_pool_ref(1),
+            BufferRef::Pool(src1_out_2),
+            BufferRef::Pool(proc1_in_2),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
@@ -691,7 +757,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(2),
+            BufferRef::Pool(proc1_out_2),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
@@ -706,8 +772,8 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(3),
-            dummy_pool_ref(4),
+            BufferRef::Pool(src2_out_2),
+            BufferRef::Pool(proc2_in_2),
         ),
         GraphEdge::new(
             BeltId::new(3, 0),
@@ -721,7 +787,7 @@ fn compiled_mode_with_multiple_exit_factories() {
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(5),
+            BufferRef::Pool(proc2_out_2),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -731,7 +797,7 @@ fn compiled_mode_with_multiple_exit_factories() {
         factory_arrays2,
         RouterArrays::new(),
         vec![output_storage2],
-        ConnectionBufferArrays::new(),
+        pool2,
         edges2,
     );
     let segment_id2 = world2.add_segment(segment2);

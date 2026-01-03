@@ -10,13 +10,9 @@
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
     Belt, BeltId, BufferRef, BufferedInputConnection, BufferedOutputConnection,
-    ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    ConnectionBufferArrays, RouterArrays, Storage,
 };
 use factory_core::power::{POWER_SCALE, PowerNetwork};
-
-fn dummy_pool_ref(idx: u32) -> BufferRef {
-    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
-}
 use factory_core::production::{FactoryArrays, FactoryCoreParams, FactoryId, FactoryPowerParams};
 use factory_core::world::World;
 use factory_core::world::graph::{
@@ -127,7 +123,7 @@ fn build_producer_segment_with_supplier(
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source for input1
-    source_factory(
+    let factory_0 = source_factory(
         &mut factory_arrays,
         input1,
         1,
@@ -137,7 +133,7 @@ fn build_producer_segment_with_supplier(
     );
 
     // Factory 1: Source for input2
-    source_factory(
+    let factory_1 = source_factory(
         &mut factory_arrays,
         input2,
         1,
@@ -147,7 +143,7 @@ fn build_producer_segment_with_supplier(
     );
 
     // Factory 2: Processor
-    processor_factory(
+    let factory_2 = processor_factory(
         &mut factory_arrays,
         input1,
         input2,
@@ -165,7 +161,27 @@ fn build_producer_segment_with_supplier(
     // Create storage for produced items
     let storage = Storage::new(1000, u16::MAX);
 
-    // Create edges
+    // Allocate real buffers in the pool
+    let mut pool = ConnectionBufferArrays::new();
+
+    // Source 1 output → Processor input 0
+    let src1_out = pool.allocate_output(20, 1, None);
+    let proc_in0 = pool.allocate_input(20, None);
+
+    // Source 2 output → Processor input 1
+    let src2_out = pool.allocate_output(20, 1, None);
+    let proc_in1 = pool.allocate_input(20, None);
+
+    // Processor output → Storage
+    let proc_out = pool.allocate_output(20, 1, None);
+
+    // Set factory buffer IDs
+    factory_arrays.set_output_buffer_ids(factory_0, vec![src1_out]);
+    factory_arrays.set_output_buffer_ids(factory_1, vec![src2_out]);
+    factory_arrays.set_input_buffer_ids(factory_2, vec![proc_in0, proc_in1]);
+    factory_arrays.set_output_buffer_ids(factory_2, vec![proc_out]);
+
+    // Create edges with real buffer refs
     let edges = vec![
         // Source 1 → Processor input 0
         GraphEdge::new(
@@ -180,8 +196,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(0),
-            dummy_pool_ref(1),
+            BufferRef::Pool(src1_out),
+            BufferRef::Pool(proc_in0),
         ),
         // Source 2 → Processor input 1
         GraphEdge::new(
@@ -196,8 +212,8 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 1,
             ),
-            dummy_pool_ref(2),
-            dummy_pool_ref(3),
+            BufferRef::Pool(src2_out),
+            BufferRef::Pool(proc_in1),
         ),
         // Processor → Storage
         GraphEdge::new(
@@ -212,7 +228,7 @@ fn build_producer_segment_with_supplier(
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(4),
+            BufferRef::Pool(proc_out),
             BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
@@ -223,7 +239,7 @@ fn build_producer_segment_with_supplier(
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     );
 

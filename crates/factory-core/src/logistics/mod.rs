@@ -20,7 +20,7 @@ pub use connection_buffer::{
 };
 pub use router::{
     Router, RouterArrays, RouterBatchClassification, RouterBuffer, RouterClassificationResult,
-    RouterConnectionArrays, RouterConnectionId, RouterPortKind,
+    RouterPortKind,
 };
 pub use stack::Stack;
 pub use storage::{Storage, StorageMode};

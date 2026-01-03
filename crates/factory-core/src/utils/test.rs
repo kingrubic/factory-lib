@@ -403,13 +403,45 @@ pub fn empty_segment() -> Segment {
 }
 
 /// Creates a segment with just factories (no belts or edges).
-pub fn factories_only_segment(factory_arrays: FactoryArrays) -> Segment {
+/// Allocates pool buffers to match the factory connections.
+pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
+    let mut pool = ConnectionBufferArrays::new();
+
+    // For each factory, allocate pool buffers matching its old connections
+    for idx in 0..factory_arrays.len() {
+        let fid = FactoryId::new(idx as u32, 0);
+
+        // Allocate output buffers
+        let output_conns = factory_arrays.output_connections(fid);
+        let output_buffer_ids: Vec<_> = output_conns
+            .iter()
+            .map(|conn| {
+                pool.allocate_output(
+                    conn.item_limit(),
+                    conn.output_stack_size(),
+                    conn.item_filter().map(|f| f.to_vec()),
+                )
+            })
+            .collect();
+        factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
+
+        // Allocate input buffers
+        let input_conns = factory_arrays.input_connections(fid);
+        let input_buffer_ids: Vec<_> = input_conns
+            .iter()
+            .map(|conn| {
+                pool.allocate_input(conn.item_limit(), conn.item_filter().map(|f| f.to_vec()))
+            })
+            .collect();
+        factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
+    }
+
     Segment::new(
         vec![],
         factory_arrays,
         RouterArrays::new(),
         vec![],
-        ConnectionBufferArrays::new(),
+        pool,
         vec![],
     )
 }

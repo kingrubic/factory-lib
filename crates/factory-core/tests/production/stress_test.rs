@@ -51,10 +51,6 @@ const ENDGAME_CYCLE_TICKS: Ticks = 15;
 const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: u32 = ITEM_SIZE * 30;
 
-fn dummy_pool_ref(idx: u32) -> BufferRef {
-    BufferRef::Pool(ConnectionBufferId::new(idx, 0))
-}
-
 /// Creates a producer factory that requires no inputs and produces one output type.
 fn create_producer(
     arrays: &mut FactoryArrays,
@@ -161,24 +157,47 @@ fn build_linear_pipeline_segment(
     network_id: factory_core::power::PowerNetworkId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
+    let mut pool = ConnectionBufferArrays::new();
+
+    // Track factory buffer IDs
+    // factory_output_buffers[factory_idx] = output buffer ID
+    // factory_input_buffers[factory_idx] = input buffer ID (None for producers)
+    let mut factory_output_buffers: Vec<ConnectionBufferId> = Vec::new();
+    let mut factory_input_buffers: Vec<Option<ConnectionBufferId>> = Vec::new();
 
     // Create 50 parallel pipelines
     for pipeline_idx in 0..NUM_PRODUCERS {
-        // Layer 0: Producer
+        // Layer 0: Producer (no input, one output)
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
-        create_producer(&mut factory_arrays, layer0_item, network_id);
+        let _producer_id = create_producer(&mut factory_arrays, layer0_item, network_id);
+        let producer_output = pool.allocate_output(50, 1, None);
+        factory_output_buffers.push(producer_output);
+        factory_input_buffers.push(None); // Producers have no inputs
 
         // Layers 1-10: Processors in a linear chain
         for layer in 1..=NUM_LAYERS {
             let input_item = layer0_item + (layer - 1) as ItemType;
             let output_item = layer0_item + layer as ItemType;
-            create_linear_processor(
+            let _processor_id = create_linear_processor(
                 &mut factory_arrays,
                 input_item,
                 output_item,
                 PROCESSOR_CYCLE_TICKS,
                 network_id,
             );
+            let processor_input = pool.allocate_input(50, None);
+            let processor_output = pool.allocate_output(50, 1, None);
+            factory_input_buffers.push(Some(processor_input));
+            factory_output_buffers.push(processor_output);
+        }
+    }
+
+    // Set factory buffer IDs
+    for (factory_idx, &output_buf) in factory_output_buffers.iter().enumerate() {
+        let fid = FactoryId::new(factory_idx as u32, 0);
+        factory_arrays.set_output_buffer_ids(fid, vec![output_buf]);
+        if let Some(input_buf) = factory_input_buffers[factory_idx] {
+            factory_arrays.set_input_buffer_ids(fid, vec![input_buf]);
         }
     }
 
@@ -204,8 +223,13 @@ fn build_linear_pipeline_segment(
 
         // Connect producer to first processor, then each processor to the next
         for layer in 0..NUM_LAYERS {
-            let src_factory_id = FactoryId::new((pipeline_start + layer) as u32, 0);
-            let dst_factory_id = FactoryId::new((pipeline_start + layer + 1) as u32, 0);
+            let src_factory_idx = pipeline_start + layer;
+            let dst_factory_idx = pipeline_start + layer + 1;
+            let src_factory_id = FactoryId::new(src_factory_idx as u32, 0);
+            let dst_factory_id = FactoryId::new(dst_factory_idx as u32, 0);
+
+            let src_output_buf = factory_output_buffers[src_factory_idx];
+            let dst_input_buf = factory_input_buffers[dst_factory_idx].unwrap();
 
             edges.push(GraphEdge::new(
                 BeltId::new(belt_idx, 0),
@@ -219,15 +243,18 @@ fn build_linear_pipeline_segment(
                     GraphConnectionKind::Input,
                     0,
                 ),
-                dummy_pool_ref(belt_idx * 2),
-                dummy_pool_ref(belt_idx * 2 + 1),
+                BufferRef::Pool(src_output_buf),
+                BufferRef::Pool(dst_input_buf),
             ));
             belt_idx += 1;
         }
 
         // Connect last factory (Layer 10) to storage
-        let last_factory_id = FactoryId::new((pipeline_start + NUM_LAYERS) as u32, 0);
+        let last_factory_idx = pipeline_start + NUM_LAYERS;
+        let last_factory_id = FactoryId::new(last_factory_idx as u32, 0);
         let storage_id = StorageId::new(pipeline_idx as u32, 0);
+        let last_output_buf = factory_output_buffers[last_factory_idx];
+
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
             GraphConnectionHandle::new(
@@ -240,7 +267,7 @@ fn build_linear_pipeline_segment(
                 GraphConnectionKind::Input,
                 0,
             ),
-            dummy_pool_ref(belt_idx * 2),
+            BufferRef::Pool(last_output_buf),
             BufferRef::Storage(storage_id),
         ));
         belt_idx += 1;
@@ -252,7 +279,7 @@ fn build_linear_pipeline_segment(
         factory_arrays,
         RouterArrays::new(),
         storages,
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }
@@ -263,6 +290,13 @@ fn build_merging_segment(
     network_id: factory_core::power::PowerNetworkId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
+    let mut pool = ConnectionBufferArrays::new();
+
+    // Track factory buffer IDs
+    // factory_input_buffers[factory_idx] = vec of input buffer IDs
+    // factory_output_buffers[factory_idx] = output buffer ID
+    let mut factory_input_buffers: Vec<Vec<ConnectionBufferId>> = Vec::new();
+    let mut factory_output_buffers: Vec<ConnectionBufferId> = Vec::new();
 
     // Create 50 merger factories (one for each item type from segments 1 and 2)
     // Each merger takes 2 inputs (one from segment 1, one from segment 2)
@@ -272,7 +306,7 @@ fn build_merging_segment(
     for i in 0..NUM_PRODUCERS {
         let seg1_input_item = 10000 + (i * 100 + NUM_LAYERS) as ItemType;
         let seg2_input_item = 20000 + (i * 100 + NUM_LAYERS) as ItemType;
-        create_multi_input_processor(
+        let _merger_id = create_multi_input_processor(
             &mut factory_arrays,
             &[seg1_input_item, seg2_input_item], // Different types from each segment
             &[1, 1],
@@ -281,6 +315,12 @@ fn build_merging_segment(
             PROCESSOR_CYCLE_TICKS,
             network_id,
         );
+        // Allocate 2 input buffers (cross-segment inputs) and 1 output buffer
+        let input0 = pool.allocate_input(100, None);
+        let input1 = pool.allocate_input(100, None);
+        let output = pool.allocate_output(50, 1, None);
+        factory_input_buffers.push(vec![input0, input1]);
+        factory_output_buffers.push(output);
     }
 
     // Create reduction layer: 5 factories, each taking 10 inputs (quantity 1 each)
@@ -290,7 +330,7 @@ fn build_merging_segment(
             .map(|j| merger_item_base + (i * 10 + j) as ItemType)
             .collect();
         let input_quantities = vec![1; 10]; // 1 of each input (fast throughput)
-        create_multi_input_processor(
+        let _reduction_id = create_multi_input_processor(
             &mut factory_arrays,
             &inputs,
             &input_quantities,
@@ -299,6 +339,11 @@ fn build_merging_segment(
             ENDGAME_CYCLE_TICKS,
             network_id,
         );
+        // Allocate 10 input buffers and 1 output buffer
+        let input_bufs: Vec<_> = (0..10).map(|_| pool.allocate_input(100, None)).collect();
+        let output = pool.allocate_output(50, 1, None);
+        factory_input_buffers.push(input_bufs);
+        factory_output_buffers.push(output);
     }
 
     // Final factory: takes 5 inputs (quantity 1 each), produces 1 output
@@ -306,7 +351,7 @@ fn build_merging_segment(
         .map(|i| reduction_item_base + i as ItemType)
         .collect();
     let final_output = 50000 as ItemType;
-    create_multi_input_processor(
+    let _final_id = create_multi_input_processor(
         &mut factory_arrays,
         &final_inputs,
         &[1; 5],
@@ -315,6 +360,18 @@ fn build_merging_segment(
         ENDGAME_CYCLE_TICKS,
         network_id,
     );
+    // Allocate 5 input buffers and 1 output buffer
+    let final_input_bufs: Vec<_> = (0..5).map(|_| pool.allocate_input(100, None)).collect();
+    let final_output_buf = pool.allocate_output(50, 1, None);
+    factory_input_buffers.push(final_input_bufs);
+    factory_output_buffers.push(final_output_buf);
+
+    // Set factory buffer IDs
+    for (factory_idx, input_bufs) in factory_input_buffers.iter().enumerate() {
+        let fid = FactoryId::new(factory_idx as u32, 0);
+        factory_arrays.set_input_buffer_ids(fid, input_bufs.clone());
+        factory_arrays.set_output_buffer_ids(fid, vec![factory_output_buffers[factory_idx]]);
+    }
 
     // Belts: 50 (mergers to reduction) + 5 (reduction to final) + 1 (final to storage) = 56
     let total_belts = 50 + 5 + 1;
@@ -327,15 +384,20 @@ fn build_merging_segment(
 
     // Create edges
     let mut edges = Vec::new();
-    let mut belt_idx = 0;
+    let mut belt_idx = 0u32;
 
     // Connect mergers to reduction layer
     let reduction_start_idx = NUM_PRODUCERS;
     for i in 0..NUM_PRODUCERS {
-        let merger_id = FactoryId::new(i as u32, 0);
-        let reduction_idx = i / 10;
+        let merger_idx = i;
+        let reduction_idx = reduction_start_idx + (i / 10);
         let input_idx = i % 10;
-        let reduction_id = FactoryId::new((reduction_start_idx + reduction_idx) as u32, 0);
+
+        let merger_id = FactoryId::new(merger_idx as u32, 0);
+        let reduction_id = FactoryId::new(reduction_idx as u32, 0);
+
+        let src_output_buf = factory_output_buffers[merger_idx];
+        let dst_input_buf = factory_input_buffers[reduction_idx][input_idx];
 
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
@@ -349,16 +411,23 @@ fn build_merging_segment(
                 GraphConnectionKind::Input,
                 input_idx,
             ),
-            dummy_pool_ref(belt_idx * 2),
-            dummy_pool_ref(belt_idx * 2 + 1),
+            BufferRef::Pool(src_output_buf),
+            BufferRef::Pool(dst_input_buf),
         ));
         belt_idx += 1;
     }
 
     // Connect reduction layer to final factory
-    let final_factory_id = FactoryId::new((reduction_start_idx + 5) as u32, 0);
+    let final_factory_idx = reduction_start_idx + 5;
+    let final_factory_id = FactoryId::new(final_factory_idx as u32, 0);
+    #[allow(clippy::needless_range_loop)] // i is used as both index and input_idx parameter
     for i in 0..5 {
-        let reduction_id = FactoryId::new((reduction_start_idx + i) as u32, 0);
+        let reduction_idx = reduction_start_idx + i;
+        let reduction_id = FactoryId::new(reduction_idx as u32, 0);
+
+        let src_output_buf = factory_output_buffers[reduction_idx];
+        let dst_input_buf = factory_input_buffers[final_factory_idx][i];
+
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
             GraphConnectionHandle::new(
@@ -371,14 +440,15 @@ fn build_merging_segment(
                 GraphConnectionKind::Input,
                 i,
             ),
-            dummy_pool_ref(belt_idx * 2),
-            dummy_pool_ref(belt_idx * 2 + 1),
+            BufferRef::Pool(src_output_buf),
+            BufferRef::Pool(dst_input_buf),
         ));
         belt_idx += 1;
     }
 
     // Connect final factory to storage
     let storage_id = StorageId::new(0, 0);
+    let final_output_buf = factory_output_buffers[final_factory_idx];
     edges.push(GraphEdge::new(
         BeltId::new(belt_idx, 0),
         GraphConnectionHandle::new(
@@ -391,7 +461,7 @@ fn build_merging_segment(
             GraphConnectionKind::Input,
             0,
         ),
-        dummy_pool_ref(belt_idx * 2),
+        BufferRef::Pool(final_output_buf),
         BufferRef::Storage(storage_id),
     ));
 
@@ -401,7 +471,7 @@ fn build_merging_segment(
         factory_arrays,
         RouterArrays::new(),
         vec![storage],
-        ConnectionBufferArrays::new(),
+        pool,
         edges,
     )
 }
@@ -486,6 +556,36 @@ fn stress_test_dense_world() {
 
     // Verify results
 
+    // Helper to count items in pool buffers for a segment
+    fn count_pool_buffer_items(segment: &Segment, num_factories: usize) -> (u32, u32) {
+        let mut input_items = 0u32;
+        let mut output_items = 0u32;
+
+        for i in 0..num_factories {
+            let fid = FactoryId::new(i as u32, 0);
+
+            // Count output buffer items
+            for &buf_id in segment.factory_arrays().output_buffer_ids(fid) {
+                if let Some(buffer) = segment.connection_buffers().get(buf_id)
+                    && let Some(output_buf) = buffer.as_output()
+                {
+                    output_items += output_buf.buffered_item_count() as u32;
+                }
+            }
+
+            // Count input buffer items
+            for &buf_id in segment.factory_arrays().input_buffer_ids(fid) {
+                if let Some(buffer) = segment.connection_buffers().get(buf_id)
+                    && let Some(input_buf) = buffer.as_input()
+                {
+                    input_items += input_buf.buffered_item_count() as u32;
+                }
+            }
+        }
+
+        (input_items, output_items)
+    }
+
     // Check segment 1 belt/buffer/storage state
     let seg1 = world.segment(seg_1_id).unwrap();
     let seg1_guard = seg1.lock().unwrap();
@@ -494,16 +594,7 @@ fn stress_test_dense_world() {
         .iter()
         .map(|b| b.item_count() as u32)
         .sum();
-    let seg1_factory_outputs: u32 = (0..seg1_factories)
-        .map(|i| {
-            seg1_guard
-                .factory_arrays()
-                .output_connections(FactoryId::new(i as u32, 0))
-                .iter()
-                .map(|c| c.buffered_item_count() as u32)
-                .sum::<u32>()
-        })
-        .sum();
+    let (_, seg1_factory_outputs) = count_pool_buffer_items(&seg1_guard, seg1_factories);
     let seg1_storage_items: u32 = seg1_guard
         .storages()
         .iter()
@@ -518,16 +609,7 @@ fn stress_test_dense_world() {
         .iter()
         .map(|b| b.item_count() as u32)
         .sum();
-    let seg2_factory_outputs: u32 = (0..seg2_factories)
-        .map(|i| {
-            seg2_guard
-                .factory_arrays()
-                .output_connections(FactoryId::new(i as u32, 0))
-                .iter()
-                .map(|c| c.buffered_item_count() as u32)
-                .sum::<u32>()
-        })
-        .sum();
+    let (_, seg2_factory_outputs) = count_pool_buffer_items(&seg2_guard, seg2_factories);
     let seg2_storage_items: u32 = seg2_guard
         .storages()
         .iter()
@@ -546,26 +628,8 @@ fn stress_test_dense_world() {
         .sum();
     // Count ALL factory buffers (inputs and outputs) in segment 3
     let seg3_total_factory_count = seg3_guard.factory_arrays().len();
-    let seg3_factory_inputs: u32 = (0..seg3_total_factory_count)
-        .map(|i| {
-            seg3_guard
-                .factory_arrays()
-                .input_connections(FactoryId::new(i as u32, 0))
-                .iter()
-                .map(|c| c.buffered_item_count() as u32)
-                .sum::<u32>()
-        })
-        .sum();
-    let seg3_factory_outputs: u32 = (0..seg3_total_factory_count)
-        .map(|i| {
-            seg3_guard
-                .factory_arrays()
-                .output_connections(FactoryId::new(i as u32, 0))
-                .iter()
-                .map(|c| c.buffered_item_count() as u32)
-                .sum::<u32>()
-        })
-        .sum();
+    let (seg3_factory_inputs, seg3_factory_outputs) =
+        count_pool_buffer_items(&seg3_guard, seg3_total_factory_count);
 
     // Verify items are flowing through the system
     // With cross-segment edges, items flow from segments 1/2 to segment 3 via storages.

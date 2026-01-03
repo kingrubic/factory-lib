@@ -416,8 +416,11 @@ impl Segment {
             );
 
             // Cycle complete: emit outputs, don't start new cycle (1-tick gap like interpreted mode)
-            self.factory_arrays
-                .run_compiled_dest_batch(&classified.cycle_complete, current_tick);
+            self.factory_arrays.run_compiled_dest_batch(
+                &classified.cycle_complete,
+                current_tick,
+                &mut self.connection_buffers,
+            );
 
             // Idle factories: just start new cycle (no emit - they already emitted before)
             self.factory_arrays

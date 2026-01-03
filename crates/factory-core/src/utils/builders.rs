@@ -558,6 +558,16 @@ impl RouterConnectionKind {
             RouterConnectionKind::PriorityInput | RouterConnectionKind::RrInput
         )
     }
+
+    /// Converts to the corresponding RouterPort.
+    pub fn to_router_port(self) -> RouterPort {
+        match self {
+            RouterConnectionKind::PriorityInput => RouterPort::PriorityInput,
+            RouterConnectionKind::RrInput => RouterPort::RrInput,
+            RouterConnectionKind::PriorityOutput => RouterPort::PriorityOutput,
+            RouterConnectionKind::RrOutput => RouterPort::RrOutput,
+        }
+    }
 }
 
 /// Specification for a router edge connecting a node to a router or vice versa.
@@ -1311,10 +1321,25 @@ impl SegmentBuilder {
                         );
 
                         // Both routers use passthrough buffers
-                        let from_buf =
-                            BufferRef::Pool(segment.connection_buffers_mut().allocate_router());
-                        let to_buf =
-                            BufferRef::Pool(segment.connection_buffers_mut().allocate_router());
+                        let from_buffer_id = segment.connection_buffers_mut().allocate_router();
+                        let to_buffer_id = segment.connection_buffers_mut().allocate_router();
+
+                        // Link the buffer IDs back to the router ports
+                        segment.router_arrays_mut().set_port_connection(
+                            from_router_id,
+                            edge_spec.router_connection.to_router_port(),
+                            from_port_index,
+                            from_buffer_id,
+                        );
+                        segment.router_arrays_mut().set_port_connection(
+                            to_router_id,
+                            to_connection.to_router_port(),
+                            to_port_index,
+                            to_buffer_id,
+                        );
+
+                        let from_buf = BufferRef::Pool(from_buffer_id);
+                        let to_buf = BufferRef::Pool(to_buffer_id);
 
                         (source, dest, from_buf, to_buf)
                     } else if edge_spec.router_connection.is_input() {
@@ -1376,8 +1401,17 @@ impl SegmentBuilder {
                             port_index,
                         );
                         // Router input uses passthrough buffer
-                        let to_buf =
-                            BufferRef::Pool(segment.connection_buffers_mut().allocate_router());
+                        let to_buffer_id = segment.connection_buffers_mut().allocate_router();
+
+                        // Link the buffer ID back to the router port
+                        segment.router_arrays_mut().set_port_connection(
+                            router_id,
+                            edge_spec.router_connection.to_router_port(),
+                            port_index,
+                            to_buffer_id,
+                        );
+
+                        let to_buf = BufferRef::Pool(to_buffer_id);
 
                         (source, dest, from_buf, to_buf)
                     } else {
@@ -1402,8 +1436,17 @@ impl SegmentBuilder {
                             port_index,
                         );
                         // Router output uses passthrough buffer
-                        let from_buf =
-                            BufferRef::Pool(segment.connection_buffers_mut().allocate_router());
+                        let from_buffer_id = segment.connection_buffers_mut().allocate_router();
+
+                        // Link the buffer ID back to the router port
+                        segment.router_arrays_mut().set_port_connection(
+                            router_id,
+                            edge_spec.router_connection.to_router_port(),
+                            port_index,
+                            from_buffer_id,
+                        );
+
+                        let from_buf = BufferRef::Pool(from_buffer_id);
 
                         // Get input index: explicit or auto-assigned
                         let input_idx = edge_spec.to_node_input_idx.unwrap_or_else(|| {

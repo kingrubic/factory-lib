@@ -1177,17 +1177,18 @@ mod tests {
         let segment_id = world.add_segment(segment);
         world.run();
 
-        assert_eq!(
-            world
-                .segment(segment_id)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(FactoryId::new(0, 0))[0]
-                .buffered_item_count(),
-            2
-        );
+        // Check pool buffer for factory output (batch execution uses pool)
+        let segment_lock = world.segment(segment_id).unwrap();
+        let segment = segment_lock.lock().unwrap();
+        let fid = FactoryId::new(0, 0);
+        let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
+        let output_buffer = segment
+            .connection_buffers()
+            .get(output_buffer_id)
+            .unwrap()
+            .as_output()
+            .unwrap();
+        assert_eq!(output_buffer.buffered_item_count(), 2);
     }
 
     #[test]
@@ -1211,17 +1212,20 @@ mod tests {
         world.run();
 
         // Factory should have produced output (satisfaction = 100%)
-        assert_eq!(
-            world
-                .segment(segment_id)
+        // Check pool buffer for factory output (batch execution uses pool)
+        {
+            let segment_lock = world.segment(segment_id).unwrap();
+            let segment = segment_lock.lock().unwrap();
+            let fid = FactoryId::new(0, 0);
+            let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
+            let output_buffer = segment
+                .connection_buffers()
+                .get(output_buffer_id)
                 .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(FactoryId::new(0, 0))[0]
-                .buffered_item_count(),
-            2
-        );
+                .as_output()
+                .unwrap();
+            assert_eq!(output_buffer.buffered_item_count(), 2);
+        }
 
         // Verify network satisfaction is 100% (production >= consumption)
         assert_eq!(
@@ -1611,6 +1615,11 @@ mod tests {
 
         // Segment 0: Factory that produces item type 1
         let mut factory_arrays_0 = FactoryArrays::new();
+        let mut pool_0 = ConnectionBufferArrays::new();
+
+        // Allocate pool buffers for factory
+        let output_buffer_id = pool_0.allocate_output(10, 1, None);
+
         factory_arrays_0.add_factory(FactoryCoreParams {
             input_requirements: vec![],
             input_connections: vec![BufferedInputConnection::new(10, None)],
@@ -1621,13 +1630,14 @@ mod tests {
             output_connections: vec![BufferedOutputConnection::new(10, 1, None)],
             ticks_per_cycle: 1,
         });
+        factory_arrays_0.set_output_buffer_ids(FactoryId::new(0, 0), vec![output_buffer_id]);
 
         let segment_0 = Segment::new(
             vec![],
             factory_arrays_0,
             RouterArrays::new(),
             vec![],
-            ConnectionBufferArrays::new(),
+            pool_0,
             vec![],
         );
         let segment_0_id = world.add_segment(segment_0);
@@ -1661,18 +1671,23 @@ mod tests {
         world.run();
 
         // Factory output should have 4 items buffered (5 produced, 1 transferred)
-        assert_eq!(
-            world
-                .segment(segment_0_id)
+        {
+            let segment_lock = world.segment(segment_0_id).unwrap();
+            let segment = segment_lock.lock().unwrap();
+            let fid = FactoryId::new(0, 0);
+            let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
+            let output_buffer = segment
+                .connection_buffers()
+                .get(output_buffer_id)
                 .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(FactoryId::new(0, 0))[0]
-                .buffered_item_count(),
-            4,
-            "Factory output should have 4 items (5 produced, 1 transferred)"
-        );
+                .as_output()
+                .unwrap();
+            assert_eq!(
+                output_buffer.buffered_item_count(),
+                4,
+                "Factory output should have 4 items (5 produced, 1 transferred)"
+            );
+        }
 
         // Storage should have 1 item (same-tick delivery)
         assert_eq!(
@@ -1965,17 +1980,20 @@ mod tests {
         world.run();
 
         // Factory should have produced (power available)
-        assert_eq!(
-            world
-                .segment(segment_id)
+        // Check pool buffer for factory output (batch execution uses pool)
+        {
+            let segment_lock = world.segment(segment_id).unwrap();
+            let segment = segment_lock.lock().unwrap();
+            let fid = FactoryId::new(0, 0);
+            let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
+            let output_buffer = segment
+                .connection_buffers()
+                .get(output_buffer_id)
                 .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .output_connections(FactoryId::new(0, 0))[0]
-                .buffered_item_count(),
-            2
-        );
+                .as_output()
+                .unwrap();
+            assert_eq!(output_buffer.buffered_item_count(), 2);
+        }
 
         // Remove segment
         world.remove_segment(segment_id);
