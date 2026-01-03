@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::logistics::connection_buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, BeltId, RouterArrays, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::factory::FactoryConfig;
@@ -1085,7 +1085,7 @@ impl SegmentBuilder {
                     } else {
                         // Get factory spec to determine buffer params
                         let factory_spec = &self.factories[idx];
-                        let id = segment.connection_buffers_mut().allocate_output(
+                        let id = segment.connection_buffers_mut().allocate_output_item(
                             factory_spec.output_buffer,
                             factory_spec.output_stack_size,
                             None,
@@ -1096,7 +1096,7 @@ impl SegmentBuilder {
                 }
                 NodeSpec::Router(_) => {
                     // Router outputs use passthrough buffers
-                    let id = segment.connection_buffers_mut().allocate_router();
+                    let id = segment.connection_buffers_mut().allocate_output_stack();
                     BufferRef::Buffer(id)
                 }
             };
@@ -1113,14 +1113,14 @@ impl SegmentBuilder {
                         let factory_spec = &self.factories[idx];
                         let id = segment
                             .connection_buffers_mut()
-                            .allocate_input(factory_spec.input_buffer, None);
+                            .allocate_input_item(factory_spec.input_buffer, None);
                         factory_input_buffers.insert(key, id);
                         BufferRef::Buffer(id)
                     }
                 }
                 NodeSpec::Router(_) => {
                     // Router inputs use passthrough buffers
-                    let id = segment.connection_buffers_mut().allocate_router();
+                    let id = segment.connection_buffers_mut().allocate_input_stack();
                     BufferRef::Buffer(id)
                 }
             };
@@ -1248,216 +1248,217 @@ impl SegmentBuilder {
             for edge_spec in &self.router_edges {
                 let belt_id = segment.add_belt(edge_spec.create_belt());
 
-                let (from_handle, to_handle, from_buffer, to_buffer) =
-                    if edge_spec.is_router_to_router() {
-                        // Router → Router edge: both endpoints use passthrough buffers
-                        let from_rid = edge_spec.from_router.unwrap();
-                        let from_router_id = factory_types::RouterId::new(from_rid as u32, 0);
-                        let from_port_index = get_port_index(
-                            edge_spec.router_connection,
-                            from_rid,
-                            &mut priority_input_indices,
-                            &mut rr_input_indices,
-                            &mut priority_output_indices,
-                            &mut rr_output_indices,
-                        );
+                let (from_handle, to_handle, from_buffer, to_buffer) = if edge_spec
+                    .is_router_to_router()
+                {
+                    // Router → Router edge: both endpoints use passthrough buffers
+                    let from_rid = edge_spec.from_router.unwrap();
+                    let from_router_id = factory_types::RouterId::new(from_rid as u32, 0);
+                    let from_port_index = get_port_index(
+                        edge_spec.router_connection,
+                        from_rid,
+                        &mut priority_input_indices,
+                        &mut rr_input_indices,
+                        &mut priority_output_indices,
+                        &mut rr_output_indices,
+                    );
 
-                        let to_rid = edge_spec.router_idx;
-                        let to_router_id = factory_types::RouterId::new(to_rid as u32, 0);
-                        let to_connection = edge_spec.to_router_connection.unwrap();
-                        let to_port_index = get_port_index(
-                            to_connection,
-                            to_rid,
-                            &mut priority_input_indices,
-                            &mut rr_input_indices,
-                            &mut priority_output_indices,
-                            &mut rr_output_indices,
-                        );
+                    let to_rid = edge_spec.router_idx;
+                    let to_router_id = factory_types::RouterId::new(to_rid as u32, 0);
+                    let to_connection = edge_spec.to_router_connection.unwrap();
+                    let to_port_index = get_port_index(
+                        to_connection,
+                        to_rid,
+                        &mut priority_input_indices,
+                        &mut rr_input_indices,
+                        &mut priority_output_indices,
+                        &mut rr_output_indices,
+                    );
 
-                        let source = GraphConnectionHandle::new(
-                            GraphNode::Router(from_router_id),
-                            edge_spec.router_connection.to_graph_kind(),
-                            from_port_index,
-                        );
-                        let dest = GraphConnectionHandle::new(
-                            GraphNode::Router(to_router_id),
-                            to_connection.to_graph_kind(),
-                            to_port_index,
-                        );
+                    let source = GraphConnectionHandle::new(
+                        GraphNode::Router(from_router_id),
+                        edge_spec.router_connection.to_graph_kind(),
+                        from_port_index,
+                    );
+                    let dest = GraphConnectionHandle::new(
+                        GraphNode::Router(to_router_id),
+                        to_connection.to_graph_kind(),
+                        to_port_index,
+                    );
 
-                        // Both routers use passthrough buffers
-                        let from_buffer_id = segment.connection_buffers_mut().allocate_router();
-                        let to_buffer_id = segment.connection_buffers_mut().allocate_router();
+                    // Both routers use passthrough buffers
+                    let from_buffer_id = segment.connection_buffers_mut().allocate_output_stack();
+                    let to_buffer_id = segment.connection_buffers_mut().allocate_input_stack();
 
-                        // Link the buffer IDs back to the router ports
-                        segment.router_arrays_mut().set_port_connection(
-                            from_router_id,
-                            edge_spec.router_connection.to_router_port(),
-                            from_port_index,
-                            from_buffer_id,
-                        );
-                        segment.router_arrays_mut().set_port_connection(
-                            to_router_id,
-                            to_connection.to_router_port(),
-                            to_port_index,
-                            to_buffer_id,
-                        );
+                    // Link the buffer IDs back to the router ports
+                    segment.router_arrays_mut().set_port_connection(
+                        from_router_id,
+                        edge_spec.router_connection.to_router_port(),
+                        from_port_index,
+                        from_buffer_id,
+                    );
+                    segment.router_arrays_mut().set_port_connection(
+                        to_router_id,
+                        to_connection.to_router_port(),
+                        to_port_index,
+                        to_buffer_id,
+                    );
 
-                        let from_buf = BufferRef::Buffer(from_buffer_id);
-                        let to_buf = BufferRef::Buffer(to_buffer_id);
+                    let from_buf = BufferRef::Buffer(from_buffer_id);
+                    let to_buf = BufferRef::Buffer(to_buffer_id);
 
-                        (source, dest, from_buf, to_buf)
-                    } else if edge_spec.router_connection.is_input() {
-                        // Node → Router input
-                        let rid = edge_spec.router_idx;
-                        let router_id = factory_types::RouterId::new(rid as u32, 0);
-                        let port_index = get_port_index(
-                            edge_spec.router_connection,
-                            rid,
-                            &mut priority_input_indices,
-                            &mut rr_input_indices,
-                            &mut priority_output_indices,
-                            &mut rr_output_indices,
-                        );
+                    (source, dest, from_buf, to_buf)
+                } else if edge_spec.router_connection.is_input() {
+                    // Node → Router input
+                    let rid = edge_spec.router_idx;
+                    let router_id = factory_types::RouterId::new(rid as u32, 0);
+                    let port_index = get_port_index(
+                        edge_spec.router_connection,
+                        rid,
+                        &mut priority_input_indices,
+                        &mut rr_input_indices,
+                        &mut priority_output_indices,
+                        &mut rr_output_indices,
+                    );
 
-                        let from_node = edge_spec
-                            .from_node
-                            .expect("RouterEdgeSpec with input connection must have from_node");
-                        let output_idx = edge_spec.from_node_output_idx.unwrap_or(0);
-                        let (source, from_buf) = match from_node {
-                            NodeSpec::Factory(idx) => {
-                                let key = (idx, output_idx);
-                                let buf = if let Some(&id) = factory_output_buffers.get(&key) {
-                                    BufferRef::Buffer(id)
-                                } else {
-                                    let factory_spec = &self.factories[idx];
-                                    let id = segment.connection_buffers_mut().allocate_output(
-                                        factory_spec.output_buffer,
-                                        factory_spec.output_stack_size,
-                                        None,
-                                    );
-                                    factory_output_buffers.insert(key, id);
-                                    BufferRef::Buffer(id)
-                                };
-                                (
-                                    GraphConnectionHandle::new(
-                                        GraphNode::Factory(FactoryId::new(idx as u32, 0)),
-                                        GraphConnectionKind::Output,
-                                        output_idx,
-                                    ),
-                                    buf,
-                                )
-                            }
-                            NodeSpec::Storage(idx) => (
+                    let from_node = edge_spec
+                        .from_node
+                        .expect("RouterEdgeSpec with input connection must have from_node");
+                    let output_idx = edge_spec.from_node_output_idx.unwrap_or(0);
+                    let (source, from_buf) = match from_node {
+                        NodeSpec::Factory(idx) => {
+                            let key = (idx, output_idx);
+                            let buf = if let Some(&id) = factory_output_buffers.get(&key) {
+                                BufferRef::Buffer(id)
+                            } else {
+                                let factory_spec = &self.factories[idx];
+                                let id = segment.connection_buffers_mut().allocate_output_item(
+                                    factory_spec.output_buffer,
+                                    factory_spec.output_stack_size,
+                                    None,
+                                );
+                                factory_output_buffers.insert(key, id);
+                                BufferRef::Buffer(id)
+                            };
+                            (
                                 GraphConnectionHandle::new(
-                                    GraphNode::Storage(StorageId::new(idx as u32, 0)),
+                                    GraphNode::Factory(FactoryId::new(idx as u32, 0)),
                                     GraphConnectionKind::Output,
                                     output_idx,
                                 ),
-                                BufferRef::Storage(StorageId::new(idx as u32, 0)),
+                                buf,
+                            )
+                        }
+                        NodeSpec::Storage(idx) => (
+                            GraphConnectionHandle::new(
+                                GraphNode::Storage(StorageId::new(idx as u32, 0)),
+                                GraphConnectionKind::Output,
+                                output_idx,
                             ),
-                            NodeSpec::Router(_) => {
-                                panic!("Use router_to_router() for Router source nodes")
-                            }
-                        };
-                        let dest = GraphConnectionHandle::new(
-                            GraphNode::Router(router_id),
-                            edge_spec.router_connection.to_graph_kind(),
-                            port_index,
-                        );
-                        // Router input uses passthrough buffer
-                        let to_buffer_id = segment.connection_buffers_mut().allocate_router();
+                            BufferRef::Storage(StorageId::new(idx as u32, 0)),
+                        ),
+                        NodeSpec::Router(_) => {
+                            panic!("Use router_to_router() for Router source nodes")
+                        }
+                    };
+                    let dest = GraphConnectionHandle::new(
+                        GraphNode::Router(router_id),
+                        edge_spec.router_connection.to_graph_kind(),
+                        port_index,
+                    );
+                    // Router input uses passthrough buffer
+                    let to_buffer_id = segment.connection_buffers_mut().allocate_input_stack();
 
-                        // Link the buffer ID back to the router port
-                        segment.router_arrays_mut().set_port_connection(
-                            router_id,
-                            edge_spec.router_connection.to_router_port(),
-                            port_index,
-                            to_buffer_id,
-                        );
+                    // Link the buffer ID back to the router port
+                    segment.router_arrays_mut().set_port_connection(
+                        router_id,
+                        edge_spec.router_connection.to_router_port(),
+                        port_index,
+                        to_buffer_id,
+                    );
 
-                        let to_buf = BufferRef::Buffer(to_buffer_id);
+                    let to_buf = BufferRef::Buffer(to_buffer_id);
 
-                        (source, dest, from_buf, to_buf)
-                    } else {
-                        // Router output → Node
-                        let rid = edge_spec.router_idx;
-                        let router_id = factory_types::RouterId::new(rid as u32, 0);
-                        let port_index = get_port_index(
-                            edge_spec.router_connection,
-                            rid,
-                            &mut priority_input_indices,
-                            &mut rr_input_indices,
-                            &mut priority_output_indices,
-                            &mut rr_output_indices,
-                        );
+                    (source, dest, from_buf, to_buf)
+                } else {
+                    // Router output → Node
+                    let rid = edge_spec.router_idx;
+                    let router_id = factory_types::RouterId::new(rid as u32, 0);
+                    let port_index = get_port_index(
+                        edge_spec.router_connection,
+                        rid,
+                        &mut priority_input_indices,
+                        &mut rr_input_indices,
+                        &mut priority_output_indices,
+                        &mut rr_output_indices,
+                    );
 
-                        let to_node = edge_spec
-                            .to_node
-                            .expect("RouterEdgeSpec with output connection must have to_node");
-                        let source = GraphConnectionHandle::new(
-                            GraphNode::Router(router_id),
-                            edge_spec.router_connection.to_graph_kind(),
-                            port_index,
-                        );
-                        // Router output uses passthrough buffer
-                        let from_buffer_id = segment.connection_buffers_mut().allocate_router();
+                    let to_node = edge_spec
+                        .to_node
+                        .expect("RouterEdgeSpec with output connection must have to_node");
+                    let source = GraphConnectionHandle::new(
+                        GraphNode::Router(router_id),
+                        edge_spec.router_connection.to_graph_kind(),
+                        port_index,
+                    );
+                    // Router output uses passthrough buffer
+                    let from_buffer_id = segment.connection_buffers_mut().allocate_output_stack();
 
-                        // Link the buffer ID back to the router port
-                        segment.router_arrays_mut().set_port_connection(
-                            router_id,
-                            edge_spec.router_connection.to_router_port(),
-                            port_index,
-                            from_buffer_id,
-                        );
+                    // Link the buffer ID back to the router port
+                    segment.router_arrays_mut().set_port_connection(
+                        router_id,
+                        edge_spec.router_connection.to_router_port(),
+                        port_index,
+                        from_buffer_id,
+                    );
 
-                        let from_buf = BufferRef::Buffer(from_buffer_id);
+                    let from_buf = BufferRef::Buffer(from_buffer_id);
 
-                        // Get input index: explicit or auto-assigned
-                        let input_idx = edge_spec.to_node_input_idx.unwrap_or_else(|| {
-                            let counter = node_input_counters.entry(to_node).or_insert(0);
-                            let idx = *counter;
-                            *counter += 1;
-                            idx
-                        });
+                    // Get input index: explicit or auto-assigned
+                    let input_idx = edge_spec.to_node_input_idx.unwrap_or_else(|| {
+                        let counter = node_input_counters.entry(to_node).or_insert(0);
+                        let idx = *counter;
+                        *counter += 1;
+                        idx
+                    });
 
-                        let (dest, to_buf) = match to_node {
-                            NodeSpec::Factory(idx) => {
-                                let key = (idx, input_idx);
-                                let buf = if let Some(&id) = factory_input_buffers.get(&key) {
-                                    BufferRef::Buffer(id)
-                                } else {
-                                    let factory_spec = &self.factories[idx];
-                                    let id = segment
-                                        .connection_buffers_mut()
-                                        .allocate_input(factory_spec.input_buffer, None);
-                                    factory_input_buffers.insert(key, id);
-                                    BufferRef::Buffer(id)
-                                };
-                                (
-                                    GraphConnectionHandle::new(
-                                        GraphNode::Factory(FactoryId::new(idx as u32, 0)),
-                                        GraphConnectionKind::Input,
-                                        input_idx,
-                                    ),
-                                    buf,
-                                )
-                            }
-                            NodeSpec::Storage(idx) => (
+                    let (dest, to_buf) = match to_node {
+                        NodeSpec::Factory(idx) => {
+                            let key = (idx, input_idx);
+                            let buf = if let Some(&id) = factory_input_buffers.get(&key) {
+                                BufferRef::Buffer(id)
+                            } else {
+                                let factory_spec = &self.factories[idx];
+                                let id = segment
+                                    .connection_buffers_mut()
+                                    .allocate_input_item(factory_spec.input_buffer, None);
+                                factory_input_buffers.insert(key, id);
+                                BufferRef::Buffer(id)
+                            };
+                            (
                                 GraphConnectionHandle::new(
-                                    GraphNode::Storage(StorageId::new(idx as u32, 0)),
+                                    GraphNode::Factory(FactoryId::new(idx as u32, 0)),
                                     GraphConnectionKind::Input,
                                     input_idx,
                                 ),
-                                BufferRef::Storage(StorageId::new(idx as u32, 0)),
+                                buf,
+                            )
+                        }
+                        NodeSpec::Storage(idx) => (
+                            GraphConnectionHandle::new(
+                                GraphNode::Storage(StorageId::new(idx as u32, 0)),
+                                GraphConnectionKind::Input,
+                                input_idx,
                             ),
-                            NodeSpec::Router(_) => {
-                                panic!("Use router_to_router() for Router destination nodes")
-                            }
-                        };
-
-                        (source, dest, from_buf, to_buf)
+                            BufferRef::Storage(StorageId::new(idx as u32, 0)),
+                        ),
+                        NodeSpec::Router(_) => {
+                            panic!("Use router_to_router() for Router destination nodes")
+                        }
                     };
+
+                    (source, dest, from_buf, to_buf)
+                };
 
                 // Create and add the GraphEdge
                 let graph_edge =
@@ -1621,13 +1622,13 @@ mod tests {
         // Verify buffer types: outputs are Output variant, inputs are Input variant
         let output_buf_0 = segment.connection_buffers().get(output_ids_0[0]).unwrap();
         assert!(
-            output_buf_0.as_output().is_some(),
+            output_buf_0.as_output_item().is_some(),
             "Factory 0 output buffer should be Output variant"
         );
 
         let input_buf_1 = segment.connection_buffers().get(input_ids_1[0]).unwrap();
         assert!(
-            input_buf_1.as_input().is_some(),
+            input_buf_1.as_input_item().is_some(),
             "Factory 1 input buffer should be Input variant"
         );
     }

@@ -1185,7 +1185,7 @@ mod tests {
             .connection_buffers()
             .get(output_buffer_id)
             .unwrap()
-            .as_output()
+            .as_output_item()
             .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 2);
     }
@@ -1221,7 +1221,7 @@ mod tests {
                 .connection_buffers()
                 .get(output_buffer_id)
                 .unwrap()
-                .as_output()
+                .as_output_item()
                 .unwrap();
             assert_eq!(output_buffer.buffered_item_count(), 2);
         }
@@ -1263,7 +1263,7 @@ mod tests {
                 .connection_buffers()
                 .get(output_buffer_id)
                 .unwrap()
-                .as_output()
+                .as_output_item()
                 .unwrap();
             assert_eq!(output_buffer.buffered_item_count(), 0);
         }
@@ -1282,7 +1282,7 @@ mod tests {
         let mut buffers = ConnectionBufferArrays::new();
 
         // Allocate buffer for factory output
-        let output_buffer_id = buffers.allocate_output(10, 1, None);
+        let output_buffer_id = buffers.allocate_output_item(10, 1, None);
 
         factory_arrays.add_from_config(
             FactoryConfig {
@@ -1325,7 +1325,7 @@ mod tests {
                 guard
                     .connection_buffers()
                     .get(buf_id)
-                    .and_then(|b| b.as_output())
+                    .and_then(|b| b.as_output_item())
                     .map(|o| o.buffered_item_count())
                     .unwrap_or(0)
             } else {
@@ -1625,7 +1625,7 @@ mod tests {
         let mut buffers_0 = ConnectionBufferArrays::new();
 
         // Allocate connection buffers for factory
-        let output_buffer_id = buffers_0.allocate_output(10, 1, None);
+        let output_buffer_id = buffers_0.allocate_output_item(10, 1, None);
 
         let fid = factory_arrays_0.add_from_config(
             FactoryConfig {
@@ -1690,7 +1690,7 @@ mod tests {
                 .connection_buffers()
                 .get(output_buffer_id)
                 .unwrap()
-                .as_output()
+                .as_output_item()
                 .unwrap();
             assert_eq!(
                 output_buffer.buffered_item_count(),
@@ -1920,7 +1920,7 @@ mod tests {
         // Segment 0: Factory that produces items
         let mut factory_arrays_0 = FactoryArrays::new();
         let mut buffers_0 = ConnectionBufferArrays::new();
-        let output_buf = buffers_0.allocate_output(10, 1, None);
+        let output_buf = buffers_0.allocate_output_item(10, 1, None);
         let fid = factory_arrays_0.add_from_config(
             FactoryConfig {
                 input_requirements: vec![],
@@ -2012,7 +2012,7 @@ mod tests {
                 .connection_buffers()
                 .get(output_buffer_id)
                 .unwrap()
-                .as_output()
+                .as_output_item()
                 .unwrap();
             assert_eq!(output_buffer.buffered_item_count(), 2);
         }

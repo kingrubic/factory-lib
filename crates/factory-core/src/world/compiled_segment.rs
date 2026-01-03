@@ -244,7 +244,7 @@ impl Segment {
                 let available: u32 = input_ids
                     .iter()
                     .filter_map(|&id| self.connection_buffers.get(id))
-                    .filter_map(|buf| buf.as_input())
+                    .filter_map(|buf| buf.as_input_item())
                     .filter(|c| c.current_item_type() == Some(item_type))
                     .map(|c| c.buffered_item_count() as u32)
                     .sum();
@@ -532,7 +532,7 @@ impl Segment {
                             if let Some(conn) = self
                                 .connection_buffers
                                 .get(buf_id)
-                                .and_then(|b| b.as_input())
+                                .and_then(|b| b.as_input_item())
                             {
                                 conn.buffered_item_count() as u32 >= *needed
                             } else {
@@ -571,7 +571,7 @@ impl Segment {
                             if let Some(conn) = self
                                 .connection_buffers
                                 .get(buf_id)
-                                .and_then(|b| b.as_output())
+                                .and_then(|b| b.as_output_item())
                             {
                                 conn.max_acceptable_item_count() as u32 >= *blocked
                             } else {

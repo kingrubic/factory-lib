@@ -38,8 +38,8 @@
 //!
 //! Factories connect to the logistics system via buffered connections:
 //!
-//! - **BufferedInputConnection**: Single-item buffer receiving from belts/routers
-//! - **BufferedOutputConnection**: Single-item buffer sending to belts/routers
+//! - **InputItemBuffer**: Batching buffer receiving items from belts/routers
+//! - **OutputItemBuffer**: Batching buffer sending items to belts/routers
 //!
 //! Multiple connections allow factories to:
 //! - Consume multiple input types (e.g., iron + copper → wire)
@@ -146,18 +146,16 @@
 //!
 //! ```ignore
 //! use factory_core::production::FactoryArrays;
-//! use factory_core::logistics::BufferedInputConnection;
+//! use factory_core::logistics::{ConnectionBufferArrays, InputItemBuffer};
 //! use factory_types::{BeltId, ItemType};
 //!
 //! let mut factory_arrays = FactoryArrays::new();
+//! let mut buffers = ConnectionBufferArrays::new();
 //! // ... create factory with factory_id ...
 //!
-//! // Add an input connection from a belt
-//! let input_conn = BufferedInputConnection::new(
-//!     BeltId::new(0, 0),  // Source belt
-//!     1,                  // Item type
-//! );
-//! factory_arrays.add_input_connection(factory_id, input_conn);
+//! // Allocate an input buffer
+//! let input_buf_id = buffers.allocate_input_item(10, Some(vec![1]));
+//! factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf_id]);
 //! ```
 //!
 //! # Sleep/Wake Behavior
@@ -203,7 +201,7 @@
 //!
 //! - `FactoryArrays`: SoA storage for factories (in this module)
 //! - `FactoryConfig`: Factory configuration data
-//! - `BufferedInputConnection` / `BufferedOutputConnection`: Connection types
+//! - `InputItemBuffer` / `OutputItemBuffer`: Connection buffer types
 //! - `PowerNetworkId`: Power network identification
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
@@ -1014,7 +1012,7 @@ impl FactoryArrays {
             let available: u32 = input_ids
                 .iter()
                 .filter_map(|&id| buffers.get(id))
-                .filter_map(|buf| buf.as_input())
+                .filter_map(|buf| buf.as_input_item())
                 .filter(|c| c.current_item_type() == Some(item_type))
                 .map(|c| c.buffered_item_count() as u32)
                 .sum();
@@ -1044,7 +1042,7 @@ impl FactoryArrays {
             let capacity: u32 = output_ids
                 .iter()
                 .filter_map(|&id| buffers.get(id))
-                .filter_map(|buf| buf.as_output())
+                .filter_map(|buf| buf.as_output_item())
                 .filter(|c| c.can_take_item_type(item_type))
                 .map(|c| c.max_acceptable_item_count() as u32)
                 .sum();
@@ -1075,7 +1073,7 @@ impl FactoryArrays {
                 let Some(buffer) = buffers.get_mut(buffer_id) else {
                     continue;
                 };
-                let Some(connection) = buffer.as_input_mut() else {
+                let Some(connection) = buffer.as_input_item_mut() else {
                     continue;
                 };
 
@@ -1128,7 +1126,7 @@ impl FactoryArrays {
                 let Some(buffer) = buffers.get_mut(buffer_id) else {
                     continue;
                 };
-                let Some(connection) = buffer.as_output_mut() else {
+                let Some(connection) = buffer.as_output_item_mut() else {
                     continue;
                 };
 
@@ -1189,8 +1187,8 @@ impl FactoryArrays {
     /// let id = factory_arrays.add_from_config(config, 10);
     ///
     /// // Allocate connection buffers and set IDs
-    /// let input_buf = buffers.allocate_input(10, Some(vec![1]));
-    /// let output_buf = buffers.allocate_output(10, 3, None);
+    /// let input_buf = buffers.allocate_input_item(10, Some(vec![1]));
+    /// let output_buf = buffers.allocate_output_item(10, 3, None);
     /// factory_arrays.set_input_buffer_ids(id, vec![input_buf]);
     /// factory_arrays.set_output_buffer_ids(id, vec![output_buf]);
     /// ```
@@ -1985,8 +1983,8 @@ mod tests {
         let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
 
         // Allocate connection buffers
-        let input_buf = fixture.buffers.allocate_input(10, None);
-        let output_buf = fixture.buffers.allocate_output(10, 3, None);
+        let input_buf = fixture.buffers.allocate_input_item(10, None);
+        let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
 
         // Set buffer IDs on factory
         fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
@@ -2054,14 +2052,14 @@ mod tests {
             .buffers
             .get_mut(input_buf)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
         fixture
             .buffers
             .get_mut(output_buf)
             .unwrap()
-            .as_output_mut()
+            .as_output_item_mut()
             .unwrap()
             .set_item_filter(Some(vec![99])); // disallow output type
 
@@ -2077,7 +2075,7 @@ mod tests {
                 .buffers
                 .get(input_buf)
                 .unwrap()
-                .as_input()
+                .as_input_item()
                 .unwrap()
                 .buffered_item_count(),
             2
@@ -2093,7 +2091,7 @@ mod tests {
             .buffers
             .get_mut(input_buf)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
@@ -2110,7 +2108,7 @@ mod tests {
                 .buffers
                 .get(input_buf)
                 .unwrap()
-                .as_input()
+                .as_input_item()
                 .unwrap()
                 .buffered_item_count(),
             0
@@ -2124,7 +2122,7 @@ mod tests {
                 .buffers
                 .get(output_buf)
                 .unwrap()
-                .as_output()
+                .as_output_item()
                 .unwrap()
                 .buffered_item_count(),
             3
@@ -2140,7 +2138,7 @@ mod tests {
             .buffers
             .get_mut(input_buf)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 4);
 
@@ -2154,7 +2152,7 @@ mod tests {
                 .buffers
                 .get(output_buf)
                 .unwrap()
-                .as_output()
+                .as_output_item()
                 .unwrap()
                 .buffered_item_count(),
             6
@@ -3015,7 +3013,7 @@ mod tests {
             .buffers
             .get_mut(input_buf)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
@@ -3090,7 +3088,7 @@ mod tests {
             .buffers
             .get_mut(input_buf2)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
@@ -3189,7 +3187,7 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 10);
 
         // Allocate output buffer and set on factory
-        let output_buffer_id = buffers.allocate_output(20, 1, None);
+        let output_buffer_id = buffers.allocate_output_item(20, 1, None);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
         // Set up completing state
@@ -3206,7 +3204,11 @@ mod tests {
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
 
         // Output buffer should have products
-        let output_buffer = buffers.get(output_buffer_id).unwrap().as_output().unwrap();
+        let output_buffer = buffers
+            .get(output_buffer_id)
+            .unwrap()
+            .as_output_item()
+            .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
         // Factory should be asleep with wake scheduled
@@ -3221,8 +3223,8 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 5); // 5-tick cycle
 
         // Allocate input and output buffers
-        let input_buffer_id = buffers.allocate_input(20, Some(vec![INPUT_TYPE]));
-        let output_buffer_id = buffers.allocate_output(20, 1, None);
+        let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
+        let output_buffer_id = buffers.allocate_output_item(20, 1, None);
         arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
@@ -3233,7 +3235,7 @@ mod tests {
         buffers
             .get_mut(input_buffer_id)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
@@ -3245,7 +3247,11 @@ mod tests {
         assert!(result.produced_immediate.is_empty()); // 5-tick cycle, not immediate
 
         // Input buffer should be empty
-        let input_buffer = buffers.get(input_buffer_id).unwrap().as_input().unwrap();
+        let input_buffer = buffers
+            .get(input_buffer_id)
+            .unwrap()
+            .as_input_item()
+            .unwrap();
         assert_eq!(input_buffer.buffered_item_count(), 0);
 
         // Remaining should be cycle_wait_ticks = 4
@@ -3263,8 +3269,8 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 1); // 1-tick cycle
 
         // Allocate input and output buffers
-        let input_buffer_id = buffers.allocate_input(20, Some(vec![INPUT_TYPE]));
-        let output_buffer_id = buffers.allocate_output(20, 1, None);
+        let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
+        let output_buffer_id = buffers.allocate_output_item(20, 1, None);
         arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
@@ -3275,7 +3281,7 @@ mod tests {
         buffers
             .get_mut(input_buffer_id)
             .unwrap()
-            .as_input_mut()
+            .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
@@ -3290,7 +3296,11 @@ mod tests {
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
 
         // Output buffer should have products
-        let output_buffer = buffers.get(output_buffer_id).unwrap().as_output().unwrap();
+        let output_buffer = buffers
+            .get(output_buffer_id)
+            .unwrap()
+            .as_output_item()
+            .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
         // Factory should be asleep with wake scheduled for next cycle attempt
@@ -3305,8 +3315,8 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 5);
 
         // Allocate input and output buffers (but don't add inputs)
-        let input_buffer_id = buffers.allocate_input(20, Some(vec![INPUT_TYPE]));
-        let output_buffer_id = buffers.allocate_output(20, 1, None);
+        let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
+        let output_buffer_id = buffers.allocate_output_item(20, 1, None);
         arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
         arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 

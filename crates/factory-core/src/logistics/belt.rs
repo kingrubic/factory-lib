@@ -40,8 +40,8 @@
 //! Belts don't store references to inputs/outputs. Instead, they use the `BeltSource` and
 //! `BeltSink` traits, and endpoints are borrowed during execution via `BeltEndpoints`:
 //!
-//! - **BeltSource**: Provides items to the belt's back (e.g., Storage, RouterBuffer, Factory output)
-//! - **BeltSink**: Receives items from the belt's front (e.g., Storage, RouterBuffer, Factory input)
+//! - **BeltSource**: Provides items to the belt's back (e.g., Storage, OutputStackBuffer, Factory output)
+//! - **BeltSink**: Receives items from the belt's front (e.g., Storage, InputStackBuffer, Factory input)
 //!
 //! This design allows belts to connect to any component implementing these traits.
 //!
@@ -1096,7 +1096,7 @@ impl Belt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+    use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
     fn sample_stack(id: u16) -> Stack {
         Stack::new(id, 1)
@@ -1182,7 +1182,7 @@ mod tests {
     #[test]
     fn input_connection_feeds_belt() {
         let mut belt = belt_with_slots(5, ITEM_SIZE);
-        let mut connection = BufferedOutputConnection::new(10, 3, None);
+        let mut connection = OutputItemBuffer::new(10, 3, None);
 
         assert!(connection.accept_stack(&Stack::new(42, 6)));
 
@@ -1212,7 +1212,7 @@ mod tests {
         run_distance(&mut belt, to_front);
         assert_eq!(belt.empty_space_front, 0);
 
-        let mut connection = BufferedInputConnection::new(3, None);
+        let mut connection = InputItemBuffer::new(3, None);
 
         belt.run_with_endpoints(
             0,
@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(belt.items[2].group_size, 3);
 
         // Drain one item via output connection
-        let mut output = BufferedInputConnection::new(10, None);
+        let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             0, // zero ticks, just transfer
             BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
@@ -1764,7 +1764,7 @@ mod tests {
         // Now feed items from an input connection - this triggers the bug!
         // append_stack_from_connection will read tail_group_size and compute:
         // group_head_index = items.len() - tail_group_size = 2 - 3 = UNDERFLOW!
-        let mut input = BufferedOutputConnection::new(10, 1, None);
+        let mut input = OutputItemBuffer::new(10, 1, None);
         assert!(input.accept_stack(&Stack::new(99, 1)));
 
         // This should not panic (but it does with the bug)
@@ -1784,10 +1784,10 @@ mod tests {
         use crate::logistics::buffer::Buffer;
 
         let mut belt = belt_with_slots(8, ITEM_SIZE);
-        let mut output = BufferedInputConnection::new(100, None);
-        let mut input = BufferedOutputConnection::new(100, 1, None);
+        let mut output = InputItemBuffer::new(100, None);
+        let mut input = OutputItemBuffer::new(100, 1, None);
 
-        // Fill input with items to feed (use buffer_push for BufferedOutputConnection)
+        // Fill input with items to feed (use buffer_push for OutputItemBuffer)
         for i in 0..20u16 {
             input.buffer_push(i, 1);
         }
@@ -1870,7 +1870,7 @@ mod tests {
         check_invariant(&belt, "after compaction");
 
         // Drain one item
-        let mut output = BufferedInputConnection::new(10, None);
+        let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             0,
             BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
@@ -1887,7 +1887,7 @@ mod tests {
         check_invariant(&belt, "after draining 2 items");
 
         // Add item from connection (this would trigger the underflow if invariant broken)
-        let mut input = BufferedOutputConnection::new(10, 1, None);
+        let mut input = OutputItemBuffer::new(10, 1, None);
         assert!(input.accept_stack(&Stack::new(99, 1)));
         belt.run_with_endpoints(
             1,
@@ -1910,7 +1910,7 @@ mod tests {
         assert_eq!(belt.empty_space_back(), belt.length());
 
         // Run the belt with an output connection (simulating drain_to_output path)
-        let mut output = BufferedInputConnection::new(10, None);
+        let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1, // 1 tick of movement
             BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),

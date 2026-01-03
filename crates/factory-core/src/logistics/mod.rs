@@ -2,8 +2,6 @@
 
 pub mod belt;
 pub mod buffer;
-pub mod buffered_connection;
-pub mod connection_buffer;
 pub mod router;
 pub mod stack;
 pub mod storage;
@@ -13,14 +11,13 @@ pub use belt::{
     Belt, BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltClassificationResult,
     BeltEndpoints, BeltRunResult, BeltSleepArrays,
 };
-pub use buffer::{BeltSink, BeltSource, Buffer};
-pub use buffered_connection::{BufferedInputConnection, BufferedOutputConnection};
-pub use connection_buffer::{
-    BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
+pub use buffer::{
+    BeltSink, BeltSource, Buffer, BufferRef, ConnectionBuffer, ConnectionBufferArrays,
+    ConnectionBufferId, InputItemBuffer, InputStackBuffer, OutputBatch, OutputItemBuffer,
+    OutputStackBuffer,
 };
 pub use router::{
-    Router, RouterArrays, RouterBatchClassification, RouterBuffer, RouterClassificationResult,
-    RouterPortKind,
+    Router, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterPortKind,
 };
 pub use stack::Stack;
 pub use storage::{Storage, StorageMode};

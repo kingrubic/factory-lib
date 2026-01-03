@@ -3,7 +3,7 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
-use crate::logistics::{BufferedInputConnection, BufferedOutputConnection};
+use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 use crate::power::PowerConsumerId;
 use crate::power::PowerNetworkId;
 use factory_types::{
@@ -91,9 +91,9 @@ pub struct StationSlotConfig {
     /// Minimum batch size before shipping (wait until this many items available).
     pub min_batch_size: u32,
     /// Belt input connection (items entering slot from belt).
-    pub input_connection: Option<BufferedInputConnection>,
+    pub input_connection: Option<InputItemBuffer>,
     /// Belt output connection (items leaving slot to belt).
-    pub output_connection: Option<BufferedOutputConnection>,
+    pub output_connection: Option<OutputItemBuffer>,
 }
 
 impl StationSlotConfig {
@@ -167,13 +167,13 @@ impl StationSlotConfig {
     }
 
     /// Sets the belt input connection for this slot.
-    pub fn with_input_connection(mut self, connection: BufferedInputConnection) -> Self {
+    pub fn with_input_connection(mut self, connection: InputItemBuffer) -> Self {
         self.input_connection = Some(connection);
         self
     }
 
     /// Sets the belt output connection for this slot.
-    pub fn with_output_connection(mut self, connection: BufferedOutputConnection) -> Self {
+    pub fn with_output_connection(mut self, connection: OutputItemBuffer) -> Self {
         self.output_connection = Some(connection);
         self
     }
@@ -1157,7 +1157,7 @@ impl SegmentStationArrays {
         &mut self,
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
-    ) -> Option<&mut BufferedInputConnection> {
+    ) -> Option<&mut InputItemBuffer> {
         self.configs
             .get_mut(station_id.0 as usize)?
             .slots
@@ -1171,7 +1171,7 @@ impl SegmentStationArrays {
         &mut self,
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
-    ) -> Option<&mut BufferedOutputConnection> {
+    ) -> Option<&mut OutputItemBuffer> {
         self.configs
             .get_mut(station_id.0 as usize)?
             .slots
@@ -1190,10 +1190,7 @@ impl SegmentStationArrays {
         from_slot: StationSlotId,
         to_station: SegmentLocalStationId,
         to_slot: StationSlotId,
-    ) -> (
-        Option<&mut BufferedOutputConnection>,
-        Option<&mut BufferedInputConnection>,
-    ) {
+    ) -> (Option<&mut OutputItemBuffer>, Option<&mut InputItemBuffer>) {
         let from_idx = from_station.0 as usize;
         let to_idx = to_station.0 as usize;
 

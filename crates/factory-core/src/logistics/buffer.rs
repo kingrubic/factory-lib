@@ -1,7 +1,32 @@
-//! Buffer trait for unified push/pull operations on item storage.
+//! Buffer types for belt endpoint connections.
+//!
+//! This module provides all buffer types used for connecting belts to factories,
+//! routers, and other components:
+//!
+//! # Buffer Types
+//!
+//! - **StackBuffer**: Single-stack passthrough buffers for routers
+//!   - `InputStackBuffer`: Receives from belts (implements `BeltSink`)
+//!   - `OutputStackBuffer`: Provides to belts (implements `BeltSource`)
+//!
+//! - **ItemBuffer**: Batching accumulators for factories/stations
+//!   - `InputItemBuffer`: Receives from belts, factories pull items (implements `BeltSink`)
+//!   - `OutputItemBuffer`: Factories push items, provides to belts (implements `BeltSource`)
+//!
+//! # Storage
+//!
+//! - `ConnectionBuffer`: Enum wrapper unifying all buffer types for polymorphic access
+//! - `ConnectionBufferArrays`: SoA storage with generational IDs for O(1) access
+//! - `ConnectionBufferId`: Generational ID for safe slot reuse
+//! - `BufferRef`: Reference enum pointing to buffer arrays or direct Storage
 
 use crate::logistics::Stack;
-use factory_types::ItemType;
+use crate::utils::packed_bitmap::PackedBitmap;
+use factory_types::{ItemType, StorageId};
+
+// =============================================================================
+// Traits
+// =============================================================================
 
 /// A buffer that can receive and emit stacks of items.
 ///
@@ -29,9 +54,8 @@ pub trait Buffer {
 
 /// A sink that receives stacks from a belt (belt output endpoint).
 ///
-/// Implementors include `BufferedInputConnection` and `Storage`. This trait
-/// provides a unified interface for belt draining operations, eliminating the
-/// need for match-based dispatch on endpoint types.
+/// Implementors include `InputStackBuffer`, `InputItemBuffer`, and `Storage`.
+/// This trait provides a unified interface for belt draining operations.
 pub trait BeltSink {
     /// Returns how many copies of this stack can be accepted.
     ///
@@ -47,9 +71,8 @@ pub trait BeltSink {
 
 /// A source that provides stacks to a belt (belt input endpoint).
 ///
-/// Implementors include `BufferedOutputConnection` and `Storage`. This trait
-/// provides a unified interface for belt filling operations, eliminating the
-/// need for match-based dispatch on endpoint types.
+/// Implementors include `OutputStackBuffer`, `OutputItemBuffer`, and `Storage`.
+/// This trait provides a unified interface for belt filling operations.
 pub trait BeltSource {
     /// Returns `true` if there are items available to pull.
     fn has_items(&self) -> bool;
@@ -59,4 +82,1495 @@ pub trait BeltSource {
     /// Returns stacks suitable for appending to a belt. Each stack may have
     /// `multiplicity > 1` for efficient batch representation.
     fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack>;
+}
+
+// =============================================================================
+// Stack Buffers (Single-stack passthrough for routers)
+// =============================================================================
+
+/// A single-stack input buffer for router connections.
+///
+/// Receives items from belts and holds them until the router transfers
+/// them to output buffers. Stacks always have `multiplicity=1`.
+///
+/// Implements `BeltSink` only (receives from belts).
+#[derive(Debug, Clone, Default)]
+pub struct InputStackBuffer {
+    stack: Option<Stack>,
+}
+
+impl InputStackBuffer {
+    /// Creates a new empty input stack buffer.
+    pub fn new() -> Self {
+        Self { stack: None }
+    }
+
+    /// Returns true if the buffer is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_none()
+    }
+
+    /// Returns true if the buffer has an item.
+    #[inline]
+    pub fn has_item(&self) -> bool {
+        self.stack.is_some()
+    }
+
+    /// Peeks at the buffered stack without removing it.
+    #[inline]
+    pub fn peek(&self) -> Option<&Stack> {
+        self.stack.as_ref()
+    }
+
+    /// Takes the buffered stack (removes and returns it).
+    #[inline]
+    pub fn take(&mut self) -> Option<Stack> {
+        self.stack.take()
+    }
+
+    /// Puts a stack into the buffer.
+    ///
+    /// Returns `true` if the stack was accepted, `false` if the buffer was already full.
+    /// The stack must have `multiplicity=1` (enforced by assertion in debug builds).
+    pub fn put(&mut self, stack: Stack) -> bool {
+        debug_assert_eq!(
+            stack.multiplicity, 1,
+            "Stack buffers only accept stacks with multiplicity=1"
+        );
+        if self.stack.is_some() {
+            return false;
+        }
+        self.stack = Some(stack);
+        true
+    }
+
+    /// Returns the item type if the buffer has items.
+    #[inline]
+    pub fn item_type(&self) -> Option<ItemType> {
+        self.stack.as_ref().map(|s| s.item_type)
+    }
+
+    /// Returns the item count in the buffer (0 or the stack's item_count).
+    #[inline]
+    pub fn item_count(&self) -> u16 {
+        self.stack.as_ref().map(|s| s.item_count).unwrap_or(0)
+    }
+}
+
+impl BeltSink for InputStackBuffer {
+    fn max_acceptable_stacks(&self, _stack: &Stack) -> u32 {
+        if self.is_empty() { 1 } else { 0 }
+    }
+
+    fn accept_stack(&mut self, stack: &Stack) -> bool {
+        // Create a new stack with multiplicity=1 (stack buffers don't preserve multiplicity)
+        let single_stack = Stack::new(stack.item_type, stack.item_count);
+        self.put(single_stack)
+    }
+}
+
+/// A single-stack output buffer for router connections.
+///
+/// Holds items placed by the router until belts pull them.
+/// Stacks always have `multiplicity=1`.
+///
+/// Implements `BeltSource` only (provides to belts).
+#[derive(Debug, Clone, Default)]
+pub struct OutputStackBuffer {
+    stack: Option<Stack>,
+}
+
+impl OutputStackBuffer {
+    /// Creates a new empty output stack buffer.
+    pub fn new() -> Self {
+        Self { stack: None }
+    }
+
+    /// Returns true if the buffer is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_none()
+    }
+
+    /// Returns true if the buffer has an item.
+    #[inline]
+    pub fn has_item(&self) -> bool {
+        self.stack.is_some()
+    }
+
+    /// Peeks at the buffered stack without removing it.
+    #[inline]
+    pub fn peek(&self) -> Option<&Stack> {
+        self.stack.as_ref()
+    }
+
+    /// Takes the buffered stack (removes and returns it).
+    #[inline]
+    pub fn take(&mut self) -> Option<Stack> {
+        self.stack.take()
+    }
+
+    /// Puts a stack into the buffer.
+    ///
+    /// Returns `true` if the stack was accepted, `false` if the buffer was already full.
+    /// The stack must have `multiplicity=1` (enforced by assertion in debug builds).
+    pub fn put(&mut self, stack: Stack) -> bool {
+        debug_assert_eq!(
+            stack.multiplicity, 1,
+            "Stack buffers only accept stacks with multiplicity=1"
+        );
+        if self.stack.is_some() {
+            return false;
+        }
+        self.stack = Some(stack);
+        true
+    }
+
+    /// Returns the item type if the buffer has items.
+    #[inline]
+    pub fn item_type(&self) -> Option<ItemType> {
+        self.stack.as_ref().map(|s| s.item_type)
+    }
+
+    /// Returns the item count in the buffer (0 or the stack's item_count).
+    #[inline]
+    pub fn item_count(&self) -> u16 {
+        self.stack.as_ref().map(|s| s.item_count).unwrap_or(0)
+    }
+}
+
+impl BeltSource for OutputStackBuffer {
+    fn has_items(&self) -> bool {
+        self.has_item()
+    }
+
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+        if max_stacks == 0 {
+            return Vec::new();
+        }
+        self.take().into_iter().collect()
+    }
+}
+
+// =============================================================================
+// Item Buffers (Batching accumulators for factories/stations)
+// =============================================================================
+
+/// Internal shared state for item buffers.
+/// Both input and output buffers use the same buffering logic.
+#[derive(Debug, Clone)]
+struct ItemBufferState {
+    item_limit: u16,
+    item_filter: Option<Vec<ItemType>>,
+    buffer: Option<Stack>,
+}
+
+impl ItemBufferState {
+    fn new(item_limit: u16, item_filter: Option<Vec<ItemType>>) -> Self {
+        Self {
+            item_limit,
+            item_filter,
+            buffer: None,
+        }
+    }
+
+    fn item_filter(&self) -> Option<&[ItemType]> {
+        self.item_filter.as_deref()
+    }
+
+    fn buffered_item_count(&self) -> u16 {
+        self.buffer
+            .as_ref()
+            .map(|stack| stack.item_count)
+            .unwrap_or(0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buffer.is_none()
+    }
+
+    fn current_item_type(&self) -> Option<ItemType> {
+        self.buffer.as_ref().map(|stack| stack.item_type)
+    }
+
+    fn can_take_item_type(&self, item_type: ItemType) -> bool {
+        if let Some(filter) = &self.item_filter
+            && !filter.contains(&item_type)
+        {
+            return false;
+        }
+
+        if let Some(buffer) = &self.buffer {
+            return buffer.item_type == item_type && buffer.item_count < self.item_limit;
+        }
+
+        true
+    }
+
+    fn can_take_item_count(&self, item_count: u16) -> bool {
+        if let Some(buffer) = &self.buffer {
+            return (buffer.item_count + item_count) <= self.item_limit;
+        }
+
+        item_count <= self.item_limit
+    }
+
+    fn can_accept_stack(&self, stack: &Stack) -> bool {
+        if let Some(filter) = &self.item_filter
+            && !filter.contains(&stack.item_type)
+        {
+            return false;
+        }
+
+        let stack_items = stack.item_count as u32 * stack.multiplicity;
+        if stack_items == 0 {
+            return true;
+        }
+
+        match &self.buffer {
+            None => stack_items <= self.item_limit as u32,
+            Some(existing) => {
+                if existing.item_type != stack.item_type {
+                    return false;
+                }
+
+                let total = existing.item_count as u32 + stack_items;
+                total <= self.item_limit as u32
+            }
+        }
+    }
+
+    fn accept_stack(&mut self, stack: &Stack) -> bool {
+        if !self.can_accept_stack(stack) {
+            return false;
+        }
+
+        let total_items = stack.item_count as u32 * stack.multiplicity;
+        match self.buffer.as_mut() {
+            Some(existing) => {
+                existing.item_count += total_items as u16;
+            }
+            None => {
+                let mut buffer = stack.clone();
+                buffer.item_count = total_items as u16;
+                buffer.multiplicity = 1;
+                self.buffer = Some(buffer);
+            }
+        }
+
+        true
+    }
+
+    fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        if let Some(filter) = &self.item_filter
+            && !filter.contains(&item_type)
+        {
+            return item_count;
+        }
+
+        let buffer = if let Some(buffer) = self.buffer.as_mut() {
+            if buffer.item_type != item_type {
+                return item_count;
+            }
+            buffer
+        } else {
+            self.buffer = Some(Stack {
+                item_type,
+                item_count: 0,
+                multiplicity: 1,
+            });
+            self.buffer.as_mut().expect("buffer just initialized")
+        };
+
+        let current = buffer.item_count;
+        let allowed = self.item_limit - current;
+        let amount_to_add = item_count.min(allowed);
+        buffer.item_count += amount_to_add;
+        item_count - amount_to_add
+    }
+
+    fn dec_item_count(&mut self, item_count: u16) -> u16 {
+        let buffer = if let Some(buffer) = self.buffer.as_mut() {
+            buffer
+        } else {
+            return item_count;
+        };
+
+        let current = buffer.item_count;
+        let amount_to_remove = item_count.min(current);
+        buffer.item_count -= amount_to_remove;
+
+        if buffer.item_count == 0 {
+            self.buffer = None;
+        }
+
+        item_count - amount_to_remove
+    }
+
+    fn max_acceptable_item_count(&self) -> u16 {
+        if let Some(buffer) = &self.buffer {
+            self.item_limit - buffer.item_count
+        } else {
+            self.item_limit
+        }
+    }
+
+    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        if stack.multiplicity != 1 {
+            return 0;
+        }
+
+        if let Some(filter) = &self.item_filter
+            && !filter.contains(&stack.item_type)
+        {
+            return 0;
+        }
+
+        let per_stack_items = stack.item_count as u32;
+        if per_stack_items == 0 {
+            return u32::MAX;
+        }
+
+        match &self.buffer {
+            None => {
+                let limit = self.item_limit as u32;
+                if per_stack_items > limit {
+                    0
+                } else {
+                    limit / per_stack_items
+                }
+            }
+            Some(existing) => {
+                if existing.item_type != stack.item_type {
+                    return 0;
+                }
+
+                let limit = self.item_limit as u32;
+                if existing.item_count as u32 >= limit {
+                    return 0;
+                }
+
+                let remaining = limit - existing.item_count as u32;
+                remaining / per_stack_items
+            }
+        }
+    }
+}
+
+/// A batching input buffer for factory/station inputs.
+///
+/// Receives items from belts and accumulates them until factories
+/// pull them for production. Implements `BeltSink` only.
+#[derive(Debug, Clone)]
+pub struct InputItemBuffer {
+    state: ItemBufferState,
+}
+
+impl InputItemBuffer {
+    pub fn new(item_limit: u16, item_filter: Option<Vec<ItemType>>) -> Self {
+        Self {
+            state: ItemBufferState::new(item_limit, item_filter),
+        }
+    }
+
+    /// Returns the buffered stack if any. Used for serialization.
+    pub fn buffer(&self) -> Option<&Stack> {
+        self.state.buffer.as_ref()
+    }
+
+    /// Creates a buffer with a pre-populated buffer. Used for deserialization.
+    pub fn with_buffer(
+        item_limit: u16,
+        item_filter: Option<Vec<ItemType>>,
+        buffer: Option<Stack>,
+    ) -> Self {
+        let mut conn = Self::new(item_limit, item_filter);
+        conn.state.buffer = buffer;
+        conn
+    }
+
+    /// Returns the maximum number of items this buffer can hold.
+    pub fn item_limit(&self) -> u16 {
+        self.state.item_limit
+    }
+
+    /// Returns the item filter, if any.
+    pub fn item_filter(&self) -> Option<&[ItemType]> {
+        self.state.item_filter()
+    }
+
+    /// Sets the item filter.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+        self.state.item_filter = filter;
+    }
+
+    /// Returns the number of items currently buffered.
+    pub fn buffered_item_count(&self) -> u16 {
+        self.state.buffered_item_count()
+    }
+
+    /// Returns true if the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    /// Returns the item type currently in the buffer, if any.
+    pub fn current_item_type(&self) -> Option<ItemType> {
+        self.state.current_item_type()
+    }
+
+    /// Returns true if this buffer can accept items of the given type.
+    pub fn can_take_item_type(&self, item_type: ItemType) -> bool {
+        self.state.can_take_item_type(item_type)
+    }
+
+    /// Returns true if this buffer can accept the given number of items.
+    pub fn can_take_item_count(&self, item_count: u16) -> bool {
+        self.state.can_take_item_count(item_count)
+    }
+
+    /// Returns true if this buffer can accept the entire stack.
+    pub fn can_accept_stack(&self, stack: &Stack) -> bool {
+        self.state.can_accept_stack(stack)
+    }
+
+    /// Accepts a stack into the buffer. Returns true if successful.
+    pub fn accept_stack(&mut self, stack: &Stack) -> bool {
+        self.state.accept_stack(stack)
+    }
+
+    /// Adds items to the buffer. Returns the number of items that couldn't fit.
+    pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
+    }
+
+    /// Removes items from the buffer. Returns the number of items that couldn't be removed.
+    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
+        self.state.dec_item_count(item_count)
+    }
+
+    /// Returns the maximum number of items that can be added.
+    pub fn max_acceptable_item_count(&self) -> u16 {
+        self.state.max_acceptable_item_count()
+    }
+
+    /// Returns the maximum number of stacks that can be accepted.
+    pub fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        self.state.max_acceptable_stacks(stack)
+    }
+}
+
+impl Buffer for InputItemBuffer {
+    fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
+    }
+
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+        if max_stacks == 0 || stack_size == 0 {
+            return Vec::new();
+        }
+
+        let mut result = Vec::new();
+        let mut stacks_remaining = max_stacks;
+
+        while stacks_remaining > 0 {
+            let available = self.state.buffered_item_count();
+            if available == 0 {
+                break;
+            }
+
+            let item_type = match self.state.current_item_type() {
+                Some(t) => t,
+                None => break,
+            };
+
+            let to_take = available.min(stack_size);
+            let leftover = self.state.dec_item_count(to_take);
+            let taken = to_take - leftover;
+
+            if taken > 0 {
+                result.push(Stack {
+                    item_type,
+                    item_count: taken,
+                    multiplicity: 1,
+                });
+                stacks_remaining -= 1;
+            } else {
+                break;
+            }
+        }
+
+        result
+    }
+}
+
+impl BeltSink for InputItemBuffer {
+    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        self.state.max_acceptable_stacks(stack)
+    }
+
+    fn accept_stack(&mut self, stack: &Stack) -> bool {
+        self.state.accept_stack(stack)
+    }
+}
+
+/// A batching output buffer for factory/station outputs.
+///
+/// Factories push items here, and belts pull them for transport.
+/// Implements `BeltSource` only.
+#[derive(Debug, Clone)]
+pub struct OutputItemBuffer {
+    state: ItemBufferState,
+    output_stack_size: u16,
+}
+
+impl OutputItemBuffer {
+    pub fn new(
+        item_limit: u16,
+        output_stack_size: u16,
+        item_filter: Option<Vec<ItemType>>,
+    ) -> Self {
+        debug_assert!(output_stack_size > 0, "output stack size must be non-zero");
+
+        Self {
+            state: ItemBufferState::new(item_limit, item_filter),
+            output_stack_size,
+        }
+    }
+
+    pub fn output_stack_size(&self) -> u16 {
+        self.output_stack_size
+    }
+
+    /// Returns the buffered stack if any. Used for serialization.
+    pub fn buffer(&self) -> Option<&Stack> {
+        self.state.buffer.as_ref()
+    }
+
+    /// Creates a buffer with a pre-populated buffer. Used for deserialization.
+    pub fn with_buffer(
+        item_limit: u16,
+        output_stack_size: u16,
+        item_filter: Option<Vec<ItemType>>,
+        buffer: Option<Stack>,
+    ) -> Self {
+        let mut conn = Self::new(item_limit, output_stack_size, item_filter);
+        conn.state.buffer = buffer;
+        conn
+    }
+
+    /// Takes a single output stack from the buffer.
+    ///
+    /// This is a simplified version of `take_output_batch` for the common case
+    /// where only one stack is needed. Returns full stack if available, otherwise partial.
+    pub fn take_output_stack(&mut self) -> Option<Stack> {
+        self.take_output_batch(1)
+            .and_then(|b| b.full_stack.or(b.partial_stack))
+    }
+
+    pub fn take_output_batch(&mut self, max_stacks: u32) -> Option<OutputBatch> {
+        if max_stacks == 0 {
+            return None;
+        }
+
+        let buffer = self.state.buffer.as_ref()?;
+        if buffer.item_count == 0 {
+            return None;
+        }
+
+        let output_size = self.output_stack_size as u32;
+        let mut items_available = buffer.item_count as u32;
+        let mut slots_remaining = max_stacks;
+
+        let mut full_stack_count = 0u32;
+        if output_size > 0 {
+            let possible_full = items_available / output_size;
+            full_stack_count = possible_full.min(slots_remaining);
+            items_available -= full_stack_count * output_size;
+            slots_remaining -= full_stack_count;
+        }
+
+        let mut partial_stack_items = 0u16;
+        if slots_remaining > 0 && items_available > 0 {
+            partial_stack_items = items_available as u16;
+        }
+
+        if full_stack_count == 0 && partial_stack_items == 0 {
+            return None;
+        }
+
+        let consumed_items = (full_stack_count * output_size) + partial_stack_items as u32;
+
+        let full_stack = if full_stack_count > 0 {
+            Some(Stack {
+                item_type: buffer.item_type,
+                item_count: self.output_stack_size,
+                multiplicity: full_stack_count,
+            })
+        } else {
+            None
+        };
+
+        let partial_stack = if partial_stack_items > 0 {
+            Some(Stack {
+                item_type: buffer.item_type,
+                item_count: partial_stack_items,
+                multiplicity: 1,
+            })
+        } else {
+            None
+        };
+
+        let remaining = buffer.item_count as u32 - consumed_items;
+        if remaining == 0 {
+            self.state.buffer = None;
+        } else if let Some(existing) = self.state.buffer.as_mut() {
+            existing.item_count = remaining as u16;
+        }
+
+        Some(OutputBatch {
+            full_stack,
+            partial_stack,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn peek_next_output(&self) -> Option<Stack> {
+        let buffer = self.state.buffer.as_ref()?;
+        let count = buffer.item_count.min(self.output_stack_size);
+
+        if count == 0 {
+            return None;
+        }
+
+        Some(Stack {
+            item_type: buffer.item_type,
+            item_count: count,
+            multiplicity: 1,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn take_next_output(&mut self) -> Option<Stack> {
+        let count;
+        {
+            let buffer = self.state.buffer.as_ref()?;
+            if buffer.item_count == 0 {
+                return None;
+            }
+            count = buffer.item_count.min(self.output_stack_size);
+        }
+
+        let mut buffer = self.state.buffer.take().expect("buffer existed");
+        let emitted = Stack {
+            item_type: buffer.item_type,
+            item_count: count,
+            multiplicity: 1,
+        };
+
+        buffer.item_count -= count;
+        if buffer.item_count > 0 {
+            buffer.multiplicity = 1;
+            self.state.buffer = Some(buffer);
+        }
+
+        Some(emitted)
+    }
+
+    /// Returns the maximum number of items this buffer can hold.
+    pub fn item_limit(&self) -> u16 {
+        self.state.item_limit
+    }
+
+    /// Returns the item filter, if any.
+    pub fn item_filter(&self) -> Option<&[ItemType]> {
+        self.state.item_filter()
+    }
+
+    /// Sets the item filter.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+        self.state.item_filter = filter;
+    }
+
+    /// Returns the number of items currently buffered.
+    pub fn buffered_item_count(&self) -> u16 {
+        self.state.buffered_item_count()
+    }
+
+    /// Returns true if the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    /// Returns the item type currently in the buffer, if any.
+    pub fn current_item_type(&self) -> Option<ItemType> {
+        self.state.current_item_type()
+    }
+
+    /// Returns true if this buffer can accept items of the given type.
+    pub fn can_take_item_type(&self, item_type: ItemType) -> bool {
+        self.state.can_take_item_type(item_type)
+    }
+
+    /// Returns true if this buffer can accept the given number of items.
+    pub fn can_take_item_count(&self, item_count: u16) -> bool {
+        self.state.can_take_item_count(item_count)
+    }
+
+    /// Returns true if this buffer can accept the entire stack.
+    pub fn can_accept_stack(&self, stack: &Stack) -> bool {
+        self.state.can_accept_stack(stack)
+    }
+
+    /// Accepts a stack into the buffer. Returns true if successful.
+    pub fn accept_stack(&mut self, stack: &Stack) -> bool {
+        self.state.accept_stack(stack)
+    }
+
+    /// Adds items to the buffer. Returns the number of items that couldn't fit.
+    pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
+    }
+
+    /// Removes items from the buffer. Returns the number of items that couldn't be removed.
+    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
+        self.state.dec_item_count(item_count)
+    }
+
+    /// Returns the maximum number of items that can be added.
+    pub fn max_acceptable_item_count(&self) -> u16 {
+        self.state.max_acceptable_item_count()
+    }
+
+    /// Returns the maximum number of stacks that can be accepted.
+    pub fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        self.state.max_acceptable_stacks(stack)
+    }
+}
+
+impl Buffer for OutputItemBuffer {
+    fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
+    }
+
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+        if max_stacks == 0 || stack_size == 0 {
+            return Vec::new();
+        }
+
+        let mut result = Vec::new();
+        let mut stacks_remaining = max_stacks;
+
+        // Use the configured output_stack_size, but cap at requested stack_size
+        let effective_stack_size = self.output_stack_size.min(stack_size);
+
+        while stacks_remaining > 0 {
+            let available = self.state.buffered_item_count();
+            if available == 0 {
+                break;
+            }
+
+            let item_type = match self.state.current_item_type() {
+                Some(t) => t,
+                None => break,
+            };
+
+            let to_take = available.min(effective_stack_size);
+            let leftover = self.state.dec_item_count(to_take);
+            let taken = to_take - leftover;
+
+            if taken > 0 {
+                result.push(Stack {
+                    item_type,
+                    item_count: taken,
+                    multiplicity: 1,
+                });
+                stacks_remaining -= 1;
+            } else {
+                break;
+            }
+        }
+
+        result
+    }
+}
+
+impl BeltSource for OutputItemBuffer {
+    fn has_items(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+        match self.take_output_batch(max_stacks) {
+            None => Vec::new(),
+            Some(batch) => {
+                let mut result = Vec::with_capacity(2);
+                if let Some(full) = batch.full_stack {
+                    result.push(full);
+                }
+                if let Some(partial) = batch.partial_stack {
+                    result.push(partial);
+                }
+                result
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputBatch {
+    pub full_stack: Option<Stack>,
+    pub partial_stack: Option<Stack>,
+}
+
+impl OutputBatch {
+    pub fn num_stacks(&self) -> u32 {
+        let mut used = 0;
+        if let Some(full) = &self.full_stack {
+            used += full.multiplicity;
+        }
+        if self.partial_stack.is_some() {
+            used += 1;
+        }
+        used
+    }
+}
+
+// =============================================================================
+// Connection Buffer Storage
+// =============================================================================
+
+/// Unique identifier for a connection buffer in the buffer arrays.
+///
+/// Uses generational indexing for safe slot reuse after removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ConnectionBufferId {
+    /// Slot index into the buffer arrays.
+    pub index: u32,
+    /// Generation counter for stale ID detection.
+    pub generation: u32,
+}
+
+impl ConnectionBufferId {
+    /// Creates a new buffer ID.
+    pub fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    /// Returns the index as usize for array access.
+    #[inline]
+    pub fn idx(&self) -> usize {
+        self.index as usize
+    }
+}
+
+/// Reference to a belt endpoint buffer.
+///
+/// Either points to the connection buffer arrays or to a Storage (special case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferRef {
+    /// Buffer in the connection buffer arrays.
+    Buffer(ConnectionBufferId),
+    /// Storage acting directly as source/sink (no buffer).
+    Storage(StorageId),
+}
+
+/// Unified connection buffer enum supporting all buffer semantics.
+///
+/// Four variants for different use cases with compile-time direction enforcement:
+/// - `InputStack`: Single-stack passthrough input (BeltSink only)
+/// - `OutputStack`: Single-stack passthrough output (BeltSource only)
+/// - `InputItem`: Batching input with item limit (BeltSink only)
+/// - `OutputItem`: Batching output with output stack size (BeltSource only)
+#[derive(Debug, Clone)]
+pub enum ConnectionBuffer {
+    /// Router input buffer: single-stack passthrough, BeltSink only.
+    InputStack(InputStackBuffer),
+    /// Router output buffer: single-stack passthrough, BeltSource only.
+    OutputStack(OutputStackBuffer),
+    /// Factory/station input: batching accumulator, BeltSink only.
+    InputItem(InputItemBuffer),
+    /// Factory/station output: batching with output stack size, BeltSource only.
+    OutputItem(OutputItemBuffer),
+}
+
+impl ConnectionBuffer {
+    /// Creates a new router input (passthrough) buffer.
+    pub fn input_stack() -> Self {
+        Self::InputStack(InputStackBuffer::new())
+    }
+
+    /// Creates a new router output (passthrough) buffer.
+    pub fn output_stack() -> Self {
+        Self::OutputStack(OutputStackBuffer::new())
+    }
+
+    /// Creates a new input (batching sink) buffer.
+    pub fn input_item(item_limit: u16, item_filter: Option<Vec<ItemType>>) -> Self {
+        Self::InputItem(InputItemBuffer::new(item_limit, item_filter))
+    }
+
+    /// Creates a new output (batching source) buffer.
+    pub fn output_item(
+        item_limit: u16,
+        output_stack_size: u16,
+        item_filter: Option<Vec<ItemType>>,
+    ) -> Self {
+        Self::OutputItem(OutputItemBuffer::new(
+            item_limit,
+            output_stack_size,
+            item_filter,
+        ))
+    }
+
+    /// Returns true if this buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::InputStack(b) => b.is_empty(),
+            Self::OutputStack(b) => b.is_empty(),
+            Self::InputItem(b) => b.is_empty(),
+            Self::OutputItem(b) => b.is_empty(),
+        }
+    }
+
+    /// Returns the inner input stack buffer if this is the InputStack variant.
+    pub fn as_input_stack(&self) -> Option<&InputStackBuffer> {
+        match self {
+            Self::InputStack(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner input stack buffer mutably if this is the InputStack variant.
+    pub fn as_input_stack_mut(&mut self) -> Option<&mut InputStackBuffer> {
+        match self {
+            Self::InputStack(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner output stack buffer if this is the OutputStack variant.
+    pub fn as_output_stack(&self) -> Option<&OutputStackBuffer> {
+        match self {
+            Self::OutputStack(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner output stack buffer mutably if this is the OutputStack variant.
+    pub fn as_output_stack_mut(&mut self) -> Option<&mut OutputStackBuffer> {
+        match self {
+            Self::OutputStack(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner input item buffer if this is the InputItem variant.
+    pub fn as_input_item(&self) -> Option<&InputItemBuffer> {
+        match self {
+            Self::InputItem(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner input item buffer mutably if this is the InputItem variant.
+    pub fn as_input_item_mut(&mut self) -> Option<&mut InputItemBuffer> {
+        match self {
+            Self::InputItem(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner output item buffer if this is the OutputItem variant.
+    pub fn as_output_item(&self) -> Option<&OutputItemBuffer> {
+        match self {
+            Self::OutputItem(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner output item buffer mutably if this is the OutputItem variant.
+    pub fn as_output_item_mut(&mut self) -> Option<&mut OutputItemBuffer> {
+        match self {
+            Self::OutputItem(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+impl BeltSink for ConnectionBuffer {
+    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+        match self {
+            Self::InputStack(b) => b.max_acceptable_stacks(stack),
+            Self::InputItem(b) => b.max_acceptable_stacks(stack),
+            // Output buffers are not sinks
+            Self::OutputStack(_) | Self::OutputItem(_) => 0,
+        }
+    }
+
+    fn accept_stack(&mut self, stack: &Stack) -> bool {
+        match self {
+            Self::InputStack(b) => b.accept_stack(stack),
+            Self::InputItem(b) => b.accept_stack(stack),
+            // Output buffers are not sinks
+            Self::OutputStack(_) | Self::OutputItem(_) => false,
+        }
+    }
+}
+
+impl BeltSource for ConnectionBuffer {
+    fn has_items(&self) -> bool {
+        match self {
+            Self::OutputStack(b) => b.has_items(),
+            Self::OutputItem(b) => b.has_items(),
+            // Input buffers are not sources
+            Self::InputStack(_) | Self::InputItem(_) => false,
+        }
+    }
+
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+        match self {
+            Self::OutputStack(b) => b.pull_for_belt(max_stacks),
+            Self::OutputItem(b) => b.pull_for_belt(max_stacks),
+            // Input buffers are not sources
+            Self::InputStack(_) | Self::InputItem(_) => Vec::new(),
+        }
+    }
+}
+
+/// SoA storage for all connection buffers in a segment.
+///
+/// Provides O(1) buffer access by ID, enabling simplified endpoint resolution
+/// and future parallel belt execution.
+#[derive(Debug, Clone)]
+pub struct ConnectionBufferArrays {
+    /// The actual buffer storage.
+    buffers: Vec<ConnectionBuffer>,
+    /// Generation counter per slot for stale ID detection.
+    generations: Vec<u32>,
+    /// Bitmap tracking which slots are alive.
+    is_alive: PackedBitmap,
+    /// Free list for slot reuse.
+    free_list: Vec<u32>,
+}
+
+impl Default for ConnectionBufferArrays {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConnectionBufferArrays {
+    /// Creates an empty buffer arrays storage.
+    pub fn new() -> Self {
+        Self {
+            buffers: Vec::new(),
+            generations: Vec::new(),
+            is_alive: PackedBitmap::new(0),
+            free_list: Vec::new(),
+        }
+    }
+
+    /// Creates buffer arrays with pre-allocated capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buffers: Vec::with_capacity(capacity),
+            generations: Vec::with_capacity(capacity),
+            is_alive: PackedBitmap::new(capacity),
+            free_list: Vec::new(),
+        }
+    }
+
+    /// Returns the number of live buffers.
+    pub fn len(&self) -> usize {
+        self.buffers.len() - self.free_list.len()
+    }
+
+    /// Returns true if there are no live buffers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Allocates a new buffer and returns its ID.
+    pub fn allocate(&mut self, buffer: ConnectionBuffer) -> ConnectionBufferId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.buffers[idx] = buffer;
+            self.is_alive.set(idx);
+            ConnectionBufferId::new(reuse_idx, generation)
+        } else {
+            let idx = self.buffers.len();
+            self.buffers.push(buffer);
+            self.generations.push(0);
+            // Resize bitmap to accommodate new index
+            if idx >= self.is_alive.len() {
+                self.is_alive.resize(idx + 1);
+            }
+            self.is_alive.set(idx);
+            ConnectionBufferId::new(idx as u32, 0)
+        }
+    }
+
+    /// Allocates a router input (passthrough) buffer.
+    pub fn allocate_input_stack(&mut self) -> ConnectionBufferId {
+        self.allocate(ConnectionBuffer::input_stack())
+    }
+
+    /// Allocates a router output (passthrough) buffer.
+    pub fn allocate_output_stack(&mut self) -> ConnectionBufferId {
+        self.allocate(ConnectionBuffer::output_stack())
+    }
+
+    /// Allocates an input (batching sink) buffer.
+    pub fn allocate_input_item(
+        &mut self,
+        item_limit: u16,
+        item_filter: Option<Vec<ItemType>>,
+    ) -> ConnectionBufferId {
+        self.allocate(ConnectionBuffer::input_item(item_limit, item_filter))
+    }
+
+    /// Allocates an output (batching source) buffer.
+    pub fn allocate_output_item(
+        &mut self,
+        item_limit: u16,
+        output_stack_size: u16,
+        item_filter: Option<Vec<ItemType>>,
+    ) -> ConnectionBufferId {
+        self.allocate(ConnectionBuffer::output_item(
+            item_limit,
+            output_stack_size,
+            item_filter,
+        ))
+    }
+
+    /// Removes a buffer by ID. Returns true if it was removed.
+    pub fn remove(&mut self, id: ConnectionBufferId) -> bool {
+        let idx = id.idx();
+        if idx >= self.buffers.len() {
+            return false;
+        }
+        if !self.is_alive.get(idx) || self.generations[idx] != id.generation {
+            return false;
+        }
+
+        self.is_alive.clear_bit(idx);
+        self.free_list.push(id.index);
+        true
+    }
+
+    /// Returns true if the buffer ID is valid and alive.
+    pub fn is_valid(&self, id: ConnectionBufferId) -> bool {
+        let idx = id.idx();
+        idx < self.buffers.len() && self.is_alive.get(idx) && self.generations[idx] == id.generation
+    }
+
+    /// Gets an immutable reference to a buffer by ID.
+    pub fn get(&self, id: ConnectionBufferId) -> Option<&ConnectionBuffer> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        self.buffers.get(id.idx())
+    }
+
+    /// Gets a mutable reference to a buffer by ID.
+    pub fn get_mut(&mut self, id: ConnectionBufferId) -> Option<&mut ConnectionBuffer> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        self.buffers.get_mut(id.idx())
+    }
+
+    /// Gets a mutable reference to a buffer as a BeltSink.
+    pub fn sink_mut(&mut self, id: ConnectionBufferId) -> Option<&mut dyn BeltSink> {
+        self.get_mut(id).map(|b| b as &mut dyn BeltSink)
+    }
+
+    /// Gets a mutable reference to a buffer as a BeltSource.
+    pub fn source_mut(&mut self, id: ConnectionBufferId) -> Option<&mut dyn BeltSource> {
+        self.get_mut(id).map(|b| b as &mut dyn BeltSource)
+    }
+
+    /// Gets mutable references to two distinct buffers simultaneously.
+    ///
+    /// Returns (None, None) if the IDs are the same or either is invalid.
+    /// This is safe because we verify the indices are distinct before borrowing.
+    pub fn get_pair_mut(
+        &mut self,
+        id1: ConnectionBufferId,
+        id2: ConnectionBufferId,
+    ) -> (Option<&mut ConnectionBuffer>, Option<&mut ConnectionBuffer>) {
+        // Same ID = can't borrow twice
+        if id1.index == id2.index {
+            return (None, None);
+        }
+
+        // Check validity using indices directly to avoid borrow issues
+        let idx1 = id1.idx();
+        let idx2 = id2.idx();
+
+        let valid1 = idx1 < self.buffers.len()
+            && self.is_alive.get(idx1)
+            && self.generations[idx1] == id1.generation;
+        let valid2 = idx2 < self.buffers.len()
+            && self.is_alive.get(idx2)
+            && self.generations[idx2] == id2.generation;
+
+        if !valid1 || !valid2 {
+            return (None, None);
+        }
+
+        // Both valid and distinct - use split_at_mut for safe simultaneous access
+        if idx1 < idx2 {
+            let (left, right) = self.buffers.split_at_mut(idx2);
+            (Some(&mut left[idx1]), Some(&mut right[0]))
+        } else {
+            let (left, right) = self.buffers.split_at_mut(idx1);
+            (Some(&mut right[0]), Some(&mut left[idx2]))
+        }
+    }
+
+    /// Iterates over all live buffer IDs.
+    pub fn iter_ids(&self) -> impl Iterator<Item = ConnectionBufferId> + '_ {
+        self.is_alive
+            .iter_set_bits()
+            .map(|idx| ConnectionBufferId::new(idx as u32, self.generations[idx]))
+    }
+
+    /// Returns the total capacity (including dead slots).
+    pub fn capacity(&self) -> usize {
+        self.buffers.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stack(item_type: u16, count: u16) -> Stack {
+        Stack::new(item_type, count)
+    }
+
+    // === InputItemBuffer tests ===
+
+    #[test]
+    fn accept_stack_respects_limit_and_type_for_input() {
+        let mut buffer = InputItemBuffer::new(10, None);
+
+        let stack_a = sample_stack(1, 6);
+        let stack_a_small = sample_stack(1, 4);
+        let stack_b = sample_stack(2, 1);
+
+        assert!(buffer.accept_stack(&stack_a));
+        assert_eq!(buffer.buffered_item_count(), 6);
+
+        assert!(buffer.accept_stack(&stack_a_small));
+        assert_eq!(buffer.buffered_item_count(), 10);
+
+        assert!(!buffer.accept_stack(&sample_stack(1, 1)));
+        assert!(!buffer.accept_stack(&stack_b));
+    }
+
+    #[test]
+    fn item_filter_blocks_disallowed_items_for_output() {
+        let mut buffer = OutputItemBuffer::new(5, 3, Some(vec![1]));
+
+        assert!(buffer.accept_stack(&sample_stack(1, 2)));
+        assert_eq!(buffer.buffered_item_count(), 2);
+        assert!(!buffer.accept_stack(&sample_stack(2, 1)));
+    }
+
+    #[test]
+    fn inc_item_count_respects_item_filter() {
+        let mut buffer = InputItemBuffer::new(5, Some(vec![1]));
+
+        let leftover = buffer.inc_item_count(2, 3);
+        assert_eq!(leftover, 3);
+        assert_eq!(buffer.buffered_item_count(), 0);
+    }
+
+    #[test]
+    fn can_take_item_type_considers_existing_buffer_type_with_filter() {
+        let mut buffer = OutputItemBuffer::new(5, 3, Some(vec![1, 2]));
+        buffer.inc_item_count(1, 2);
+
+        assert!(!buffer.can_take_item_type(2));
+        assert!(buffer.can_take_item_type(1));
+    }
+
+    #[test]
+    fn accept_stack_counts_multiplicity() {
+        let mut buffer = InputItemBuffer::new(10, None);
+        let mut stack = sample_stack(1, 2);
+        stack.multiplicity = 3;
+
+        assert!(buffer.accept_stack(&stack));
+        assert_eq!(buffer.buffered_item_count(), 6);
+    }
+
+    #[test]
+    fn taking_output_consumes_items() {
+        let mut buffer = OutputItemBuffer::new(6, 2, None);
+        assert!(buffer.accept_stack(&sample_stack(3, 5)));
+
+        let first = buffer.take_next_output().expect("stack available");
+        assert_eq!(first.item_type, 3);
+        assert_eq!(first.item_count, 2);
+        assert_eq!(buffer.buffered_item_count(), 3);
+
+        let second = buffer.take_next_output().expect("stack available");
+        assert_eq!(second.item_count, 2);
+        assert_eq!(buffer.buffered_item_count(), 1);
+
+        let third = buffer.take_next_output().expect("stack available");
+        assert_eq!(third.item_count, 1);
+        assert!(buffer.is_empty());
+    }
+
+    // === ConnectionBufferArrays tests ===
+
+    #[test]
+    fn allocate_and_access_buffers() {
+        let mut buffers = ConnectionBufferArrays::new();
+
+        let input_stack_id = buffers.allocate_input_stack();
+        let output_stack_id = buffers.allocate_output_stack();
+        let input_item_id = buffers.allocate_input_item(10, None);
+        let output_item_id = buffers.allocate_output_item(10, 5, None);
+
+        assert_eq!(buffers.len(), 4);
+        assert!(buffers.is_valid(input_stack_id));
+        assert!(buffers.is_valid(output_stack_id));
+        assert!(buffers.is_valid(input_item_id));
+        assert!(buffers.is_valid(output_item_id));
+
+        // Check variants
+        assert!(
+            buffers
+                .get(input_stack_id)
+                .unwrap()
+                .as_input_stack()
+                .is_some()
+        );
+        assert!(
+            buffers
+                .get(output_stack_id)
+                .unwrap()
+                .as_output_stack()
+                .is_some()
+        );
+        assert!(
+            buffers
+                .get(input_item_id)
+                .unwrap()
+                .as_input_item()
+                .is_some()
+        );
+        assert!(
+            buffers
+                .get(output_item_id)
+                .unwrap()
+                .as_output_item()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn remove_and_reuse_slots() {
+        let mut buffers = ConnectionBufferArrays::new();
+
+        let id1 = buffers.allocate_input_stack();
+        let id2 = buffers.allocate_input_stack();
+        assert_eq!(buffers.len(), 2);
+
+        // Remove first
+        assert!(buffers.remove(id1));
+        assert_eq!(buffers.len(), 1);
+        assert!(!buffers.is_valid(id1));
+        assert!(buffers.is_valid(id2));
+
+        // Allocate reuses slot
+        let id3 = buffers.allocate_input_stack();
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(id3.index, id1.index);
+        assert_ne!(id3.generation, id1.generation);
+
+        // Old ID still invalid
+        assert!(!buffers.is_valid(id1));
+        assert!(buffers.is_valid(id3));
+    }
+
+    #[test]
+    fn get_pair_mut_distinct_indices() {
+        let mut buffers = ConnectionBufferArrays::new();
+
+        let id1 = buffers.allocate_input_stack();
+        let id2 = buffers.allocate_input_item(10, None);
+
+        let (buf1, buf2) = buffers.get_pair_mut(id1, id2);
+        assert!(buf1.is_some());
+        assert!(buf2.is_some());
+    }
+
+    #[test]
+    fn get_pair_mut_same_index_returns_none() {
+        let mut buffers = ConnectionBufferArrays::new();
+
+        let id1 = buffers.allocate_input_stack();
+
+        let (buf1, buf2) = buffers.get_pair_mut(id1, id1);
+        assert!(buf1.is_none());
+        assert!(buf2.is_none());
+    }
+
+    #[test]
+    fn belt_sink_source_dispatch() {
+        let mut buffers = ConnectionBufferArrays::new();
+
+        // InputStack works as sink only
+        let input_stack_id = buffers.allocate_input_stack();
+        {
+            let buf = buffers.get_mut(input_stack_id).unwrap();
+            let stack = Stack::new(1, 5);
+            assert_eq!(buf.max_acceptable_stacks(&stack), 1);
+            assert!(buf.accept_stack(&stack));
+            // has_items returns false for inputs (not a source)
+            assert!(!buf.has_items());
+        }
+
+        // OutputStack works as source only
+        let output_stack_id = buffers.allocate_output_stack();
+        {
+            let buf = buffers.get_mut(output_stack_id).unwrap();
+            let stack = Stack::new(1, 5);
+            // max_acceptable_stacks returns 0 for output (not a sink)
+            assert_eq!(buf.max_acceptable_stacks(&stack), 0);
+            // Put directly via the inner type
+            buf.as_output_stack_mut().unwrap().put(stack);
+            assert!(buf.has_items());
+        }
+
+        // InputItem works as sink only
+        let input_item_id = buffers.allocate_input_item(10, None);
+        {
+            let buf = buffers.get_mut(input_item_id).unwrap();
+            let stack = Stack::new(1, 5);
+            assert!(buf.max_acceptable_stacks(&stack) > 0);
+            assert!(buf.accept_stack(&stack));
+            // has_items returns false for inputs (not a source)
+            assert!(!buf.has_items());
+        }
+
+        // OutputItem works as source only
+        let output_item_id = buffers.allocate_output_item(10, 5, None);
+        {
+            let buf = buffers.get_mut(output_item_id).unwrap();
+            let stack = Stack::new(1, 5);
+            // max_acceptable_stacks returns 0 for output (not a sink)
+            assert_eq!(buf.max_acceptable_stacks(&stack), 0);
+        }
+    }
 }

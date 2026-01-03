@@ -132,10 +132,10 @@ fn build_factory_to_factory_segment(network_id: PowerNetworkId) -> Segment {
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
-    let src_out = pool.allocate_output(50, 1, None);
-    let proc_in = pool.allocate_input(50, None);
-    let proc_out = pool.allocate_output(50, 1, None);
-    let sink_in = pool.allocate_input(50, None);
+    let src_out = pool.allocate_output_item(50, 1, None);
+    let proc_in = pool.allocate_input_item(50, None);
+    let proc_out = pool.allocate_output_item(50, 1, None);
+    let sink_in = pool.allocate_input_item(50, None);
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(source, vec![src_out]);
@@ -284,9 +284,9 @@ fn build_source_processor_storage_segment(network_id: PowerNetworkId) -> Segment
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
-    let src_out = pool.allocate_output(50, 1, None);
-    let proc_in = pool.allocate_input(50, None);
-    let proc_out = pool.allocate_output(50, 1, None);
+    let src_out = pool.allocate_output_item(50, 1, None);
+    let proc_in = pool.allocate_input_item(50, None);
+    let proc_out = pool.allocate_output_item(50, 1, None);
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(source, vec![src_out]);
@@ -433,9 +433,9 @@ fn build_production_chain_segment(network_id: PowerNetworkId) -> Segment {
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
-    let src_out = pool.allocate_output(50, 1, None);
-    let proc_in = pool.allocate_input(50, None);
-    let proc_out = pool.allocate_output(50, 1, None);
+    let src_out = pool.allocate_output_item(50, 1, None);
+    let proc_in = pool.allocate_input_item(50, None);
+    let proc_out = pool.allocate_output_item(50, 1, None);
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(source, vec![src_out]);
@@ -591,12 +591,12 @@ fn compiled_mode_with_multiple_exit_factories() {
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
-    let src1_out = pool.allocate_output(50, 1, None);
-    let proc1_in = pool.allocate_input(50, None);
-    let proc1_out = pool.allocate_output(50, 1, None);
-    let src2_out = pool.allocate_output(50, 1, None);
-    let proc2_in = pool.allocate_input(50, None);
-    let proc2_out = pool.allocate_output(50, 1, None);
+    let src1_out = pool.allocate_output_item(50, 1, None);
+    let proc1_in = pool.allocate_input_item(50, None);
+    let proc1_out = pool.allocate_output_item(50, 1, None);
+    let src2_out = pool.allocate_output_item(50, 1, None);
+    let proc2_in = pool.allocate_input_item(50, None);
+    let proc2_out = pool.allocate_output_item(50, 1, None);
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(source1, vec![src1_out]);
@@ -705,12 +705,12 @@ fn compiled_mode_with_multiple_exit_factories() {
 
     // Allocate real buffers in the pool
     let mut pool2 = ConnectionBufferArrays::new();
-    let src1_out_2 = pool2.allocate_output(50, 1, None);
-    let proc1_in_2 = pool2.allocate_input(50, None);
-    let proc1_out_2 = pool2.allocate_output(50, 1, None);
-    let src2_out_2 = pool2.allocate_output(50, 1, None);
-    let proc2_in_2 = pool2.allocate_input(50, None);
-    let proc2_out_2 = pool2.allocate_output(50, 1, None);
+    let src1_out_2 = pool2.allocate_output_item(50, 1, None);
+    let proc1_in_2 = pool2.allocate_input_item(50, None);
+    let proc1_out_2 = pool2.allocate_output_item(50, 1, None);
+    let src2_out_2 = pool2.allocate_output_item(50, 1, None);
+    let proc2_in_2 = pool2.allocate_input_item(50, None);
+    let proc2_out_2 = pool2.allocate_output_item(50, 1, None);
 
     // Set factory buffer IDs
     factory_arrays2.set_output_buffer_ids(source1_2, vec![src1_out_2]);

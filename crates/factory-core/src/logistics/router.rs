@@ -8,7 +8,7 @@
 //!
 //! - **RouterArrays**: SoA storage for router configuration and state (segment-local)
 //! - **ConnectionBufferArrays**: Unified pool for all connection buffers (in segment)
-//! - **RouterBuffer**: Single-item buffer for each router connection
+//! - **InputStackBuffer / OutputStackBuffer**: Single-stack buffers for router connections
 //! - **Router**: Temporary execution type for buffer-to-buffer routing
 //! - Routers are event-driven (no timed wakes) and sleep when inputs are empty or outputs are full
 //!
@@ -127,11 +127,10 @@
 //!
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
-use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::connection_buffer::{ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, Stack};
 use crate::utils::PackedBitmap;
-use factory_types::{ItemType, RouterId};
+use factory_types::RouterId;
 
 // =============================================================================
 // Router Port Kind
@@ -147,108 +146,6 @@ pub enum RouterPortKind {
     Priority,
     /// Round-robin port (processed/filled after priority, round-robin).
     RoundRobin,
-}
-
-// =============================================================================
-// Router Buffer Types
-// =============================================================================
-
-/// A single-item buffer for router connections.
-///
-/// Unlike belts which track distance between items, router buffers are simple
-/// single-stack holders. Each router input/output connection has one buffer.
-/// Stacks in router buffers always have `multiplicity=1` (enforced at the API).
-///
-/// This enables routers to be proper graph nodes with buffered connections,
-/// supporting router-to-router edges (manifolds).
-#[derive(Debug, Clone, Default)]
-pub struct RouterBuffer {
-    /// Single stack buffer (None = empty, Some = holds one item stack)
-    stack: Option<Stack>,
-}
-
-impl RouterBuffer {
-    /// Creates a new empty router buffer.
-    pub fn new() -> Self {
-        Self { stack: None }
-    }
-
-    /// Returns true if the buffer is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.stack.is_none()
-    }
-
-    /// Returns true if the buffer has an item.
-    #[inline]
-    pub fn has_item(&self) -> bool {
-        self.stack.is_some()
-    }
-
-    /// Peeks at the buffered stack without removing it.
-    #[inline]
-    pub fn peek(&self) -> Option<&Stack> {
-        self.stack.as_ref()
-    }
-
-    /// Takes the buffered stack (removes and returns it).
-    #[inline]
-    pub fn take(&mut self) -> Option<Stack> {
-        self.stack.take()
-    }
-
-    /// Puts a stack into the buffer.
-    ///
-    /// Returns `true` if the stack was accepted, `false` if the buffer was already full.
-    /// The stack must have `multiplicity=1` (enforced by assertion in debug builds).
-    pub fn put(&mut self, stack: Stack) -> bool {
-        debug_assert_eq!(
-            stack.multiplicity, 1,
-            "Router buffers only accept stacks with multiplicity=1"
-        );
-        if self.stack.is_some() {
-            return false;
-        }
-        self.stack = Some(stack);
-        true
-    }
-
-    /// Returns the item type if the buffer has items.
-    #[inline]
-    pub fn item_type(&self) -> Option<ItemType> {
-        self.stack.as_ref().map(|s| s.item_type)
-    }
-
-    /// Returns the item count in the buffer (0 or the stack's item_count).
-    #[inline]
-    pub fn item_count(&self) -> u16 {
-        self.stack.as_ref().map(|s| s.item_count).unwrap_or(0)
-    }
-}
-
-impl BeltSink for RouterBuffer {
-    fn max_acceptable_stacks(&self, _stack: &Stack) -> u32 {
-        if self.is_empty() { 1 } else { 0 }
-    }
-
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
-        // Create a new stack with multiplicity=1 (router buffers don't preserve multiplicity)
-        let single_stack = Stack::new(stack.item_type, stack.item_count);
-        self.put(single_stack)
-    }
-}
-
-impl BeltSource for RouterBuffer {
-    fn has_items(&self) -> bool {
-        self.has_item()
-    }
-
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
-        if max_stacks == 0 {
-            return Vec::new();
-        }
-        self.take().into_iter().collect()
-    }
 }
 
 // =============================================================================
@@ -703,7 +600,7 @@ impl RouterArrays {
     pub fn any_input_buffer_has_item(&self, id: RouterId, pool: &ConnectionBufferArrays) -> bool {
         let check_conn = |conn_id: &ConnectionBufferId| -> bool {
             pool.get(*conn_id)
-                .map(|b| b.as_router().is_some_and(|r| r.has_item()))
+                .map(|b| b.as_input_stack().is_some_and(|r| r.has_item()))
                 .unwrap_or(false)
         };
 
@@ -715,7 +612,7 @@ impl RouterArrays {
     pub fn any_output_buffer_has_space(&self, id: RouterId, pool: &ConnectionBufferArrays) -> bool {
         let check_conn = |conn_id: &ConnectionBufferId| -> bool {
             pool.get(*conn_id)
-                .map(|b| b.as_router().is_some_and(|r| r.is_empty()))
+                .map(|b| b.as_output_stack().is_some_and(|r| r.is_empty()))
                 .unwrap_or(false)
         };
 
@@ -965,7 +862,7 @@ impl RouterArrays {
 
         // Phase 1: Priority inputs → Priority outputs → RR outputs
         for &input_conn in &priority_inputs {
-            if let Some(stack) = Self::take_from_router_buffer(pool, input_conn) {
+            if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
                 if Self::try_assign_buffer_to_outputs(
                     pool,
                     &stack,
@@ -976,7 +873,7 @@ impl RouterArrays {
                     routed_any = true;
                 } else {
                     // Put the stack back if we couldn't route it
-                    Self::put_to_router_buffer(pool, input_conn, stack);
+                    Self::put_to_input_buffer(pool, input_conn, stack);
                 }
             }
         }
@@ -984,12 +881,12 @@ impl RouterArrays {
         // Phase 2: RR inputs → Priority outputs (fill remaining priority space)
         if !priority_outputs.is_empty() {
             for &input_conn in &rr_inputs {
-                if let Some(stack) = Self::take_from_router_buffer(pool, input_conn) {
+                if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
                     if Self::try_assign_buffer_to_priority(pool, &stack, &priority_outputs) {
                         routed_any = true;
                     } else {
                         // Put the stack back if we couldn't route it
-                        Self::put_to_router_buffer(pool, input_conn, stack);
+                        Self::put_to_input_buffer(pool, input_conn, stack);
                     }
                 }
             }
@@ -999,12 +896,12 @@ impl RouterArrays {
         if !rr_inputs.is_empty() && !rr_outputs.is_empty() {
             for _ in 0..rr_inputs.len() {
                 let input_conn = rr_inputs[input_rr_idx];
-                if let Some(stack) = Self::take_from_router_buffer(pool, input_conn) {
+                if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
                     if Self::try_assign_buffer_rr(pool, &stack, &rr_outputs, &mut output_rr_idx) {
                         routed_any = true;
                     } else {
                         // Put the stack back if we couldn't route it
-                        Self::put_to_router_buffer(pool, input_conn, stack);
+                        Self::put_to_input_buffer(pool, input_conn, stack);
                     }
                 }
                 input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
@@ -1015,32 +912,44 @@ impl RouterArrays {
         routed_any
     }
 
-    /// Takes a stack from a router buffer in the pool.
-    fn take_from_router_buffer(
+    /// Takes a stack from an input stack buffer in the pool.
+    fn take_from_input_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
     ) -> Option<Stack> {
         pool.get_mut(conn_id)
-            .and_then(|b| b.as_router_mut())
+            .and_then(|b| b.as_input_stack_mut())
             .and_then(|r| r.take())
     }
 
-    /// Puts a stack into a router buffer in the pool.
-    fn put_to_router_buffer(
+    /// Puts a stack into an input stack buffer in the pool (for putting back on routing failure).
+    fn put_to_input_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
         stack: Stack,
     ) -> bool {
         pool.get_mut(conn_id)
-            .and_then(|b| b.as_router_mut())
+            .and_then(|b| b.as_input_stack_mut())
             .map(|r| r.put(stack))
             .unwrap_or(false)
     }
 
-    /// Checks if a router buffer in the pool is empty.
-    fn is_router_buffer_empty(pool: &ConnectionBufferArrays, conn_id: ConnectionBufferId) -> bool {
+    /// Puts a stack into an output stack buffer in the pool.
+    fn put_to_output_buffer(
+        pool: &mut ConnectionBufferArrays,
+        conn_id: ConnectionBufferId,
+        stack: Stack,
+    ) -> bool {
+        pool.get_mut(conn_id)
+            .and_then(|b| b.as_output_stack_mut())
+            .map(|r| r.put(stack))
+            .unwrap_or(false)
+    }
+
+    /// Checks if an output stack buffer in the pool is empty.
+    fn is_output_buffer_empty(pool: &ConnectionBufferArrays, conn_id: ConnectionBufferId) -> bool {
         pool.get(conn_id)
-            .and_then(|b| b.as_router())
+            .and_then(|b| b.as_output_stack())
             .map(|r| r.is_empty())
             .unwrap_or(true)
     }
@@ -1066,10 +975,10 @@ impl RouterArrays {
         priority_outputs: &[ConnectionBufferId],
     ) -> bool {
         for &output_conn in priority_outputs {
-            if Self::is_router_buffer_empty(pool, output_conn) {
+            if Self::is_output_buffer_empty(pool, output_conn) {
                 // Create a new stack with multiplicity=1 for the buffer
                 let buffer_stack = Stack::new(stack.item_type, stack.item_count);
-                if Self::put_to_router_buffer(pool, output_conn, buffer_stack) {
+                if Self::put_to_output_buffer(pool, output_conn, buffer_stack) {
                     return true;
                 }
             }
@@ -1094,9 +1003,9 @@ impl RouterArrays {
         for offset in 0..len {
             let idx = (*output_rr_idx + offset) % len;
             let output_conn = rr_outputs[idx];
-            if Self::is_router_buffer_empty(pool, output_conn) {
+            if Self::is_output_buffer_empty(pool, output_conn) {
                 let buffer_stack = Stack::new(stack.item_type, stack.item_count);
-                if Self::put_to_router_buffer(pool, output_conn, buffer_stack) {
+                if Self::put_to_output_buffer(pool, output_conn, buffer_stack) {
                     *output_rr_idx = (idx + 1) % len;
                     return true;
                 }

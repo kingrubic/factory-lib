@@ -156,15 +156,15 @@ fn build_producer_segment_with_supplier(
     let mut pool = ConnectionBufferArrays::new();
 
     // Source 1 output → Processor input 0
-    let src1_out = pool.allocate_output(20, 1, None);
-    let proc_in0 = pool.allocate_input(20, None);
+    let src1_out = pool.allocate_output_item(20, 1, None);
+    let proc_in0 = pool.allocate_input_item(20, None);
 
     // Source 2 output → Processor input 1
-    let src2_out = pool.allocate_output(20, 1, None);
-    let proc_in1 = pool.allocate_input(20, None);
+    let src2_out = pool.allocate_output_item(20, 1, None);
+    let proc_in1 = pool.allocate_input_item(20, None);
 
     // Processor output → Storage
-    let proc_out = pool.allocate_output(20, 1, None);
+    let proc_out = pool.allocate_output_item(20, 1, None);
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(factory_0, vec![src1_out]);

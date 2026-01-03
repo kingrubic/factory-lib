@@ -430,14 +430,14 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
     for (fid, input_count, output_count) in counts {
         if output_count > 0 {
             let output_buffer_ids: Vec<_> = (0..output_count)
-                .map(|_| pool.allocate_output(10, 1, None))
+                .map(|_| pool.allocate_output_item(10, 1, None))
                 .collect();
             factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
         }
 
         if input_count > 0 {
             let input_buffer_ids: Vec<_> = (0..input_count)
-                .map(|_| pool.allocate_input(10, None))
+                .map(|_| pool.allocate_input_item(10, None))
                 .collect();
             factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
         }

@@ -802,7 +802,7 @@ impl<'a> SegmentMutation<'a> {
             let from_buffer = match from_node {
                 NodeId::Storage(id) => BufferRef::Storage(id),
                 NodeId::Factory(fid) => {
-                    let id = segment.connection_buffers_mut().allocate_output(
+                    let id = segment.connection_buffers_mut().allocate_output_item(
                         DEFAULT_BUFFER_LIMIT,
                         DEFAULT_OUTPUT_STACK_SIZE,
                         None,
@@ -815,7 +815,7 @@ impl<'a> SegmentMutation<'a> {
                     BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
-                    let id = segment.connection_buffers_mut().allocate_output(
+                    let id = segment.connection_buffers_mut().allocate_output_item(
                         DEFAULT_BUFFER_LIMIT,
                         DEFAULT_OUTPUT_STACK_SIZE,
                         None,
@@ -823,7 +823,7 @@ impl<'a> SegmentMutation<'a> {
                     BufferRef::Buffer(id)
                 }
                 NodeId::Router(_) => {
-                    let id = segment.connection_buffers_mut().allocate_router();
+                    let id = segment.connection_buffers_mut().allocate_output_stack();
                     BufferRef::Buffer(id)
                 }
             };
@@ -834,7 +834,7 @@ impl<'a> SegmentMutation<'a> {
                 NodeId::Factory(fid) => {
                     let id = segment
                         .connection_buffers_mut()
-                        .allocate_input(DEFAULT_BUFFER_LIMIT, None);
+                        .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
                     // Track this buffer for later population
                     factory_input_buffers
                         .entry(fid)
@@ -845,11 +845,11 @@ impl<'a> SegmentMutation<'a> {
                 NodeId::StationSlot(_, _) => {
                     let id = segment
                         .connection_buffers_mut()
-                        .allocate_input(DEFAULT_BUFFER_LIMIT, None);
+                        .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
                     BufferRef::Buffer(id)
                 }
                 NodeId::Router(_) => {
-                    let id = segment.connection_buffers_mut().allocate_router();
+                    let id = segment.connection_buffers_mut().allocate_input_stack();
                     BufferRef::Buffer(id)
                 }
             };

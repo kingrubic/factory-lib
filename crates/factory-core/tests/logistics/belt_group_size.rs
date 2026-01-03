@@ -3,7 +3,7 @@
 //! When adding items to extend a group, intermediate items don't get their
 //! group_size updated, leading to stale values that can cause underflows.
 
-use factory_core::logistics::{Belt, Stack};
+use factory_core::logistics::{Belt, OutputItemBuffer, Stack};
 use factory_types::ITEM_SIZE;
 
 #[test]
@@ -70,7 +70,7 @@ fn test_group_size_after_many_additions() {
 #[test]
 fn test_potential_underflow_with_stale_group_size() {
     // This test tries to trigger an underflow due to stale group_size values
-    use factory_core::logistics::{BeltEndpoints, BufferedOutputConnection};
+    use factory_core::logistics::BeltEndpoints;
 
     let mut belt = Belt::new(ITEM_SIZE * 50, ITEM_SIZE);
 
@@ -88,7 +88,7 @@ fn test_potential_underflow_with_stale_group_size() {
 
     // Now try to use append_stack_from_connection which uses tail group_size
     // If group_size is stale, this might cause issues
-    let mut output_conn = BufferedOutputConnection::new(100, 1, None);
+    let mut output_conn = OutputItemBuffer::new(100, 1, None);
     output_conn.accept_stack(&Stack::new(50, 5));
 
     // Try to pull items from connection into belt

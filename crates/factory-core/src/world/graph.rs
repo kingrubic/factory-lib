@@ -5,7 +5,7 @@
 //! only includes production/storage nodes for the wire format, `GraphNode` includes
 //! routers as first-class citizens.
 
-use crate::logistics::connection_buffer::BufferRef;
+use crate::logistics::buffer::BufferRef;
 use crate::logistics::{BeltId, RouterId};
 use crate::production::FactoryId;
 use factory_types::{GlobalStationId, NodeId, StationSlotId, StorageId};

@@ -8,7 +8,7 @@
 //! Cross-segment edges connect nodes in different segments via buffered item transfer.
 //! Only nodes with buffered connections can participate:
 //!
-//! - **Factory**: Has `BufferedInputConnection` and `BufferedOutputConnection`
+//! - **Factory**: Has `InputItemBuffer` and `OutputItemBuffer` connections
 //! - **Storage**: Has internal item buffers
 //!
 //! These are represented by [`BufferedNodeId`]. The following node types CANNOT
