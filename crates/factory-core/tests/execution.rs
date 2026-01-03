@@ -7,4 +7,5 @@ mod execution {
     mod batch_scheduling;
     mod compiled_mode;
     mod dense_connections;
+    mod determinism;
 }
