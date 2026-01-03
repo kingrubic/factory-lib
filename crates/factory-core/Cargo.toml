@@ -11,8 +11,6 @@ sanity-check = []
 
 [dependencies]
 factory-types = { workspace = true }
-serde = { workspace = true }
-serde_yaml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

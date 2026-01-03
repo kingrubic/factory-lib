@@ -8,7 +8,6 @@ pub mod graph;
 pub mod mutation;
 mod orchestrator;
 pub mod segment;
-pub mod serde;
 pub mod validation;
 
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
