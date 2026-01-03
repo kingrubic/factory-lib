@@ -29,7 +29,7 @@
 //! let result = mutation.commit()?;
 //! ```
 
-use crate::logistics::{Belt, BufferRef, ConnectionBufferId, Stack, Storage};
+use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
 use crate::power::PowerNetworkId;
 use crate::production::FactoryConfig;
 use crate::world::Segment;
@@ -202,7 +202,7 @@ impl std::error::Error for MutationError {}
 #[derive(Debug, Clone, Default)]
 pub struct ItemLossReport {
     /// Items lost from removed belts.
-    pub belt_items: Vec<(BeltId, Vec<Stack>)>,
+    pub belt_items: Vec<(BeltId, Vec<MultiStack>)>,
     /// Items lost from removed storage containers.
     pub storage_items: Vec<(StorageId, Vec<Stack>)>,
     /// Items lost from factory input/output buffers.
@@ -229,13 +229,13 @@ impl ItemLossReport {
             .storage_items
             .iter()
             .flat_map(|(_, stacks)| stacks.iter())
-            .map(|s| s.item_count as u64 * s.multiplicity as u64)
+            .map(|s| s.item_count as u64)
             .sum();
         let factory_count: u64 = self
             .factory_buffers
             .iter()
             .flat_map(|(_, stacks)| stacks.iter())
-            .map(|s| s.item_count as u64 * s.multiplicity as u64)
+            .map(|s| s.item_count as u64)
             .sum();
         belt_count + storage_count + factory_count
     }
@@ -925,7 +925,7 @@ impl<'a> SegmentMutation<'a> {
                         for belt_id in edges_to_remove {
                             // Collect items from belt before removal (read-only snapshot)
                             if let Some(belt) = segment.belts().get(belt_id.idx()) {
-                                let items: Vec<Stack> =
+                                let items: Vec<MultiStack> =
                                     belt.items_iter().map(|(s, _, _)| s.clone()).collect();
                                 if !items.is_empty() {
                                     result.item_loss.belt_items.push((belt_id, items));
@@ -967,7 +967,7 @@ impl<'a> SegmentMutation<'a> {
 
                         for belt_id in edges_to_remove {
                             if let Some(belt) = segment.belts().get(belt_id.idx()) {
-                                let items: Vec<Stack> =
+                                let items: Vec<MultiStack> =
                                     belt.items_iter().map(|(s, _, _)| s.clone()).collect();
                                 if !items.is_empty() {
                                     result.item_loss.belt_items.push((belt_id, items));
@@ -1004,7 +1004,7 @@ impl<'a> SegmentMutation<'a> {
 
                         for belt_id in router_belts {
                             if let Some(belt) = segment.belts().get(belt_id.idx()) {
-                                let items: Vec<Stack> =
+                                let items: Vec<MultiStack> =
                                     belt.items_iter().map(|(s, _, _)| s.clone()).collect();
                                 if !items.is_empty() {
                                     result.item_loss.belt_items.push((belt_id, items));
@@ -1023,7 +1023,7 @@ impl<'a> SegmentMutation<'a> {
 
                     // Collect items from belt before removal (read-only snapshot)
                     if let Some(belt) = segment.belts().get(id.idx()) {
-                        let items: Vec<Stack> =
+                        let items: Vec<MultiStack> =
                             belt.items_iter().map(|(s, _, _)| s.clone()).collect();
                         if !items.is_empty() {
                             result.item_loss.belt_items.push((id, items));
@@ -1162,7 +1162,7 @@ mod tests {
 
         report.belt_items.push((
             BeltId::new(0, 0),
-            vec![Stack {
+            vec![MultiStack {
                 item_type: 1,
                 item_count: 10,
                 multiplicity: 1,

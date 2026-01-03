@@ -156,15 +156,15 @@ impl PartialEq for Segment {
             && self.drone_queues == other.drone_queues
             && self.pending_requests == other.pending_requests
 
-            // Note: We intentionally skip:
-            // - execution_order, wake_bitmap, order_dirty (derived from topology)
-            // - *_to_order_index maps (cached indices)
-            // - batch_schedule, batch_metrics (execution optimization, not state)
-            // - factory_to_upstream_belts, factory_to_downstream_belts (cached)
-            // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
-            // - station_slot_* maps (cached topology)
-            // - router_belt_sources, router_belt_destinations (cached topology)
-            // - compiled_state (compilation is deterministic given same input state)
+        // Note: We intentionally skip:
+        // - execution_order, wake_bitmap, order_dirty (derived from topology)
+        // - *_to_order_index maps (cached indices)
+        // - batch_schedule, batch_metrics (execution optimization, not state)
+        // - factory_to_upstream_belts, factory_to_downstream_belts (cached)
+        // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
+        // - station_slot_* maps (cached topology)
+        // - router_belt_sources, router_belt_destinations (cached topology)
+        // - compiled_state (compilation is deterministic given same input state)
     }
 }
 
@@ -3021,19 +3021,19 @@ impl Segment {
                 if let Some(&buffer_id) = buffer_ids.get(to_input_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(input_buffer) = buffer.as_input_item_mut()
-                    && input_buffer.accept_stack(&stack)
                 {
-                    // Wake the factory since it received input
-                    self.factory_arrays.wake(fid);
+                    // Convert Stack to MultiStack for the buffer
+                    let multi_stack = crate::logistics::MultiStack::from(stack);
+                    if input_buffer.accept_stack(&multi_stack) {
+                        // Wake the factory since it received input
+                        self.factory_arrays.wake(fid);
+                    }
                 }
             }
             BufferedNodeId::Storage(sid) => {
                 if let Some(storage) = self.storages.get_mut(sid.idx()) {
                     // Push items into storage
-                    // Note: Storage::push takes u16, so cap multiplicity and use saturating ops
-                    let multiplicity = u16::try_from(stack.multiplicity.max(1)).unwrap_or(u16::MAX);
-                    let total_items = stack.item_count.saturating_mul(multiplicity);
-                    storage.push(stack.item_type, total_items);
+                    storage.push(stack.item_type, stack.item_count);
                 }
             }
         }
@@ -3056,9 +3056,10 @@ impl Segment {
                 if let Some(&buffer_id) = buffer_ids.get(from_output_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(output_buffer) = buffer.as_output_item_mut()
-                    && let Some(stack) = output_buffer.take_output_stack()
+                    && let Some(multi_stack) = output_buffer.take_output_stack()
                 {
-                    return Some(stack);
+                    // Convert MultiStack to Stack for cross-segment transfer
+                    return Some(multi_stack.to_stack());
                 }
                 None
             }
@@ -3069,7 +3070,8 @@ impl Segment {
                     let max_stacks = 1;
                     let stacks = storage.pull(max_stacks, stack_size);
                     if let Some(first) = stacks.into_iter().next() {
-                        return Some(first);
+                        // Convert MultiStack to Stack for cross-segment transfer
+                        return Some(first.to_stack());
                     }
                 }
                 None

@@ -23,6 +23,7 @@ const FUEL_FACTORY_CYCLE_TICKS: u64 = 8;
 const PROCESSOR_CYCLE_TICKS: u64 = 5;
 
 /// Helper to compare storage contents between two segments.
+#[allow(dead_code)]
 fn compare_storage_contents(
     segment_a: &factory_core::world::Segment,
     segment_b: &factory_core::world::Segment,
@@ -53,6 +54,7 @@ fn compare_storage_contents(
 }
 
 /// Helper to compare belt contents between two segments.
+#[allow(dead_code)]
 fn compare_belt_contents(
     segment_a: &factory_core::world::Segment,
     segment_b: &factory_core::world::Segment,
@@ -72,6 +74,7 @@ fn compare_belt_contents(
 }
 
 /// Helper to compare all segment state.
+#[allow(dead_code)]
 fn compare_segment_state(
     segment_a: &factory_core::world::Segment,
     segment_b: &factory_core::world::Segment,
@@ -209,7 +212,11 @@ fn segment_determinism_with_power_and_routers() {
 
         // Compare state every 10 ticks to avoid excessive overhead
         if tick % 10 == 0 || tick == tick_count - 1 {
-            assert!(segment_a == segment_b, "Segment states diverged at tick {}", tick);
+            assert!(
+                segment_a == segment_b,
+                "Segment states diverged at tick {}",
+                tick
+            );
         }
     }
 
@@ -325,7 +332,11 @@ fn segment_determinism_router_distribution() {
         segment_b.run(&[&network]);
 
         if tick % 10 == 0 {
-            assert!(segment_a == segment_b, "Segment states diverged at tick {}", tick);
+            assert!(
+                segment_a == segment_b,
+                "Segment states diverged at tick {}",
+                tick
+            );
         }
     }
 

@@ -230,8 +230,8 @@
 //! - `Router`: For distributing storage outputs to multiple destinations
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
-use crate::logistics::Stack;
 use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
+use crate::logistics::{MultiStack, Stack};
 use factory_types::ItemType;
 use std::collections::{HashMap, VecDeque};
 
@@ -357,10 +357,7 @@ impl Storage {
 
     /// Returns the total item count across all slots.
     pub fn total_item_count(&self) -> u32 {
-        self.slots
-            .iter()
-            .map(|stack| stack.item_count as u32 * stack.multiplicity)
-            .sum()
+        self.slots.iter().map(|stack| stack.item_count as u32).sum()
     }
 
     /// Returns the count of a specific item type across all slots.
@@ -368,7 +365,7 @@ impl Storage {
         self.slots
             .iter()
             .filter(|stack| stack.item_type == item_type)
-            .map(|stack| stack.item_count as u32 * stack.multiplicity)
+            .map(|stack| stack.item_count as u32)
             .sum()
     }
 
@@ -395,7 +392,6 @@ impl Storage {
         // Try to add to the back slot if it's the same type and not full
         if let Some(back) = self.slots.back_mut()
             && back.item_type == item_type
-            && back.multiplicity == 1
         {
             let space = stack_limit.saturating_sub(back.item_count);
             if space > 0 {
@@ -411,7 +407,6 @@ impl Storage {
             self.slots.push_back(Stack {
                 item_type,
                 item_count: to_add,
-                multiplicity: 1,
             });
             remaining -= to_add;
         }
@@ -429,7 +424,7 @@ impl Storage {
     /// In FIFO mode, items are pulled from the front. In LIFO mode, from the back.
     ///
     /// Returns a vector of stacks ready for belt insertion.
-    pub fn pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+    pub fn pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
         if max_stacks == 0 || stack_size == 0 || self.slots.is_empty() {
             return Vec::new();
         }
@@ -465,7 +460,7 @@ impl Storage {
             let to_take = available.min(stack_size);
             slot.item_count -= to_take;
 
-            result.push(Stack {
+            result.push(MultiStack {
                 item_type,
                 item_count: to_take,
                 multiplicity: 1,
@@ -490,13 +485,13 @@ impl Buffer for Storage {
         Storage::push(self, item_type, item_count)
     }
 
-    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
         Storage::pull(self, max_stacks, stack_size)
     }
 }
 
 impl BeltSink for Storage {
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
         if stack.item_count > self.stack_limit_for(stack.item_type) {
             return 0;
         }
@@ -506,7 +501,6 @@ impl BeltSink for Storage {
         // If the tail slot matches the item type and has room, we can squeeze one extra stack in.
         if let Some(back) = self.slots.back()
             && back.item_type == stack.item_type
-            && back.multiplicity == 1
         {
             let limit = self.stack_limit_for(stack.item_type);
             if back.item_count < limit {
@@ -517,7 +511,7 @@ impl BeltSink for Storage {
         capacity
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
         if stack.item_count > self.stack_limit_for(stack.item_type) {
             return false;
         }
@@ -539,7 +533,7 @@ impl BeltSource for Storage {
         !self.is_empty()
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
         // Use the configured output_stack_size to control how items are batched.
         // Default of 1 allows routers to distribute items evenly across outputs.
         self.pull(max_stacks, self.output_stack_size)

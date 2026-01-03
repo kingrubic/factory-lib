@@ -19,7 +19,7 @@ pub use buffer::{
 pub use router::{
     Router, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterPortKind,
 };
-pub use stack::Stack;
+pub use stack::{MultiStack, Stack};
 pub use storage::{Storage, StorageMode};
 
 // Re-export ID types from factory-types for convenience

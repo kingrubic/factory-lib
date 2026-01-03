@@ -128,7 +128,7 @@
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, Stack};
+use crate::logistics::{Belt, MultiStack};
 use crate::utils::PackedBitmap;
 use factory_types::RouterId;
 
@@ -772,7 +772,7 @@ impl RouterArrays {
 
     /// Try to assign a stack to priority outputs first, then RR outputs.
     fn try_assign_to_outputs(
-        stack: &Stack,
+        stack: &MultiStack,
         priority_outputs: &mut [&mut Belt],
         rr_outputs: &mut [&mut Belt],
         output_rr_idx: &mut usize,
@@ -784,9 +784,9 @@ impl RouterArrays {
     }
 
     /// Try to assign a stack to priority outputs (in order).
-    fn try_assign_to_priority(stack: &Stack, priority_outputs: &mut [&mut Belt]) -> bool {
+    fn try_assign_to_priority(stack: &MultiStack, priority_outputs: &mut [&mut Belt]) -> bool {
         for output in priority_outputs.iter_mut() {
-            if output.add_item(Stack::new(stack.item_type, stack.item_count)) {
+            if output.add_item(MultiStack::new(stack.item_type, stack.item_count)) {
                 return true;
             }
         }
@@ -795,7 +795,7 @@ impl RouterArrays {
 
     /// Try to assign a stack to RR outputs using round-robin.
     fn try_assign_rr(
-        stack: &Stack,
+        stack: &MultiStack,
         rr_outputs: &mut [&mut Belt],
         output_rr_idx: &mut usize,
     ) -> bool {
@@ -808,7 +808,7 @@ impl RouterArrays {
         }
         for offset in 0..len {
             let idx = (*output_rr_idx + offset) % len;
-            if rr_outputs[idx].add_item(Stack::new(stack.item_type, stack.item_count)) {
+            if rr_outputs[idx].add_item(MultiStack::new(stack.item_type, stack.item_count)) {
                 *output_rr_idx = (idx + 1) % len;
                 return true;
             }
@@ -916,21 +916,23 @@ impl RouterArrays {
     fn take_from_input_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
-    ) -> Option<Stack> {
+    ) -> Option<MultiStack> {
         pool.get_mut(conn_id)
             .and_then(|b| b.as_input_stack_mut())
             .and_then(|r| r.take())
+            .map(|s| s.into())
     }
 
     /// Puts a stack into an input stack buffer in the pool (for putting back on routing failure).
     fn put_to_input_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
-        stack: Stack,
+        stack: MultiStack,
     ) -> bool {
+        let simple_stack = stack.to_stack();
         pool.get_mut(conn_id)
             .and_then(|b| b.as_input_stack_mut())
-            .map(|r| r.put(stack))
+            .map(|r| r.put(simple_stack))
             .unwrap_or(false)
     }
 
@@ -938,11 +940,12 @@ impl RouterArrays {
     fn put_to_output_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
-        stack: Stack,
+        stack: MultiStack,
     ) -> bool {
+        let simple_stack = stack.to_stack();
         pool.get_mut(conn_id)
             .and_then(|b| b.as_output_stack_mut())
-            .map(|r| r.put(stack))
+            .map(|r| r.put(simple_stack))
             .unwrap_or(false)
     }
 
@@ -957,7 +960,7 @@ impl RouterArrays {
     /// Try to assign a stack to priority output buffers first, then RR output buffers.
     fn try_assign_buffer_to_outputs(
         pool: &mut ConnectionBufferArrays,
-        stack: &Stack,
+        stack: &MultiStack,
         priority_outputs: &[ConnectionBufferId],
         rr_outputs: &[ConnectionBufferId],
         output_rr_idx: &mut usize,
@@ -971,13 +974,13 @@ impl RouterArrays {
     /// Try to assign a stack to priority output buffers (in order).
     fn try_assign_buffer_to_priority(
         pool: &mut ConnectionBufferArrays,
-        stack: &Stack,
+        stack: &MultiStack,
         priority_outputs: &[ConnectionBufferId],
     ) -> bool {
         for &output_conn in priority_outputs {
             if Self::is_output_buffer_empty(pool, output_conn) {
                 // Create a new stack with multiplicity=1 for the buffer
-                let buffer_stack = Stack::new(stack.item_type, stack.item_count);
+                let buffer_stack = MultiStack::new(stack.item_type, stack.item_count);
                 if Self::put_to_output_buffer(pool, output_conn, buffer_stack) {
                     return true;
                 }
@@ -989,7 +992,7 @@ impl RouterArrays {
     /// Try to assign a stack to RR output buffers using round-robin.
     fn try_assign_buffer_rr(
         pool: &mut ConnectionBufferArrays,
-        stack: &Stack,
+        stack: &MultiStack,
         rr_outputs: &[ConnectionBufferId],
         output_rr_idx: &mut usize,
     ) -> bool {
@@ -1004,7 +1007,7 @@ impl RouterArrays {
             let idx = (*output_rr_idx + offset) % len;
             let output_conn = rr_outputs[idx];
             if Self::is_output_buffer_empty(pool, output_conn) {
-                let buffer_stack = Stack::new(stack.item_type, stack.item_count);
+                let buffer_stack = MultiStack::new(stack.item_type, stack.item_count);
                 if Self::put_to_output_buffer(pool, output_conn, buffer_stack) {
                     *output_rr_idx = (idx + 1) % len;
                     return true;
@@ -1181,7 +1184,7 @@ impl<'a> Router<'a> {
         }
     }
 
-    fn try_assign_full(&mut self, stack: &Stack) -> bool {
+    fn try_assign_full(&mut self, stack: &MultiStack) -> bool {
         if self.try_assign_priority(stack) {
             return true;
         }
@@ -1189,12 +1192,12 @@ impl<'a> Router<'a> {
         self.try_assign_rr(stack)
     }
 
-    fn try_assign_priority(&mut self, stack: &Stack) -> bool {
+    fn try_assign_priority(&mut self, stack: &MultiStack) -> bool {
         let item_type = stack.item_type;
         let item_count = stack.item_count;
 
         for output in self.priority_outputs.iter_mut() {
-            if output.add_item(Stack::new(item_type, item_count)) {
+            if output.add_item(MultiStack::new(item_type, item_count)) {
                 return true;
             }
         }
@@ -1202,7 +1205,7 @@ impl<'a> Router<'a> {
         false
     }
 
-    fn try_assign_rr(&mut self, stack: &Stack) -> bool {
+    fn try_assign_rr(&mut self, stack: &MultiStack) -> bool {
         let len = self.rr_outputs.len();
         if len == 0 {
             return false;
@@ -1217,7 +1220,7 @@ impl<'a> Router<'a> {
 
         for offset in 0..len {
             let idx = (self.output_rr_index + offset) % len;
-            if self.rr_outputs[idx].add_item(Stack::new(item_type, item_count)) {
+            if self.rr_outputs[idx].add_item(MultiStack::new(item_type, item_count)) {
                 self.output_rr_index = (idx + 1) % len;
                 return true;
             }
@@ -1232,8 +1235,8 @@ mod tests {
     use super::*;
     use factory_types::ITEM_SIZE;
 
-    fn stack(item_type: u16, item_count: u16) -> Stack {
-        Stack::new(item_type, item_count)
+    fn stack(item_type: u16, item_count: u16) -> MultiStack {
+        MultiStack::new(item_type, item_count)
     }
 
     #[test]

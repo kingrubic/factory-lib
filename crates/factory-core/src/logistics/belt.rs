@@ -60,24 +60,24 @@
 //! ## Adding Items
 //!
 //! ```
-//! use factory_core::logistics::{Belt, Stack};
+//! use factory_core::logistics::{Belt, MultiStack};
 //! use factory_types::ITEM_SIZE;
 //!
 //! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
 //!
 //! // Add items to the back of the belt
-//! let success = belt.add_item(Stack::new(1, 1)); // item_type=1, count=1
+//! let success = belt.add_item(MultiStack::new(1, 1)); // item_type=1, count=1
 //! assert!(success);
 //! ```
 //!
 //! ## Removing Items
 //!
 //! ```ignore
-//! use factory_core::logistics::{Belt, Stack};
+//! use factory_core::logistics::{Belt, MultiStack};
 //! use factory_types::ITEM_SIZE;
 //!
 //! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
-//! belt.add_item(Stack::new(1, 1));
+//! belt.add_item(MultiStack::new(1, 1));
 //!
 //! // Run the belt until item reaches front
 //! for _ in 0..5 {
@@ -98,14 +98,14 @@
 //! ## Stack Merging
 //!
 //! ```ignore
-//! use factory_core::logistics::{Belt, Stack};
+//! use factory_core::logistics::{Belt, MultiStack};
 //! use factory_types::ITEM_SIZE;
 //!
 //! let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 //!
 //! // Add two items of the same type
-//! belt.add_item(Stack::new(1, 5));
-//! belt.add_item(Stack::new(1, 3));
+//! belt.add_item(MultiStack::new(1, 5));
+//! belt.add_item(MultiStack::new(1, 3));
 //!
 //! // Run until they collide
 //! for _ in 0..10 {
@@ -160,7 +160,7 @@
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
 use crate::execution::{SleepState, WakeEvent, WakeQueue};
-use crate::logistics::Stack;
+use crate::logistics::MultiStack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::utils::PackedBitmap;
 use factory_types::{BeltId, ITEM_SIZE, Ticks};
@@ -272,7 +272,7 @@ pub struct BeltRunResult {
  */
 #[derive(Debug, Clone)]
 struct BeltItem {
-    stack: Stack,
+    stack: MultiStack,
     // distance to the next item on the belt
     next_item_dist: Option<u32>,
     // Track the group size
@@ -282,7 +282,7 @@ struct BeltItem {
 impl PartialEq for BeltItem {
     fn eq(&self, other: &Self) -> bool {
         // For BeltItem equality, we need to compare ALL fields including stack.multiplicity.
-        // We can't use Stack's PartialEq because it intentionally skips multiplicity
+        // We can't use MultiStack's PartialEq because it intentionally skips multiplicity
         // for semantic "same kind" comparisons used in belt merging.
         self.stack.item_type == other.stack.item_type
             && self.stack.item_count == other.stack.item_count
@@ -370,7 +370,7 @@ impl Belt {
 
     /// Adds an item to the back of the belt without advancing the belt.
     /// Returns `false` if there is no trailing space left for another stack.
-    pub fn add_item(&mut self, stack: Stack) -> bool {
+    pub fn add_item(&mut self, stack: MultiStack) -> bool {
         if stack.multiplicity != 1 {
             return false;
         }
@@ -428,7 +428,7 @@ impl Belt {
 
     /// Removes and returns the next item that reached the front without simulating belt movement.
     /// The call fails with `None` if the belt currently has leading empty space and no stack at the head.
-    pub fn remove_item(&mut self) -> Option<Stack> {
+    pub fn remove_item(&mut self) -> Option<MultiStack> {
         if self.empty_space_front > 0 {
             return None;
         }
@@ -449,7 +449,7 @@ impl Belt {
     /// The returned stack always has `multiplicity == 1` to represent a single stack that
     /// could be removed on the next tick, alongside the number of identical stacks that
     /// follow contiguously.
-    pub fn peek_front_stack(&self) -> Option<(Stack, u32)> {
+    pub fn peek_front_stack(&self) -> Option<(MultiStack, u32)> {
         if self.empty_space_front > 0 {
             return None;
         }
@@ -573,7 +573,7 @@ impl Belt {
             };
 
             let multiplicity = front_snapshot.stack.multiplicity;
-            let mut stack = Stack {
+            let mut stack = MultiStack {
                 item_type: front_snapshot.stack.item_type,
                 item_count: front_snapshot.stack.item_count,
                 multiplicity: 1,
@@ -801,7 +801,7 @@ impl Belt {
         received
     }
 
-    fn append_stack_from_connection(&mut self, stack: Stack) {
+    fn append_stack_from_connection(&mut self, stack: MultiStack) {
         if self.items.is_empty() {
             // Empty belt: drop the incoming stack directly at the head position (front of belt).
             // Front is 0 because items are at the very front, no gap before them.
@@ -1031,7 +1031,7 @@ impl Belt {
 
     /// Returns an iterator over the belt items as (stack, next_item_dist, group_size) tuples.
     /// Used for serialization.
-    pub fn items_iter(&self) -> impl Iterator<Item = (&Stack, Option<u32>, u32)> {
+    pub fn items_iter(&self) -> impl Iterator<Item = (&MultiStack, Option<u32>, u32)> {
         self.items
             .iter()
             .map(|item| (&item.stack, item.next_item_dist, item.group_size))
@@ -1044,7 +1044,7 @@ impl Belt {
         speed: u32,
         empty_space_front: u32,
         empty_space_back: u32,
-        items: Vec<(Stack, Option<u32>, u32)>,
+        items: Vec<(MultiStack, Option<u32>, u32)>,
     ) -> Self {
         let belt_items: VecDeque<BeltItem> = items
             .into_iter()
@@ -1111,8 +1111,8 @@ mod tests {
     use super::*;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
-    fn sample_stack(id: u16) -> Stack {
-        Stack::new(id, 1)
+    fn sample_stack(id: u16) -> MultiStack {
+        MultiStack::new(id, 1)
     }
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -1197,7 +1197,7 @@ mod tests {
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         let mut connection = OutputItemBuffer::new(10, 3, None);
 
-        assert!(connection.accept_stack(&Stack::new(42, 6)));
+        assert!(connection.accept_multistack(&MultiStack::new(42, 6)));
 
         belt.run_with_endpoints(
             1,
@@ -1215,7 +1215,7 @@ mod tests {
     #[test]
     fn output_connection_respects_item_limit() {
         let mut belt = belt_with_slots(5, ITEM_SIZE);
-        let stack = Stack::new(7, 2);
+        let stack = MultiStack::new(7, 2);
 
         assert!(belt.add_item(stack.clone()));
         run_distance(&mut belt, slot_distance(1));
@@ -1593,8 +1593,8 @@ mod tests {
     fn gapped_identical_groups_merge_into_three_entries() {
         let mut belt = belt_with_slots(24, 1);
         // Start: empty length-24 belt (speed 1); stage six separated stacks that should collapse into three entries.
-        let large_stack = Stack::new(123, 4);
-        let small_stack = Stack::new(123, 1);
+        let large_stack = MultiStack::new(123, 4);
+        let small_stack = MultiStack::new(123, 1);
         // All stacks share item type 123; only their item_count differs.
 
         // Front block: three size-4 stacks, each separated by one empty slot.
@@ -1778,7 +1778,7 @@ mod tests {
         // append_stack_from_connection will read tail_group_size and compute:
         // group_head_index = items.len() - tail_group_size = 2 - 3 = UNDERFLOW!
         let mut input = OutputItemBuffer::new(10, 1, None);
-        assert!(input.accept_stack(&Stack::new(99, 1)));
+        assert!(input.accept_multistack(&MultiStack::new(99, 1)));
 
         // This should not panic (but it does with the bug)
         belt.run_with_endpoints(
@@ -1901,7 +1901,7 @@ mod tests {
 
         // Add item from connection (this would trigger the underflow if invariant broken)
         let mut input = OutputItemBuffer::new(10, 1, None);
-        assert!(input.accept_stack(&Stack::new(99, 1)));
+        assert!(input.accept_multistack(&MultiStack::new(99, 1)));
         belt.run_with_endpoints(
             1,
             BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
@@ -2337,7 +2337,7 @@ impl BeltSleepArrays {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
-    use crate::logistics::Stack;
+    use crate::logistics::MultiStack;
 
     /// Helper to create a belt with a certain number of slots.
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -2353,7 +2353,7 @@ mod classification_tests {
     #[test]
     fn basic_state_has_items_not_at_front() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         // Item is at back, not at front yet
         assert_eq!(belt.basic_state(), BeltBasicState::HasItems);
     }
@@ -2361,7 +2361,7 @@ mod classification_tests {
     #[test]
     fn basic_state_item_at_front() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         // Advance until item reaches front
         while belt.empty_space_front() > 0 {
             belt.advance_without_connections(ITEM_SIZE);
@@ -2372,7 +2372,7 @@ mod classification_tests {
     #[test]
     fn advance_internal_moves_items() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         let initial_front = belt.empty_space_front();
 
         let result = belt.advance_internal(1);
@@ -2386,7 +2386,7 @@ mod classification_tests {
     #[test]
     fn advance_internal_item_reaches_front() {
         let mut belt = belt_with_slots(3, ITEM_SIZE); // Short belt
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
 
         // Advance enough ticks for item to reach front
         let ticks_needed = (belt.empty_space_front() / ITEM_SIZE) as u64 + 1;
@@ -2418,7 +2418,7 @@ mod classification_tests {
     #[test]
     fn classify_single_can_advance_internal() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         let arrays = BeltSleepArrays::new();
 
         // No endpoints - can advance internally
@@ -2429,7 +2429,7 @@ mod classification_tests {
     #[test]
     fn classify_single_needs_endpoint_run() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         let arrays = BeltSleepArrays::new();
 
         // Has output - needs endpoint run
@@ -2440,7 +2440,7 @@ mod classification_tests {
     #[test]
     fn classify_single_item_at_front_with_output() {
         let mut belt = belt_with_slots(3, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         // Advance to front
         while belt.empty_space_front() > 0 {
             belt.advance_without_connections(ITEM_SIZE);
@@ -2454,7 +2454,7 @@ mod classification_tests {
     #[test]
     fn classify_single_stalled_no_output() {
         let mut belt = belt_with_slots(3, ITEM_SIZE);
-        assert!(belt.add_item(Stack::new(1, 1)));
+        assert!(belt.add_item(MultiStack::new(1, 1)));
         // Advance to front
         while belt.empty_space_front() > 0 {
             belt.advance_without_connections(ITEM_SIZE);
@@ -2482,7 +2482,7 @@ mod classification_tests {
             belt_with_slots(10, ITEM_SIZE), // Empty, has input -> empty_with_input
             belt_with_slots(10, ITEM_SIZE), // Has items, no endpoints -> can_advance
         ];
-        assert!(belts[2].add_item(Stack::new(1, 1)));
+        assert!(belts[2].add_item(MultiStack::new(1, 1)));
 
         let mut arrays = BeltSleepArrays::new();
         arrays.add(); // Belt 0

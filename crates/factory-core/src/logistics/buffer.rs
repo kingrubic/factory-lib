@@ -20,7 +20,7 @@
 //! - `ConnectionBufferId`: Generational ID for safe slot reuse
 //! - `BufferRef`: Reference enum pointing to buffer arrays or direct Storage
 
-use crate::logistics::Stack;
+use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{ItemType, StorageId};
 
@@ -48,8 +48,8 @@ pub trait Buffer {
     /// Each stack is homogeneous (single item type). If a buffer slot is depleted
     /// mid-request, a partial stack is emitted before moving to the next slot.
     ///
-    /// Returns a vector of stacks ready for transport.
-    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack>;
+    /// Returns a vector of multi-stacks ready for transport.
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack>;
 }
 
 /// A sink that receives stacks from a belt (belt output endpoint).
@@ -61,12 +61,12 @@ pub trait BeltSink {
     ///
     /// The stack should have `multiplicity=1` to query single-stack acceptance.
     /// The returned value indicates how many such stacks the sink can receive.
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32;
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32;
 
-    /// Accepts a stack (possibly with `multiplicity > 1`).
+    /// Accepts a multi-stack (possibly with `multiplicity > 1`).
     ///
     /// Returns `true` if the entire stack was accepted, `false` otherwise.
-    fn accept_stack(&mut self, stack: &Stack) -> bool;
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool;
 }
 
 /// A source that provides stacks to a belt (belt input endpoint).
@@ -79,9 +79,9 @@ pub trait BeltSource {
 
     /// Pulls up to `max_stacks` from the source for belt insertion.
     ///
-    /// Returns stacks suitable for appending to a belt. Each stack may have
+    /// Returns multi-stacks suitable for appending to a belt. Each stack may have
     /// `multiplicity > 1` for efficient batch representation.
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack>;
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack>;
 }
 
 // =============================================================================
@@ -132,12 +132,7 @@ impl InputStackBuffer {
     /// Puts a stack into the buffer.
     ///
     /// Returns `true` if the stack was accepted, `false` if the buffer was already full.
-    /// The stack must have `multiplicity=1` (enforced by assertion in debug builds).
     pub fn put(&mut self, stack: Stack) -> bool {
-        debug_assert_eq!(
-            stack.multiplicity, 1,
-            "Stack buffers only accept stacks with multiplicity=1"
-        );
         if self.stack.is_some() {
             return false;
         }
@@ -159,11 +154,11 @@ impl InputStackBuffer {
 }
 
 impl BeltSink for InputStackBuffer {
-    fn max_acceptable_stacks(&self, _stack: &Stack) -> u32 {
+    fn max_acceptable_stacks(&self, _stack: &MultiStack) -> u32 {
         if self.is_empty() { 1 } else { 0 }
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
         // Create a new stack with multiplicity=1 (stack buffers don't preserve multiplicity)
         let single_stack = Stack::new(stack.item_type, stack.item_count);
         self.put(single_stack)
@@ -214,12 +209,7 @@ impl OutputStackBuffer {
     /// Puts a stack into the buffer.
     ///
     /// Returns `true` if the stack was accepted, `false` if the buffer was already full.
-    /// The stack must have `multiplicity=1` (enforced by assertion in debug builds).
     pub fn put(&mut self, stack: Stack) -> bool {
-        debug_assert_eq!(
-            stack.multiplicity, 1,
-            "Stack buffers only accept stacks with multiplicity=1"
-        );
         if self.stack.is_some() {
             return false;
         }
@@ -245,11 +235,11 @@ impl BeltSource for OutputStackBuffer {
         self.has_item()
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
         if max_stacks == 0 {
             return Vec::new();
         }
-        self.take().into_iter().collect()
+        self.take().into_iter().map(|s| s.into()).collect()
     }
 }
 
@@ -316,7 +306,7 @@ impl ItemBufferState {
         item_count <= self.item_limit
     }
 
-    fn can_accept_stack(&self, stack: &Stack) -> bool {
+    fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
         if let Some(filter) = &self.item_filter
             && !filter.contains(&stack.item_type)
         {
@@ -341,8 +331,8 @@ impl ItemBufferState {
         }
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
-        if !self.can_accept_stack(stack) {
+    fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
+        if !self.can_accept_multistack(stack) {
             return false;
         }
 
@@ -352,10 +342,10 @@ impl ItemBufferState {
                 existing.item_count += total_items as u16;
             }
             None => {
-                let mut buffer = stack.clone();
-                buffer.item_count = total_items as u16;
-                buffer.multiplicity = 1;
-                self.buffer = Some(buffer);
+                self.buffer = Some(Stack {
+                    item_type: stack.item_type,
+                    item_count: total_items as u16,
+                });
             }
         }
 
@@ -378,7 +368,6 @@ impl ItemBufferState {
             self.buffer = Some(Stack {
                 item_type,
                 item_count: 0,
-                multiplicity: 1,
             });
             self.buffer.as_mut().expect("buffer just initialized")
         };
@@ -416,7 +405,7 @@ impl ItemBufferState {
         }
     }
 
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+    fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
         if stack.multiplicity != 1 {
             return 0;
         }
@@ -530,14 +519,14 @@ impl InputItemBuffer {
         self.state.can_take_item_count(item_count)
     }
 
-    /// Returns true if this buffer can accept the entire stack.
-    pub fn can_accept_stack(&self, stack: &Stack) -> bool {
-        self.state.can_accept_stack(stack)
+    /// Returns true if this buffer can accept the entire multi-stack.
+    pub fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
+        self.state.can_accept_multistack(stack)
     }
 
-    /// Accepts a stack into the buffer. Returns true if successful.
-    pub fn accept_stack(&mut self, stack: &Stack) -> bool {
-        self.state.accept_stack(stack)
+    /// Accepts a multi-stack into the buffer. Returns true if successful.
+    pub fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
+        self.state.accept_multistack(stack)
     }
 
     /// Adds items to the buffer. Returns the number of items that couldn't fit.
@@ -555,9 +544,9 @@ impl InputItemBuffer {
         self.state.max_acceptable_item_count()
     }
 
-    /// Returns the maximum number of stacks that can be accepted.
-    pub fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
-        self.state.max_acceptable_stacks(stack)
+    /// Returns the maximum number of multi-stacks that can be accepted.
+    pub fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
+        self.state.max_acceptable_multistacks(stack)
     }
 }
 
@@ -566,7 +555,7 @@ impl Buffer for InputItemBuffer {
         self.state.inc_item_count(item_type, item_count)
     }
 
-    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
         if max_stacks == 0 || stack_size == 0 {
             return Vec::new();
         }
@@ -590,7 +579,7 @@ impl Buffer for InputItemBuffer {
             let taken = to_take - leftover;
 
             if taken > 0 {
-                result.push(Stack {
+                result.push(MultiStack {
                     item_type,
                     item_count: taken,
                     multiplicity: 1,
@@ -606,12 +595,12 @@ impl Buffer for InputItemBuffer {
 }
 
 impl BeltSink for InputItemBuffer {
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
-        self.state.max_acceptable_stacks(stack)
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
+        self.state.max_acceptable_multistacks(stack)
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
-        self.state.accept_stack(stack)
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
+        self.state.accept_multistack(stack)
     }
 }
 
@@ -664,7 +653,7 @@ impl OutputItemBuffer {
     ///
     /// This is a simplified version of `take_output_batch` for the common case
     /// where only one stack is needed. Returns full stack if available, otherwise partial.
-    pub fn take_output_stack(&mut self) -> Option<Stack> {
+    pub fn take_output_stack(&mut self) -> Option<MultiStack> {
         self.take_output_batch(1)
             .and_then(|b| b.full_stack.or(b.partial_stack))
     }
@@ -703,7 +692,7 @@ impl OutputItemBuffer {
         let consumed_items = (full_stack_count * output_size) + partial_stack_items as u32;
 
         let full_stack = if full_stack_count > 0 {
-            Some(Stack {
+            Some(MultiStack {
                 item_type: buffer.item_type,
                 item_count: self.output_stack_size,
                 multiplicity: full_stack_count,
@@ -713,7 +702,7 @@ impl OutputItemBuffer {
         };
 
         let partial_stack = if partial_stack_items > 0 {
-            Some(Stack {
+            Some(MultiStack {
                 item_type: buffer.item_type,
                 item_count: partial_stack_items,
                 multiplicity: 1,
@@ -736,7 +725,7 @@ impl OutputItemBuffer {
     }
 
     #[cfg(test)]
-    pub fn peek_next_output(&self) -> Option<Stack> {
+    pub fn peek_next_output(&self) -> Option<MultiStack> {
         let buffer = self.state.buffer.as_ref()?;
         let count = buffer.item_count.min(self.output_stack_size);
 
@@ -744,7 +733,7 @@ impl OutputItemBuffer {
             return None;
         }
 
-        Some(Stack {
+        Some(MultiStack {
             item_type: buffer.item_type,
             item_count: count,
             multiplicity: 1,
@@ -752,7 +741,7 @@ impl OutputItemBuffer {
     }
 
     #[cfg(test)]
-    pub fn take_next_output(&mut self) -> Option<Stack> {
+    pub fn take_next_output(&mut self) -> Option<MultiStack> {
         let count;
         {
             let buffer = self.state.buffer.as_ref()?;
@@ -762,17 +751,18 @@ impl OutputItemBuffer {
             count = buffer.item_count.min(self.output_stack_size);
         }
 
-        let mut buffer = self.state.buffer.take().expect("buffer existed");
-        let emitted = Stack {
+        let buffer = self.state.buffer.take().expect("buffer existed");
+        let emitted = MultiStack {
             item_type: buffer.item_type,
             item_count: count,
             multiplicity: 1,
         };
 
-        buffer.item_count -= count;
-        if buffer.item_count > 0 {
-            buffer.multiplicity = 1;
-            self.state.buffer = Some(buffer);
+        if buffer.item_count > count {
+            self.state.buffer = Some(Stack {
+                item_type: buffer.item_type,
+                item_count: buffer.item_count - count,
+            });
         }
 
         Some(emitted)
@@ -818,14 +808,14 @@ impl OutputItemBuffer {
         self.state.can_take_item_count(item_count)
     }
 
-    /// Returns true if this buffer can accept the entire stack.
-    pub fn can_accept_stack(&self, stack: &Stack) -> bool {
-        self.state.can_accept_stack(stack)
+    /// Returns true if this buffer can accept the entire multi-stack.
+    pub fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
+        self.state.can_accept_multistack(stack)
     }
 
-    /// Accepts a stack into the buffer. Returns true if successful.
-    pub fn accept_stack(&mut self, stack: &Stack) -> bool {
-        self.state.accept_stack(stack)
+    /// Accepts a multi-stack into the buffer. Returns true if successful.
+    pub fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
+        self.state.accept_multistack(stack)
     }
 
     /// Adds items to the buffer. Returns the number of items that couldn't fit.
@@ -843,9 +833,9 @@ impl OutputItemBuffer {
         self.state.max_acceptable_item_count()
     }
 
-    /// Returns the maximum number of stacks that can be accepted.
-    pub fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
-        self.state.max_acceptable_stacks(stack)
+    /// Returns the maximum number of multi-stacks that can be accepted.
+    pub fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
+        self.state.max_acceptable_multistacks(stack)
     }
 }
 
@@ -854,7 +844,7 @@ impl Buffer for OutputItemBuffer {
         self.state.inc_item_count(item_type, item_count)
     }
 
-    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<Stack> {
+    fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
         if max_stacks == 0 || stack_size == 0 {
             return Vec::new();
         }
@@ -881,7 +871,7 @@ impl Buffer for OutputItemBuffer {
             let taken = to_take - leftover;
 
             if taken > 0 {
-                result.push(Stack {
+                result.push(MultiStack {
                     item_type,
                     item_count: taken,
                     multiplicity: 1,
@@ -901,7 +891,7 @@ impl BeltSource for OutputItemBuffer {
         !self.is_empty()
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
         match self.take_output_batch(max_stacks) {
             None => Vec::new(),
             Some(batch) => {
@@ -920,8 +910,8 @@ impl BeltSource for OutputItemBuffer {
 
 #[derive(Debug, Clone)]
 pub struct OutputBatch {
-    pub full_stack: Option<Stack>,
-    pub partial_stack: Option<Stack>,
+    pub full_stack: Option<MultiStack>,
+    pub partial_stack: Option<MultiStack>,
 }
 
 impl OutputBatch {
@@ -1100,7 +1090,7 @@ impl ConnectionBuffer {
 }
 
 impl BeltSink for ConnectionBuffer {
-    fn max_acceptable_stacks(&self, stack: &Stack) -> u32 {
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
         match self {
             Self::InputStack(b) => b.max_acceptable_stacks(stack),
             Self::InputItem(b) => b.max_acceptable_stacks(stack),
@@ -1109,7 +1099,7 @@ impl BeltSink for ConnectionBuffer {
         }
     }
 
-    fn accept_stack(&mut self, stack: &Stack) -> bool {
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
         match self {
             Self::InputStack(b) => b.accept_stack(stack),
             Self::InputItem(b) => b.accept_stack(stack),
@@ -1129,7 +1119,7 @@ impl BeltSource for ConnectionBuffer {
         }
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<Stack> {
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
         match self {
             Self::OutputStack(b) => b.pull_for_belt(max_stacks),
             Self::OutputItem(b) => b.pull_for_belt(max_stacks),
@@ -1350,8 +1340,8 @@ impl ConnectionBufferArrays {
 mod tests {
     use super::*;
 
-    fn sample_stack(item_type: u16, count: u16) -> Stack {
-        Stack::new(item_type, count)
+    fn sample_stack(item_type: u16, count: u16) -> MultiStack {
+        MultiStack::new(item_type, count)
     }
 
     // === InputItemBuffer tests ===
@@ -1364,23 +1354,23 @@ mod tests {
         let stack_a_small = sample_stack(1, 4);
         let stack_b = sample_stack(2, 1);
 
-        assert!(buffer.accept_stack(&stack_a));
+        assert!(buffer.accept_multistack(&stack_a));
         assert_eq!(buffer.buffered_item_count(), 6);
 
-        assert!(buffer.accept_stack(&stack_a_small));
+        assert!(buffer.accept_multistack(&stack_a_small));
         assert_eq!(buffer.buffered_item_count(), 10);
 
-        assert!(!buffer.accept_stack(&sample_stack(1, 1)));
-        assert!(!buffer.accept_stack(&stack_b));
+        assert!(!buffer.accept_multistack(&sample_stack(1, 1)));
+        assert!(!buffer.accept_multistack(&stack_b));
     }
 
     #[test]
     fn item_filter_blocks_disallowed_items_for_output() {
         let mut buffer = OutputItemBuffer::new(5, 3, Some(vec![1]));
 
-        assert!(buffer.accept_stack(&sample_stack(1, 2)));
+        buffer.inc_item_count(1, 2);
         assert_eq!(buffer.buffered_item_count(), 2);
-        assert!(!buffer.accept_stack(&sample_stack(2, 1)));
+        assert_eq!(buffer.inc_item_count(2, 1), 1); // Should reject type 2
     }
 
     #[test]
@@ -1402,19 +1392,18 @@ mod tests {
     }
 
     #[test]
-    fn accept_stack_counts_multiplicity() {
+    fn accept_multistack_counts_multiplicity() {
         let mut buffer = InputItemBuffer::new(10, None);
-        let mut stack = sample_stack(1, 2);
-        stack.multiplicity = 3;
+        let stack = MultiStack::with_multiplicity(1, 2, 3);
 
-        assert!(buffer.accept_stack(&stack));
+        assert!(buffer.accept_multistack(&stack));
         assert_eq!(buffer.buffered_item_count(), 6);
     }
 
     #[test]
     fn taking_output_consumes_items() {
         let mut buffer = OutputItemBuffer::new(6, 2, None);
-        assert!(buffer.accept_stack(&sample_stack(3, 5)));
+        buffer.inc_item_count(3, 5);
 
         let first = buffer.take_next_output().expect("stack available");
         assert_eq!(first.item_type, 3);
@@ -1534,7 +1523,7 @@ mod tests {
         let input_stack_id = buffers.allocate_input_stack();
         {
             let buf = buffers.get_mut(input_stack_id).unwrap();
-            let stack = Stack::new(1, 5);
+            let stack = MultiStack::new(1, 5);
             assert_eq!(buf.max_acceptable_stacks(&stack), 1);
             assert!(buf.accept_stack(&stack));
             // has_items returns false for inputs (not a source)
@@ -1545,11 +1534,11 @@ mod tests {
         let output_stack_id = buffers.allocate_output_stack();
         {
             let buf = buffers.get_mut(output_stack_id).unwrap();
-            let stack = Stack::new(1, 5);
+            let stack = MultiStack::new(1, 5);
             // max_acceptable_stacks returns 0 for output (not a sink)
             assert_eq!(buf.max_acceptable_stacks(&stack), 0);
-            // Put directly via the inner type
-            buf.as_output_stack_mut().unwrap().put(stack);
+            // Put directly via the inner type (convert MultiStack to Stack)
+            buf.as_output_stack_mut().unwrap().put(stack.to_stack());
             assert!(buf.has_items());
         }
 
@@ -1557,7 +1546,7 @@ mod tests {
         let input_item_id = buffers.allocate_input_item(10, None);
         {
             let buf = buffers.get_mut(input_item_id).unwrap();
-            let stack = Stack::new(1, 5);
+            let stack = MultiStack::new(1, 5);
             assert!(buf.max_acceptable_stacks(&stack) > 0);
             assert!(buf.accept_stack(&stack));
             // has_items returns false for inputs (not a source)
@@ -1568,7 +1557,7 @@ mod tests {
         let output_item_id = buffers.allocate_output_item(10, 5, None);
         {
             let buf = buffers.get_mut(output_item_id).unwrap();
-            let stack = Stack::new(1, 5);
+            let stack = MultiStack::new(1, 5);
             // max_acceptable_stacks returns 0 for output (not a sink)
             assert_eq!(buf.max_acceptable_stacks(&stack), 0);
         }
