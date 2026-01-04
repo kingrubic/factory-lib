@@ -892,9 +892,10 @@ impl Segment {
         //    Work set is fixed at tick start - no mid-tick additions
         let due_factories = self.process_factory_timed_wakes();
         let due_belts = self.process_belt_timed_wakes();
+        let due_routers = self.process_router_timed_wakes();
 
         // 5. Execute components using batched execution
-        self.run_batched(networks, &due_factories, &due_belts);
+        self.run_batched(networks, &due_factories, &due_belts, &due_routers);
     }
 
     // =========================================================================
@@ -913,6 +914,7 @@ impl Segment {
         networks: &[&PowerNetwork],
         due_factories: &[FactoryId],
         due_belts: &[BeltId],
+        due_routers: &[RouterId],
     ) {
         let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
@@ -922,6 +924,8 @@ impl Segment {
         let due_factory_set: std::collections::HashSet<FactoryId> =
             due_factories.iter().copied().collect();
         let due_belt_set: std::collections::HashSet<BeltId> = due_belts.iter().copied().collect();
+        let due_router_set: std::collections::HashSet<RouterId> =
+            due_routers.iter().copied().collect();
 
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
@@ -936,11 +940,12 @@ impl Segment {
                 networks,
                 &due_factory_set,
                 &due_belt_set,
+                &due_router_set,
             );
         }
     }
 
-    /// Collect all factory and belt IDs in a layer as HashSets.
+    /// Collect all factory, belt, and router IDs in a layer as HashSets.
     ///
     /// Used by compiled execution to run all layer components unconditionally.
     pub(super) fn collect_layer_components(
@@ -949,11 +954,13 @@ impl Segment {
     ) -> (
         std::collections::HashSet<FactoryId>,
         std::collections::HashSet<BeltId>,
+        std::collections::HashSet<RouterId>,
     ) {
         let layer = match self.batch_schedule.layers.get(layer_idx) {
             Some(l) => l,
             None => {
                 return (
+                    std::collections::HashSet::new(),
                     std::collections::HashSet::new(),
                     std::collections::HashSet::new(),
                 );
@@ -972,7 +979,13 @@ impl Segment {
             .flat_map(|b| b.ids.iter().copied())
             .collect();
 
-        (factories, belts)
+        let routers: std::collections::HashSet<RouterId> = layer
+            .router_batches
+            .iter()
+            .flat_map(|b| b.ids.iter().copied())
+            .collect();
+
+        (factories, belts, routers)
     }
 
     /// Execute all components in a single layer using stable step order.
@@ -983,6 +996,7 @@ impl Segment {
         networks: &[&PowerNetwork],
         due_factory_set: &std::collections::HashSet<FactoryId>,
         due_belt_set: &std::collections::HashSet<BeltId>,
+        due_router_set: &std::collections::HashSet<RouterId>,
     ) {
         let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
         // Clone the layer to avoid borrow issues
@@ -999,11 +1013,13 @@ impl Segment {
                 networks,
                 due_factory_set,
                 due_belt_set,
+                due_router_set,
             );
         }
     }
 
     /// Execute a single batch step.
+    #[allow(clippy::too_many_arguments)]
     fn execute_batch_step(
         &mut self,
         step: &BatchStep,
@@ -1012,6 +1028,7 @@ impl Segment {
         networks: &[&PowerNetwork],
         due_factory_set: &std::collections::HashSet<FactoryId>,
         due_belt_set: &std::collections::HashSet<BeltId>,
+        due_router_set: &std::collections::HashSet<RouterId>,
     ) {
         let _span = tracing::trace_span!("execute_batch_step").entered();
         match *step {
@@ -1027,13 +1044,18 @@ impl Segment {
             }
             BatchStep::RouterBatch(idx) => {
                 if let Some(batch) = layer.router_batches.get(idx) {
-                    self.execute_router_batch(batch, current_tick);
+                    self.execute_router_batch(batch, current_tick, due_router_set);
                 }
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
-            BatchStep::Scalar(step) => {
-                self.run_step_scalar(step, current_tick, networks, due_factory_set, due_belt_set)
-            }
+            BatchStep::Scalar(step) => self.run_step_scalar(
+                step,
+                current_tick,
+                networks,
+                due_factory_set,
+                due_belt_set,
+                due_router_set,
+            ),
             BatchStep::SccBlock(idx) => {
                 if let Some(block) = self.batch_schedule.scc_blocks.get(idx).cloned() {
                     self.execute_scc_block(
@@ -1042,6 +1064,7 @@ impl Segment {
                         networks,
                         due_factory_set,
                         due_belt_set,
+                        due_router_set,
                     );
                 }
             }
@@ -1056,6 +1079,7 @@ impl Segment {
         networks: &[&PowerNetwork],
         due_factory_set: &std::collections::HashSet<FactoryId>,
         due_belt_set: &std::collections::HashSet<BeltId>,
+        due_router_set: &std::collections::HashSet<RouterId>,
     ) {
         let _span = tracing::trace_span!("execute_scc_block").entered();
         for step in &block.steps {
@@ -1072,7 +1096,7 @@ impl Segment {
                 }
                 BatchStep::RouterBatch(idx) => {
                     if let Some(batch) = block.router_batches.get(idx) {
-                        self.execute_router_batch(batch, current_tick);
+                        self.execute_router_batch(batch, current_tick, due_router_set);
                     }
                 }
                 BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
@@ -1085,6 +1109,7 @@ impl Segment {
                         networks,
                         due_factory_set,
                         due_belt_set,
+                        due_router_set,
                     );
                 }
                 BatchStep::SccBlock(_) => {} // Nested SCC blocks are not expected
@@ -1417,23 +1442,28 @@ impl Segment {
     /// 5. **Round-robin state isolation**: Each router's RR indices are stored
     ///    in `RouterArrays` and only accessed by that router, so batch execution
     ///    order doesn't affect RR fairness within a router.
-    fn execute_router_batch(&mut self, batch: &BatchGroup<RouterId>, current_tick: Ticks) {
+    fn execute_router_batch(
+        &mut self,
+        batch: &BatchGroup<RouterId>,
+        current_tick: Ticks,
+        due_router_set: &std::collections::HashSet<RouterId>,
+    ) {
         let _span = tracing::trace_span!("execute_router_batch").entered();
 
-        // Filter to only due routers (check wake_at_tick <= current_tick)
+        // Filter to only due routers (from drain_due_routers at tick start)
+        // Note: drain_due_routers already cleared wake_at_tick, so we check set membership
         let due_routers: Vec<RouterId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&rid| self.router_arrays.should_run(rid, current_tick))
+            .filter(|rid| due_router_set.contains(rid))
             .collect();
 
         if due_routers.is_empty() {
             return;
         }
 
-        // Clear scheduled wakes for routers we're about to run (one-shot)
-        self.router_arrays.clear_scheduled_wake_batch(&due_routers);
+        // Note: wake_at_tick was already cleared by drain_due_routers
 
         // === Phase 1: Classify using RouterArrays::classify_batch() ===
         let classified = self.router_arrays.classify_batch(
@@ -1503,6 +1533,7 @@ impl Segment {
         networks: &[&PowerNetwork],
         due_factory_set: &std::collections::HashSet<FactoryId>,
         due_belt_set: &std::collections::HashSet<BeltId>,
+        due_router_set: &std::collections::HashSet<RouterId>,
     ) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
 
@@ -1512,7 +1543,7 @@ impl Segment {
         let is_due = match step {
             ExecutionStep::Node(graph_node) => match graph_node {
                 GraphNode::Factory(fid) => due_factory_set.contains(&fid),
-                GraphNode::Router(rid) => self.router_arrays.should_run(rid, current_tick),
+                GraphNode::Router(rid) => due_router_set.contains(&rid),
                 GraphNode::Storage(_) => true, // Storages are passive, always run if in order
                 GraphNode::StationSlot(_, _) => false, // Handled at World level
             },
@@ -1523,11 +1554,7 @@ impl Segment {
             return;
         }
 
-        // Note: wake_at_tick was already cleared by drain_due_* for factories and belts.
-        // Only routers need their wake cleared here (they don't go through drain_due_*).
-        if let ExecutionStep::Node(GraphNode::Router(rid)) = step {
-            self.router_arrays.clear_scheduled_wake(rid);
-        }
+        // Note: wake_at_tick was already cleared by drain_due_* for all component types
 
         self.batch_metrics.components_executed += 1;
         self.batch_metrics.scalar_fallbacks += 1;
@@ -1715,11 +1742,9 @@ impl Segment {
     }
 
     /// Runs a single router for scalar fallback.
+    /// Note: wake_at_tick is already cleared by drain_due_routers at tick start.
     fn run_router_scalar(&mut self, router_id: RouterId, _order_idx: usize, current_tick: Ticks) {
         let _span = tracing::trace_span!("run_router_scalar").entered();
-        // Clear scheduled wake before running (one-shot)
-        self.router_arrays.clear_scheduled_wake(router_id);
-
         // Execute buffer-based routing
         self.run_router_buffer_scalar(router_id, current_tick);
     }
@@ -1874,6 +1899,21 @@ impl Segment {
         // - n < BELT_WAKE_LIST_THRESHOLD: O(n) SoA scan
         // - n >= BELT_WAKE_LIST_THRESHOLD: O(k) wake wheel
         self.belt_sleep_arrays.drain_due_belts(current_tick)
+    }
+
+    /// Process router timed wakes using drain_due_routers.
+    ///
+    /// Returns routers with wake_at_tick <= current_tick.
+    /// Uses the wake wheel for O(k) performance in large segments.
+    fn process_router_timed_wakes(&mut self) -> Vec<RouterId> {
+        let _span = trace_span!("process_router_timed_wakes").entered();
+        let current_tick = self.current_tick;
+
+        // drain_due_routers returns routers due to wake
+        // Uses hybrid dispatch:
+        // - n < ROUTER_WAKE_LIST_THRESHOLD: O(n) SoA scan
+        // - n >= ROUTER_WAKE_LIST_THRESHOLD: O(k) wake wheel
+        self.router_arrays.drain_due_routers(current_tick)
     }
 
     /// Returns a reference to the segment's power buffers.

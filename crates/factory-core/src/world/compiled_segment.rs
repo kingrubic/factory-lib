@@ -378,13 +378,15 @@ impl Segment {
             for layer_idx in 0..compiled.entry_zone_end {
                 self.wake_layer_components(layer_idx);
                 // In compiled mode, all layer components are due to run
-                let (due_factories, due_belts) = self.collect_layer_components(layer_idx);
+                let (due_factories, due_belts, due_routers) =
+                    self.collect_layer_components(layer_idx);
                 self.execute_layer(
                     layer_idx,
                     current_tick,
                     networks,
                     &due_factories,
                     &due_belts,
+                    &due_routers,
                 );
             }
         }
@@ -447,13 +449,15 @@ impl Segment {
             for layer_idx in compiled.exit_zone_start..num_layers {
                 self.wake_layer_components(layer_idx);
                 // In compiled mode, all layer components are due to run
-                let (due_factories, due_belts) = self.collect_layer_components(layer_idx);
+                let (due_factories, due_belts, due_routers) =
+                    self.collect_layer_components(layer_idx);
                 self.execute_layer(
                     layer_idx,
                     current_tick,
                     networks,
                     &due_factories,
                     &due_belts,
+                    &due_routers,
                 );
             }
         }

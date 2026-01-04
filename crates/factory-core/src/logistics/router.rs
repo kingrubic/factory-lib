@@ -133,6 +133,94 @@ use crate::utils::PackedBitmap;
 use factory_types::{RouterId, Ticks};
 
 // =============================================================================
+// Wake Wheel Configuration
+// =============================================================================
+
+/// Size of the router timing wheel (power of 2 for fast modulo).
+const ROUTER_WHEEL_SIZE: usize = 1024;
+
+/// Mask for computing bucket index: tick & ROUTER_WHEEL_MASK.
+const ROUTER_WHEEL_MASK: usize = ROUTER_WHEEL_SIZE - 1;
+
+/// Threshold for switching from O(n) scan to O(k) wake wheel.
+/// Below this, we scan all routers. Above this, we use the wheel.
+pub const ROUTER_WAKE_LIST_THRESHOLD: usize = 64;
+
+// =============================================================================
+// Router Wake Wheel
+// =============================================================================
+
+/// Timing wheel for O(k) router wake processing.
+///
+/// Routers are inserted into buckets based on their wake tick.
+/// Each tick, we process only the current bucket instead of scanning all routers.
+///
+/// Bucket index = tick & ROUTER_WHEEL_MASK.
+/// Far-future wakes (tick > now + WHEEL_SIZE) may collide with current bucket,
+/// so process_bucket() filters by actual tick.
+///
+/// The SoA `wake_at_tick` field remains the source of truth; the wheel is a
+/// secondary index for efficient per-tick scanning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouterWakeWheel {
+    buckets: Box<[Vec<(Ticks, RouterId)>; ROUTER_WHEEL_SIZE]>,
+}
+
+impl Default for RouterWakeWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouterWakeWheel {
+    /// Creates a new empty wake wheel.
+    pub fn new() -> Self {
+        let buckets: Vec<Vec<(Ticks, RouterId)>> =
+            (0..ROUTER_WHEEL_SIZE).map(|_| Vec::new()).collect();
+        Self {
+            buckets: buckets.try_into().unwrap_or_else(|_| {
+                // Fallback: create boxed array manually
+                Box::new(std::array::from_fn(|_| Vec::new()))
+            }),
+        }
+    }
+
+    /// Inserts a wake entry for the given tick and router.
+    /// O(1) - just pushes to the appropriate bucket.
+    #[inline]
+    pub fn insert(&mut self, tick: Ticks, id: RouterId) {
+        let idx = (tick as usize) & ROUTER_WHEEL_MASK;
+        self.buckets[idx].push((tick, id));
+    }
+
+    /// Processes a bucket for the given tick.
+    ///
+    /// Returns entries where `stored_tick <= now` (due entries).
+    /// Entries where `stored_tick > now` (far-future) are kept in the bucket.
+    ///
+    /// The caller should filter the returned entries against the SoA
+    /// `wake_at_tick` field to handle stale/cancelled wakes.
+    pub fn process_bucket(&mut self, now: Ticks) -> Vec<(Ticks, RouterId)> {
+        let idx = (now as usize) & ROUTER_WHEEL_MASK;
+        let bucket = std::mem::take(&mut self.buckets[idx]);
+
+        // Partition: due entries vs far-future entries
+        let (due, keep): (Vec<_>, Vec<_>) = bucket.into_iter().partition(|(tick, _)| *tick <= now);
+
+        // Re-store far-future entries
+        self.buckets[idx] = keep;
+
+        due
+    }
+
+    /// Returns the number of entries across all buckets (for debugging/metrics).
+    #[allow(dead_code)]
+    pub fn total_entries(&self) -> usize {
+        self.buckets.iter().map(|b| b.len()).sum()
+    }
+}
+
+// =============================================================================
 // Router Port Kind
 // =============================================================================
 
@@ -253,6 +341,12 @@ pub struct RouterArrays {
     priority_output_connections: Vec<Vec<ConnectionBufferId>>,
     /// Connection IDs for round-robin output buffers (stored in segment's ConnectionBufferArrays).
     rr_output_connections: Vec<Vec<ConnectionBufferId>>,
+
+    // === WAKE WHEEL ===
+    /// Timing wheel for O(k) wake scanning in large segments.
+    wake_wheel: RouterWakeWheel,
+    /// Flag indicating wakes may exist in SoA but not in wheel (after threshold crossing).
+    may_have_unwheeled_wakes: bool,
 }
 
 impl RouterArrays {
@@ -285,6 +379,8 @@ impl RouterArrays {
         num_priority_outputs: usize,
         num_rr_outputs: usize,
     ) -> RouterId {
+        let was_below = self.alive_count() < ROUTER_WAKE_LIST_THRESHOLD;
+
         let idx = self.wake_at_tick.len();
         let id = RouterId::new(idx as u32, 0);
         self.is_alive.resize(idx + 1);
@@ -304,6 +400,16 @@ impl RouterArrays {
 
         self.input_rr_indices.push(0);
         self.output_rr_indices.push(0);
+
+        // Insert into wake wheel if above threshold
+        if self.alive_count() >= ROUTER_WAKE_LIST_THRESHOLD {
+            self.wake_wheel.insert(1, id);
+        }
+
+        // Track threshold crossing
+        if was_below && self.alive_count() >= ROUTER_WAKE_LIST_THRESHOLD {
+            self.may_have_unwheeled_wakes = true;
+        }
 
         id
     }
@@ -372,6 +478,8 @@ impl RouterArrays {
         output_rr_index: usize,
         wake_at_tick: Option<Ticks>,
     ) -> RouterId {
+        let was_below = self.alive_count() < ROUTER_WAKE_LIST_THRESHOLD;
+
         let idx = self.wake_at_tick.len();
         let id = RouterId::new(idx as u32, 0);
         self.is_alive.resize(idx + 1);
@@ -391,6 +499,18 @@ impl RouterArrays {
 
         self.input_rr_indices.push(input_rr_index);
         self.output_rr_indices.push(output_rr_index);
+
+        // Insert into wake wheel if above threshold and has a wake scheduled
+        if self.alive_count() >= ROUTER_WAKE_LIST_THRESHOLD
+            && let Some(tick) = wake_at_tick
+        {
+            self.wake_wheel.insert(tick, id);
+        }
+
+        // Track threshold crossing
+        if was_below && self.alive_count() >= ROUTER_WAKE_LIST_THRESHOLD {
+            self.may_have_unwheeled_wakes = true;
+        }
 
         id
     }
@@ -483,16 +603,6 @@ impl RouterArrays {
 
     // === Sleep State Methods ===
 
-    /// Returns true if the router should run at the given tick.
-    #[inline]
-    pub fn should_run(&self, id: RouterId, current_tick: Ticks) -> bool {
-        self.wake_at_tick
-            .get(id.idx())
-            .copied()
-            .flatten()
-            .is_some_and(|t| t <= current_tick)
-    }
-
     /// Schedules a router to run at the given tick.
     /// If already scheduled for an earlier tick, keeps the earlier wake.
     #[inline]
@@ -500,17 +610,62 @@ impl RouterArrays {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             match *slot {
                 Some(existing) if existing <= tick => (),
-                _ => *slot = Some(tick),
+                _ => {
+                    *slot = Some(tick);
+                    // Insert into wake wheel if above threshold
+                    if self.alive_count() >= ROUTER_WAKE_LIST_THRESHOLD {
+                        self.wake_wheel.insert(tick, id);
+                    }
+                }
             }
         }
     }
 
-    /// Clears a scheduled wake for a router.
-    #[inline]
-    pub fn clear_scheduled_wake(&mut self, id: RouterId) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            *slot = None;
+    /// Collects routers due to run at the given tick.
+    ///
+    /// Returns router IDs where `wake_at_tick <= current_tick`.
+    /// Clears the wake (one-shot) for returned routers.
+    ///
+    /// Uses O(n) scan when below threshold, O(k) wake wheel when above.
+    pub fn drain_due_routers(&mut self, current_tick: Ticks) -> Vec<RouterId> {
+        let mut result = Vec::with_capacity(ROUTER_WAKE_LIST_THRESHOLD);
+
+        let use_scan =
+            self.alive_count() < ROUTER_WAKE_LIST_THRESHOLD || self.may_have_unwheeled_wakes;
+
+        if use_scan {
+            // O(n) scan
+            for i in 0..self.len() {
+                if !self.is_alive.get(i) {
+                    continue;
+                }
+                let timed_wake_due = self.wake_at_tick[i].is_some_and(|t| t <= current_tick);
+
+                if timed_wake_due {
+                    self.wake_at_tick[i] = None; // One-shot: clear after firing
+                    let rid = RouterId {
+                        index: i as u32,
+                        generation: self.generations[i],
+                    };
+                    result.push(rid);
+                }
+            }
+            self.may_have_unwheeled_wakes = false;
+        } else {
+            // O(k) wheel
+            let due_entries = self.wake_wheel.process_bucket(current_tick);
+            for (_, id) in due_entries {
+                if let Some(wake_tick) = self.wake_at_tick.get(id.idx()).copied().flatten()
+                    && wake_tick <= current_tick
+                {
+                    if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
+                        *slot = None; // One-shot: clear after firing
+                    }
+                    result.push(id);
+                }
+            }
         }
+        result
     }
 
     // === Connection Buffer Accessors ===
@@ -672,13 +827,6 @@ impl RouterArrays {
         }
 
         result
-    }
-
-    /// Clear scheduled wake for a batch of routers.
-    pub fn clear_scheduled_wake_batch(&mut self, router_ids: &[RouterId]) {
-        for &rid in router_ids {
-            self.clear_scheduled_wake(rid);
-        }
     }
 
     // === Execution ===
