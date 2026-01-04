@@ -1487,6 +1487,99 @@ impl FactoryArrays {
         }
     }
 
+    /// Apply power accounting to a batch of factories before classification.
+    ///
+    /// This method groups factories by network_id and applies SIMD batch power
+    /// accounting to update `remaining_ticks_in_cycle` based on accumulated
+    /// power since last computation.
+    ///
+    /// **Important**: Only factories that need fast-forward (multiple ticks elapsed
+    /// since last computation) are processed. Factories that ran last tick should
+    /// use the tick-by-tick decrement path in `run_mid_cycle_batch` instead.
+    ///
+    /// # Arguments
+    /// * `factory_ids` - Factory IDs to process (typically woken factories)
+    /// * `current_tick` - Current simulation tick
+    /// * `network_power_delivered` - Slice of cumulative power delivered, indexed by network ID
+    ///
+    /// # Returns
+    /// Number of factories processed with power accounting.
+    ///
+    /// # Performance
+    /// Uses SIMD (AVX2) for network batches >= 4 factories.
+    /// Factories without power requirements or that don't need fast-forward are skipped.
+    pub fn apply_power_accounting_batch(
+        &mut self,
+        factory_ids: &[FactoryId],
+        current_tick: Ticks,
+        network_power_delivered: &[u64],
+    ) -> usize {
+        let _span = tracing::trace_span!("apply_power_accounting_batch").entered();
+
+        if factory_ids.is_empty() {
+            return 0;
+        }
+
+        // Group factories by network_id for batched power accounting.
+        // Key: network index (usize), Value: list of (factory_id_index, array_index) pairs
+        let mut network_groups: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+
+        for (i, &fid) in factory_ids.iter().enumerate() {
+            let idx = fid.idx();
+
+            // Only process factories that need fast-forward:
+            // 1. Multiple ticks elapsed since last computation
+            // 2. Mid-cycle (remaining > 0)
+            // 3. Has power requirement (network_id is Some)
+            let last_computed = self.last_computed_tick[idx];
+            let needs_fast_forward = current_tick.saturating_sub(last_computed) > 1;
+            let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
+
+            if needs_fast_forward
+                && is_mid_cycle
+                && let Some(config) = self.config(fid)
+                && let Some(network_id) = config.network_id
+            {
+                network_groups.entry(network_id.0).or_default().push(i);
+            }
+        }
+
+        let mut processed = 0;
+
+        // Process each network batch with SIMD
+        for (network_idx, group_indices) in network_groups {
+            let power_delivered = network_power_delivered
+                .get(network_idx)
+                .copied()
+                .unwrap_or(0);
+
+            // Collect factory array indices for this network batch
+            let factory_indices: Vec<usize> = group_indices
+                .iter()
+                .map(|&i| factory_ids[i].idx())
+                .collect();
+
+            if !factory_indices.is_empty() {
+                // Apply SIMD power accounting
+                crate::utils::simd::batch_power_accounting(
+                    &mut self.remaining_ticks_in_cycle,
+                    &mut self.last_observed_power,
+                    &factory_indices,
+                    power_delivered,
+                );
+                processed += factory_indices.len();
+
+                // NOTE: We intentionally do NOT mark as computed here.
+                // These factories will still be classified as Runnable (due to elapsed ticks),
+                // but when run_lazy is called, it will see last_observed_power is already
+                // updated, so power_received = 0 and no double-decrement occurs.
+            }
+        }
+
+        processed
+    }
+
     /// Execute mid-cycle factories in batch (just decrement remaining_ticks_in_cycle).
     ///
     /// Schedules timed wakes for factories that haven't completed yet.

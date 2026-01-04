@@ -1294,6 +1294,9 @@ impl Segment {
         }
 
         // === Phase 1: Classify using FactoryArrays::classify_batch() ===
+        // NOTE: apply_power_accounting_batch is available for future integration with
+        // phase-based execution. Currently, power accounting for fast-forward factories
+        // is handled by the Runnable path via run_lazy.
         let classify_factories_span = tracing::trace_span!("classify_factories").entered();
         let classified = self.factory_arrays.classify_batch(
             &due_factories,
