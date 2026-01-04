@@ -652,27 +652,19 @@ fn stress_test_dense_world() {
     );
 }
 
-/// Regression test for wake wheel initialization bug.
+/// Stress test for large factory counts.
 ///
-/// At >1024 factories, `drain_awake_factories()` uses the wake wheel path.
-/// This test ensures that initially-awake factories are correctly woken
-/// even when the segment has many factories.
-///
-/// The bug was: factories were added with `is_awake = true` but `may_have_unwheeled_wakes`
-/// was not set, causing the wake wheel path to return 0 factories.
+/// Tests that segments with many factories (>1000) work correctly.
+/// Verifies that wake scheduling via O(n) scan works at scale.
 #[test]
-fn stress_test_wake_wheel_initialization() {
-    use factory_core::production::WAKE_LIST_THRESHOLD;
+fn stress_test_large_factory_count() {
     use factory_core::utils::SegmentBuilder;
     use factory_core::utils::builders::FactoryBuilder;
 
-    // Create enough factories to trigger wake wheel path (>1024)
+    // Create many factories to stress test wake scheduling
     const NUM_PIPELINES: usize = 100;
     const STAGES_PER_PIPELINE: usize = 11; // Source + 10 processors
-    const TOTAL_FACTORIES: usize = NUM_PIPELINES * STAGES_PER_PIPELINE; // 1100 > 1024
-
-    // Compile-time check that we have enough factories to trigger wake wheel path
-    const _: () = assert!(TOTAL_FACTORIES > WAKE_LIST_THRESHOLD);
+    const TOTAL_FACTORIES: usize = NUM_PIPELINES * STAGES_PER_PIPELINE; // 1100
 
     // Create world with power network
     let mut world = World::new();
@@ -757,9 +749,8 @@ fn stress_test_wake_wheel_initialization() {
     let total_items = storage_items + belt_items;
     assert!(
         total_items > 0,
-        "No items produced with {} factories (>{}). Wake wheel initialization bug likely present. storage={}, belts={}",
+        "No items produced with {} factories. storage={}, belts={}",
         TOTAL_FACTORIES,
-        WAKE_LIST_THRESHOLD,
         storage_items,
         belt_items
     );

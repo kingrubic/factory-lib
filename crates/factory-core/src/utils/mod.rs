@@ -4,11 +4,13 @@
 //! - `builders`: Production-ready builders for constructing segments from compact descriptions
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
 //! - `simd`: Portable SIMD wrappers for batch operations (AVX2 on x86_64)
+//! - `wake_wheel`: Timing wheel for O(k) wake scheduling (preserved for future use)
 //! - `test`: Test-only helpers for common test patterns (behind `#[cfg(test)]`)
 
 pub mod builders;
 pub mod packed_bitmap;
 pub mod simd;
+pub mod wake_wheel;
 
 #[cfg(test)]
 pub mod test;

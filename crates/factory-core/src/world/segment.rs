@@ -1871,15 +1871,10 @@ impl Segment {
     /// Process factory timed wakes using drain_due_factories.
     ///
     /// Returns factories with wake_at_tick <= current_tick.
-    /// Uses the wake wheel for O(k) performance in large segments.
+    /// Uses O(n) scan over the wake_at_tick array.
     fn process_factory_timed_wakes(&mut self) -> Vec<FactoryId> {
         let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
-
-        // drain_due_factories returns factories due to wake
-        // Uses hybrid dispatch:
-        // - n < WAKE_LIST_THRESHOLD: O(n) SoA scan
-        // - n >= WAKE_LIST_THRESHOLD: O(k) wake wheel
         self.factory_arrays.drain_due_factories(current_tick)
     }
 

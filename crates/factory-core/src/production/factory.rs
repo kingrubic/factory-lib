@@ -70,12 +70,6 @@
 //!
 //! This layout keeps hot data contiguous in memory for efficient batch processing.
 //!
-//! ## Wake Wheel Optimization
-//!
-//! For segments with many factories, `FactoryArrays` uses a timing wheel for O(1)
-//! scheduled wake management instead of O(n) scanning. The wheel activates automatically
-//! when factory count exceeds `WAKE_LIST_THRESHOLD` (1024).
-//!
 //! # Common Usage Patterns
 //!
 //! ## Creating a Simple Factory
@@ -211,80 +205,6 @@ use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
 use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, Ticks};
 
-// === Wake Wheel Constants ===
-const WHEEL_SIZE: usize = 4096; // Power of 2 for fast modulo
-const WHEEL_MASK: usize = WHEEL_SIZE - 1; // 4095, for & instead of %
-
-/// Threshold for switching from O(n) scan to wake wheel.
-/// Below this, direct SoA scan has better cache locality.
-pub const WAKE_LIST_THRESHOLD: usize = 1024;
-
-/// Timing wheel for O(1) scheduled wake management.
-///
-/// Bucket index = tick & WHEEL_MASK.
-/// Stores (absolute_tick, id) to handle far-future wakes beyond wheel size.
-///
-/// All wakes go through this wheel - event wakes are timed wakes for `now + 1`.
-/// The SoA `wake_at_tick` field remains the source of truth; the wheel is a
-/// secondary index for efficient per-tick scanning.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WakeWheel {
-    buckets: Box<[Vec<(Ticks, FactoryId)>; WHEEL_SIZE]>,
-}
-
-impl Default for WakeWheel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WakeWheel {
-    /// Creates a new empty wake wheel.
-    pub fn new() -> Self {
-        // Initialize with empty vectors
-        let buckets: Vec<Vec<(Ticks, FactoryId)>> = (0..WHEEL_SIZE).map(|_| Vec::new()).collect();
-        Self {
-            buckets: buckets.try_into().unwrap_or_else(|_| {
-                // Fallback: create boxed array manually
-                Box::new(std::array::from_fn(|_| Vec::new()))
-            }),
-        }
-    }
-
-    /// Inserts a wake entry for the given tick and factory.
-    /// O(1) - just pushes to the appropriate bucket.
-    #[inline]
-    pub fn insert(&mut self, tick: Ticks, id: FactoryId) {
-        let idx = (tick as usize) & WHEEL_MASK;
-        self.buckets[idx].push((tick, id));
-    }
-
-    /// Processes a bucket for the given tick.
-    ///
-    /// Returns entries where `stored_tick <= now` (due entries).
-    /// Entries where `stored_tick > now` (far-future) are kept in the bucket.
-    ///
-    /// The caller should filter the returned entries against the SoA
-    /// `wake_at_tick` field to handle stale/cancelled wakes.
-    pub fn process_bucket(&mut self, now: Ticks) -> Vec<(Ticks, FactoryId)> {
-        let idx = (now as usize) & WHEEL_MASK;
-        let bucket = std::mem::take(&mut self.buckets[idx]);
-
-        // Partition: due entries vs far-future entries
-        let (due, keep): (Vec<_>, Vec<_>) = bucket.into_iter().partition(|(tick, _)| *tick <= now);
-
-        // Re-store far-future entries
-        self.buckets[idx] = keep;
-
-        due
-    }
-
-    /// Returns the number of entries across all buckets (for debugging/metrics).
-    pub fn total_entries(&self) -> usize {
-        self.buckets.iter().map(|b| b.len()).sum()
-    }
-}
-
 /// Immutable configuration data for a factory.
 /// Separated from hot execution state for cache efficiency in SoA layouts.
 #[derive(Debug, Clone, PartialEq)]
@@ -348,16 +268,6 @@ pub struct FactoryArrays {
     /// Whether factory is currently producing power (mid-cycle with power_output_per_tick).
     /// Only meaningful for factories with power_output_per_tick.is_some().
     is_online: Vec<bool>,
-
-    // === WAKE WHEEL (secondary index for O(k) wake scanning) ===
-    /// Timing wheel for efficient per-tick wake scanning.
-    /// Only used when factory count > WAKE_LIST_THRESHOLD.
-    wake_wheel: WakeWheel,
-
-    /// Whether we might have scheduled wakes without wheel entries.
-    /// Set true when scheduling while small, cleared after a scan-based drain.
-    /// Used to detect when we've grown past threshold and need a catch-up scan.
-    may_have_unwheeled_wakes: bool,
 }
 
 impl FactoryArrays {
@@ -415,11 +325,6 @@ impl FactoryArrays {
             let idx = self.wake_at_tick.len();
             let id = FactoryId::new(idx as u32, 0);
 
-            // Set flag when crossing wake wheel threshold (need catch-up scan)
-            if idx == WAKE_LIST_THRESHOLD {
-                self.may_have_unwheeled_wakes = true;
-            }
-
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
@@ -437,7 +342,6 @@ impl FactoryArrays {
     }
 
     /// Adds a factory with initial runtime state (for deserialization).
-    /// Populates wake wheel if there's a scheduled wake.
     ///
     /// Note: This always appends (no slot reuse) since it's used for
     /// restoring serialized state where indices must be preserved.
@@ -478,10 +382,6 @@ impl FactoryArrays {
         self.configs.push(config);
         self.last_observed_power.push(0);
         self.is_online.push(is_online);
-        // Populate wake wheel for deserialized state
-        if let Some(wake_tick) = wake_at_tick {
-            self.wake_wheel.insert(wake_tick, id);
-        }
         id
     }
 
@@ -533,20 +433,14 @@ impl FactoryArrays {
 
     /// Schedules a factory to run at a specific tick.
     /// If already scheduled for an earlier or same tick, keeps the earlier wake.
-    /// Inserts to wake wheel for O(k) scanning in large segments.
     #[inline]
     pub fn wake(&mut self, id: FactoryId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             // Keep earlier wake if already scheduled
             match *slot {
-                Some(existing) if existing <= tick => return,
+                Some(existing) if existing <= tick => {}
                 _ => *slot = Some(tick),
             }
-        }
-
-        // Insert to wake wheel if large enough
-        if self.len() >= WAKE_LIST_THRESHOLD {
-            self.wake_wheel.insert(tick, id);
         }
     }
 
@@ -692,54 +586,30 @@ impl FactoryArrays {
         }
     }
 
-    /// Drains factories that should wake at the current tick using the wake wheel or scan.
-    /// scan O(n) where n = total factories.
-    /// wake wheel: O(k) where k = bucket entries for this tick (typically small).
+    /// Drains factories that should wake at the current tick.
+    /// Uses O(n) scan over the wake_at_tick array.
     ///
-    /// Returns an iterator of FactoryIds that should be woken.
+    /// Returns a Vec of FactoryIds that should be woken.
     /// The caller is responsible for marking these in the execution bitmap.
     ///
     /// This method:
-    /// 1. Processes the wake wheel bucket for current_tick
-    /// 2. Filters entries against SoA wake_at_tick (handles stale/cancelled wakes)
-    /// 3. Clears their scheduled wake (one-shot)
+    /// 1. Scans wake_at_tick array for due entries
+    /// 2. Clears their scheduled wake (one-shot)
     pub fn drain_due_factories(&mut self, current_tick: Ticks) -> Vec<FactoryId> {
-        let mut result = Vec::with_capacity(WAKE_LIST_THRESHOLD);
+        let mut result = Vec::new();
 
-        // Use scan for small factories OR if we grew past threshold with missing wheel entries
-        let use_scan = self.len() < WAKE_LIST_THRESHOLD || self.may_have_unwheeled_wakes;
-
-        if use_scan {
-            for i in 0..self.len() {
-                let wake_at_tick = self.wake_at_tick.get(i).copied().flatten();
-                if wake_at_tick.is_some_and(|t| t <= current_tick) {
-                    let fid = FactoryId::new(i as u32, 0);
-                    // Clear scheduled wake (one-shot)
-                    if let Some(slot) = self.wake_at_tick.get_mut(i) {
-                        *slot = None;
-                    }
-                    result.push(fid);
+        for i in 0..self.len() {
+            let wake_at_tick = self.wake_at_tick.get(i).copied().flatten();
+            if wake_at_tick.is_some_and(|t| t <= current_tick) {
+                let fid = FactoryId::new(i as u32, 0);
+                // Clear scheduled wake (one-shot)
+                if let Some(slot) = self.wake_at_tick.get_mut(i) {
+                    *slot = None;
                 }
-            }
-            // After a scan, we've caught up - can trust the wheel going forward
-            self.may_have_unwheeled_wakes = false;
-        } else {
-            let due_entries = self.wake_wheel.process_bucket(current_tick);
-            result.reserve(due_entries.len());
-
-            for (_, id) in due_entries {
-                // Filter against SoA: check that wake_at_tick is due (handles stale/rescheduled entries)
-                if let Some(wake_tick) = self.wake_at_tick.get(id.idx()).copied().flatten()
-                    && wake_tick <= current_tick
-                {
-                    // Clear scheduled wake (one-shot)
-                    if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-                        *slot = None;
-                    }
-                    result.push(id);
-                }
+                result.push(fid);
             }
         }
+
         result
     }
 
@@ -1702,6 +1572,8 @@ impl FactoryArrays {
     /// Execute completing factories in batch (emit outputs).
     ///
     /// Returns list of factories that produced output (for wake propagation to downstream).
+    ///
+    /// Uses SIMD batch operations for state updates when beneficial.
     pub fn run_completing_batch(
         &mut self,
         factories: &[FactoryId],
@@ -1711,18 +1583,31 @@ impl FactoryArrays {
         let _span = tracing::trace_span!("run_completing_batch").entered();
         let mut produced = Vec::with_capacity(factories.len());
 
+        // Pass 1: Emit outputs (scalar - each factory has different output products)
         for &fid in factories {
-            self.set_remaining_ticks_in_cycle(fid, 0);
-
             if let Some(config) = self.config(fid).cloned() {
                 self.emit_outputs(fid, &config.output_products, buffers);
                 produced.push(fid);
             }
+        }
 
-            self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
-            self.mark_computed(fid, current_tick);
-            // Schedule wake next tick to attempt a new cycle
-            self.wake(fid, current_tick + 1);
+        // Pass 2: Batch update state using SIMD
+        // All factories get the same state updates regardless of output emission
+        let indices: Vec<usize> = factories.iter().map(|fid| fid.idx()).collect();
+
+        // Set remaining_ticks_in_cycle to 0 for all
+        crate::utils::simd::batch_fill_u64(&mut self.remaining_ticks_in_cycle, &indices, 0);
+
+        // Mark computed for all
+        crate::utils::simd::batch_fill_u64(&mut self.last_computed_tick, &indices, current_tick);
+
+        // Pass 3: Schedule wake at current_tick + 1 for all (vectorized)
+        // Direct assignment to wake_at_tick (no wake wheel overhead)
+        let wake_tick = Some(current_tick + 1);
+        for &fid in factories {
+            if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
+                *slot = wake_tick;
+            }
         }
 
         produced
@@ -1731,6 +1616,8 @@ impl FactoryArrays {
     /// Execute starting factories in batch (consume inputs, start cycle).
     ///
     /// Returns information about which factories started and which produced immediately.
+    ///
+    /// Uses SIMD batch operations for state updates when beneficial.
     pub fn run_starting_batch(
         &mut self,
         factories: &[FactoryId],
@@ -1740,10 +1627,18 @@ impl FactoryArrays {
         let _span = tracing::trace_span!("run_starting_batch").entered();
         let mut result = StartingBatchResult::default();
 
+        // Collect factories that need wake cleared but didn't start
+        let mut failed_ids: Vec<FactoryId> = Vec::new();
+        // Collect factories that started with multi-tick cycles
+        let mut multi_tick_ids: Vec<(FactoryId, Ticks)> = Vec::new();
+        // Collect factory indices for batch mark_computed
+        let mut started_indices: Vec<usize> = Vec::new();
+
+        // Pass 1: Scalar work - consume inputs, set remaining, identify outcomes
         for &fid in factories {
             // Get config for this factory
             let Some(config) = self.config(fid).cloned() else {
-                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
+                failed_ids.push(fid);
                 continue;
             };
 
@@ -1754,7 +1649,7 @@ impl FactoryArrays {
                 &config.output_products,
                 buffers,
             ) {
-                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
+                failed_ids.push(fid);
                 continue;
             }
 
@@ -1765,20 +1660,43 @@ impl FactoryArrays {
             let remaining = self.cycle_wait_ticks(fid);
             self.set_remaining_ticks_in_cycle(fid, remaining);
             result.started.push(fid);
+            started_indices.push(fid.idx());
 
             if remaining == 0 {
                 // 1-tick cycle: emit immediately
                 self.emit_outputs(fid, &config.output_products, buffers);
-                self.clear_scheduled_wake(fid);
-                self.wake(fid, current_tick + 1);
                 result.produced_immediate.push(fid);
+                // Schedule wake for next tick (direct assignment)
+                if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
+                    *slot = Some(current_tick + 1);
+                }
             } else {
-                // Multi-tick cycle: schedule wake for completion
-                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
-                self.wake(fid, current_tick + remaining);
+                // Multi-tick cycle: will schedule wake for completion
+                multi_tick_ids.push((fid, remaining));
             }
+        }
 
-            self.mark_computed(fid, current_tick);
+        // Pass 2: Clear scheduled wake for failed factories
+        for fid in failed_ids {
+            if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
+                *slot = None;
+            }
+        }
+
+        // Pass 3: Schedule wake for multi-tick factories (direct assignment)
+        for (fid, remaining) in multi_tick_ids {
+            if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
+                *slot = Some(current_tick + remaining);
+            }
+        }
+
+        // Pass 4: Batch mark computed for all started factories
+        if !started_indices.is_empty() {
+            crate::utils::simd::batch_fill_u64(
+                &mut self.last_computed_tick,
+                &started_indices,
+                current_tick,
+            );
         }
 
         result
@@ -2032,7 +1950,7 @@ mod tests {
 
     // === Legacy helper for tests that don't need buffer I/O ===
     // Uses add_from_config for tests that only exercise non-I/O behavior
-    // (e.g., wake wheel tests, power accounting tests)
+    // (e.g., wake scheduling tests, power accounting tests)
 
     fn sample_factory_legacy(arrays: &mut FactoryArrays, ticks_per_cycle: Ticks) -> FactoryId {
         arrays.add_from_config(
@@ -2180,85 +2098,6 @@ mod tests {
             6
         );
         assert!(fixture.buffers.get(input_buf).unwrap().is_empty());
-    }
-
-    // === WakeWheel Tests ===
-
-    #[test]
-    fn wake_wheel_basic_timed_wake() {
-        let mut wheel = WakeWheel::new();
-        let fid = FactoryId::new(0, 0);
-
-        // Schedule wake for tick 100
-        wheel.insert(100, fid);
-
-        // Process tick 99 - should get nothing
-        let due = wheel.process_bucket(99);
-        assert!(due.is_empty());
-
-        // Process tick 100 - should get the entry
-        let due = wheel.process_bucket(100);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], (100, fid));
-    }
-
-    #[test]
-    fn wake_wheel_far_future_wake() {
-        let mut wheel = WakeWheel::new();
-        let fid = FactoryId::new(0, 0);
-
-        // Schedule wake 5000 ticks ahead (beyond wheel size of 4096)
-        wheel.insert(5000, fid);
-
-        // 5000 & 4095 = 904, so it goes in bucket 904
-        // Process tick 904 - should NOT get the entry (far-future)
-        let due = wheel.process_bucket(904);
-        assert!(due.is_empty());
-
-        // Process tick 5000 - should get the entry
-        let due = wheel.process_bucket(5000);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], (5000, fid));
-    }
-
-    #[test]
-    fn wake_wheel_bucket_collision() {
-        let mut wheel = WakeWheel::new();
-        let fid1 = FactoryId::new(0, 0);
-        let fid2 = FactoryId::new(1, 0);
-
-        // Ticks 100 and 4196 both map to bucket 100 (4196 & 4095 = 100)
-        wheel.insert(100, fid1);
-        wheel.insert(4196, fid2);
-
-        // Process tick 100 - should only get fid1
-        let due = wheel.process_bucket(100);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], (100, fid1));
-
-        // Process tick 4196 - should get fid2
-        let due = wheel.process_bucket(4196);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], (4196, fid2));
-    }
-
-    #[test]
-    fn factory_arrays_wake_wheel_deduplication() {
-        let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
-
-        // Wake for tick 100
-        arrays.wake(fid, 100);
-        let entries1 = arrays.wake_wheel.total_entries();
-
-        // Wake again for same tick - should not add another wheel entry
-        arrays.wake(fid, 100);
-        let entries2 = arrays.wake_wheel.total_entries();
-
-        assert_eq!(
-            entries1, entries2,
-            "De-duplication should prevent duplicate wheel entries"
-        );
     }
 
     #[test]
@@ -2457,105 +2296,9 @@ mod tests {
         assert_eq!(awake[0], fid);
     }
 
-    // === Threshold Crossing Tests ===
-    //
-    // These tests verify correct behavior when growing past WAKE_LIST_THRESHOLD.
-
-    #[test]
-    fn small_factory_skips_wake_wheel_insertion() {
-        let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
-
-        // Clear initial awake state
-        arrays.clear_scheduled_wake(fid);
-
-        // Schedule a wake while small
-        arrays.wake(fid, 100);
-
-        // Wake wheel should be empty (we skipped insertion for small factory)
-        assert_eq!(
-            arrays.wake_wheel.total_entries(),
-            0,
-            "Small factory should not insert to wake wheel"
-        );
-
-        // Flag is NOT set during wake() - it's only set when adding factories past threshold.
-        // For small factory counts, drain_due_factories always uses O(n) scan anyway.
-        assert!(
-            !arrays.may_have_unwheeled_wakes,
-            "Flag should not be set for small factory wakes"
-        );
-
-        // drain_due_factories should still work (uses scan for small counts)
-        let awake = arrays.drain_due_factories(100);
-        assert_eq!(awake.len(), 1);
-        assert_eq!(awake[0], fid);
-    }
-
-    #[test]
-    fn grow_past_threshold_uses_catchup_scan() {
-        let mut arrays = FactoryArrays::new();
-
-        // Start with one factory and schedule a wake while small
-        let first_fid = sample_factory_legacy(&mut arrays, 3);
-        arrays.clear_scheduled_wake(first_fid);
-        arrays.wake(first_fid, 100);
-
-        // Verify we're small (flag is NOT set during wake - only when crossing threshold)
-        assert!(arrays.len() < WAKE_LIST_THRESHOLD);
-        assert!(!arrays.may_have_unwheeled_wakes);
-
-        // Now add more factories to grow past threshold.
-        // The flag is set when adding the factory at index WAKE_LIST_THRESHOLD (1024),
-        // so we need to add WAKE_LIST_THRESHOLD factories total to trigger threshold crossing.
-        for _ in 0..WAKE_LIST_THRESHOLD {
-            let fid = sample_factory_legacy(&mut arrays, 3);
-            arrays.clear_scheduled_wake(fid);
-        }
-
-        // Now we've crossed the threshold (1 + 1024 = 1025 factories)
-        assert!(arrays.len() > WAKE_LIST_THRESHOLD);
-
-        // The flag should be set when we crossed the threshold (adding factory at index 1024)
-        assert!(
-            arrays.may_have_unwheeled_wakes,
-            "Flag should be set when crossing threshold"
-        );
-
-        // drain_due_factories should use scan (because of flag) and find the wake
-        let awake = arrays.drain_due_factories(100);
-        assert!(
-            awake.contains(&first_fid),
-            "Catch-up scan should find wake scheduled while small"
-        );
-
-        // After scan, flag should be cleared
-        assert!(
-            !arrays.may_have_unwheeled_wakes,
-            "Flag should be cleared after catch-up scan"
-        );
-
-        // Future drains (if still large and flag is false) would use wake wheel
-        // Schedule a new wake - this time it should go to the wheel
-        let new_fid = FactoryId::new((arrays.len() - 1) as u32, 0);
-        arrays.wake(new_fid, 200);
-
-        // Wake wheel should now have an entry
-        assert!(
-            arrays.wake_wheel.total_entries() > 0,
-            "Large factory should insert to wake wheel"
-        );
-
-        // Flag should still be false (we inserted to wheel)
-        assert!(
-            !arrays.may_have_unwheeled_wakes,
-            "Flag should remain false when inserting to wheel"
-        );
-    }
-
     // === Power Dropout Tests ===
     //
-    // These tests verify correct wake wheel behavior during power dropout scenarios.
+    // These tests verify correct wake scheduling behavior during power dropout scenarios.
     // The power system would emit events that we simulate here.
 
     #[test]
@@ -2587,7 +2330,7 @@ mod tests {
         // (No scheduled wake - waiting for power)
         arrays.clear_scheduled_wake(fid);
 
-        // The old wheel entry for tick 100 is now stale
+        // The old scheduled wake at tick 100 is now stale (cleared above)
         // Process tick 100 - should NOT wake (factory is sleeping, wake_at_tick = None)
         let awake = arrays.drain_due_factories(100);
         assert!(

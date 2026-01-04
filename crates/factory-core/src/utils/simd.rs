@@ -634,6 +634,172 @@ unsafe fn batch_power_accounting_avx2(
     }
 }
 
+/// Power scale constant: full satisfaction = 1024.
+/// Matches `POWER_SCALE` from power/network.rs.
+pub const POWER_SCALE: u64 = 1 << POWER_SHIFT;
+
+/// Batch compute wake times for mid-cycle factories.
+///
+/// For each factory in the batch:
+/// 1. Read remaining_ticks_in_cycle
+/// 2. Compute wake_at_tick = current_tick + remaining (assumes full power)
+/// 3. Write wake_at_tick
+///
+/// # Arguments
+/// * `remaining` - Slice of remaining_ticks_in_cycle values (read-only)
+/// * `wake_at_tick` - Mutable slice of wake_at_tick values
+/// * `indices` - Indices into the arrays (factory indices)
+/// * `current_tick` - Current simulation tick
+///
+/// # Design Note
+/// This always schedules wake at `current_tick + remaining`, assuming full power.
+/// At partial power, factories will wake early and recalculate. This keeps the
+/// SIMD path simple (no division) and the early wake cost is acceptable since
+/// power fluctuations are relatively rare.
+///
+/// Factories with remaining == 0 are skipped (they need completing/starting handling).
+///
+/// # Returns
+/// Number of factories that had their wake time updated.
+#[inline]
+pub fn batch_compute_wake_times(
+    remaining: &[u64],
+    wake_at_tick: &mut [Option<u64>],
+    indices: &[usize],
+    current_tick: u64,
+) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe {
+                batch_compute_wake_times_avx2(remaining, wake_at_tick, indices, current_tick)
+            };
+        }
+    }
+    batch_compute_wake_times_scalar(remaining, wake_at_tick, indices, current_tick)
+}
+
+/// Scalar implementation of batch wake time computation.
+#[inline]
+pub fn batch_compute_wake_times_scalar(
+    remaining: &[u64],
+    wake_at_tick: &mut [Option<u64>],
+    indices: &[usize],
+    current_tick: u64,
+) -> usize {
+    let mut updated = 0;
+
+    for &idx in indices {
+        if idx >= remaining.len() || idx >= wake_at_tick.len() {
+            continue;
+        }
+
+        let rem = remaining[idx];
+        if rem == 0 {
+            // Factory completed - don't schedule wake, needs completing/starting handling
+            continue;
+        }
+
+        // Schedule wake at current_tick + remaining (assumes full power)
+        // At partial power, factory will wake early and recalculate
+        wake_at_tick[idx] = Some(current_tick + rem);
+        updated += 1;
+    }
+
+    updated
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn batch_compute_wake_times_avx2(
+    remaining: &[u64],
+    wake_at_tick: &mut [Option<u64>],
+    indices: &[usize],
+    current_tick: u64,
+) -> usize {
+    use std::arch::x86_64::*;
+
+    let len = indices.len();
+    let lanes = 4usize;
+    let mut updated = 0;
+
+    // Broadcast current_tick to all lanes
+    let tick_vec = _mm256_set1_epi64x(current_tick as i64);
+
+    let mut i = 0;
+    while i + lanes <= len {
+        // Safety: bounds checked by loop condition
+        let (idx0, idx1, idx2, idx3) = unsafe {
+            (
+                *indices.get_unchecked(i),
+                *indices.get_unchecked(i + 1),
+                *indices.get_unchecked(i + 2),
+                *indices.get_unchecked(i + 3),
+            )
+        };
+
+        // Safety: caller guarantees valid indices
+        let (r0, r1, r2, r3) = unsafe {
+            (
+                *remaining.get_unchecked(idx0),
+                *remaining.get_unchecked(idx1),
+                *remaining.get_unchecked(idx2),
+                *remaining.get_unchecked(idx3),
+            )
+        };
+        let rem_vec = _mm256_set_epi64x(r3 as i64, r2 as i64, r1 as i64, r0 as i64);
+
+        // Compute wake_at_tick = current_tick + remaining
+        let wake_vec = _mm256_add_epi64(tick_vec, rem_vec);
+
+        // Extract results
+        let mut out = [0u64; 4];
+        // Safety: out is properly aligned and sized
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, wake_vec) };
+
+        // Scatter to wake_at_tick, skipping if remaining == 0
+        // Safety: caller guarantees valid indices
+        unsafe {
+            if r0 > 0 {
+                *wake_at_tick.get_unchecked_mut(idx0) = Some(out[0]);
+                updated += 1;
+            }
+            if r1 > 0 {
+                *wake_at_tick.get_unchecked_mut(idx1) = Some(out[1]);
+                updated += 1;
+            }
+            if r2 > 0 {
+                *wake_at_tick.get_unchecked_mut(idx2) = Some(out[2]);
+                updated += 1;
+            }
+            if r3 > 0 {
+                *wake_at_tick.get_unchecked_mut(idx3) = Some(out[3]);
+                updated += 1;
+            }
+        }
+
+        i += lanes;
+    }
+
+    // Scalar remainder
+    while i < len {
+        // Safety: i < len guarantees bounds
+        let idx = unsafe { *indices.get_unchecked(i) };
+        if idx < remaining.len() && idx < wake_at_tick.len() {
+            // Safety: just checked idx < remaining.len()
+            let rem = unsafe { *remaining.get_unchecked(idx) };
+            if rem > 0 {
+                // Safety: just checked idx < wake_at_tick.len()
+                unsafe { *wake_at_tick.get_unchecked_mut(idx) = Some(current_tick + rem) };
+                updated += 1;
+            }
+        }
+        i += 1;
+    }
+
+    updated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,5 +1093,87 @@ mod tests {
         // Only indices 0, 2, 4 should be updated
         assert_eq!(remaining, vec![90, 200, 290, 400, 490]);
         assert_eq!(last_observed, vec![10240, 0, 10240, 0, 10240]);
+    }
+
+    // === Tests for batch_compute_wake_times ===
+
+    #[test]
+    fn test_batch_compute_wake_times_basic() {
+        let remaining = vec![10, 5, 0, 20]; // Factory 2 has remaining=0
+        let mut wake_at_tick = vec![None, None, None, None];
+        let indices = vec![0, 1, 2, 3];
+        let current_tick = 100;
+
+        let updated =
+            batch_compute_wake_times(&remaining, &mut wake_at_tick, &indices, current_tick);
+
+        // wake_at_tick = current_tick + remaining (assumes full power)
+        // Factory 2 skipped because remaining == 0
+        assert_eq!(updated, 3);
+        assert_eq!(wake_at_tick[0], Some(110)); // 100 + 10
+        assert_eq!(wake_at_tick[1], Some(105)); // 100 + 5
+        assert_eq!(wake_at_tick[2], None); // Skipped (remaining == 0)
+        assert_eq!(wake_at_tick[3], Some(120)); // 100 + 20
+    }
+
+    #[test]
+    fn test_batch_compute_wake_times_non_contiguous() {
+        let remaining = vec![10, 100, 20, 100, 30];
+        let mut wake_at_tick = vec![None, None, None, None, None];
+        let indices = vec![0, 2, 4]; // Non-contiguous
+        let current_tick = 50;
+
+        let updated =
+            batch_compute_wake_times(&remaining, &mut wake_at_tick, &indices, current_tick);
+
+        assert_eq!(updated, 3);
+        assert_eq!(wake_at_tick[0], Some(60)); // 50 + 10
+        assert_eq!(wake_at_tick[1], None); // Not in indices
+        assert_eq!(wake_at_tick[2], Some(70)); // 50 + 20
+        assert_eq!(wake_at_tick[3], None); // Not in indices
+        assert_eq!(wake_at_tick[4], Some(80)); // 50 + 30
+    }
+
+    #[test]
+    fn test_batch_compute_wake_times_skips_completed() {
+        let remaining = vec![0, 0, 10, 0, 5];
+        let mut wake_at_tick = vec![Some(50), Some(50), Some(50), Some(50), Some(50)];
+        let indices = vec![0, 1, 2, 3, 4];
+        let current_tick = 100;
+
+        let updated =
+            batch_compute_wake_times(&remaining, &mut wake_at_tick, &indices, current_tick);
+
+        // Only factories with remaining > 0 should be updated
+        assert_eq!(updated, 2);
+        assert_eq!(wake_at_tick[0], Some(50)); // Unchanged (remaining == 0)
+        assert_eq!(wake_at_tick[1], Some(50)); // Unchanged (remaining == 0)
+        assert_eq!(wake_at_tick[2], Some(110)); // Updated
+        assert_eq!(wake_at_tick[3], Some(50)); // Unchanged (remaining == 0)
+        assert_eq!(wake_at_tick[4], Some(105)); // Updated
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn test_avx2_wake_times_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let remaining = vec![10u64, 5, 0, 20, 15, 0, 8, 12, 0, 25, 3, 0, 7, 11, 0, 9];
+        let indices: Vec<usize> = (0..16).collect();
+        let current_tick = 1000u64;
+
+        let mut scalar_wake = vec![None; 16];
+        let scalar_updated =
+            batch_compute_wake_times_scalar(&remaining, &mut scalar_wake, &indices, current_tick);
+
+        let mut simd_wake = vec![None; 16];
+        let simd_updated = unsafe {
+            batch_compute_wake_times_avx2(&remaining, &mut simd_wake, &indices, current_tick)
+        };
+
+        assert_eq!(scalar_updated, simd_updated);
+        assert_eq!(scalar_wake, simd_wake);
     }
 }
