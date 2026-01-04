@@ -70,11 +70,6 @@ impl SleepState {
         }
     }
 
-    /// Returns true if the component should run at the given tick.
-    pub fn should_run(&self, current_tick: Ticks) -> bool {
-        self.wake_at_tick.is_some_and(|t| t <= current_tick)
-    }
-
     /// Schedules the component to run at the given tick.
     /// If already scheduled for an earlier tick, keeps the earlier wake.
     pub fn wake(&mut self, tick: Ticks) {
@@ -100,29 +95,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_state_new_runs_at_tick_1() {
+    fn sleep_state_new_wakes_at_tick_1() {
         let state = SleepState::new();
-        assert!(!state.should_run(0));
-        assert!(state.should_run(1));
-        assert!(state.should_run(2));
+        assert_eq!(state.wake_at_tick, Some(1));
     }
 
     #[test]
-    fn sleep_state_sleeping_never_runs() {
+    fn sleep_state_sleeping_has_no_wake() {
         let state = SleepState::sleeping();
-        assert!(!state.should_run(0));
-        assert!(!state.should_run(100));
+        assert_eq!(state.wake_at_tick, None);
     }
 
     #[test]
     fn sleep_state_scheduled_wake() {
         let mut state = SleepState::sleeping();
         state.wake(5);
-
-        assert!(!state.should_run(3));
-        assert!(!state.should_run(4));
-        assert!(state.should_run(5));
-        assert!(state.should_run(6));
+        assert_eq!(state.wake_at_tick, Some(5));
     }
 
     #[test]
@@ -130,8 +118,6 @@ mod tests {
         let mut state = SleepState::sleeping();
         state.wake(5);
         state.wake(10); // Should be ignored - 5 is earlier
-
-        assert!(state.should_run(5));
         assert_eq!(state.wake_at_tick, Some(5));
     }
 
@@ -140,19 +126,14 @@ mod tests {
         let mut state = SleepState::sleeping();
         state.wake(10);
         state.wake(5); // Should replace - 5 is earlier
-
-        assert!(!state.should_run(4));
-        assert!(state.should_run(5));
         assert_eq!(state.wake_at_tick, Some(5));
     }
 
     #[test]
     fn sleep_state_clear_wake() {
         let mut state = SleepState::new();
-        assert!(state.should_run(1));
-
+        assert_eq!(state.wake_at_tick, Some(1));
         state.clear_wake();
-        assert!(!state.should_run(1));
-        assert!(!state.should_run(100));
+        assert_eq!(state.wake_at_tick, None);
     }
 }

@@ -485,16 +485,6 @@ impl FactoryArrays {
         id
     }
 
-    /// Returns whether a factory should run at the given tick.
-    #[inline]
-    pub fn should_run(&self, id: FactoryId, current_tick: Ticks) -> bool {
-        self.wake_at_tick
-            .get(id.idx())
-            .copied()
-            .flatten()
-            .is_some_and(|t| t <= current_tick)
-    }
-
     // === Tombstone Methods ===
 
     /// Returns whether a factory ID is valid (alive with matching generation).
@@ -2270,8 +2260,7 @@ mod tests {
         // Schedule wake at tick 51
         arrays.wake(fid, 51);
 
-        // should_run is false before the scheduled tick
-        assert!(!arrays.should_run(fid, 50));
+        // Wake not yet due at tick 50
         assert_eq!(arrays.wake_at_tick(fid), Some(51));
 
         // Wake again with same tick - should be de-duplicated (no-op)
@@ -2295,12 +2284,7 @@ mod tests {
         // Schedule wake at tick 51
         arrays.wake(fid, 51);
 
-        // should_run is false before the scheduled tick, true at/after
-        assert!(
-            !arrays.should_run(fid, 50),
-            "should not run before wake tick"
-        );
-        assert!(arrays.should_run(fid, 51), "should run at wake tick");
+        // Wake scheduled at tick 51 (not due at 50, due at 51+)
         assert_eq!(arrays.wake_at_tick(fid), Some(51));
     }
 
@@ -2521,7 +2505,6 @@ mod tests {
 
         // wake_at_tick is now 51 (earlier wake wins)
         assert_eq!(arrays.wake_at_tick(fid), Some(51));
-        assert!(arrays.should_run(fid, 51));
 
         // Process tick 51 - factory wakes up, sees no power
         let awake = arrays.drain_due_factories(51);
@@ -2556,8 +2539,7 @@ mod tests {
         // (Simulating: PowerNetwork distributes energy via satisfaction ratio)
         arrays.wake(fid, 201);
 
-        // Factory should run at tick 201
-        assert!(arrays.should_run(fid, 201));
+        // Factory due to run at tick 201
         assert_eq!(arrays.wake_at_tick(fid), Some(201));
 
         // Process tick 201 - factory wakes and reschedules for completion
@@ -3093,11 +3075,7 @@ mod tests {
         assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 4);
         assert_eq!(arrays.remaining_ticks_in_cycle(fid1), 2);
 
-        // Factories should not run at tick 100 (wakes scheduled for later)
-        assert!(!arrays.should_run(fid0, 100));
-        assert!(!arrays.should_run(fid1, 100));
-
-        // Wake should be scheduled directly on the factories
+        // Wakes scheduled for later (not due at tick 100)
         assert_eq!(arrays.wake_at_tick(fid0), Some(104));
         assert_eq!(arrays.wake_at_tick(fid1), Some(102));
     }
@@ -3133,8 +3111,7 @@ mod tests {
             .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
-        // Factory should not run at tick 100 (wake scheduled for 101)
-        assert!(!arrays.should_run(fid, 100));
+        // Wake rescheduled for tick 101 (not due at 100)
         assert_eq!(arrays.wake_at_tick(fid), Some(101));
     }
 
@@ -3179,8 +3156,7 @@ mod tests {
         // Remaining should be cycle_wait_ticks = 4
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 4);
 
-        // Factory should not run at tick 100 (wake scheduled for 104)
-        assert!(!arrays.should_run(fid, 100));
+        // Wake scheduled for tick 104 (not due at 100)
         assert_eq!(arrays.wake_at_tick(fid), Some(104));
     }
 
@@ -3225,8 +3201,7 @@ mod tests {
             .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
-        // Factory should not run at tick 100 (wake scheduled for 101)
-        assert!(!arrays.should_run(fid, 100));
+        // Wake rescheduled for tick 101 (not due at 100)
         assert_eq!(arrays.wake_at_tick(fid), Some(101));
     }
 
@@ -3266,19 +3241,13 @@ mod tests {
         let fid0 = sample_factory_legacy(&mut arrays, 10);
         let fid1 = sample_factory_legacy(&mut arrays, 10);
 
-        // Set up scheduled wakes
-        arrays.wake(fid0, 100);
-        arrays.wake(fid1, 100);
-
-        // Should be ready to run at tick 100
-        assert!(arrays.should_run(fid0, 100));
-        assert!(arrays.should_run(fid1, 100));
+        // Factories start with wake at tick 1
+        assert_eq!(arrays.wake_at_tick(fid0), Some(1));
+        assert_eq!(arrays.wake_at_tick(fid1), Some(1));
 
         arrays.clear_awake_batch(&[fid0, fid1]);
 
-        // Should no longer run at any tick
-        assert!(!arrays.should_run(fid0, 100));
-        assert!(!arrays.should_run(fid1, 100));
+        // Wakes cleared
         assert_eq!(arrays.wake_at_tick(fid0), None);
         assert_eq!(arrays.wake_at_tick(fid1), None);
     }
@@ -3299,7 +3268,9 @@ mod tests {
         arrays.remaining_ticks_slice_mut()[0] = 42;
         assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId::new(0, 0)), 42);
 
+        // wake() keeps earlier wake, so clear first then wake
+        arrays.clear_scheduled_wake(fid1);
         arrays.wake(fid1, 100);
-        assert!(arrays.should_run(fid1, 100));
+        assert_eq!(arrays.wake_at_tick(fid1), Some(100));
     }
 }

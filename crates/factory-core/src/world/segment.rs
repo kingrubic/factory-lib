@@ -1538,8 +1538,6 @@ impl Segment {
         let _span = tracing::trace_span!("run_step_scalar").entered();
 
         // Check if component is due to run (was collected by drain_due_* at tick start)
-        // Note: drain_due_* already cleared wake_at_tick, so we can't use should_run() here.
-        // Instead, we check membership in the due sets.
         let is_due = match step {
             ExecutionStep::Node(graph_node) => match graph_node {
                 GraphNode::Factory(fid) => due_factory_set.contains(&fid),

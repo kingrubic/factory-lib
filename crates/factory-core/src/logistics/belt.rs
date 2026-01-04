@@ -2102,16 +2102,6 @@ impl BeltSleepArrays {
         self.len().saturating_sub(self.dead_count)
     }
 
-    /// Returns true if the belt should run at the given tick.
-    #[inline]
-    pub fn should_run(&self, id: BeltId, current_tick: Ticks) -> bool {
-        self.wake_at_tick
-            .get(id.idx())
-            .copied()
-            .flatten()
-            .is_some_and(|t| t <= current_tick)
-    }
-
     /// Returns the wake_at_tick for a belt.
     #[inline]
     pub fn wake_at_tick(&self, id: BeltId) -> Option<Ticks> {
@@ -2232,8 +2222,7 @@ impl BeltSleepArrays {
 
         for &bid in belt_ids {
             // Note: Caller is responsible for pre-filtering to due belts.
-            // We don't check should_run here because drain_due_belts already
-            // cleared wake_at_tick for due belts (one-shot semantics).
+            // drain_due_belts already cleared wake_at_tick for due belts (one-shot semantics).
 
             let belt = match belts.get(bid.idx()) {
                 Some(b) => b,
