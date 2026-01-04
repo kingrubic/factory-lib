@@ -1,6 +1,6 @@
 //! Execution scheduling primitives.
 //!
-//! - **Lazy evaluation**: Components skip execution when idle via `SleepState`.
+//! - **Lazy evaluation**: Components skip execution when idle via wake scheduling.
 //!   Components schedule wakes for future ticks - all wakes are deferred, no same-tick wakes.
 //! - **Wave-based execution**: Cross-segment dependencies and parallel wave
 //!   computation via `SegmentDependencyGraph`.
@@ -36,7 +36,7 @@ pub use compiled::{
 };
 
 // Lazy evaluation (sleep/wake system)
-pub use lazy::{ExecutionStep, SleepState};
+pub use lazy::ExecutionStep;
 
 // Thread pool configuration for parallel execution
 pub use thread_pool::ThreadPool;

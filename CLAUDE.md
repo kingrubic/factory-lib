@@ -276,3 +276,13 @@ Use tree-sitter for structural code analysis:
 - `search_project` - Text search with structural context
 
 Use for refactoring tasks that need to understand code structure across multiple files.
+
+## Future Work Notes
+
+### Serialization (Serde)
+
+When adding serde support for segments, consider reintroducing a `SleepState` DTO struct for clean serialization of component wake state. The struct would contain:
+- `wake_at_tick: Option<Ticks>` - scheduled wake tick
+- `last_computed_tick: Ticks` - for lazy fast-forward
+
+Currently, Belt stores these as raw fields (`wake_at_tick`, `last_computed_tick`) and FactoryArrays/BeltSleepArrays store them in SoA arrays. For serialization, a unified DTO would simplify the serialize/deserialize paths.

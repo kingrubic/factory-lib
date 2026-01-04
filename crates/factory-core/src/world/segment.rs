@@ -176,11 +176,10 @@ impl Segment {
         // Power buffers are used for stations only (factories use network satisfaction directly)
         let power_buffers = StationPowerBuffers::new();
 
-        // Initialize belt sleep arrays from belt sleep states
+        // Initialize belt sleep arrays from belt wake state
         let mut belt_sleep_arrays = BeltSleepArrays::new();
         for belt in &belts {
-            let ss = belt.sleep_state();
-            belt_sleep_arrays.add_with_state(ss.wake_at_tick, ss.last_computed_tick);
+            belt_sleep_arrays.add_with_state(belt.wake_at_tick(), belt.last_computed_tick());
         }
 
         let mut segment = Self {
@@ -353,9 +352,9 @@ impl Segment {
     /// Returns the belt ID.
     pub fn add_belt(&mut self, belt: Belt) -> BeltId {
         let belt_id = BeltId::new(self.belts.len() as u32, 0);
-        // Extract sleep state before moving belt
-        let wake_at_tick = belt.sleep_state().wake_at_tick;
-        let last_computed_tick = belt.sleep_state().last_computed_tick;
+        // Extract wake state before moving belt
+        let wake_at_tick = belt.wake_at_tick();
+        let last_computed_tick = belt.last_computed_tick();
         self.belts.push(belt);
         self.belt_sleep_arrays
             .add_with_state(wake_at_tick, last_computed_tick);

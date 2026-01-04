@@ -159,7 +159,6 @@
 //! - `BeltSleepArrays`: SoA storage for belt sleep/wake state
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
-use crate::execution::SleepState;
 use crate::logistics::MultiStack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::utils::PackedBitmap;
@@ -305,8 +304,9 @@ pub struct Belt {
     empty_space_front: u32,
     // how many trailing empty spaces in the belt
     empty_space_back: u32,
-    // Sleep state for serialization/deserialization. Execution uses BeltSleepArrays instead.
-    sleep_state: SleepState,
+    // Wake scheduling for initialization. Execution uses BeltSleepArrays instead.
+    wake_at_tick: Option<Ticks>,
+    last_computed_tick: Ticks,
 }
 
 /// Endpoints used when running a belt. Endpoints are borrowed from upstream/downstream
@@ -354,7 +354,8 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
-            sleep_state: SleepState::new(),
+            wake_at_tick: Some(1),
+            last_computed_tick: 0,
         }
     }
 
@@ -859,14 +860,14 @@ impl Belt {
         self.empty_space_back
     }
 
-    /// Returns the sleep state for this belt (for serialization).
-    pub fn sleep_state(&self) -> &SleepState {
-        &self.sleep_state
+    /// Returns the wake_at_tick for initialization.
+    pub fn wake_at_tick(&self) -> Option<Ticks> {
+        self.wake_at_tick
     }
 
-    /// Sets the sleep state (for deserialization).
-    pub fn set_sleep_state(&mut self, state: SleepState) {
-        self.sleep_state = state;
+    /// Returns the last_computed_tick for initialization.
+    pub fn last_computed_tick(&self) -> Ticks {
+        self.last_computed_tick
     }
 
     /// Calculates how many ticks until an item reaches the front of the belt.
@@ -1014,7 +1015,8 @@ impl Belt {
             items: belt_items,
             empty_space_front,
             empty_space_back,
-            sleep_state: SleepState::new(),
+            wake_at_tick: Some(1),
+            last_computed_tick: 0,
         }
     }
 
@@ -1993,11 +1995,11 @@ pub struct BeltSleepArrays {
     free_list: Vec<u32>,
 
     // === HOT PATH ===
-    /// SleepState.wake_at_tick - checked during drain_due_belts
+    /// Scheduled wake tick - checked during drain_due_belts
     wake_at_tick: Vec<Option<Ticks>>,
 
     // === WARM PATH ===
-    /// SleepState.last_computed_tick - for lazy observation
+    /// Last computed tick - for lazy observation
     last_computed_tick: Vec<Ticks>,
 
     // === WAKE WHEEL ===

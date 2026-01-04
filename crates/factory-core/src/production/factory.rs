@@ -206,7 +206,6 @@
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
-use crate::execution::SleepState;
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
@@ -323,7 +322,7 @@ pub struct FactoryArrays {
     wake_at_tick: Vec<Option<Ticks>>,
     /// Remaining ticks until cycle completes (fast-forward capable)
     remaining_ticks_in_cycle: Vec<Ticks>,
-    /// SleepState.last_computed_tick - for lazy fast-forward
+    /// Last computed tick - for lazy fast-forward
     last_computed_tick: Vec<Ticks>,
 
     // === WARM PATH (cycle start/complete) ===
@@ -457,7 +456,8 @@ impl FactoryArrays {
         config: FactoryConfig,
         ticks_per_cycle: Ticks,
         remaining_ticks_in_cycle: Ticks,
-        sleep_state: &SleepState,
+        wake_at_tick: Option<Ticks>,
+        last_computed_tick: Ticks,
         is_online: bool,
     ) -> FactoryId {
         assert!(
@@ -469,9 +469,9 @@ impl FactoryArrays {
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.wake_at_tick.push(sleep_state.wake_at_tick);
+        self.wake_at_tick.push(wake_at_tick);
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
-        self.last_computed_tick.push(sleep_state.last_computed_tick);
+        self.last_computed_tick.push(last_computed_tick);
         self.cycle_wait_ticks.push(ticks_per_cycle - 1);
         self.input_buffer_ids.push(Vec::new());
         self.output_buffer_ids.push(Vec::new());
@@ -479,7 +479,7 @@ impl FactoryArrays {
         self.last_observed_power.push(0);
         self.is_online.push(is_online);
         // Populate wake wheel for deserialized state
-        if let Some(wake_tick) = sleep_state.wake_at_tick {
+        if let Some(wake_tick) = wake_at_tick {
             self.wake_wheel.insert(wake_tick, id);
         }
         id
@@ -741,14 +741,6 @@ impl FactoryArrays {
             }
         }
         result
-    }
-
-    /// Returns a SleepState struct for the given factory.
-    pub fn sleep_state(&self, id: FactoryId) -> SleepState {
-        SleepState {
-            wake_at_tick: self.wake_at_tick.get(id.idx()).copied().flatten(),
-            last_computed_tick: self.last_computed_tick.get(id.idx()).copied().unwrap_or(0),
-        }
     }
 
     /// Lazy execution: runs the factory only if it has work to do.
@@ -2290,8 +2282,6 @@ mod tests {
 
     #[test]
     fn factory_arrays_overdue_wake_on_load() {
-        use crate::execution::SleepState;
-
         let mut arrays = FactoryArrays::new();
 
         // Simulate deserialization with past wake_at_tick
@@ -2303,16 +2293,13 @@ mod tests {
             network_id: None,
             power_output_per_tick: None,
         };
-        let sleep_state = SleepState {
-            wake_at_tick: Some(100),
-            last_computed_tick: 95,
-        };
         let fid = arrays.add_with_state(
             config,
             10,
-            5, // remaining_ticks
-            &sleep_state,
-            false, // is_online
+            5,         // remaining_ticks
+            Some(100), // wake_at_tick
+            95,        // last_computed_tick
+            false,     // is_online
         );
 
         // Process the same bucket tick - entry fires because wake_at_tick <= now
@@ -2324,8 +2311,6 @@ mod tests {
 
     #[test]
     fn factory_arrays_overdue_wake_same_bucket() {
-        use crate::execution::SleepState;
-
         let mut arrays = FactoryArrays::new();
 
         // Test overdue wake when entry is in same bucket but earlier tick
@@ -2339,11 +2324,7 @@ mod tests {
             network_id: None,
             power_output_per_tick: None,
         };
-        let sleep_state = SleepState {
-            wake_at_tick: Some(100), // Overdue
-            last_computed_tick: 95,
-        };
-        let fid = arrays.add_with_state(config, 10, 5, &sleep_state, false);
+        let fid = arrays.add_with_state(config, 10, 5, Some(100), 95, false);
 
         // Processing tick 4196 (same bucket as 100: 4196 & 4095 = 100)
         // The entry (100, fid) is due because 100 <= 4196
