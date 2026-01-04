@@ -1,26 +1,15 @@
 //! Batch execution infrastructure for grouping independent components.
 //!
 //! This module provides data structures and algorithms for:
-//! - Detecting which components can be batched together at segment construction time
-//! - Building conflict graphs for belt contention (router contention, shared sinks/sources)
-//! - Partitioning components into independent batches using greedy graph coloring
+//! - Grouping components into batches at segment construction time
+//! - Partitioning components into batches using greedy graph coloring
 //! - Organizing execution into topological layers
 
 use crate::execution::ExecutionStep;
 use crate::logistics::{BeltId, RouterId};
 use crate::production::FactoryId;
-use factory_types::{NodeId, StorageId};
+use factory_types::StorageId;
 use std::collections::{HashMap, HashSet};
-
-/// Identifies a specific connection on a node for conflict detection.
-///
-/// Two belts conflict if they share the same ConnectionIdentity (same node, same port, same direction).
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
-pub struct ConnectionIdentity {
-    pub node: NodeId,
-    pub connection_index: usize,
-    pub is_input: bool,
-}
 
 /// Classification for batch execution (set at runtime each tick).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,11 +91,11 @@ pub enum LayerStep {
     SccBlock(usize),
 }
 
-/// SCC block with a stable order and optional internal batching.
+/// SCC block with a stable order and internal batching.
 ///
 /// SCCs (strongly connected components) represent cycles in the dependency graph.
-/// We assign a stable linear order derived from `execution_order`, then attempt
-/// internal batching only when conflict-free.
+/// We assign a stable linear order derived from `execution_order` and group
+/// components of the same type into batches.
 #[derive(Debug, Clone, Default)]
 pub struct SccBlock {
     /// Stable order (derived from execution_order) for determinism
@@ -152,10 +141,10 @@ pub enum BatchType {
     LinearScc,
 }
 
-/// Partitions components into independent batches using greedy graph coloring.
+/// Partitions components into batches using greedy graph coloring.
 ///
-/// Components with no conflicts are grouped together. The algorithm processes
-/// IDs in sorted order for determinism.
+/// IDs are processed in sorted order for determinism. With empty conflict sets,
+/// all components are placed in a single batch.
 pub fn partition_into_batches<T: Eq + std::hash::Hash + Copy + Ord>(
     ids: &[T],
     conflicts: &HashMap<T, HashSet<T>>,

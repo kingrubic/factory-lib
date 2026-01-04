@@ -3,8 +3,8 @@ use crate::drone::station::StationConfig;
 use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
 use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
-    BatchType, BufferedNodeId, ComponentId, ConnectionIdentity, ExecutionStep, LayerStep, SccBlock,
-    WakeEvent, WakeQueue, partition_into_batches,
+    BatchType, BufferedNodeId, ComponentId, ExecutionStep, LayerStep, SccBlock, WakeEvent,
+    WakeQueue, partition_into_batches,
 };
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
@@ -1401,16 +1401,12 @@ impl Segment {
     ///
     /// # Determinism Guarantees
     ///
-    /// Router batching maintains determinism through several mechanisms:
+    /// Router batching maintains determinism through:
     ///
-    /// 1. **Conflict-free batching**: Routers in the same batch share no belts
-    ///    (see `build_router_conflict_graph`). This means they can execute in
-    ///    any order without affecting each other's belt state.
-    ///
-    /// 2. **Sorted batch IDs**: `BatchGroup::new()` sorts router IDs, ensuring
+    /// 1. **Sorted batch IDs**: `BatchGroup::new()` sorts router IDs, ensuring
     ///    consistent iteration order across runs.
     ///
-    /// 3. **Sorted wake targets**: Output belt wake events are sorted by belt ID
+    /// 2. **Sorted wake targets**: Output belt wake events are sorted by belt ID
     ///    before application, ensuring consistent wake ordering.
     ///
     /// 4. **Contiguous-only batching**: Only contiguous runs of batch members
@@ -1582,7 +1578,6 @@ impl Segment {
                 if satisfaction == 0 {
                     // No power available - factory makes no progress
                     // Clear wake state so it waits for power wake event
-                    self.factory_arrays.clear_awake(factory_id);
                     self.factory_arrays.clear_scheduled_wake(factory_id);
                     return;
                 }
@@ -1848,11 +1843,15 @@ impl Segment {
 
     /// Wakes a component by setting both its is_awake flag AND the wake_bitmap bit.
     fn wake_component_with_flag(&mut self, component: ComponentId) {
-        // Set the component's is_awake flag
+        // Set the component's is_awake flag and schedule wake
+        let wake_tick = self.current_tick + 1;
         match component {
             ComponentId::Belt(id) => self.belt_sleep_arrays.wake(id),
             ComponentId::Node(graph_node) => match graph_node {
-                GraphNode::Factory(id) => self.factory_arrays.wake(id),
+                GraphNode::Factory(id) => {
+                    self.factory_arrays.set_awake(id, true);
+                    self.factory_arrays.wake(id, wake_tick);
+                }
                 GraphNode::Router(id) => self.router_arrays.wake(id),
                 GraphNode::Storage(_) => {}        // Storages are passive
                 GraphNode::StationSlot(_, _) => {} // Handled at World level
@@ -2123,16 +2122,31 @@ impl Segment {
             self.execution_order.extend(components);
         }
 
-        // Rebuild index tables for O(1) lookup
+        // Build batch structure and get sorted execution order.
+        // The returned new_execution_order aligns wake_bitmap indices with batch contiguity.
+        let (batch_layers, scc_blocks, new_execution_order) =
+            self.build_batch_schedule_structure(&sccs, &step_to_vertex, &analysis);
+
+        // Apply the sorted execution order
+        self.execution_order = new_execution_order;
+
+        // Rebuild index tables for O(1) lookup (must be after new execution_order is set)
         self.rebuild_index_tables();
 
         // Resize wake bitmap (clear and resize in one operation)
         self.wake_bitmap
             .clear_and_resize(self.execution_order.len());
 
-        // Build batch schedule using pre-computed analysis
-        self.batch_schedule =
-            self.build_batch_schedule_with_analysis(&sccs, &step_to_vertex, &analysis);
+        // Build order_to_batch mapping (must be after execution_order is finalized)
+        let order_to_batch =
+            self.build_order_to_batch_mapping(&batch_layers, &scc_blocks, &step_to_vertex);
+
+        // Assemble final batch schedule
+        self.batch_schedule = BatchSchedule {
+            layers: batch_layers,
+            scc_blocks,
+            order_to_batch,
+        };
 
         self.order_dirty = false;
     }
@@ -2337,19 +2351,24 @@ impl Segment {
 
     // === Batch Execution Schedule ===
 
-    /// Builds the batch schedule using pre-computed SCC analysis.
+    /// Builds the batch schedule structure using pre-computed SCC analysis.
     ///
-    /// Uses the topological layers from SccAnalysis to group components,
-    /// builds conflict graphs for belts within each layer, and partitions
-    /// components into batches that can execute together.
-    fn build_batch_schedule_with_analysis(
+    /// Uses the topological layers from SccAnalysis to group components and
+    /// partitions them into batches that can execute together.
+    ///
+    /// Returns `(batch_layers, scc_blocks, new_execution_order)`.
+    /// The new_execution_order is derived from sorted layer steps and aligns
+    /// wake_bitmap indices with batch contiguity for optimal batching.
+    ///
+    /// Note: `order_to_batch` must be built AFTER applying the new execution order.
+    fn build_batch_schedule_structure(
         &self,
         sccs: &[Vec<usize>],
         step_to_vertex: &HashMap<ExecutionStep, usize>,
         analysis: &SccAnalysis,
-    ) -> BatchSchedule {
+    ) -> (Vec<BatchLayer>, Vec<SccBlock>, Vec<ExecutionStep>) {
         if sccs.is_empty() {
-            return BatchSchedule::default();
+            return (Vec::new(), Vec::new(), Vec::new());
         }
 
         // Use pre-computed mappings from single BFS traversal
@@ -2434,13 +2453,22 @@ impl Segment {
         }
 
         // Build batches for SCC blocks (same approach as layers)
+        // All components can batch together - racing is deterministic since components are sorted by ID
         for block_idx in 0..scc_blocks.len() {
-            // Build conflict graphs for components in this SCC
-            let belt_conflicts = self.build_belt_conflict_graph(&scc_belts[block_idx]);
-            let belt_batches = partition_into_batches(&scc_belts[block_idx], &belt_conflicts);
-
-            let router_conflicts = self.build_router_conflict_graph(&scc_routers[block_idx]);
-            let router_batches = partition_into_batches(&scc_routers[block_idx], &router_conflicts);
+            let belt_batches = partition_into_batches(
+                &scc_belts[block_idx],
+                &scc_belts[block_idx]
+                    .iter()
+                    .map(|&id| (id, HashSet::new()))
+                    .collect(),
+            );
+            let router_batches = partition_into_batches(
+                &scc_routers[block_idx],
+                &scc_routers[block_idx]
+                    .iter()
+                    .map(|&id| (id, HashSet::new()))
+                    .collect(),
+            );
 
             // Factories: assume all independent within SCC
             let factory_batches = if scc_factories[block_idx].is_empty() {
@@ -2497,22 +2525,24 @@ impl Segment {
 
         // Build batch layers
         // Layer step ordering: Components are reordered within each layer to maximize batching.
-        // This changes execution order from the original topological sort but maintains determinism.
-        // Trade-offs:
-        // - Conflicting belts may execute in different order (based on batch_idx, not execution_order)
-        // - Same-tick wake propagation may be delayed until next tick
-        // - SCC blocks execute at the end of each layer
+        // This changes execution order from the original topological sort but maintains determinism
+        // since components are sorted by ID within each batch. SCC blocks execute at the end of each layer.
         let mut batch_layers = Vec::with_capacity(num_layers);
-
         for layer_idx in 0..num_layers {
-            // Build conflict graph for belts in this layer
-            let belt_conflicts = self.build_belt_conflict_graph(&layer_belts[layer_idx]);
-            let belt_batches = partition_into_batches(&layer_belts[layer_idx], &belt_conflicts);
-
-            // Build conflict graph for routers in this layer
-            let router_conflicts = self.build_router_conflict_graph(&layer_routers[layer_idx]);
-            let router_batches =
-                partition_into_batches(&layer_routers[layer_idx], &router_conflicts);
+            let belt_batches = partition_into_batches(
+                &layer_belts[layer_idx],
+                &layer_belts[layer_idx]
+                    .iter()
+                    .map(|&id| (id, HashSet::new()))
+                    .collect(),
+            );
+            let router_batches = partition_into_batches(
+                &layer_routers[layer_idx],
+                &layer_routers[layer_idx]
+                    .iter()
+                    .map(|&id| (id, HashSet::new()))
+                    .collect(),
+            );
 
             // Factories: assume all independent (no shared connections within a layer)
             let factory_batches = if layer_factories[layer_idx].is_empty() {
@@ -2567,15 +2597,27 @@ impl Segment {
             });
         }
 
-        // Build order_to_batch mapping
-        let order_to_batch =
-            self.build_order_to_batch_mapping(&batch_layers, &scc_blocks, step_to_vertex);
+        // Build new execution_order from sorted layer/SCC steps.
+        // This aligns wake_bitmap indices with batch contiguity for optimal batching.
+        let mut new_execution_order = Vec::with_capacity(self.execution_order.len());
 
-        BatchSchedule {
-            layers: batch_layers,
-            scc_blocks,
-            order_to_batch,
+        for layer_steps in &layer_step_order {
+            for step in layer_steps {
+                match step {
+                    LayerStep::Scalar(exec_step) => {
+                        new_execution_order.push(*exec_step);
+                    }
+                    LayerStep::SccBlock(block_idx) => {
+                        // Add all steps from the sorted SCC block
+                        for scc_step in &scc_step_order[*block_idx] {
+                            new_execution_order.push(*scc_step);
+                        }
+                    }
+                }
+            }
         }
+
+        (batch_layers, scc_blocks, new_execution_order)
     }
 
     /// Computes a sort key for a LayerStep to group batchable components contiguously.
@@ -2822,177 +2864,6 @@ impl Segment {
         }
 
         steps
-    }
-
-    /// Builds conflict graph for belts within a layer.
-    ///
-    /// Two belts conflict if:
-    /// - They share a sink (same destination node + port)
-    /// - They share a source (same source node + port)
-    /// - They contend on the same router (both are inputs or both are outputs)
-    fn build_belt_conflict_graph(&self, belt_ids: &[BeltId]) -> HashMap<BeltId, HashSet<BeltId>> {
-        let mut conflicts: HashMap<BeltId, HashSet<BeltId>> = HashMap::new();
-
-        // Initialize empty conflict sets
-        for &bid in belt_ids {
-            conflicts.insert(bid, HashSet::new());
-        }
-
-        if belt_ids.is_empty() {
-            return conflicts;
-        }
-
-        // Find belts that share sinks/sources
-        let mut connection_to_belts: HashMap<ConnectionIdentity, Vec<BeltId>> = HashMap::new();
-
-        for &bid in belt_ids {
-            if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&bid)
-                && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
-            {
-                // Source connection
-                let source_conn = ConnectionIdentity {
-                    node: graph_edge.from.node.to_node_id(),
-                    connection_index: graph_edge.from.index,
-                    is_input: false,
-                };
-                connection_to_belts
-                    .entry(source_conn)
-                    .or_default()
-                    .push(bid);
-
-                // Sink connection
-                let sink_conn = ConnectionIdentity {
-                    node: graph_edge.to.node.to_node_id(),
-                    connection_index: graph_edge.to.index,
-                    is_input: true,
-                };
-                connection_to_belts.entry(sink_conn).or_default().push(bid);
-            }
-        }
-
-        // Belts sharing a connection conflict
-        for belts in connection_to_belts.values() {
-            for i in 0..belts.len() {
-                for j in (i + 1)..belts.len() {
-                    if let Some(set) = conflicts.get_mut(&belts[i]) {
-                        set.insert(belts[j]);
-                    }
-                    if let Some(set) = conflicts.get_mut(&belts[j]) {
-                        set.insert(belts[i]);
-                    }
-                }
-            }
-        }
-
-        // Find belts that contend on routers via GraphEdges
-        let belt_id_set: HashSet<BeltId> = belt_ids.iter().copied().collect();
-
-        for router_idx in 0..self.router_arrays.len() {
-            let rid = RouterId::new(router_idx as u32, 0);
-            let router_node = GraphNode::Router(rid);
-
-            // Input belts: GraphEdges where 'to' is this router
-            let input_belts: Vec<BeltId> = self
-                .graph_edges
-                .iter()
-                .filter(|e| e.to.node == router_node && belt_id_set.contains(&e.belt))
-                .map(|e| e.belt)
-                .collect();
-
-            // Output belts: GraphEdges where 'from' is this router
-            let output_belts: Vec<BeltId> = self
-                .graph_edges
-                .iter()
-                .filter(|e| e.from.node == router_node && belt_id_set.contains(&e.belt))
-                .map(|e| e.belt)
-                .collect();
-
-            // All input belts conflict with each other
-            for i in 0..input_belts.len() {
-                for j in (i + 1)..input_belts.len() {
-                    if let Some(set) = conflicts.get_mut(&input_belts[i]) {
-                        set.insert(input_belts[j]);
-                    }
-                    if let Some(set) = conflicts.get_mut(&input_belts[j]) {
-                        set.insert(input_belts[i]);
-                    }
-                }
-            }
-
-            // All output belts conflict with each other
-            for i in 0..output_belts.len() {
-                for j in (i + 1)..output_belts.len() {
-                    if let Some(set) = conflicts.get_mut(&output_belts[i]) {
-                        set.insert(output_belts[j]);
-                    }
-                    if let Some(set) = conflicts.get_mut(&output_belts[j]) {
-                        set.insert(output_belts[i]);
-                    }
-                }
-            }
-        }
-
-        conflicts
-    }
-
-    /// Builds conflict graph for routers within a layer.
-    ///
-    /// Two routers conflict if they share ANY belt (input or output). This ensures
-    /// that routers in the same batch never contend for the same belt, which is
-    /// critical for determinism: if two routers could read from/write to the same
-    /// belt, their execution order would affect the final state.
-    ///
-    /// The conflict graph is used by `partition_into_batches` to group routers
-    /// into conflict-free batches via greedy graph coloring.
-    fn build_router_conflict_graph(
-        &self,
-        router_ids: &[RouterId],
-    ) -> HashMap<RouterId, HashSet<RouterId>> {
-        let mut conflicts: HashMap<RouterId, HashSet<RouterId>> = HashMap::new();
-
-        // Initialize empty conflict sets
-        for &rid in router_ids {
-            conflicts.insert(rid, HashSet::new());
-        }
-
-        if router_ids.len() <= 1 {
-            return conflicts;
-        }
-
-        // Build belt -> routers mapping via GraphEdges
-        let router_set: HashSet<RouterId> = router_ids.iter().copied().collect();
-        let mut belt_to_routers: HashMap<BeltId, Vec<RouterId>> = HashMap::new();
-
-        for edge in &self.graph_edges {
-            // Check if 'from' is a router in our set
-            if let GraphNode::Router(rid) = edge.from.node
-                && router_set.contains(&rid)
-            {
-                belt_to_routers.entry(edge.belt).or_default().push(rid);
-            }
-            // Check if 'to' is a router in our set
-            if let GraphNode::Router(rid) = edge.to.node
-                && router_set.contains(&rid)
-            {
-                belt_to_routers.entry(edge.belt).or_default().push(rid);
-            }
-        }
-
-        // Routers sharing a belt conflict
-        for routers in belt_to_routers.values() {
-            for i in 0..routers.len() {
-                for j in (i + 1)..routers.len() {
-                    if let Some(set) = conflicts.get_mut(&routers[i]) {
-                        set.insert(routers[j]);
-                    }
-                    if let Some(set) = conflicts.get_mut(&routers[j]) {
-                        set.insert(routers[i]);
-                    }
-                }
-            }
-        }
-
-        conflicts
     }
 
     /// Converts LayerStep sequence into BatchStep sequence.
@@ -3376,8 +3247,9 @@ impl Segment {
                     // Convert Stack to MultiStack for the buffer
                     let multi_stack = crate::logistics::MultiStack::from(stack);
                     if input_buffer.accept_stack(&multi_stack) {
-                        // Wake the factory since it received input
-                        self.factory_arrays.wake(fid);
+                        // Wake the factory since it received input (event-driven wake)
+                        self.factory_arrays.set_awake(fid, true);
+                        self.factory_arrays.wake(fid, self.current_tick + 1);
                     }
                 }
             }
