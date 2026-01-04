@@ -399,82 +399,6 @@ unsafe fn batch_increment_u64_variable_avx2(
     }
 }
 
-/// Batch fill u64 values at the given indices with a constant value.
-///
-/// Uses AVX2 when available on x86_64, otherwise falls back to scalar.
-/// The fill is applied as: `array[idx] = fill_value`
-///
-/// # Arguments
-/// * `array` - Mutable slice of u64 values
-/// * `indices` - Indices into `array` to fill
-/// * `fill_value` - Value to set at each indexed element
-///
-/// # Safety
-/// All indices must be valid (within bounds of `array`).
-#[inline]
-pub fn batch_fill_u64(array: &mut [u64], indices: &[usize], fill_value: u64) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            unsafe { batch_fill_u64_avx2(array, indices, fill_value) }
-            return;
-        }
-    }
-    // Scalar fallback
-    batch_fill_u64_scalar(array, indices, fill_value)
-}
-
-/// Scalar implementation of batch fill.
-#[inline]
-pub fn batch_fill_u64_scalar(array: &mut [u64], indices: &[usize], fill_value: u64) {
-    for &idx in indices {
-        if let Some(val) = array.get_mut(idx) {
-            *val = fill_value;
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn batch_fill_u64_avx2(array: &mut [u64], indices: &[usize], fill_value: u64) {
-    let len = indices.len();
-    let lanes = 4usize;
-
-    let mut i = 0;
-    while i + lanes <= len {
-        // Safety: bounds checked by loop condition
-        let (idx0, idx1, idx2, idx3) = unsafe {
-            (
-                *indices.get_unchecked(i),
-                *indices.get_unchecked(i + 1),
-                *indices.get_unchecked(i + 2),
-                *indices.get_unchecked(i + 3),
-            )
-        };
-
-        // Safety: caller guarantees valid indices
-        unsafe {
-            *array.get_unchecked_mut(idx0) = fill_value;
-            *array.get_unchecked_mut(idx1) = fill_value;
-            *array.get_unchecked_mut(idx2) = fill_value;
-            *array.get_unchecked_mut(idx3) = fill_value;
-        }
-
-        i += lanes;
-    }
-
-    // Scalar remainder
-    while i < len {
-        // Safety: i < len guarantees bounds
-        let idx = unsafe { *indices.get_unchecked(i) };
-        if idx < array.len() {
-            // Safety: just checked idx < array.len()
-            unsafe { *array.get_unchecked_mut(idx) = fill_value };
-        }
-        i += 1;
-    }
-}
-
 /// Power accounting constant: right shift amount for power calculations.
 /// Matches `POWER_SHIFT` from power/network.rs.
 pub const POWER_SHIFT: u32 = 10;
@@ -1167,44 +1091,6 @@ mod tests {
 
         let mut simd_arr = original.clone();
         unsafe { batch_increment_u64_variable_avx2(&mut simd_arr, &indices, &increments) };
-
-        assert_eq!(scalar_arr, simd_arr);
-    }
-
-    // === Tests for batch_fill_u64 ===
-
-    #[test]
-    fn test_batch_fill_scalar() {
-        let mut arr = vec![10, 20, 30, 40, 50];
-        let indices = vec![1, 3];
-        batch_fill_u64_scalar(&mut arr, &indices, 999);
-        assert_eq!(arr, vec![10, 999, 30, 999, 50]);
-    }
-
-    #[test]
-    fn test_batch_fill() {
-        let mut arr = vec![0u64; 10];
-        let indices = vec![0, 2, 4, 6, 8];
-        batch_fill_u64(&mut arr, &indices, 42);
-        assert_eq!(arr, vec![42, 0, 42, 0, 42, 0, 42, 0, 42, 0]);
-    }
-
-    #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn test_avx2_fill_matches_scalar() {
-        if !is_x86_feature_detected!("avx2") {
-            return;
-        }
-
-        let original = vec![0u64; 16];
-        let indices: Vec<usize> = (0..16).collect();
-        let fill_value = 12345u64;
-
-        let mut scalar_arr = original.clone();
-        batch_fill_u64_scalar(&mut scalar_arr, &indices, fill_value);
-
-        let mut simd_arr = original.clone();
-        unsafe { batch_fill_u64_avx2(&mut simd_arr, &indices, fill_value) };
 
         assert_eq!(scalar_arr, simd_arr);
     }

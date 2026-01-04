@@ -1457,7 +1457,7 @@ impl FactoryArrays {
                 );
 
                 // Mark as computed so factories won't be classified as Runnable.
-                crate::utils::simd::batch_fill_u64(
+                crate::utils::batch_fill_u64(
                     &mut self.last_computed_tick,
                     &factory_indices,
                     current_tick,
@@ -1613,13 +1613,13 @@ impl FactoryArrays {
         let indices: Vec<usize> = factories.iter().map(|fid| fid.idx()).collect();
 
         // Set remaining_ticks_in_cycle to 0 for all
-        crate::utils::simd::batch_fill_u64(&mut self.remaining_ticks_in_cycle, &indices, 0);
+        crate::utils::batch_fill_u64(&mut self.remaining_ticks_in_cycle, &indices, 0);
 
         // Mark computed for all
-        crate::utils::simd::batch_fill_u64(&mut self.last_computed_tick, &indices, current_tick);
+        crate::utils::batch_fill_u64(&mut self.last_computed_tick, &indices, current_tick);
 
-        // Pass 3: Schedule wake at current_tick + 1 for all (SIMD)
-        crate::utils::simd::batch_fill_u64(&mut self.wake_at_tick, &indices, current_tick + 1);
+        // Pass 3: Schedule wake at current_tick + 1 for all
+        crate::utils::batch_fill_u64(&mut self.wake_at_tick, &indices, current_tick + 1);
 
         produced
     }
@@ -1694,7 +1694,7 @@ impl FactoryArrays {
         // Pass 2: Clear scheduled wake for failed factories (SIMD)
         if !failed_ids.is_empty() {
             let failed_indices: Vec<usize> = failed_ids.iter().map(|fid| fid.idx()).collect();
-            crate::utils::simd::batch_fill_u64(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
+            crate::utils::batch_fill_u64(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
         }
 
         // Pass 3: Schedule wake for multi-tick factories using SIMD
@@ -1712,7 +1712,7 @@ impl FactoryArrays {
 
         // Pass 4: Batch mark computed for all started factories
         if !started_indices.is_empty() {
-            crate::utils::simd::batch_fill_u64(
+            crate::utils::batch_fill_u64(
                 &mut self.last_computed_tick,
                 &started_indices,
                 current_tick,
