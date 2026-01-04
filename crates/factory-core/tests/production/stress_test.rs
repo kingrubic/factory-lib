@@ -651,3 +651,128 @@ fn stress_test_dense_world() {
         seg3_factory_outputs
     );
 }
+
+/// Regression test for wake wheel initialization bug.
+///
+/// At >1024 factories, `drain_awake_factories()` uses the wake wheel path.
+/// This test ensures that initially-awake factories are correctly woken
+/// even when the segment has many factories.
+///
+/// The bug was: factories were added with `is_awake = true` but `may_have_unwheeled_wakes`
+/// was not set, causing the wake wheel path to return 0 factories.
+#[test]
+fn stress_test_wake_wheel_initialization() {
+    use factory_core::production::WAKE_LIST_THRESHOLD;
+    use factory_core::utils::SegmentBuilder;
+    use factory_core::utils::builders::FactoryBuilder;
+
+    // Create enough factories to trigger wake wheel path (>1024)
+    const NUM_PIPELINES: usize = 100;
+    const STAGES_PER_PIPELINE: usize = 11; // Source + 10 processors
+    const TOTAL_FACTORIES: usize = NUM_PIPELINES * STAGES_PER_PIPELINE; // 1100 > 1024
+
+    // Compile-time check that we have enough factories to trigger wake wheel path
+    const _: () = assert!(TOTAL_FACTORIES > WAKE_LIST_THRESHOLD);
+
+    // Create world with power network
+    let mut world = World::new();
+    let power_network = {
+        let mut net = PowerNetwork::new();
+        // Plenty of power for all factories
+        net.add_constant_generator((TOTAL_FACTORIES as u64) * ENERGY_PER_TICK * 2);
+        net
+    };
+    let network_id = world.add_power_network(power_network);
+
+    // Build single segment with parallel linear pipelines
+    let mut builder = SegmentBuilder::new().with_id(SegmentId(0));
+
+    // Item types: each pipeline has unique item types
+    // Pipeline i uses item types (i*100 + stage) for stage 0..10
+    for pipeline in 0..NUM_PIPELINES {
+        let base_item = (pipeline * 100) as ItemType;
+
+        // Stage 0: Source (no input, produces item 0)
+        builder = builder.factory(
+            FactoryBuilder::source(base_item, 1, PRODUCER_CYCLE_TICKS)
+                .with_power(ENERGY_PER_TICK, network_id)
+                .with_buffers(20, 20),
+        );
+
+        // Stages 1-10: Processors (item N -> item N+1)
+        for stage in 1..STAGES_PER_PIPELINE {
+            let input_item = base_item + (stage - 1) as ItemType;
+            let output_item = base_item + stage as ItemType;
+            builder = builder.factory(
+                FactoryBuilder::processor(
+                    vec![(input_item, 1)],
+                    vec![(output_item, 1)],
+                    PROCESSOR_CYCLE_TICKS,
+                )
+                .with_power(ENERGY_PER_TICK, network_id)
+                .with_buffers(20, 20),
+            );
+        }
+    }
+
+    // Add one storage per pipeline
+    for _ in 0..NUM_PIPELINES {
+        builder = builder.storage(1000);
+    }
+
+    // Connect factories within each pipeline and to storage
+    for pipeline in 0..NUM_PIPELINES {
+        let pipeline_start = pipeline * STAGES_PER_PIPELINE;
+        let pipeline_end = pipeline_start + STAGES_PER_PIPELINE;
+
+        // Connect chain within pipeline
+        let indices: Vec<usize> = (pipeline_start..pipeline_end).collect();
+        builder = builder.connect_chain(&indices);
+
+        // Connect last factory to storage
+        builder = builder.connect_factory_to_storage(pipeline_end - 1, pipeline);
+    }
+
+    let segment = builder.build();
+    let seg_id = world.add_segment(segment);
+
+    // Run simulation for enough ticks to produce output
+    // Pipeline latency: 11 stages × 10 ticks + belt transit ≈ 200 ticks minimum
+    let num_ticks = 500;
+    for _ in 0..num_ticks {
+        world.run();
+    }
+
+    // Verify items were produced
+    let seg = world.segment(seg_id).unwrap();
+    let guard = seg.lock().unwrap();
+
+    // Count items in storages
+    let storage_items: u32 = guard.storages().iter().map(|s| s.total_item_count()).sum();
+
+    // Count items on belts
+    let belt_items: u32 = guard.belts().iter().map(|b| b.item_count() as u32).sum();
+
+    // Verify production happened
+    let total_items = storage_items + belt_items;
+    assert!(
+        total_items > 0,
+        "No items produced with {} factories (>{}). Wake wheel initialization bug likely present. storage={}, belts={}",
+        TOTAL_FACTORIES,
+        WAKE_LIST_THRESHOLD,
+        storage_items,
+        belt_items
+    );
+
+    // Verify reasonable production rate
+    // With 100 pipelines producing 1 item per 10 ticks after ~200 tick warmup,
+    // expect at least 100 * (500 - 200) / 10 = 3000 items minimum
+    let expected_min = 1000; // Conservative lower bound
+    assert!(
+        total_items >= expected_min,
+        "Too few items produced: {} < {}. Expected significant production with {} factories.",
+        total_items,
+        expected_min,
+        TOTAL_FACTORIES
+    );
+}

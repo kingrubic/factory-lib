@@ -403,6 +403,7 @@ impl FactoryArrays {
             self.generations[idx] = generation;
             self.is_alive.set(idx);
             self.is_awake[idx] = true;
+            self.may_have_unwheeled_wakes = true; // Ensure first drain scans for awake factories
             self.wake_at_tick[idx] = None;
             self.remaining_ticks_in_cycle[idx] = 0;
             self.last_computed_tick[idx] = 0;
@@ -422,6 +423,7 @@ impl FactoryArrays {
             self.is_alive.set(idx);
             self.generations.push(0);
             self.is_awake.push(true); // Start awake
+            self.may_have_unwheeled_wakes = true; // Ensure first drain scans for awake factories
             self.wake_at_tick.push(None);
             self.remaining_ticks_in_cycle.push(0);
             self.last_computed_tick.push(0);
