@@ -474,7 +474,7 @@ impl Segment {
         // Wake all factories in this layer (for zone layers, should be empty)
         for batch in &layer.factory_batches {
             for &fid in &batch.ids {
-                self.factory_arrays.set_awake(fid, true);
+                self.factory_arrays.wake_now(fid, self.current_tick);
             }
         }
 

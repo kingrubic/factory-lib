@@ -1608,7 +1608,7 @@ impl Segment {
         }
         self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
 
-        // If transferred items, wake downstream component (same tick)
+        // If transferred items, wake downstream component
         if result.transferred
             && let Some(edge) = graph_edge
         {
@@ -1759,13 +1759,11 @@ impl Segment {
     /// Wakes a component by setting its is_awake flag in SoA arrays.
     fn wake_component(&mut self, component: ComponentId) {
         // Set the component's is_awake flag and schedule wake
-        let wake_tick = self.current_tick + 1;
         match component {
             ComponentId::Belt(id) => self.belt_sleep_arrays.wake(id),
             ComponentId::Node(graph_node) => match graph_node {
                 GraphNode::Factory(id) => {
-                    self.factory_arrays.set_awake(id, true);
-                    self.factory_arrays.wake(id, wake_tick);
+                    self.factory_arrays.wake_now(id, self.current_tick);
                 }
                 GraphNode::Router(id) => self.router_arrays.wake(id),
                 GraphNode::Storage(_) => {}        // Storages are passive
@@ -3015,8 +3013,7 @@ impl Segment {
                     let multi_stack = crate::logistics::MultiStack::from(stack);
                     if input_buffer.accept_stack(&multi_stack) {
                         // Wake the factory since it received input (event-driven wake)
-                        self.factory_arrays.set_awake(fid, true);
-                        self.factory_arrays.wake(fid, self.current_tick + 1);
+                        self.factory_arrays.wake_now(fid, self.current_tick);
                     }
                 }
             }
