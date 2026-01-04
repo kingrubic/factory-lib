@@ -1687,10 +1687,7 @@ impl Segment {
 
         let result = belt.run_lazy(1, endpoints, current_tick);
 
-        // Clear the one-shot wake that was just processed
-        self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
-
-        // Schedule the next wake if provided
+        // Schedule the next wake if provided (drain_due_belts already cleared the one-shot wake)
         if let Some(wake_tick) = result.wake_at_tick {
             self.belt_sleep_arrays.wake(belt_id, wake_tick);
         }

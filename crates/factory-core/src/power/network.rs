@@ -212,6 +212,21 @@ impl PowerNetwork {
         self.previous_satisfaction == 0 && self.current_satisfaction > 0
     }
 
+    /// Returns true if satisfaction changed since the last update.
+    ///
+    /// Use this to wake mid-cycle factories when power conditions change,
+    /// so they can recompute their wake_at_tick based on new satisfaction.
+    pub fn satisfaction_changed(&self) -> bool {
+        self.previous_satisfaction != self.current_satisfaction
+    }
+
+    /// Returns the previous satisfaction ratio (before the last update).
+    ///
+    /// Useful for determining the direction of satisfaction change.
+    pub fn previous_satisfaction(&self) -> u64 {
+        self.previous_satisfaction
+    }
+
     /// Returns cumulative power units delivered up to the given tick.
     ///
     /// This is a pure query - it computes the value without mutating state.

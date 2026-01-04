@@ -1,10 +1,17 @@
 # factory-lib
-Rust libraries for modeling factory game components. Currently deeply a WIP. I *really* want to build a factory game simulation that can scale very hard. I think the interesting "mechanic" here is to be able to "compile" a factory segment - this incentivises modular design as well as rendering many other performance optimizations obselete or far less important. Also it's cool. 
+Rust libraries for simulating factory game components. WIP! I *really* want to build a factory game simulation that can scale very hard. I think the interesting "mechanic" here is to be able to "compile" a factory segment, where we skip the intermediate stages in a factory pipeline once we've verified it is built properly.  
 
-# Design assumptions
-TBH I don't really know what I'm doing. But I like the satisfactory style format that prefers splitters (Satisfactory) over inserters (Factorio, DSP). It seems like this should make scalability and optimizations easier, but who knows. So for now I'm going to have splitters/mergers and no inserters.
+# Design Considerations
+I like the satisfactory style format that prefers splitters (Satisfactory) over inserters (Factorio, DSP). It seems like this should make scalability and optimizations easier, but who knows. So for now I'm going to have splitters/mergers and no inserters.
 
-Where possible, prefer batching processing. This is significantly easier / possible to do if there are buffers. Note that splitters in general break this. But - if can compile segments to "remove" splitters from the equation, and later on most factories will rely on drones moving large buffers around, but with relatively high delay. (High throughput, high latency) This will allow us to greatly reduce work required to run the factory. 
+Exploit lazy eval where possible: most of the time things arent actually happening. The rendering part of the client has to update things every tick or every few ticks for visual feedback, but the actual factory simulation should be event based. There likely aren't scenarios where a factory is doing something meaningful 60 times a second, most factory games have a min cycle time of ~1 second, and throughput is scaled up through item stacks. 
+
+Exploit work batching where possible: This is just classic optimization - use work batching, simd, etc. Since the purpose is to scale, we need to be able to do operations in bulk if they take any meaningful amount of time.
+
+Do less: If we can just do less, do less. We are ok paying more "upfront" cost on user interactions with factory in order to optimize the running steady state tickrate of the factory. 
+
+# Vibes
+Also, trying out how hard I can vibe. Current thoughts are mixed, but gotta push it hard to learn. 
 
 # License
 This project is licensed under GPL-3.0-only. See [LICENSE](LICENSE).

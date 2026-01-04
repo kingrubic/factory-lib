@@ -806,8 +806,8 @@ impl FactoryArrays {
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
             self.emit_outputs(id, &config.output_products, buffers);
-            self.clear_scheduled_wake(id);
             self.set_remaining_ticks_in_cycle(id, 0);
+            // drain_due_factories already cleared the one-shot wake
             self.wake(id, current_tick + 1);
             return true;
         }
@@ -820,8 +820,8 @@ impl FactoryArrays {
             if remaining == 0 {
                 // Cycle completes; push products to outputs
                 self.emit_outputs(id, &config.output_products, buffers);
-                self.clear_scheduled_wake(id);
                 self.set_remaining_ticks_in_cycle(id, 0);
+                // drain_due_factories already cleared the one-shot wake
                 self.wake(id, current_tick + 1);
                 return true;
             } else {
@@ -862,7 +862,7 @@ impl FactoryArrays {
                 }
             }
             // Sleep until woken by input arrival or output drain
-            self.clear_scheduled_wake(id);
+            // (drain_due_factories already cleared the one-shot wake)
             self.set_remaining_ticks_in_cycle(id, 0);
             return false;
         }
@@ -886,21 +886,19 @@ impl FactoryArrays {
         remaining = self.cycle_wait_ticks(id);
 
         if remaining == 0 {
-            // 1-tick cycle: emit immediately
+            // 1-tick cycle: emit immediately, wake next tick to check for more work
             self.emit_outputs(id, &config.output_products, buffers);
-            // Note: Caller (Segment) is responsible for waking downstream belts
-            self.clear_scheduled_wake(id);
+            self.wake(id, current_tick + 1);
         } else {
-            // Multi-tick cycle: sleep until expected completion based on current satisfaction
+            // Multi-tick cycle: sleep until expected completion based on current satisfaction.
             // At partial satisfaction, we need more real ticks to accumulate enough power.
             let expected_ticks = if satisfaction >= POWER_SCALE {
                 remaining
             } else if satisfaction > 0 {
-                let scaled = remaining * POWER_SCALE;
-                scaled.div_ceil(satisfaction)
+                (remaining * POWER_SCALE).div_ceil(satisfaction)
             } else {
-                // Zero satisfaction - will be woken by next tick when power arrives
-                remaining
+                // Zero satisfaction - wake next tick when power might arrive
+                1
             };
             self.wake(id, current_tick + expected_ticks);
         }
