@@ -223,6 +223,17 @@ pub struct FactoryConfig {
     pub power_output_per_tick: Option<Power>,
 }
 
+/// Result of applying power accounting to a batch of factories.
+#[derive(Debug, Default)]
+pub struct PowerAccountingResult {
+    /// Number of factories processed.
+    pub processed: usize,
+    /// Factories that completed (remaining became 0) and need output emission.
+    pub completed: Vec<FactoryId>,
+    /// Factories still mid-cycle (remaining > 0) that need wake rescheduling.
+    pub mid_cycle: Vec<FactoryId>,
+}
+
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
 #[derive(Debug, Default, PartialEq)]
@@ -1014,10 +1025,6 @@ pub enum FactoryBatchClassification {
     /// Covers both `satisfaction == 0` and `tick_progress == 0`.
     NoPower,
 
-    /// Mid-cycle, unblocked → can batch decrement remaining_ticks_in_cycle.
-    /// Conditions: remaining > tick_progress, no fast-forward needed.
-    MidCycleUnblocked,
-
     /// Cycle completing this tick → batch output emission.
     /// Conditions: remaining <= tick_progress, remaining > 0.
     CycleCompleting,
@@ -1026,9 +1033,12 @@ pub enum FactoryBatchClassification {
     /// Conditions: remaining == 0, can_start_cycle() == true.
     CycleStarting,
 
-    /// Needs fast-forward: multiple ticks elapsed since last computation.
-    /// Must run scalar to correctly apply accumulated time with satisfaction scaling.
-    /// NOT blocked on I/O - just needs catch-up computation.
+    /// Needs scalar processing: either fast-forward or edge case mid-cycle.
+    ///
+    /// - Fast-forward: multiple ticks elapsed since last computation
+    /// - Mid-cycle: remaining > tick_progress without fast-forward (rare edge case)
+    ///
+    /// Must run scalar to correctly handle state updates.
     Runnable,
 
     /// Blocked on I/O: waiting for inputs or output space.
@@ -1172,8 +1182,10 @@ impl FactoryArrays {
             return CycleCompleting;
         }
 
-        // 7. Mid-cycle, just need to decrement
-        MidCycleUnblocked
+        // 7. Mid-cycle without fast-forward - edge case, use scalar path
+        // In normal operation, mid-cycle factories go through power accounting.
+        // This path handles rare cases like first tick after creation.
+        Runnable
     }
 
     /// Classify a set of factories for batch execution.
@@ -1194,9 +1206,6 @@ impl FactoryArrays {
             let satisfaction = satisfaction_fn(fid);
             match self.classify_single(fid, current_tick, satisfaction, buffers) {
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
-                FactoryBatchClassification::MidCycleUnblocked => {
-                    result.mid_cycle.push((fid, satisfaction));
-                }
                 FactoryBatchClassification::CycleCompleting => result.completing.push(fid),
                 FactoryBatchClassification::CycleStarting => result.starting.push(fid),
                 FactoryBatchClassification::Runnable => result.runnable.push(fid),
@@ -1374,20 +1383,18 @@ impl FactoryArrays {
     ///
     /// # Returns
     /// Number of factories processed with power accounting.
-    ///
-    /// # Performance
-    /// Uses SIMD (AVX2) for network batches >= 4 factories.
-    /// Factories without power requirements or that don't need fast-forward are skipped.
     pub fn apply_power_accounting_batch(
         &mut self,
         factory_ids: &[FactoryId],
         current_tick: Ticks,
         network_power_delivered: &[u64],
-    ) -> usize {
+    ) -> PowerAccountingResult {
         let _span = tracing::trace_span!("apply_power_accounting_batch").entered();
 
+        let mut result = PowerAccountingResult::default();
+
         if factory_ids.is_empty() {
-            return 0;
+            return result;
         }
 
         // Group factories by network_id for batched power accounting.
@@ -1415,8 +1422,6 @@ impl FactoryArrays {
             }
         }
 
-        let mut processed = 0;
-
         // Process each network batch with SIMD
         for (network_idx, group_indices) in network_groups {
             let power_delivered = network_power_delivered
@@ -1438,24 +1443,40 @@ impl FactoryArrays {
                     &factory_indices,
                     power_delivered,
                 );
-                processed += factory_indices.len();
 
-                // NOTE: We intentionally do NOT mark as computed here.
-                // These factories will still be classified as Runnable (due to elapsed ticks),
-                // but when run_lazy is called, it will see last_observed_power is already
-                // updated, so power_received = 0 and no double-decrement occurs.
+                // Mark as computed so factories won't be classified as Runnable.
+                crate::utils::simd::batch_fill_u64(
+                    &mut self.last_computed_tick,
+                    &factory_indices,
+                    current_tick,
+                );
+
+                // Partition factories by updated remaining
+                for &idx in &factory_indices {
+                    let fid = FactoryId::new(idx as u32, 0);
+                    if self.remaining_ticks_in_cycle[idx] == 0 {
+                        result.completed.push(fid);
+                    } else {
+                        result.mid_cycle.push(fid);
+                    }
+                }
+
+                result.processed += factory_indices.len();
             }
         }
 
-        processed
+        result
     }
 
-    /// Execute mid-cycle factories in batch (just decrement remaining_ticks_in_cycle).
+    /// Reschedule wakes for mid-cycle factories.
     ///
-    /// Schedules timed wakes for factories that haven't completed yet.
-    /// If remaining becomes 0, the factory will need to be re-classified as completing.
+    /// Power accounting has already updated `remaining_ticks_in_cycle` based on
+    /// accumulated power. This method computes expected completion time and
+    /// schedules wakes accordingly:
+    /// - At full power: wake_at = current_tick + remaining
+    /// - At partial power: wake_at = current_tick + (remaining * POWER_SCALE / satisfaction)
     ///
-    /// Uses SIMD acceleration when beneficial (batch >= 8 elements).
+    /// Uses SIMD acceleration for large uniform-satisfaction batches at full power.
     /// Returns information about which execution path was taken for metrics tracking.
     pub fn run_mid_cycle_batch(
         &mut self,
@@ -1468,35 +1489,28 @@ impl FactoryArrays {
             return MidCycleBatchResult::default();
         }
 
+        // Mid-cycle batch only reschedules wakes.
+        // Power accounting has already updated remaining_ticks_in_cycle.
+        // We compute expected_ticks = (remaining * POWER_SCALE) / satisfaction
+        // and schedule wake at current_tick + expected_ticks.
+
         // Check if satisfaction is uniform (common case - all factories on same power network)
         let first_satisfaction = factories[0].1;
         let uniform = factories.iter().all(|(_, sat)| *sat == first_satisfaction);
 
-        // Use SIMD for large uniform batches
-        if uniform && factories.len() >= 8 {
-            let tick_progress = (first_satisfaction >> POWER_SHIFT) as Ticks;
+        // Use SIMD for large uniform batches at full power
+        if uniform && factories.len() >= 8 && first_satisfaction >= POWER_SCALE {
+            // At full power, expected_ticks == remaining
             let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
 
             {
-                let _simd_span = tracing::trace_span!("simd_decrement_uniform").entered();
-                crate::utils::simd::batch_decrement_u64(
-                    &mut self.remaining_ticks_in_cycle,
+                let _simd_span = tracing::trace_span!("simd_wake_schedule_uniform").entered();
+                crate::utils::simd::batch_compute_wake_times(
+                    &self.remaining_ticks_in_cycle,
+                    &mut self.wake_at_tick,
                     &indices,
-                    tick_progress,
+                    current_tick,
                 );
-            }
-
-            // Update wake scheduling (still scalar - wake state is per-factory)
-            {
-                let _wake_span = tracing::trace_span!("post_simd_wake_scheduling").entered();
-                for &(fid, _) in factories {
-                    self.mark_computed(fid, current_tick);
-
-                    let new_remaining = self.remaining_ticks_in_cycle(fid);
-                    if new_remaining > 0 {
-                        self.wake(fid, current_tick + new_remaining);
-                    }
-                }
             }
 
             MidCycleBatchResult {
@@ -1504,66 +1518,32 @@ impl FactoryArrays {
                 simd_variable: false,
                 factories_processed: factories.len(),
             }
-        } else if factories.len() >= 8 {
-            // SIMD path with variable decrements
-            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
-            let decrements: Vec<u64> = factories
-                .iter()
-                .map(|(_, sat)| *sat >> POWER_SHIFT)
-                .collect();
-
-            {
-                let _simd_span = tracing::trace_span!("simd_decrement_variable").entered();
-                crate::utils::simd::batch_decrement_u64_variable(
-                    &mut self.remaining_ticks_in_cycle,
-                    &indices,
-                    &decrements,
-                );
-            }
-
-            // Update wake scheduling
-            {
-                let _wake_span = tracing::trace_span!("post_simd_wake_scheduling").entered();
-                for &(fid, _) in factories {
-                    self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
-                    self.mark_computed(fid, current_tick);
-
-                    let new_remaining = self.remaining_ticks_in_cycle(fid);
-                    if new_remaining > 0 {
-                        self.wake(fid, current_tick + new_remaining);
-                    }
-                }
-            }
-
-            MidCycleBatchResult {
-                simd_uniform: false,
-                simd_variable: true,
-                factories_processed: factories.len(),
-            }
         } else {
-            // Scalar path for small batches
-            let _scalar_span = tracing::trace_span!("scalar_mid_cycle").entered();
+            // Scalar path: compute wake time based on remaining and satisfaction
+            let _scalar_span = tracing::trace_span!("scalar_mid_cycle_wake").entered();
             for &(fid, satisfaction) in factories {
-                let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
-
-                // Decrement remaining
                 let remaining = self.remaining_ticks_in_cycle(fid);
-                let new_remaining = remaining.saturating_sub(tick_progress);
-                self.set_remaining_ticks_in_cycle(fid, new_remaining);
 
-                // Clear wake, update last_computed
-                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
-                self.mark_computed(fid, current_tick);
+                if remaining > 0 {
+                    // Compute expected ticks to complete based on current satisfaction
+                    let expected_ticks = if satisfaction >= POWER_SCALE {
+                        remaining
+                    } else if satisfaction > 0 {
+                        (remaining * POWER_SCALE).div_ceil(satisfaction)
+                    } else {
+                        // No power - don't schedule wake, will be woken by power-available event
+                        continue;
+                    };
 
-                if new_remaining > 0 {
-                    // Schedule wake when cycle will complete
-                    self.wake(fid, current_tick + new_remaining);
+                    // Clear old wake and set new one (don't use wake() which keeps earlier times)
+                    self.clear_scheduled_wake(fid);
+                    self.wake(fid, current_tick + expected_ticks);
                 }
             }
 
             MidCycleBatchResult {
                 simd_uniform: false,
-                simd_variable: false,
+                simd_variable: factories.len() >= 8,
                 factories_processed: factories.len(),
             }
         }
@@ -1683,11 +1663,17 @@ impl FactoryArrays {
             }
         }
 
-        // Pass 3: Schedule wake for multi-tick factories (direct assignment)
-        for (fid, remaining) in multi_tick_ids {
-            if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
-                *slot = Some(current_tick + remaining);
-            }
+        // Pass 3: Schedule wake for multi-tick factories using SIMD
+        // remaining_ticks_in_cycle was already set in pass 1, use batch_compute_wake_times
+        if !multi_tick_ids.is_empty() {
+            let multi_tick_indices: Vec<usize> =
+                multi_tick_ids.iter().map(|(fid, _)| fid.idx()).collect();
+            crate::utils::simd::batch_compute_wake_times(
+                &self.remaining_ticks_in_cycle,
+                &mut self.wake_at_tick,
+                &multi_tick_indices,
+                current_tick,
+            );
         }
 
         // Pass 4: Batch mark computed for all started factories
@@ -2677,7 +2663,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_mid_cycle_unblocked() {
+    fn classify_mid_cycle_uses_scalar_path() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
@@ -2685,14 +2671,12 @@ mod tests {
         let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state: remaining = 5, full power
+        // This is an edge case (no fast-forward needed), so goes to Runnable (scalar path)
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99); // Last computed was tick 99, now is tick 100
 
         let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
-        assert_eq!(
-            classification,
-            FactoryBatchClassification::MidCycleUnblocked
-        );
+        assert_eq!(classification, FactoryBatchClassification::Runnable);
     }
 
     #[test]
@@ -2822,8 +2806,10 @@ mod tests {
                 .arrays
                 .classify_batch(&factory_ids, 100, |_| POWER_SCALE, &fixture.buffers);
 
-        assert_eq!(result.mid_cycle.len(), 1);
-        assert_eq!(result.mid_cycle[0].0, fid0);
+        // fid0 is mid-cycle without fast-forward, goes to runnable (scalar path)
+        assert!(result.mid_cycle.is_empty());
+        assert_eq!(result.runnable.len(), 1);
+        assert_eq!(result.runnable[0], fid0);
 
         assert_eq!(result.completing.len(), 1);
         assert_eq!(result.completing[0], fid1);
@@ -2835,7 +2821,6 @@ mod tests {
         assert_eq!(result.io_blocked[0], fid3);
 
         assert!(result.no_power.is_empty());
-        assert!(result.runnable.is_empty());
     }
 
     #[test]
@@ -2857,12 +2842,12 @@ mod tests {
         let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE, &buffers);
 
         // Factory is classified based on state, regardless of is_awake flag
-        // With remaining=5 and full power, it's mid-cycle unblocked
-        assert_eq!(result.mid_cycle.len(), 1);
-        assert_eq!(result.mid_cycle[0].0, fid);
+        // With remaining=5 and full power, it's mid-cycle without fast-forward -> Runnable
+        assert!(result.mid_cycle.is_empty());
         assert!(result.completing.is_empty());
         assert!(result.starting.is_empty());
-        assert!(result.runnable.is_empty());
+        assert_eq!(result.runnable.len(), 1);
+        assert_eq!(result.runnable[0], fid);
         assert!(result.io_blocked.is_empty());
         assert!(result.no_power.is_empty());
     }
@@ -2870,14 +2855,14 @@ mod tests {
     // === Batch Execution Tests ===
 
     #[test]
-    fn run_mid_cycle_batch_decrements_remaining() {
+    fn run_mid_cycle_batch_reschedules_wakes() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
         let fid0 = sample_factory_legacy(&mut arrays, 10);
         let fid1 = sample_factory_legacy(&mut arrays, 10);
 
-        // Set up mid-cycle state
+        // Set up mid-cycle state (power accounting has already updated remaining)
         arrays.set_remaining_ticks_in_cycle(fid0, 5);
         arrays.set_remaining_ticks_in_cycle(fid1, 3);
         arrays.wake(fid0, 100);
@@ -2886,13 +2871,13 @@ mod tests {
         let factories = vec![(fid0, POWER_SCALE), (fid1, POWER_SCALE)];
         arrays.run_mid_cycle_batch(&factories, 100);
 
-        // Remaining should be decremented by 1 (tick_progress at 100% power)
-        assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 4);
-        assert_eq!(arrays.remaining_ticks_in_cycle(fid1), 2);
+        // Remaining should be UNCHANGED (power accounting already handled it)
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 5);
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid1), 3);
 
-        // Wakes scheduled for later (not due at tick 100)
-        assert_eq!(arrays.wake_at_tick(fid0), Some(104));
-        assert_eq!(arrays.wake_at_tick(fid1), Some(102));
+        // Wakes scheduled at current_tick + remaining
+        assert_eq!(arrays.wake_at_tick(fid0), Some(105));
+        assert_eq!(arrays.wake_at_tick(fid1), Some(103));
     }
 
     #[test]

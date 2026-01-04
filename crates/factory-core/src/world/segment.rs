@@ -1293,18 +1293,62 @@ impl Segment {
             return;
         }
 
-        // === Phase 1: Classify using FactoryArrays::classify_batch() ===
-        // NOTE: apply_power_accounting_batch is available for future integration with
-        // phase-based execution. Currently, power accounting for fast-forward factories
-        // is handled by the Runnable path via run_lazy.
-        let classify_factories_span = tracing::trace_span!("classify_factories").entered();
-        let classified = self.factory_arrays.classify_batch(
+        // === Phase 0: Power Accounting (SIMD) ===
+        // Apply power accounting to catch up factories that have been sleeping.
+        // This updates remaining_ticks_in_cycle based on power_delivered delta.
+        let power_accounting_span = tracing::trace_span!("power_accounting").entered();
+        let network_power_delivered: Vec<u64> = networks
+            .iter()
+            .map(|n| n.power_delivered(current_tick))
+            .collect();
+        let power_result = self.factory_arrays.apply_power_accounting_batch(
             &due_factories,
+            current_tick,
+            &network_power_delivered,
+        );
+        if power_result.processed > 0 {
+            self.batch_metrics.simd_factories_processed += power_result.processed as u64;
+        }
+        power_accounting_span.exit();
+
+        // Build set of factories already processed by power accounting
+        let power_accounted_set: std::collections::HashSet<FactoryId> = power_result
+            .completed
+            .iter()
+            .chain(power_result.mid_cycle.iter())
+            .copied()
+            .collect();
+
+        // Filter out factories already processed by power accounting
+        let factories_to_classify: Vec<FactoryId> = due_factories
+            .iter()
+            .copied()
+            .filter(|fid| !power_accounted_set.contains(fid))
+            .collect();
+
+        // === Phase 1: Classify using FactoryArrays::classify_batch() ===
+        let classify_factories_span = tracing::trace_span!("classify_factories").entered();
+        let mut classified = self.factory_arrays.classify_batch(
+            &factories_to_classify,
             current_tick,
             |fid| self.factory_satisfaction(fid),
             &self.connection_buffers,
         );
         classify_factories_span.exit();
+
+        // Add factories that completed via power accounting to the completing batch.
+        // These factories had remaining > 0 before power accounting, so they need output emission.
+        classified
+            .completing
+            .extend(power_result.completed.iter().copied());
+
+        // Mid-cycle factories from power accounting need wake rescheduling.
+        // They've already been processed (remaining updated, marked computed).
+        // Just add them to mid_cycle for wake scheduling.
+        for &fid in &power_result.mid_cycle {
+            let satisfaction = self.factory_satisfaction(fid);
+            classified.mid_cycle.push((fid, satisfaction));
+        }
 
         // Record metrics
         self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
