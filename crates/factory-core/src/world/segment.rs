@@ -907,10 +907,12 @@ impl Segment {
         pending_wake_phase.exit();
 
         // 6. Process factory timed wakes (sets is_awake via drain_awake_factories)
-        // Belt/router timed wakes are checked inline during batch filtering
         self.process_factory_timed_wakes();
 
-        // 7. Execute components using batched execution
+        // 7. Process belt timed wakes (sets is_awake via drain_awake_belts)
+        self.process_belt_timed_wakes();
+
+        // 8. Execute components using batched execution
         self.run_batched(networks);
     }
 
@@ -1047,18 +1049,12 @@ impl Segment {
     /// Execute a belt batch with runtime classification.
     fn execute_belt_batch_full(&mut self, batch: &BatchGroup<BeltId>, current_tick: Ticks) {
         let _span = tracing::trace_span!("execute_belt_batch_full").entered();
-        // Filter to only awake belts (check SoA directly)
+        // Filter to only awake belts (drain_awake_belts already set is_awake for timed wakes)
         let awake_belts: Vec<BeltId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&bid| {
-                self.belt_sleep_arrays.is_awake(bid)
-                    || self
-                        .belt_sleep_arrays
-                        .wake_at_tick(bid)
-                        .is_some_and(|t| t <= current_tick)
-            })
+            .filter(|&bid| self.belt_sleep_arrays.is_awake(bid))
             .collect();
 
         if awake_belts.is_empty() {
@@ -1291,12 +1287,13 @@ impl Segment {
         }
 
         // === Phase 3: Wake downstream belts for factories that produced ===
-        // Use SoA directly - belt_sleep_arrays.wake() sets is_awake flag
+        // Use SoA directly - belt_sleep_arrays.wake_now() sets is_awake flag
         let wake_downstream_span = tracing::trace_span!("wake_downstream_belts").entered();
         for fid in completing_factories {
             let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
             for downstream_belt in downstream_belts {
-                self.belt_sleep_arrays.wake(downstream_belt);
+                self.belt_sleep_arrays
+                    .wake_now(downstream_belt, self.current_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1305,7 +1302,8 @@ impl Segment {
         for fid in starting_result.produced_immediate {
             let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
             for downstream_belt in downstream_belts {
-                self.belt_sleep_arrays.wake(downstream_belt);
+                self.belt_sleep_arrays
+                    .wake_now(downstream_belt, self.current_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1316,7 +1314,8 @@ impl Segment {
         for fid in &starting_result.started {
             let upstream_belts: Vec<BeltId> = self.factory_upstream_belts(*fid).to_vec();
             for upstream_belt in upstream_belts {
-                self.belt_sleep_arrays.wake(upstream_belt);
+                self.belt_sleep_arrays
+                    .wake_now(upstream_belt, self.current_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1414,7 +1413,7 @@ impl Segment {
 
         // Wake all downstream belts
         for belt_id in downstream_belts {
-            self.belt_sleep_arrays.wake(belt_id);
+            self.belt_sleep_arrays.wake_now(belt_id, self.current_tick);
         }
     }
 
@@ -1547,7 +1546,7 @@ impl Segment {
 
                 // Wake all downstream belts
                 for belt_id in downstream_belts {
-                    self.belt_sleep_arrays.wake(belt_id);
+                    self.belt_sleep_arrays.wake_now(belt_id, self.current_tick);
                 }
             }
             NodeId::StationSlot(_, _) => {
@@ -1598,15 +1597,6 @@ impl Segment {
             is_awake,
             wake_at_tick,
         );
-
-        // Update sleep arrays from result
-        self.belt_sleep_arrays.set_awake(belt_id, result.is_awake);
-        if let Some(wake_tick) = result.wake_at_tick {
-            self.belt_sleep_arrays.schedule_wake(belt_id, wake_tick);
-        } else {
-            self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
-        }
-        self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
 
         // If transferred items, wake downstream component
         if result.transferred
@@ -1759,8 +1749,9 @@ impl Segment {
     /// Wakes a component by setting its is_awake flag in SoA arrays.
     fn wake_component(&mut self, component: ComponentId) {
         // Set the component's is_awake flag and schedule wake
+        let current_tick = self.current_tick;
         match component {
-            ComponentId::Belt(id) => self.belt_sleep_arrays.wake(id),
+            ComponentId::Belt(id) => self.belt_sleep_arrays.wake_now(id, current_tick),
             ComponentId::Node(graph_node) => match graph_node {
                 GraphNode::Factory(id) => {
                     self.factory_arrays.wake_now(id, self.current_tick);
@@ -1776,18 +1767,30 @@ impl Segment {
     ///
     /// This sets is_awake = true for factories with wake_at_tick <= current_tick,
     /// using the wake wheel for O(k) performance in large segments.
-    ///
-    /// Belt and router wake state is checked inline during batch filtering.
     fn process_factory_timed_wakes(&mut self) {
         let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
 
         // drain_awake_factories sets is_awake = true for factories due to wake
         // Uses hybrid dispatch:
-        // - n ≤ WAKE_LIST_THRESHOLD: O(n) SoA scan
-        // - n > WAKE_LIST_THRESHOLD: O(k) wake wheel
+        // - n < WAKE_LIST_THRESHOLD: O(n) SoA scan
+        // - n >= WAKE_LIST_THRESHOLD: O(k) wake wheel
         let _awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
-        // No bitmap update needed - batch filtering uses SoA directly
+    }
+
+    /// Process belt timed wakes using drain_awake_belts.
+    ///
+    /// This sets is_awake = true for belts with wake_at_tick <= current_tick,
+    /// using the wake wheel for O(k) performance in large segments.
+    fn process_belt_timed_wakes(&mut self) {
+        let _span = trace_span!("process_belt_timed_wakes").entered();
+        let current_tick = self.current_tick;
+
+        // drain_awake_belts sets is_awake = true for belts due to wake
+        // Uses hybrid dispatch:
+        // - n < BELT_WAKE_LIST_THRESHOLD: O(n) SoA scan
+        // - n >= BELT_WAKE_LIST_THRESHOLD: O(k) wake wheel
+        let _awake_belts = self.belt_sleep_arrays.drain_awake_belts(current_tick);
     }
 
     /// Returns a reference to the segment's power buffers.

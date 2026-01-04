@@ -460,7 +460,7 @@ impl Segment {
         // Wake all belts in this layer
         for batch in &layer.belt_batches {
             for &bid in &batch.ids {
-                self.belt_sleep_arrays.set_awake(bid, true);
+                self.belt_sleep_arrays.wake_now(bid, self.current_tick);
             }
         }
 
