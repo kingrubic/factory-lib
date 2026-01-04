@@ -1296,6 +1296,7 @@ impl Segment {
         // === Phase 0: Power Accounting (SIMD) ===
         // Apply power accounting to catch up factories that have been sleeping.
         // This updates remaining_ticks_in_cycle based on power_delivered delta.
+        // TODO: investigate moving into power network update phase
         let power_accounting_span = tracing::trace_span!("power_accounting").entered();
         let network_power_delivered: Vec<u64> = networks
             .iter()

@@ -234,6 +234,11 @@ pub struct PowerAccountingResult {
     pub mid_cycle: Vec<FactoryId>,
 }
 
+/// Sentinel value indicating no wake is scheduled.
+/// Using u64::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
+/// since no real tick will ever equal u64::MAX.
+pub const TICK_NEVER: Ticks = Ticks::MAX;
+
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
 #[derive(Debug, Default, PartialEq)]
@@ -249,8 +254,9 @@ pub struct FactoryArrays {
     free_list: Vec<u32>,
 
     // === HOT PATH (every tick) ===
-    /// Scheduled wake tick - component runs when wake_at_tick <= current_tick
-    wake_at_tick: Vec<Option<Ticks>>,
+    /// Scheduled wake tick - component runs when wake_at_tick <= current_tick.
+    /// Uses TICK_NEVER (u64::MAX) to indicate no wake is scheduled.
+    wake_at_tick: Vec<Ticks>,
     /// Remaining ticks until cycle completes (fast-forward capable)
     remaining_ticks_in_cycle: Vec<Ticks>,
     /// Last computed tick - for lazy fast-forward
@@ -320,7 +326,7 @@ impl FactoryArrays {
             let generation = self.generations[idx].wrapping_add(1);
             self.generations[idx] = generation;
             self.is_alive.set(idx);
-            self.wake_at_tick[idx] = Some(1); // Schedule for tick 1
+            self.wake_at_tick[idx] = 1; // Schedule for tick 1
             self.remaining_ticks_in_cycle[idx] = 0;
             self.last_computed_tick[idx] = 0;
             self.cycle_wait_ticks[idx] = ticks_per_cycle - 1;
@@ -339,7 +345,7 @@ impl FactoryArrays {
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            self.wake_at_tick.push(Some(1)); // Schedule for tick 1
+            self.wake_at_tick.push(1); // Schedule for tick 1
             self.remaining_ticks_in_cycle.push(0);
             self.last_computed_tick.push(0);
             self.cycle_wait_ticks.push(ticks_per_cycle - 1);
@@ -384,7 +390,7 @@ impl FactoryArrays {
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.wake_at_tick.push(wake_at_tick);
+        self.wake_at_tick.push(wake_at_tick.unwrap_or(TICK_NEVER));
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
         self.last_computed_tick.push(last_computed_tick);
         self.cycle_wait_ticks.push(ticks_per_cycle - 1);
@@ -418,7 +424,7 @@ impl FactoryArrays {
         }
         let idx = id.idx();
         self.is_alive.clear_bit(idx);
-        self.wake_at_tick[idx] = None;
+        self.wake_at_tick[idx] = TICK_NEVER;
         self.dead_count += 1;
         self.free_list.push(id.index);
         true
@@ -437,9 +443,13 @@ impl FactoryArrays {
     }
 
     /// Returns the wake_at_tick for a factory.
+    /// Returns `None` if no wake is scheduled (internal value is `TICK_NEVER`).
     #[inline]
     pub fn wake_at_tick(&self, id: FactoryId) -> Option<Ticks> {
-        self.wake_at_tick.get(id.idx()).copied().flatten()
+        self.wake_at_tick
+            .get(id.idx())
+            .copied()
+            .filter(|&t| t != TICK_NEVER)
     }
 
     /// Schedules a factory to run at a specific tick.
@@ -447,10 +457,9 @@ impl FactoryArrays {
     #[inline]
     pub fn wake(&mut self, id: FactoryId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            // Keep earlier wake if already scheduled
-            match *slot {
-                Some(existing) if existing <= tick => {}
-                _ => *slot = Some(tick),
+            // Keep earlier wake if already scheduled (TICK_NEVER means no wake scheduled)
+            if *slot > tick {
+                *slot = tick;
             }
         }
     }
@@ -459,7 +468,7 @@ impl FactoryArrays {
     #[inline]
     pub fn clear_scheduled_wake(&mut self, id: FactoryId) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            *slot = None;
+            *slot = TICK_NEVER;
         }
     }
 
@@ -610,12 +619,13 @@ impl FactoryArrays {
         let mut result = Vec::new();
 
         for i in 0..self.len() {
-            let wake_at_tick = self.wake_at_tick.get(i).copied().flatten();
-            if wake_at_tick.is_some_and(|t| t <= current_tick) {
+            let wake_tick = self.wake_at_tick.get(i).copied().unwrap_or(TICK_NEVER);
+            // TICK_NEVER is u64::MAX, so this naturally excludes "no wake scheduled"
+            if wake_tick <= current_tick {
                 let fid = FactoryId::new(i as u32, 0);
                 // Clear scheduled wake (one-shot)
                 if let Some(slot) = self.wake_at_tick.get_mut(i) {
-                    *slot = None;
+                    *slot = TICK_NEVER;
                 }
                 result.push(fid);
             }
@@ -1075,9 +1085,11 @@ pub struct StartingBatchResult {
 /// Result of mid-cycle batch execution (for metrics tracking).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MidCycleBatchResult {
-    /// Whether SIMD uniform path was taken (>= 8, same satisfaction).
+    /// Whether SIMD uniform path was taken (>= 8, same satisfaction, full power).
+    /// This is the fastest path - no division, just adds remaining to current_tick.
     pub simd_uniform: bool,
-    /// Whether SIMD variable path was taken (>= 8, different satisfactions).
+    /// Whether SIMD variable path was taken (>= 8, any satisfaction values).
+    /// Uses floating-point division for accurate wake time calculation.
     pub simd_variable: bool,
     /// Number of factories processed.
     pub factories_processed: usize,
@@ -1498,7 +1510,7 @@ impl FactoryArrays {
         let first_satisfaction = factories[0].1;
         let uniform = factories.iter().all(|(_, sat)| *sat == first_satisfaction);
 
-        // Use SIMD for large uniform batches at full power
+        // Use SIMD for large uniform batches at full power (fastest path - no division)
         if uniform && factories.len() >= 8 && first_satisfaction >= POWER_SCALE {
             // At full power, expected_ticks == remaining
             let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
@@ -1518,8 +1530,29 @@ impl FactoryArrays {
                 simd_variable: false,
                 factories_processed: factories.len(),
             }
+        } else if factories.len() >= 8 {
+            // Variable SIMD path: handles different satisfaction values per factory
+            let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
+            let satisfactions: Vec<u64> = factories.iter().map(|(_, sat)| *sat).collect();
+
+            {
+                let _simd_span = tracing::trace_span!("simd_wake_schedule_variable").entered();
+                crate::utils::simd::batch_compute_wake_times_variable(
+                    &self.remaining_ticks_in_cycle,
+                    &mut self.wake_at_tick,
+                    &indices,
+                    &satisfactions,
+                    current_tick,
+                );
+            }
+
+            MidCycleBatchResult {
+                simd_uniform: false,
+                simd_variable: true,
+                factories_processed: factories.len(),
+            }
         } else {
-            // Scalar path: compute wake time based on remaining and satisfaction
+            // Scalar path for small batches (< 8 factories)
             let _scalar_span = tracing::trace_span!("scalar_mid_cycle_wake").entered();
             for &(fid, satisfaction) in factories {
                 let remaining = self.remaining_ticks_in_cycle(fid);
@@ -1543,7 +1576,7 @@ impl FactoryArrays {
 
             MidCycleBatchResult {
                 simd_uniform: false,
-                simd_variable: factories.len() >= 8,
+                simd_variable: false,
                 factories_processed: factories.len(),
             }
         }
@@ -1564,13 +1597,17 @@ impl FactoryArrays {
         let mut produced = Vec::with_capacity(factories.len());
 
         // Pass 1: Emit outputs (scalar - each factory has different output products)
-        for &fid in factories {
-            if let Some(config) = self.config(fid).cloned() {
-                self.emit_outputs(fid, &config.output_products, buffers);
-                produced.push(fid);
+        {
+            let _scalar_span = tracing::trace_span!("scalar_emit_outputs").entered();
+            for &fid in factories {
+                if let Some(config) = self.config(fid).cloned() {
+                    self.emit_outputs(fid, &config.output_products, buffers);
+                    produced.push(fid);
+                }
             }
         }
 
+        let _simd_span = tracing::trace_span!("simd_state_update").entered();
         // Pass 2: Batch update state using SIMD
         // All factories get the same state updates regardless of output emission
         let indices: Vec<usize> = factories.iter().map(|fid| fid.idx()).collect();
@@ -1581,14 +1618,8 @@ impl FactoryArrays {
         // Mark computed for all
         crate::utils::simd::batch_fill_u64(&mut self.last_computed_tick, &indices, current_tick);
 
-        // Pass 3: Schedule wake at current_tick + 1 for all (vectorized)
-        // Direct assignment to wake_at_tick (no wake wheel overhead)
-        let wake_tick = Some(current_tick + 1);
-        for &fid in factories {
-            if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
-                *slot = wake_tick;
-            }
-        }
+        // Pass 3: Schedule wake at current_tick + 1 for all (SIMD)
+        crate::utils::simd::batch_fill_u64(&mut self.wake_at_tick, &indices, current_tick + 1);
 
         produced
     }
@@ -1622,16 +1653,20 @@ impl FactoryArrays {
                 continue;
             };
 
-            // Re-check can start using buffers (conditions may have changed since classification)
-            if !self.can_start_cycle(
-                fid,
-                &config.input_requirements,
-                &config.output_products,
-                buffers,
-            ) {
-                failed_ids.push(fid);
-                continue;
-            }
+            // Debug assertion: classification should have verified this already.
+            // If this fires, classification has a bug (e.g., two factories competing
+            // for the same input buffer).
+            debug_assert!(
+                self.can_start_cycle(
+                    fid,
+                    &config.input_requirements,
+                    &config.output_products,
+                    buffers
+                ),
+                "Factory {:?} passed to run_starting_batch but can_start_cycle returned false. \
+                 This indicates a bug in classify_batch.",
+                fid
+            );
 
             // Consume inputs from buffers
             self.consume_inputs(fid, &config.input_requirements, buffers);
@@ -1648,7 +1683,7 @@ impl FactoryArrays {
                 result.produced_immediate.push(fid);
                 // Schedule wake for next tick (direct assignment)
                 if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
-                    *slot = Some(current_tick + 1);
+                    *slot = current_tick + 1;
                 }
             } else {
                 // Multi-tick cycle: will schedule wake for completion
@@ -1656,11 +1691,10 @@ impl FactoryArrays {
             }
         }
 
-        // Pass 2: Clear scheduled wake for failed factories
-        for fid in failed_ids {
-            if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
-                *slot = None;
-            }
+        // Pass 2: Clear scheduled wake for failed factories (SIMD)
+        if !failed_ids.is_empty() {
+            let failed_indices: Vec<usize> = failed_ids.iter().map(|fid| fid.idx()).collect();
+            crate::utils::simd::batch_fill_u64(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
         }
 
         // Pass 3: Schedule wake for multi-tick factories using SIMD
@@ -1701,7 +1735,7 @@ impl FactoryArrays {
     }
 
     #[cfg(test)]
-    pub fn wake_at_tick_slice(&self) -> &[Option<Ticks>] {
+    pub fn wake_at_tick_slice(&self) -> &[Ticks] {
         &self.wake_at_tick
     }
 
@@ -3006,7 +3040,7 @@ mod tests {
     }
 
     #[test]
-    fn run_starting_batch_skips_if_cannot_start() {
+    fn classify_batch_blocks_if_cannot_start() {
         let mut arrays = FactoryArrays::new();
         let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 5);
@@ -3019,20 +3053,15 @@ mod tests {
 
         // Set up starting state but without inputs
         arrays.set_remaining_ticks_in_cycle(fid, 0);
-        arrays.wake(fid, 100);
+        arrays.mark_computed(fid, 99);
         // No inputs added to buffer!
 
-        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
+        let result = arrays.classify_batch(&[fid], 100, |_| POWER_SCALE, &buffers);
 
-        // Should NOT have started (no inputs)
-        assert!(result.started.is_empty());
-        assert!(result.produced_immediate.is_empty());
-
-        // Remaining should still be 0
-        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
-
-        // Factory should have no scheduled wake (cleared because it couldn't start)
-        assert_eq!(arrays.wake_at_tick(fid), None);
+        // Should be io_blocked, not starting (no inputs available)
+        assert!(result.starting.is_empty());
+        assert_eq!(result.io_blocked.len(), 1);
+        assert!(result.io_blocked.contains(&fid));
     }
 
     #[test]
