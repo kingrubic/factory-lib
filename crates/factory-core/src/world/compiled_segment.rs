@@ -378,7 +378,7 @@ impl Segment {
             for layer_idx in 0..compiled.entry_zone_end {
                 self.wake_layer_components(layer_idx);
                 self.execute_layer(layer_idx, current_tick, networks);
-                self.flush_pending_wake_events_to_bitmap();
+                self.flush_pending_wake_events();
             }
         }
 
@@ -440,18 +440,15 @@ impl Segment {
             for layer_idx in compiled.exit_zone_start..num_layers {
                 self.wake_layer_components(layer_idx);
                 self.execute_layer(layer_idx, current_tick, networks);
-                self.flush_pending_wake_events_to_bitmap();
+                self.flush_pending_wake_events();
             }
         }
-
-        // Clear wake bitmap (we set bits for zone layers)
-        self.wake_bitmap.clear();
 
         // Restore compiled state
         self.compiled_state = Some(compiled);
     }
 
-    /// Sets wake bits for all components in a layer (for unconditional execution).
+    /// Sets SoA wake flags for all components in a layer (for unconditional execution).
     ///
     /// This is used in compiled mode to force execution of entry/exit zone layers
     /// regardless of the normal wake-based scheduling.
@@ -461,13 +458,8 @@ impl Segment {
         };
 
         // Wake all belts in this layer
-        // Must set BOTH wake_bitmap (for execute_belt_batch_full filter)
-        // AND belt_sleep_arrays.is_awake (for classify_batch check)
         for batch in &layer.belt_batches {
             for &bid in &batch.ids {
-                if let Some(idx) = self.belt_order_index(bid) {
-                    self.wake_bitmap.set(idx);
-                }
                 self.belt_sleep_arrays.set_awake(bid, true);
             }
         }
@@ -475,9 +467,6 @@ impl Segment {
         // Wake all routers in this layer
         for batch in &layer.router_batches {
             for &rid in &batch.ids {
-                if let Some(idx) = self.router_order_index(rid) {
-                    self.wake_bitmap.set(idx);
-                }
                 self.router_arrays.wake(rid);
             }
         }
@@ -485,19 +474,11 @@ impl Segment {
         // Wake all factories in this layer (for zone layers, should be empty)
         for batch in &layer.factory_batches {
             for &fid in &batch.ids {
-                if let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
-                    self.wake_bitmap.set(idx);
-                }
                 self.factory_arrays.set_awake(fid, true);
             }
         }
 
-        // Wake all storages in this layer
-        for &sid in &layer.storages {
-            if let Some(idx) = self.node_order_index(NodeId::Storage(sid)) {
-                self.wake_bitmap.set(idx);
-            }
-        }
+        // Storages are passive - no wake state needed
     }
 
     /// Checks if the interruption conditions have been resolved.

@@ -14,7 +14,6 @@ use crate::logistics::{
 };
 use crate::power::{PowerNetwork, PowerNetworkId, StationPowerBuffers};
 use crate::production::{FactoryArrays, FactoryId};
-use crate::utils::PackedBitmap;
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
@@ -47,22 +46,12 @@ pub struct Segment {
     /// Wake event queue for lazy evaluation.
     wake_queue: WakeQueue,
 
-    // === Execution Order and Wake Tracking ===
+    // === Execution Order ===
     /// Pre-computed topological execution order (sources first, sinks last).
-    /// Used for building batch schedule and indexing into wake_bitmap.
+    /// Used for building batch schedule.
     execution_order: Vec<ExecutionStep>,
-    /// Wake bitmap indexed by position in execution_order.
-    /// Uses packed u64 words for cache-efficient clearing and popcount.
-    pub(super) wake_bitmap: PackedBitmap,
     /// If true, execution_order needs to be recomputed (topology changed).
     pub(super) order_dirty: bool,
-    /// Maps BeltId.0 to index in execution_order for O(1) lookup.
-    belt_to_order_index: Vec<usize>,
-    /// Maps RouterId.0 to index in execution_order for O(1) lookup.
-    router_to_order_index: Vec<usize>,
-    /// Maps flattened NodeId to index in execution_order for O(1) lookup.
-    /// Layout: [Factory(0), Factory(1), ..., Storage(0), Storage(1), ...]
-    node_to_order_index: Vec<usize>,
 
     // === Segment-Local Drone Logistics (for parallel execution) ===
     /// Segment-local station storage (for parallel drone logistics).
@@ -213,11 +202,7 @@ impl Segment {
             wake_queue: WakeQueue::new(),
             // Execution order (will be computed below)
             execution_order: Vec::new(),
-            wake_bitmap: PackedBitmap::default(),
             order_dirty: true,
-            belt_to_order_index: Vec::new(),
-            router_to_order_index: Vec::new(),
-            node_to_order_index: Vec::new(),
             // Segment-local drone logistics
             station_arrays: SegmentStationArrays::new(),
             drone_queues: DroneQueues::new(),
@@ -855,11 +840,10 @@ impl Segment {
     /// 1. Check if segment should run (O(1) skip check)
     /// 2. Recompute execution order if topology changed
     /// 3. Advance global tick counter
-    /// 4. Process deferred wake events → set bits in wake_bitmap
-    /// 5. Process pending wake events → set bits in wake_bitmap
-    /// 6. Process timed wakes for current_tick → set bits
+    /// 4. Process deferred wake events → set is_awake in SoA
+    /// 5. Process pending wake events → set is_awake in SoA
+    /// 6. Process factory timed wakes (drain_awake_factories sets is_awake)
     /// 7. Execute components in topological layers with batching
-    /// 8. Clear wake_bitmap
     ///
     /// The `networks` parameter allows power-generating factories to report
     /// online/offline transitions atomically during execution.
@@ -914,22 +898,20 @@ impl Segment {
         // 4. Process deferred wake events for this tick
         self.wake_queue.process_deferred(self.current_tick);
 
-        // 5. Process pending wake events → set bits in wake_bitmap
+        // 5. Process pending wake events → set is_awake in SoA
         let pending_wake_phase = tracing::trace_span!("process_pending_wakes").entered();
         let pending_events = self.wake_queue.drain_pending();
         for event in pending_events {
-            self.handle_wake_event_to_bitmap(event);
+            self.handle_wake_event(event);
         }
         pending_wake_phase.exit();
 
-        // 6. Process timed wakes for current_tick → set bits in wake_bitmap
-        self.wake_timed_components_to_bitmap();
+        // 6. Process factory timed wakes (sets is_awake via drain_awake_factories)
+        // Belt/router timed wakes are checked inline during batch filtering
+        self.process_factory_timed_wakes();
 
         // 7. Execute components using batched execution
         self.run_batched(networks);
-
-        // 8. Clear wake_bitmap (fast packed clear)
-        self.wake_bitmap.clear();
     }
 
     // =========================================================================
@@ -957,17 +939,17 @@ impl Segment {
             self.execute_layer(layer_idx, current_tick, networks);
 
             // After each layer, flush wake events to enable same-tick reactions
-            self.flush_pending_wake_events_to_bitmap();
+            self.flush_pending_wake_events();
         }
 
         // wake_bitmap is cleared by run_interpreted after run_batched().
     }
 
     /// Flush pending wake events to bitmap (preserve queue order).
-    pub(super) fn flush_pending_wake_events_to_bitmap(&mut self) {
-        let _span = tracing::trace_span!("flush_pending_wake_events_to_bitmap").entered();
+    pub(super) fn flush_pending_wake_events(&mut self) {
+        let _span = tracing::trace_span!("flush_pending_wake_events").entered();
         for event in self.wake_queue.drain_pending() {
-            self.handle_wake_event_to_bitmap(event);
+            self.handle_wake_event(event);
         }
     }
 
@@ -1058,21 +1040,24 @@ impl Segment {
                 }
                 BatchStep::SccBlock(_) => {} // Nested SCC blocks are not expected
             }
-            self.flush_pending_wake_events_to_bitmap();
+            self.flush_pending_wake_events();
         }
     }
 
     /// Execute a belt batch with runtime classification.
     fn execute_belt_batch_full(&mut self, batch: &BatchGroup<BeltId>, current_tick: Ticks) {
         let _span = tracing::trace_span!("execute_belt_batch_full").entered();
-        // Filter to only awake belts (check bitmap)
+        // Filter to only awake belts (check SoA directly)
         let awake_belts: Vec<BeltId> = batch
             .ids
             .iter()
             .copied()
             .filter(|&bid| {
-                self.belt_order_index(bid)
-                    .is_some_and(|idx| self.wake_bitmap.get(idx))
+                self.belt_sleep_arrays.is_awake(bid)
+                    || self
+                        .belt_sleep_arrays
+                        .wake_at_tick(bid)
+                        .is_some_and(|t| t <= current_tick)
             })
             .collect();
 
@@ -1153,30 +1138,22 @@ impl Segment {
 
         // 4. Empty belts with input → run full endpoint path for same-tick intake
         for &bid in &classified.empty_with_input {
-            if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_scalar(bid, current_tick, order_idx);
-            }
+            self.run_belt_scalar(bid, current_tick, 0);
         }
 
         // 5. Belts that need full endpoint runs
         for &bid in &classified.needs_endpoint_run {
-            if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_scalar(bid, current_tick, order_idx);
-            }
+            self.run_belt_scalar(bid, current_tick, 0);
         }
 
         // 6. Belts needing output drain
         for &bid in &classified.needs_output {
-            if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_scalar(bid, current_tick, order_idx);
-            }
+            self.run_belt_scalar(bid, current_tick, 0);
         }
 
         // 7. Scalar belts → run individually
         for &bid in &classified.scalar {
-            if let Some(order_idx) = self.belt_order_index(bid) {
-                self.run_belt_scalar(bid, current_tick, order_idx);
-            }
+            self.run_belt_scalar(bid, current_tick, 0);
         }
     }
 
@@ -1206,15 +1183,12 @@ impl Segment {
         networks: &[&PowerNetwork],
     ) {
         let _span = tracing::trace_span!("execute_factory_batch_full").entered();
-        // Filter to only awake factories (check bitmap)
+        // Filter to only awake factories (check SoA - drain_awake_factories already set is_awake)
         let awake_factories: Vec<FactoryId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&fid| {
-                self.node_order_index(NodeId::Factory(fid))
-                    .is_some_and(|idx| self.wake_bitmap.get(idx))
-            })
+            .filter(|&fid| self.factory_arrays.is_awake(fid))
             .collect();
 
         if awake_factories.is_empty() {
@@ -1308,39 +1282,21 @@ impl Segment {
 
         // 5. Runnable (fast-forward) → run scalar
         for &fid in &classified.runnable {
-            if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks);
-            }
+            self.run_node_scalar(NodeId::Factory(fid), current_tick, 0, networks);
         }
 
         // 6. I/O blocked → run scalar (may become unblocked mid-tick)
         for &fid in &classified.io_blocked {
-            if let Some(order_idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks);
-            }
+            self.run_node_scalar(NodeId::Factory(fid), current_tick, 0, networks);
         }
 
-        // === Phase 3: Wake downstream for factories that produced ===
-        let mut wake_targets: Vec<(ComponentId, usize)> = Vec::new();
-
-        // Wake downstream belts for completing factories
-        let queue_wake_downstream_belts_span =
-            tracing::trace_span!("queue_wake_downstream_belts").entered();
+        // === Phase 3: Wake downstream belts for factories that produced ===
+        // Use SoA directly - belt_sleep_arrays.wake() sets is_awake flag
+        let wake_downstream_span = tracing::trace_span!("wake_downstream_belts").entered();
         for fid in completing_factories {
-            // Collect belt IDs first to avoid borrow conflict
             let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
             for downstream_belt in downstream_belts {
-                // Always wake the belt's is_awake flag (preserves behavior for belts
-                // without order_index during topology mutations)
                 self.belt_sleep_arrays.wake(downstream_belt);
-
-                let target = ComponentId::Belt(downstream_belt);
-                // O(k) dedup via bitmap: only add if not already woken this tick
-                if let Some(order_idx) = self.component_order_index(target)
-                    && !self.wake_bitmap.get(order_idx)
-                {
-                    wake_targets.push((target, order_idx));
-                }
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1350,51 +1306,21 @@ impl Segment {
             let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
             for downstream_belt in downstream_belts {
                 self.belt_sleep_arrays.wake(downstream_belt);
-
-                let target = ComponentId::Belt(downstream_belt);
-                if let Some(order_idx) = self.component_order_index(target)
-                    && !self.wake_bitmap.get(order_idx)
-                {
-                    wake_targets.push((target, order_idx));
-                }
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
-        queue_wake_downstream_belts_span.exit();
+        wake_downstream_span.exit();
 
-        // Wake upstream belts directly (skip queue - same tick processing)
-        let queue_wake_upstream_belts_span =
-            tracing::trace_span!("queue_wake_upstream_belts").entered();
+        // Wake upstream belts for factories that started (may pull more items)
+        let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
         for fid in &starting_result.started {
-            // Collect belt IDs first to avoid borrow conflict
             let upstream_belts: Vec<BeltId> = self.factory_upstream_belts(*fid).to_vec();
             for upstream_belt in upstream_belts {
-                // Always wake the belt's is_awake flag (preserves behavior for belts
-                // without order_index during topology mutations)
                 self.belt_sleep_arrays.wake(upstream_belt);
-
-                // Add to bitmap-based wake_targets if order_idx exists
-                // O(k) dedup via bitmap: only add if not already woken this tick
-                let target = ComponentId::Belt(upstream_belt);
-                if let Some(order_idx) = self.component_order_index(target)
-                    && !self.wake_bitmap.get(order_idx)
-                {
-                    wake_targets.push((target, order_idx));
-                }
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
-        queue_wake_upstream_belts_span.exit();
-
-        let do_wake_span = tracing::trace_span!("do_wake").entered();
-        for (target, order_idx) in wake_targets {
-            // Set bitmap bit (is_awake already set for upstream belts above,
-            // but wake_component_with_flag handles downstream belts too)
-            self.wake_component_with_flag(target);
-            debug_assert!(self.wake_bitmap.get(order_idx));
-            self.batch_metrics.wake_events_same_tick += 1;
-        }
-        do_wake_span.exit();
+        wake_upstream_span.exit();
     }
 
     /// Execute a router batch with runtime classification.
@@ -1419,15 +1345,12 @@ impl Segment {
     fn execute_router_batch_full(&mut self, batch: &BatchGroup<RouterId>, _current_tick: Ticks) {
         let _span = tracing::trace_span!("execute_router_batch_full").entered();
 
-        // Filter to only awake routers (check bitmap)
+        // Filter to only awake routers (check SoA directly - routers only have is_awake, no timed wakes)
         let awake_routers: Vec<RouterId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&rid| {
-                self.router_order_index(rid)
-                    .is_some_and(|idx| self.wake_bitmap.get(idx))
-            })
+            .filter(|&rid| self.router_arrays.is_awake(rid))
             .collect();
 
         if awake_routers.is_empty() {
@@ -1470,9 +1393,7 @@ impl Segment {
 
         // 3. Needs scalar → run buffer-based routing
         for &rid in &classified.needs_scalar {
-            if let Some(order_idx) = self.router_order_index(rid) {
-                self.run_router_scalar(rid, order_idx);
-            }
+            self.run_router_scalar(rid, 0);
         }
     }
 
@@ -1493,9 +1414,6 @@ impl Segment {
 
         // Wake all downstream belts
         for belt_id in downstream_belts {
-            if let Some(belt_idx) = self.belt_order_index(belt_id) {
-                self.wake_in_bitmap(belt_idx);
-            }
             self.belt_sleep_arrays.wake(belt_id);
         }
     }
@@ -1508,17 +1426,25 @@ impl Segment {
         networks: &[&PowerNetwork],
     ) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
-        let idx = match step {
-            ExecutionStep::Node(graph_node) => self.graph_node_order_index(graph_node),
-            ExecutionStep::Belt(belt_id) => self.belt_order_index(belt_id),
+
+        // Check wake state via SoA directly (no bitmap lookup)
+        let is_awake = match step {
+            ExecutionStep::Node(graph_node) => match graph_node {
+                GraphNode::Factory(fid) => self.factory_arrays.is_awake(fid),
+                GraphNode::Router(rid) => self.router_arrays.is_awake(rid),
+                GraphNode::Storage(_) => true, // Storages are passive, always run if in order
+                GraphNode::StationSlot(_, _) => false, // Handled at World level
+            },
+            ExecutionStep::Belt(bid) => {
+                self.belt_sleep_arrays.is_awake(bid)
+                    || self
+                        .belt_sleep_arrays
+                        .wake_at_tick(bid)
+                        .is_some_and(|t| t <= current_tick)
+            }
         };
 
-        let idx = match idx {
-            Some(i) => i,
-            None => return,
-        };
-
-        if !self.wake_bitmap.get(idx) {
+        if !is_awake {
             return;
         }
 
@@ -1527,17 +1453,11 @@ impl Segment {
 
         match step {
             ExecutionStep::Node(graph_node) => {
-                self.run_graph_node_scalar(graph_node, current_tick, idx, networks)
+                self.run_graph_node_scalar(graph_node, current_tick, 0, networks);
             }
-            ExecutionStep::Belt(belt_id) => self.run_belt_scalar(belt_id, current_tick, idx),
-        }
-    }
-
-    /// Get order index for any component type.
-    fn component_order_index(&self, component: ComponentId) -> Option<usize> {
-        match component {
-            ComponentId::Belt(bid) => self.belt_order_index(bid),
-            ComponentId::Node(graph_node) => self.graph_node_order_index(graph_node),
+            ExecutionStep::Belt(belt_id) => {
+                self.run_belt_scalar(belt_id, current_tick, 0);
+            }
         }
     }
 
@@ -1603,11 +1523,11 @@ impl Segment {
                 );
 
                 // If produced items, wake downstream belts (same tick)
-                // Must use wake_component_with_flag to set both is_awake and bitmap
+                // Must use wake_component to set both is_awake and bitmap
                 // so that batched execution's classify_batch sees them as awake
                 if produced {
                     for belt_id in downstream_belt_ids {
-                        self.wake_component_with_flag(ComponentId::Belt(belt_id));
+                        self.wake_component(ComponentId::Belt(belt_id));
                     }
                 }
             }
@@ -1627,9 +1547,6 @@ impl Segment {
 
                 // Wake all downstream belts
                 for belt_id in downstream_belts {
-                    if let Some(belt_idx) = self.belt_order_index(belt_id) {
-                        self.wake_in_bitmap(belt_idx);
-                    }
                     self.belt_sleep_arrays.wake(belt_id);
                 }
             }
@@ -1704,7 +1621,7 @@ impl Segment {
                 GraphNode::Router(rid) => Some(ComponentId::Node(GraphNode::Router(rid))),
             };
             if let Some(comp) = component {
-                self.wake_component_with_flag(comp);
+                self.wake_component(comp);
             }
         }
     }
@@ -1754,7 +1671,7 @@ impl Segment {
         // If items were routed, wake downstream belts
         if routed {
             for belt_id in downstream_belts {
-                self.wake_component_with_flag(ComponentId::Belt(belt_id));
+                self.wake_component(ComponentId::Belt(belt_id));
             }
         }
     }
@@ -1804,23 +1721,23 @@ impl Segment {
     }
 
     /// Handles a wake event by setting bits in the wake bitmap.
-    fn handle_wake_event_to_bitmap(&mut self, event: WakeEvent) {
+    fn handle_wake_event(&mut self, event: WakeEvent) {
         match event {
             WakeEvent::ItemsArrived { target } | WakeEvent::SpaceAvailable { target } => {
-                self.wake_component_with_flag(target);
+                self.wake_component(target);
             }
             WakeEvent::ItemAtFront { belt } => {
                 // Wake the node at the front of this belt
                 if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
                     let target = self.graph_edges[graph_edge_idx].wake_on_front_item;
-                    self.wake_component_with_flag(target.into());
+                    self.wake_component(target.into());
                 }
             }
             WakeEvent::SpaceAtBack { belt } => {
                 // Wake the node at the back of this belt
                 if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
                     let target = self.graph_edges[graph_edge_idx].wake_on_back_space;
-                    self.wake_component_with_flag(target.into());
+                    self.wake_component(target.into());
                 }
             }
             WakeEvent::NetworkPowerRestored { network } => {
@@ -1830,9 +1747,7 @@ impl Segment {
                     if let Some(config) = self.factory_arrays.config(factory_id)
                         && config.network_id == Some(network)
                     {
-                        self.wake_component_with_flag(ComponentId::Node(GraphNode::Factory(
-                            factory_id,
-                        )));
+                        self.wake_component(ComponentId::Node(GraphNode::Factory(factory_id)));
                     }
                 }
             }
@@ -1841,8 +1756,8 @@ impl Segment {
         }
     }
 
-    /// Wakes a component by setting both its is_awake flag AND the wake_bitmap bit.
-    fn wake_component_with_flag(&mut self, component: ComponentId) {
+    /// Wakes a component by setting its is_awake flag in SoA arrays.
+    fn wake_component(&mut self, component: ComponentId) {
         // Set the component's is_awake flag and schedule wake
         let wake_tick = self.current_tick + 1;
         match component {
@@ -1857,71 +1772,24 @@ impl Segment {
                 GraphNode::StationSlot(_, _) => {} // Handled at World level
             },
         }
-        // Also set the wake_bitmap bit
-        self.wake_component_in_bitmap(component);
     }
 
-    /// Wakes a component in the wake bitmap.
-    fn wake_component_in_bitmap(&mut self, component: ComponentId) {
-        let idx = match component {
-            ComponentId::Belt(id) => self.belt_order_index(id),
-            ComponentId::Node(graph_node) => self.graph_node_order_index(graph_node),
-        };
-        if let Some(idx) = idx {
-            self.wake_in_bitmap(idx);
-        }
-    }
-
-    /// Wakes components based on lazy evaluation conditions:
-    /// - is_awake (event-woken), OR
-    /// - wake_at_tick <= current_tick (timed wake due)
+    /// Process factory timed wakes using drain_awake_factories.
     ///
-    /// Sets bits in wake_bitmap. Component state is cleared by run_lazy/run methods.
+    /// This sets is_awake = true for factories with wake_at_tick <= current_tick,
+    /// using the wake wheel for O(k) performance in large segments.
     ///
-    /// For factories, uses hybrid dispatch:
-    /// - n ≤ WAKE_LIST_THRESHOLD: O(n) SoA scan (better cache locality)
-    /// - n > WAKE_LIST_THRESHOLD: O(k) wake wheel (k = awake factories)
-    fn wake_timed_components_to_bitmap(&mut self) {
-        let _span = trace_span!("wake_timed_components_to_bitmap").entered();
+    /// Belt and router wake state is checked inline during batch filtering.
+    fn process_factory_timed_wakes(&mut self) {
+        let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
 
-        // Wake factories based on lazy evaluation conditions
-        let awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
-        for fid in awake_factories {
-            if let Some(idx) = self.node_order_index(NodeId::Factory(fid)) {
-                self.wake_in_bitmap(idx);
-            }
-        }
-
-        // Wake belts based on lazy evaluation conditions
-        for i in 0..self.belt_sleep_arrays.len() {
-            let bid = BeltId::new(i as u32, 0);
-            let is_awake = self.belt_sleep_arrays.is_awake(bid);
-            let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(bid);
-
-            let timed_wake = wake_at_tick.is_some_and(|t| t <= current_tick);
-            let should_wake = is_awake || timed_wake;
-
-            if should_wake && let Some(idx) = self.belt_order_index(bid) {
-                self.wake_in_bitmap(idx);
-                // Track wake source for metrics
-                if timed_wake {
-                    self.batch_metrics.belts_timed_wakes += 1;
-                } else if is_awake {
-                    self.batch_metrics.belts_event_wakes += 1;
-                }
-            }
-        }
-
-        // Wake routers (only is_awake flag, no timed wakes)
-        for i in 0..self.router_arrays.len() {
-            let rid = RouterId::new(i as u32, 0);
-            if self.router_arrays.is_awake(rid)
-                && let Some(idx) = self.router_order_index(rid)
-            {
-                self.wake_in_bitmap(idx);
-            }
-        }
+        // drain_awake_factories sets is_awake = true for factories due to wake
+        // Uses hybrid dispatch:
+        // - n ≤ WAKE_LIST_THRESHOLD: O(n) SoA scan
+        // - n > WAKE_LIST_THRESHOLD: O(k) wake wheel
+        let _awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
+        // No bitmap update needed - batch filtering uses SoA directly
     }
 
     /// Returns a reference to the segment's power buffers.
@@ -2106,8 +1974,7 @@ impl Segment {
         let Some(analysis) = analyze_scc_dag(&graph, &sccs) else {
             // Empty graph - clear everything
             self.execution_order.clear();
-            self.rebuild_index_tables();
-            self.wake_bitmap.clear_and_resize(0);
+            self.rebuild_station_slot_index();
             self.batch_schedule = BatchSchedule::default();
             self.order_dirty = false;
             return;
@@ -2123,19 +1990,14 @@ impl Segment {
         }
 
         // Build batch structure and get sorted execution order.
-        // The returned new_execution_order aligns wake_bitmap indices with batch contiguity.
         let (batch_layers, scc_blocks, new_execution_order) =
             self.build_batch_schedule_structure(&sccs, &step_to_vertex, &analysis);
 
         // Apply the sorted execution order
         self.execution_order = new_execution_order;
 
-        // Rebuild index tables for O(1) lookup (must be after new execution_order is set)
-        self.rebuild_index_tables();
-
-        // Resize wake bitmap (clear and resize in one operation)
-        self.wake_bitmap
-            .clear_and_resize(self.execution_order.len());
+        // Rebuild station slot index for O(1) lookup (must be after execution_order is set)
+        self.rebuild_station_slot_index();
 
         // Build order_to_batch mapping (must be after execution_order is finalized)
         let order_to_batch =
@@ -2237,55 +2099,14 @@ impl Segment {
         (graph, vertex_to_step, step_to_vertex)
     }
 
-    /// Rebuilds the index tables for O(1) lookup from component ID to execution order index.
-    fn rebuild_index_tables(&mut self) {
-        // Clear and resize index tables
-        self.belt_to_order_index.clear();
-        self.belt_to_order_index
-            .resize(self.belts.len(), usize::MAX);
-
-        self.router_to_order_index.clear();
-        self.router_to_order_index
-            .resize(self.router_arrays.len(), usize::MAX);
-
-        // Node index table: factories first, then storages
-        let node_count = self.factory_arrays.len() + self.storages.len();
-        self.node_to_order_index.clear();
-        self.node_to_order_index.resize(node_count, usize::MAX);
-
-        // Station slot index table (uses HashMap for sparse station slots)
+    /// Rebuilds the station slot index for O(1) lookup from slot ID to execution order index.
+    fn rebuild_station_slot_index(&mut self) {
         self.station_slot_to_order_index.clear();
 
-        // Build index tables
         for (idx, step) in self.execution_order.iter().enumerate() {
-            match step {
-                ExecutionStep::Belt(belt_id) => {
-                    if belt_id.idx() < self.belt_to_order_index.len() {
-                        self.belt_to_order_index[belt_id.idx()] = idx;
-                    }
-                }
-                ExecutionStep::Node(graph_node) => match graph_node {
-                    GraphNode::Router(router_id) => {
-                        if router_id.idx() < self.router_to_order_index.len() {
-                            self.router_to_order_index[router_id.idx()] = idx;
-                        }
-                    }
-                    GraphNode::Factory(fid) => {
-                        if fid.idx() < self.node_to_order_index.len() {
-                            self.node_to_order_index[fid.idx()] = idx;
-                        }
-                    }
-                    GraphNode::Storage(sid) => {
-                        let flat_idx = self.factory_arrays.len() + sid.idx();
-                        if flat_idx < self.node_to_order_index.len() {
-                            self.node_to_order_index[flat_idx] = idx;
-                        }
-                    }
-                    GraphNode::StationSlot(global_id, slot_id) => {
-                        self.station_slot_to_order_index
-                            .insert((*global_id, *slot_id), idx);
-                    }
-                },
+            if let ExecutionStep::Node(GraphNode::StationSlot(global_id, slot_id)) = step {
+                self.station_slot_to_order_index
+                    .insert((*global_id, *slot_id), idx);
             }
         }
     }
@@ -3169,60 +2990,6 @@ impl Segment {
     /// Returns a reference to the batch schedule.
     pub fn batch_schedule(&self) -> &BatchSchedule {
         &self.batch_schedule
-    }
-
-    /// Returns the execution order index for a belt.
-    #[inline]
-    pub(super) fn belt_order_index(&self, belt_id: BeltId) -> Option<usize> {
-        self.belt_to_order_index
-            .get(belt_id.idx())
-            .copied()
-            .filter(|&idx| idx != usize::MAX)
-    }
-
-    /// Returns the execution order index for a router.
-    #[inline]
-    pub(super) fn router_order_index(&self, router_id: RouterId) -> Option<usize> {
-        self.router_to_order_index
-            .get(router_id.idx())
-            .copied()
-            .filter(|&idx| idx != usize::MAX)
-    }
-
-    /// Returns the execution order index for a node.
-    #[inline]
-    pub(super) fn node_order_index(&self, node_id: NodeId) -> Option<usize> {
-        let flat_idx = match node_id {
-            NodeId::Factory(fid) => Some(fid.idx()),
-            NodeId::Storage(sid) => Some(self.factory_arrays.len() + sid.idx()),
-            NodeId::StationSlot(_, _) => None, // Not indexed segment-locally
-            NodeId::Router(rid) => return self.router_order_index(rid),
-        };
-        flat_idx.and_then(|idx| {
-            self.node_to_order_index
-                .get(idx)
-                .copied()
-                .filter(|&i| i != usize::MAX)
-        })
-    }
-
-    /// Returns the execution order index for a graph node (unified representation).
-    #[inline]
-    fn graph_node_order_index(&self, node: GraphNode) -> Option<usize> {
-        match node {
-            GraphNode::Factory(fid) => self.node_order_index(NodeId::Factory(fid)),
-            GraphNode::Storage(sid) => self.node_order_index(NodeId::Storage(sid)),
-            GraphNode::StationSlot(g, s) => self.station_slot_to_order_index.get(&(g, s)).copied(),
-            GraphNode::Router(rid) => self.router_order_index(rid),
-        }
-    }
-
-    /// Wakes a component in the wake bitmap by its execution order index.
-    #[inline]
-    fn wake_in_bitmap(&mut self, idx: usize) {
-        if idx < self.wake_bitmap.len() {
-            self.wake_bitmap.set(idx);
-        }
     }
 
     // === Cross-Segment Item Transfer Methods ===

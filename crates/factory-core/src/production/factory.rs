@@ -736,11 +736,19 @@ impl FactoryArrays {
         if use_scan {
             for i in 0..self.len() {
                 let fid = FactoryId::new(i as u32, 0);
-                let sleep_state = self.sleep_state(fid);
+                let is_awake = self.is_awake.get(i).copied().unwrap_or(false);
+                let wake_at_tick = self.wake_at_tick.get(i).copied().flatten();
+                let timed_wake_due = wake_at_tick.is_some_and(|t| t <= current_tick);
 
-                if sleep_state.is_awake
-                    || sleep_state.wake_at_tick.is_some_and(|t| t <= current_tick)
-                {
+                if is_awake || timed_wake_due {
+                    // Mark awake in SoA (for batch filtering)
+                    if let Some(slot) = self.is_awake.get_mut(i) {
+                        *slot = true;
+                    }
+                    // Clear scheduled wake (one-shot) for timed wakes
+                    if timed_wake_due && let Some(slot) = self.wake_at_tick.get_mut(i) {
+                        *slot = None;
+                    }
                     result.push(fid);
                 }
             }
