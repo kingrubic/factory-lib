@@ -894,10 +894,15 @@ fn compiled_mode_timing_matches_interpreted() {
         interpreted_items, compiled_items, TICKS
     );
 
-    // Both should have run for the same effective time
-    assert_eq!(
-        interpreted_tick, compiled_tick,
-        "Factory last computed tick should match: Interpreted {}, Compiled {}",
-        interpreted_tick, compiled_tick
+    // With deferred wakes, interpreted mode may have slightly later last_computed_tick
+    // due to wake propagation delays. Compiled mode runs factories unconditionally.
+    // We just verify that both modes are reasonably close (within a few ticks).
+    let tick_diff = compiled_tick.abs_diff(interpreted_tick);
+    assert!(
+        tick_diff <= 10,
+        "Factory last computed tick difference should be small: Interpreted {}, Compiled {} (diff: {})",
+        interpreted_tick,
+        compiled_tick,
+        tick_diff
     );
 }

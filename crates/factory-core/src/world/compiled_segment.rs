@@ -377,8 +377,15 @@ impl Segment {
             let _entry_span = tracing::trace_span!("entry_zone").entered();
             for layer_idx in 0..compiled.entry_zone_end {
                 self.wake_layer_components(layer_idx);
-                self.execute_layer(layer_idx, current_tick, networks);
-                self.flush_pending_wake_events();
+                // In compiled mode, all layer components are due to run
+                let (due_factories, due_belts) = self.collect_layer_components(layer_idx);
+                self.execute_layer(
+                    layer_idx,
+                    current_tick,
+                    networks,
+                    &due_factories,
+                    &due_belts,
+                );
             }
         }
 
@@ -439,8 +446,15 @@ impl Segment {
             let num_layers = self.batch_schedule().layers.len();
             for layer_idx in compiled.exit_zone_start..num_layers {
                 self.wake_layer_components(layer_idx);
-                self.execute_layer(layer_idx, current_tick, networks);
-                self.flush_pending_wake_events();
+                // In compiled mode, all layer components are due to run
+                let (due_factories, due_belts) = self.collect_layer_components(layer_idx);
+                self.execute_layer(
+                    layer_idx,
+                    current_tick,
+                    networks,
+                    &due_factories,
+                    &due_belts,
+                );
             }
         }
 
@@ -460,21 +474,21 @@ impl Segment {
         // Wake all belts in this layer
         for batch in &layer.belt_batches {
             for &bid in &batch.ids {
-                self.belt_sleep_arrays.wake_now(bid, self.current_tick);
+                self.belt_sleep_arrays.wake(bid, self.current_tick);
             }
         }
 
         // Wake all routers in this layer
         for batch in &layer.router_batches {
             for &rid in &batch.ids {
-                self.router_arrays.wake(rid);
+                self.router_arrays.wake(rid, self.current_tick);
             }
         }
 
         // Wake all factories in this layer (for zone layers, should be empty)
         for batch in &layer.factory_batches {
             for &fid in &batch.ids {
-                self.factory_arrays.wake_now(fid, self.current_tick);
+                self.factory_arrays.wake(fid, self.current_tick);
             }
         }
 

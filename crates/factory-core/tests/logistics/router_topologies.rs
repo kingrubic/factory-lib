@@ -65,7 +65,7 @@ fn test_1_to_n_split() {
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
 
     // Wake the router to start processing
-    segment.router_arrays_mut().wake(rid);
+    segment.router_arrays_mut().wake(rid, 1);
 
     // Run simulation
     for _ in 0..1000 {
@@ -102,7 +102,7 @@ fn test_n_to_1_merge() {
     // Wake the router to start processing
     segment
         .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId::new(0, 0));
+        .wake(factory_core::logistics::RouterId::new(0, 0), 1);
 
     for _ in 0..1000 {
         segment.run(&[]);
@@ -143,7 +143,7 @@ fn test_m_to_n_round_robin() {
     // Wake the router to start processing
     segment
         .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId::new(0, 0));
+        .wake(factory_core::logistics::RouterId::new(0, 0), 1);
 
     for _ in 0..1000 {
         segment.run(&[]);
@@ -219,7 +219,7 @@ fn test_manifold_split() {
     // Wake all routers
     for i in 0..4 {
         let rid = RouterId::new(i, 0);
-        segment.router_arrays_mut().wake(rid);
+        segment.router_arrays_mut().wake(rid, 1);
     }
 
     for _ in 0..2000 {
@@ -289,7 +289,7 @@ fn test_manifold_merge() {
     // Wake all routers
     for i in 0..3 {
         let rid = RouterId::new(i, 0);
-        segment.router_arrays_mut().wake(rid);
+        segment.router_arrays_mut().wake(rid, 1);
     }
 
     for _ in 0..2000 {
@@ -327,17 +327,20 @@ fn test_router_rr_direct() {
 
     // Add 10 items to input belt
     let mut added_count = 0;
+    let mut tick = 1;
     for _ in 0..10 {
         if input_belt.add_item(MultiStack::new(ITEM_A, 1)) {
             added_count += 1;
         }
-        input_belt.advance_internal(1);
+        input_belt.advance_internal(1, tick);
+        tick += 1;
     }
     println!("Added {} items", added_count);
 
     // Advance to move first item to front
     for _ in 0..10 {
-        input_belt.advance_internal(1);
+        input_belt.advance_internal(1, tick);
+        tick += 1;
     }
 
     // Track RR index across multiple router runs
@@ -369,9 +372,10 @@ fn test_router_rr_direct() {
 
         // Advance all belts: input to bring next item to front,
         // outputs to create space at back for more items
-        input_belt.advance_internal(1);
-        output_a.advance_internal(1);
-        output_b.advance_internal(1);
+        input_belt.advance_internal(1, tick);
+        output_a.advance_internal(1, tick);
+        output_b.advance_internal(1, tick);
+        tick += 1;
     }
 
     let a_count = output_a.item_count();

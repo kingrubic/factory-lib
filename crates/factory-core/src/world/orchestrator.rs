@@ -13,7 +13,8 @@ use crate::execution::{
 };
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, GlobalSlotId, SegmentId, StationId, Ticks,
+    Coordinates, DroneNetworkId, Energy, GlobalSlotId, SegmentId, SegmentLocalStationId, StationId,
+    Ticks,
 };
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
@@ -192,21 +193,15 @@ impl World {
         self.dependency_graph.edges().count()
     }
 
-    /// Broadcasts power wake event to all segments when a network's satisfaction
-    /// transitions from 0 to >0.
+    /// Wakes all factories on a power network across all segments when a network's
+    /// satisfaction transitions from 0 to >0.
     fn broadcast_power_wake(&self, network_id: PowerNetworkId) {
-        use crate::execution::WakeEvent;
-
-        // Push a single NetworkPowerRestored event to each segment.
-        // The segment will wake all factories bound to this network.
+        // Wake all factories on this network in each segment.
         for segment_arc in &self.segments {
             segment_arc
                 .lock()
                 .unwrap()
-                .wake_queue_mut()
-                .push(WakeEvent::NetworkPowerRestored {
-                    network: network_id,
-                });
+                .wake_factories_on_network(network_id);
         }
     }
 
@@ -252,11 +247,15 @@ impl World {
                 .map(|c| c.energy_buffer_capacity)
                 .unwrap_or(0);
 
-            let consumer_id = segment_arc
-                .lock()
-                .unwrap()
-                .power_buffers_mut()
-                .add_station_consumer(power_network_id, buffer_capacity, station_id);
+            let mut segment = segment_arc.lock().unwrap();
+            // Get the segment-local station ID (will be the next index in segment's arrays)
+            let local_id = SegmentLocalStationId(segment.station_arrays().len() as u32);
+            let consumer_id = segment.power_buffers_mut().add_station_consumer(
+                power_network_id,
+                buffer_capacity,
+                local_id,
+            );
+            drop(segment);
             self.station_arrays
                 .set_power_consumer_id(station_id, consumer_id);
         }
@@ -1032,11 +1031,7 @@ impl World {
             .fill_station_buffers(satisfactions);
         for consumer in woken {
             let crate::power::PowerConsumerType::Station(station_id) = consumer;
-            segment
-                .wake_queue_mut()
-                .push(crate::execution::WakeEvent::StationPowerAvailable {
-                    station: station_id,
-                });
+            segment.wake_station(station_id);
         }
 
         segment.run(networks);
@@ -1336,16 +1331,16 @@ mod tests {
         // Factory should NOT have produced (no power)
         assert_eq!(get_output_count(&world), 0);
 
-        // Factory should be sleeping (not awake, waiting for power)
+        // Factory should be sleeping (no scheduled wake, waiting for power)
         assert!(
-            !world
+            world
                 .segment(segment_id)
                 .unwrap()
                 .lock()
                 .unwrap()
                 .factory_arrays()
-                .sleep_state(fid)
-                .is_awake,
+                .wake_at_tick(fid)
+                .is_none(),
             "Factory should be sleeping when starved of power"
         );
 

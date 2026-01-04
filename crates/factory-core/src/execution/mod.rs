@@ -1,7 +1,7 @@
 //! Execution scheduling primitives.
 //!
-//! - **Lazy evaluation**: Components skip execution when idle via `SleepState`,
-//!   `WakeEvent`, and `WakeQueue`. Wake on events or scheduled ticks.
+//! - **Lazy evaluation**: Components skip execution when idle via `SleepState`.
+//!   Components schedule wakes for future ticks - all wakes are deferred, no same-tick wakes.
 //! - **Wave-based execution**: Cross-segment dependencies and parallel wave
 //!   computation via `SegmentDependencyGraph`.
 //! - **Thread pool**: Thread count configuration via `ThreadPool`.
@@ -26,8 +26,8 @@ pub use batch::{
 
 // Batch array operations (scalar, SIMD-ready)
 pub use batch_ops::{
-    batch_check_zero, batch_clear_awake, batch_clear_scheduled_wake, batch_decrement_remaining,
-    batch_mark_computed, batch_schedule_wake, batch_set_awake,
+    batch_check_zero, batch_clear_scheduled_wake, batch_decrement_remaining, batch_mark_computed,
+    batch_schedule_wake,
 };
 
 // Compiled segment execution
@@ -36,7 +36,7 @@ pub use compiled::{
 };
 
 // Lazy evaluation (sleep/wake system)
-pub use lazy::{ComponentId, ExecutionStep, SleepState, WakeEvent, WakeQueue};
+pub use lazy::{ExecutionStep, SleepState};
 
 // Thread pool configuration for parallel execution
 pub use thread_pool::ThreadPool;

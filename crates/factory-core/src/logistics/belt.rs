@@ -149,7 +149,7 @@
 //! - **Gap Tracking**: Efficiently handles long empty stretches without per-unit iteration
 //! - **Stack Merging**: Reduces memory by combining identical adjacent stacks
 //! - **Batch Operations**: `BeltItem.group_size` enables processing contiguous items together
-//! - **SoA Sleep State**: Hot execution data (is_awake, wake_at_tick) stored separately for cache efficiency
+//! - **SoA Sleep State**: Hot execution data (wake_at_tick) stored separately for cache efficiency
 //!
 //! # See Also
 //!
@@ -159,7 +159,7 @@
 //! - `BeltSleepArrays`: SoA storage for belt sleep/wake state
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
-use crate::execution::{SleepState, WakeEvent, WakeQueue};
+use crate::execution::SleepState;
 use crate::logistics::MultiStack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::utils::PackedBitmap;
@@ -222,13 +222,11 @@ pub enum BeltBatchClassification {
 /// Result from advancing a belt internally (no endpoint I/O).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BeltAdvanceResult {
-    /// Whether the belt is awake after advancing.
-    pub is_awake: bool,
-    /// Relative ticks until wake (caller adds current_tick).
+    /// Absolute tick when this belt should next run.
     pub wake_at_tick: Option<Ticks>,
-    /// Whether an item newly reached the front (for ItemAtFront wake event).
+    /// Whether an item newly reached the front (for downstream wake).
     pub item_newly_at_front: bool,
-    /// Whether space newly opened at the back (for SpaceAtBack wake event).
+    /// Whether space newly opened at the back (for upstream wake).
     pub space_newly_at_back: bool,
 }
 
@@ -258,10 +256,12 @@ pub struct BeltClassificationResult {
 pub struct BeltRunResult {
     /// Whether the belt transferred items or changed state meaningfully.
     pub transferred: bool,
-    /// Updated is_awake flag.
-    pub is_awake: bool,
-    /// Updated wake_at_tick.
+    /// Absolute tick when this belt should next run.
     pub wake_at_tick: Option<Ticks>,
+    /// Whether an item newly reached the front (for downstream wake).
+    pub item_newly_at_front: bool,
+    /// Whether space newly opened at the back (for upstream wake).
+    pub space_newly_at_back: bool,
 }
 
 /**
@@ -908,7 +908,9 @@ impl Belt {
     ///
     /// This is used for batch execution of belts that have no endpoints
     /// (pure internal movement).
-    pub fn advance_internal(&mut self, ticks: Ticks) -> BeltAdvanceResult {
+    ///
+    /// Returns an absolute wake_at_tick (current_tick + relative ticks).
+    pub fn advance_internal(&mut self, ticks: Ticks, current_tick: Ticks) -> BeltAdvanceResult {
         // Track state before
         let had_front_item = self.peek_front_stack().is_some();
         let had_back_space = self.empty_space_back >= ITEM_SIZE;
@@ -921,111 +923,62 @@ impl Belt {
         let has_front_item = self.peek_front_stack().is_some();
         let has_back_space = self.empty_space_back >= ITEM_SIZE;
 
-        // Compute sleep state
-        let (is_awake, wake_at_tick) = self.compute_sleep_state_internal();
+        // Compute next wake time (absolute)
+        let wake_at_tick = self.compute_next_wake(current_tick);
 
         BeltAdvanceResult {
-            is_awake,
             wake_at_tick,
             item_newly_at_front: !had_front_item && has_front_item,
             space_newly_at_back: !had_back_space && has_back_space,
         }
     }
 
-    /// Compute sleep state based on current belt state.
-    /// Returns (is_awake, relative_wake_at_tick).
-    fn compute_sleep_state_internal(&self) -> (bool, Option<Ticks>) {
+    /// Compute next absolute wake tick based on current belt state.
+    /// Returns None if belt is empty (wait for upstream event to wake).
+    fn compute_next_wake(&self, current_tick: Ticks) -> Option<Ticks> {
         if let Some(ticks_until_work) = self.ticks_until_front_accessible() {
             if ticks_until_work > 0 {
-                (false, Some(ticks_until_work)) // Relative ticks, caller adds current_tick
+                Some(current_tick + ticks_until_work)
             } else {
-                (true, None) // Item at front, stay awake
+                // Item at front now, wake next tick to attempt drain
+                Some(current_tick + 1)
             }
         } else {
-            (false, None) // Empty, wait for event
+            None // Empty, wait for upstream event
         }
     }
 
     /// Lazy execution with external sleep state (SoA pattern).
-    /// Takes sleep state as parameters and returns updated state in BeltRunResult.
-    ///
-    /// Emits wake events when:
-    /// - An item newly reaches the front (ItemAtFront)
-    /// - Space newly opens at the back (SpaceAtBack)
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_lazy_soa(
+    /// Returns updated state in BeltRunResult. Caller should use the event flags
+    /// (item_newly_at_front, space_newly_at_back) to wake downstream/upstream components.
+    pub fn run_lazy(
         &mut self,
         ticks: Ticks,
         endpoints: BeltEndpoints<'_>,
         current_tick: Ticks,
-        wake_queue: &mut WakeQueue,
-        self_id: BeltId,
-        is_awake: bool,
-        wake_at_tick: Option<Ticks>,
     ) -> BeltRunResult {
-        // Fast path checks (using external state)
-        if !is_awake {
-            if let Some(wake_tick) = wake_at_tick {
-                if current_tick < wake_tick {
-                    return BeltRunResult {
-                        transferred: false,
-                        is_awake: false,
-                        wake_at_tick,
-                    };
-                }
-            } else if self.items.is_empty() {
-                // Empty belt with no scheduled wake - check if input has items
-                let input_has_items = endpoints.input.as_ref().is_some_and(|s| s.has_items());
-                if !input_has_items {
-                    return BeltRunResult {
-                        transferred: false,
-                        is_awake: false,
-                        wake_at_tick: None,
-                    };
-                }
-            }
-        }
-
-        // Track state before running for wake event detection
+        // Track state before running for event detection
         let had_front_item = self.peek_front_stack().is_some();
         let had_back_space = self.empty_space_back >= ITEM_SIZE;
 
         // Run normal belt logic
         let transferred = self.run_with_endpoints(ticks, endpoints);
 
-        // Detect state changes and emit wake events
+        // Detect state changes
         let has_front_item = self.peek_front_stack().is_some();
         let has_back_space = self.empty_space_back >= ITEM_SIZE;
 
-        // Item newly arrived at front → wake downstream (router or output endpoint)
-        if !had_front_item && has_front_item {
-            wake_queue.push(WakeEvent::ItemAtFront { belt: self_id });
-        }
+        let item_newly_at_front = !had_front_item && has_front_item;
+        let space_newly_at_back = !had_back_space && has_back_space;
 
-        // Space newly available at back → wake upstream (router or input endpoint)
-        if !had_back_space && has_back_space {
-            wake_queue.push(WakeEvent::SpaceAtBack { belt: self_id });
-        }
-
-        // Calculate next meaningful tick (when front gap closes or items reach front)
-        let (new_is_awake, new_wake_at_tick) =
-            if let Some(ticks_until_work) = self.ticks_until_front_accessible() {
-                if ticks_until_work > 0 {
-                    (false, Some(current_tick.saturating_add(ticks_until_work)))
-                } else {
-                    // Item is at front but wasn't drained (added after drain phase).
-                    // Stay awake to transfer next tick.
-                    (true, None)
-                }
-            } else {
-                // Belt is empty, wait for event
-                (false, None)
-            };
+        // Calculate next wake time (absolute)
+        let wake_at_tick = self.compute_next_wake(current_tick);
 
         BeltRunResult {
             transferred,
-            is_awake: new_is_awake,
-            wake_at_tick: new_wake_at_tick,
+            wake_at_tick,
+            item_newly_at_front,
+            space_newly_at_back,
         }
     }
 
@@ -2040,9 +1993,7 @@ pub struct BeltSleepArrays {
     free_list: Vec<u32>,
 
     // === HOT PATH ===
-    /// SleepState.is_awake - checked every tick
-    is_awake: Vec<bool>,
-    /// SleepState.wake_at_tick - checked during wake_timed_components
+    /// SleepState.wake_at_tick - checked during drain_due_belts
     wake_at_tick: Vec<Option<Ticks>>,
 
     // === WARM PATH ===
@@ -2064,15 +2015,15 @@ impl BeltSleepArrays {
 
     /// Returns the number of belts tracked.
     pub fn len(&self) -> usize {
-        self.is_awake.len()
+        self.wake_at_tick.len()
     }
 
     /// Returns true if there are no belts.
     pub fn is_empty(&self) -> bool {
-        self.is_awake.is_empty()
+        self.wake_at_tick.is_empty()
     }
 
-    /// Adds a belt's sleep state (starts awake).
+    /// Adds a belt's sleep state (scheduled for tick 1).
     ///
     /// Note: Unlike FactoryArrays/RouterArrays, this doesn't do slot reuse
     /// because Belt storage is managed separately in Segment::belts.
@@ -2080,12 +2031,11 @@ impl BeltSleepArrays {
         // Detect threshold crossing for wake wheel
         let was_below = self.alive_count() < BELT_WAKE_LIST_THRESHOLD;
 
-        let idx = self.is_awake.len();
+        let idx = self.wake_at_tick.len();
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.is_awake.push(true);
-        self.wake_at_tick.push(None);
+        self.wake_at_tick.push(Some(1)); // Schedule for tick 1
         self.last_computed_tick.push(0);
 
         // If we crossed the threshold, we may have wakes in SoA not in wheel
@@ -2095,20 +2045,14 @@ impl BeltSleepArrays {
     }
 
     /// Adds a belt with initial state (for deserialization).
-    pub fn add_with_state(
-        &mut self,
-        is_awake: bool,
-        wake_at_tick: Option<Ticks>,
-        last_computed_tick: Ticks,
-    ) {
+    pub fn add_with_state(&mut self, wake_at_tick: Option<Ticks>, last_computed_tick: Ticks) {
         // Detect threshold crossing for wake wheel
         let was_below = self.alive_count() < BELT_WAKE_LIST_THRESHOLD;
 
-        let idx = self.is_awake.len();
+        let idx = self.wake_at_tick.len();
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.is_awake.push(is_awake);
         self.wake_at_tick.push(wake_at_tick);
         self.last_computed_tick.push(last_computed_tick);
 
@@ -2140,7 +2084,6 @@ impl BeltSleepArrays {
         }
         let idx = id.idx();
         self.is_alive.clear_bit(idx);
-        self.is_awake[idx] = false;
         self.wake_at_tick[idx] = None;
         self.dead_count += 1;
         self.free_list.push(id.index);
@@ -2159,24 +2102,14 @@ impl BeltSleepArrays {
         self.len().saturating_sub(self.dead_count)
     }
 
-    /// Returns whether a belt is awake.
+    /// Returns true if the belt should run at the given tick.
     #[inline]
-    pub fn is_awake(&self, id: BeltId) -> bool {
-        self.is_awake.get(id.idx()).copied().unwrap_or(false)
-    }
-
-    /// Sets whether a belt is awake.
-    #[inline]
-    fn set_awake(&mut self, id: BeltId, awake: bool) {
-        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-            *slot = awake;
-        }
-    }
-
-    /// Clears the awake flag for a belt.
-    #[inline]
-    pub fn clear_awake(&mut self, id: BeltId) {
-        self.set_awake(id, false);
+    pub fn should_run(&self, id: BeltId, current_tick: Ticks) -> bool {
+        self.wake_at_tick
+            .get(id.idx())
+            .copied()
+            .flatten()
+            .is_some_and(|t| t <= current_tick)
     }
 
     /// Returns the wake_at_tick for a belt.
@@ -2185,36 +2118,26 @@ impl BeltSleepArrays {
         self.wake_at_tick.get(id.idx()).copied().flatten()
     }
 
-    /// Schedules a timed wake for a belt at a future tick.
-    /// Does NOT set is_awake - use `wake_now()` for event-driven wakes.
-    /// De-duplicates: skips if already scheduled for the same tick.
+    /// Schedules a belt to run at the given tick.
+    /// If already scheduled for an earlier tick, keeps the earlier wake.
     /// Inserts to wake wheel for O(k) scanning in large segments.
     #[inline]
-    pub fn wake_later(&mut self, id: BeltId, later: Ticks) {
+    pub fn wake(&mut self, id: BeltId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            // Dedup: skip if already scheduled for same tick
-            if *slot == Some(later) {
-                return;
+            // Keep earlier wake if already scheduled
+            match *slot {
+                Some(existing) if existing <= tick => return,
+                _ => *slot = Some(tick),
             }
-            *slot = Some(later);
         }
 
         // Insert to wake wheel if above threshold
         if self.alive_count() >= BELT_WAKE_LIST_THRESHOLD {
-            self.wake_wheel.insert(later, id);
+            self.wake_wheel.insert(tick, id);
         }
     }
 
-    /// Wakes a belt immediately for event-driven processing.
-    /// Sets is_awake AND schedules wake_at_tick so it runs this tick.
-    #[inline]
-    pub fn wake_now(&mut self, id: BeltId, now: Ticks) {
-        self.set_awake(id, true);
-        self.wake_later(id, now + 1);
-    }
-
     /// Clears a scheduled wake for a belt.
-    /// Does NOT clear is_awake - use set_awake(id, false) for that.
     #[inline]
     pub fn clear_scheduled_wake(&mut self, id: BeltId) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
@@ -2222,53 +2145,43 @@ impl BeltSleepArrays {
         }
     }
 
-    /// Drains belts that should wake at the current tick.
+    /// Drains belts that should run at the current tick.
     /// Scan O(n) for small segments, wheel O(k) for large segments.
-    /// Sets is_awake = true and clears wake_at_tick for due wakes.
-    pub fn drain_awake_belts(&mut self, current_tick: Ticks) -> Vec<BeltId> {
+    /// Clears wake_at_tick for due wakes (one-shot).
+    pub fn drain_due_belts(&mut self, current_tick: Ticks) -> Vec<BeltId> {
         let mut result = Vec::with_capacity(BELT_WAKE_LIST_THRESHOLD);
 
         let use_scan =
             self.alive_count() < BELT_WAKE_LIST_THRESHOLD || self.may_have_unwheeled_wakes;
 
         if use_scan {
-            // O(n) scan - same logic as drain_awake_factories
+            // O(n) scan
             for i in 0..self.len() {
                 if !self.is_alive.get(i) {
                     continue;
                 }
-                let bid = BeltId {
-                    index: i as u32,
-                    generation: self.generations[i],
-                };
-                let is_awake = self.is_awake[i];
                 let timed_wake_due = self.wake_at_tick[i].is_some_and(|t| t <= current_tick);
 
-                if is_awake || timed_wake_due {
-                    self.is_awake[i] = true;
-                    if timed_wake_due {
-                        self.wake_at_tick[i] = None;
-                    }
+                if timed_wake_due {
+                    self.wake_at_tick[i] = None; // One-shot: clear after firing
+                    let bid = BeltId {
+                        index: i as u32,
+                        generation: self.generations[i],
+                    };
                     result.push(bid);
                 }
             }
             self.may_have_unwheeled_wakes = false;
         } else {
-            // O(k) wheel - same logic as drain_awake_factories
+            // O(k) wheel
             let due_entries = self.wake_wheel.process_bucket(current_tick);
             for (_, id) in due_entries {
                 if let Some(wake_tick) = self.wake_at_tick.get(id.idx()).copied().flatten()
                     && wake_tick <= current_tick
                 {
-                    if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-                        *slot = true;
-                    }
                     if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-                        *slot = None;
+                        *slot = None; // One-shot: clear after firing
                     }
-                    result.push(id);
-                } else if self.is_awake.get(id.idx()).copied().unwrap_or(false) {
-                    // Already awake from event, include it but don't double-clear
                     result.push(id);
                 }
             }
@@ -2297,7 +2210,7 @@ impl BeltSleepArrays {
     /// Classify a set of belts for batch execution.
     ///
     /// Returns grouped belt IDs by their execution state. Classifies belts that
-    /// are awake OR have a timed wake due (wake_at_tick <= current_tick).
+    /// have a timed wake due (wake_at_tick <= current_tick).
     ///
     /// # Arguments
     /// * `belt_ids` - Belt IDs to classify
@@ -2310,7 +2223,7 @@ impl BeltSleepArrays {
         &self,
         belt_ids: &[BeltId],
         belts: &[Belt],
-        current_tick: Ticks,
+        _current_tick: Ticks,
         has_input_fn: impl Fn(BeltId) -> bool,
         has_output_fn: impl Fn(BeltId) -> bool,
         is_batchable_fn: impl Fn(BeltId) -> bool,
@@ -2318,16 +2231,9 @@ impl BeltSleepArrays {
         let mut result = BeltClassificationResult::default();
 
         for &bid in belt_ids {
-            // Check if belt should execute: either awake OR timed wake is due
-            let is_awake = self.is_awake(bid);
-            let timed_wake_due = self
-                .wake_at_tick(bid)
-                .is_some_and(|wake_tick| wake_tick <= current_tick);
-
-            if !is_awake && !timed_wake_due {
-                result.sleeping.push(bid);
-                continue;
-            }
+            // Note: Caller is responsible for pre-filtering to due belts.
+            // We don't check should_run here because drain_due_belts already
+            // cleared wake_at_tick for due belts (one-shot semantics).
 
             let belt = match belts.get(bid.idx()) {
                 Some(b) => b,
@@ -2421,18 +2327,19 @@ impl BeltSleepArrays {
     /// Apply batch results from belt advancement.
     ///
     /// Updates sleep state for all belts based on their advance results.
+    /// Note: wake_at_tick in BeltAdvanceResult is now an absolute tick, not relative.
     pub fn apply_advance_results(
         &mut self,
         results: &[(BeltId, BeltAdvanceResult)],
         current_tick: Ticks,
     ) {
         for &(bid, ref result) in results {
-            self.set_awake(bid, result.is_awake);
+            // Clear the one-shot wake that was just processed
+            self.clear_scheduled_wake(bid);
 
-            if let Some(relative_wake) = result.wake_at_tick {
-                self.wake_later(bid, current_tick + relative_wake);
-            } else {
-                self.clear_scheduled_wake(bid);
+            // Schedule the next wake if provided
+            if let Some(wake_tick) = result.wake_at_tick {
+                self.wake(bid, wake_tick);
             }
 
             self.mark_computed(bid, current_tick);
@@ -2444,18 +2351,16 @@ impl BeltSleepArrays {
     /// Used for empty belts with no input or stalled belts.
     pub fn set_sleeping_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
         for &bid in belt_ids {
-            self.clear_awake(bid);
             self.clear_scheduled_wake(bid);
             self.mark_computed(bid, current_tick);
         }
     }
 
-    /// Clear awake flag and scheduled wake for a batch of belts.
+    /// Clear scheduled wake for a batch of belts.
     ///
     /// Used for belts that should skip execution entirely.
-    pub fn clear_awake_batch(&mut self, belt_ids: &[BeltId]) {
+    pub fn clear_wake_batch(&mut self, belt_ids: &[BeltId]) {
         for &bid in belt_ids {
-            self.clear_awake(bid);
             self.clear_scheduled_wake(bid);
         }
     }
@@ -2463,16 +2368,6 @@ impl BeltSleepArrays {
     // ========================================================================
     // Slice Accessors for SIMD
     // ========================================================================
-
-    /// Returns slice of is_awake flags for potential SIMD operations.
-    pub fn is_awake_slice(&self) -> &[bool] {
-        &self.is_awake
-    }
-
-    /// Returns mutable slice of is_awake flags for potential SIMD operations.
-    pub fn is_awake_slice_mut(&mut self) -> &mut [bool] {
-        &mut self.is_awake
-    }
 
     /// Returns slice of wake_at_tick values for potential SIMD operations.
     pub fn wake_at_tick_slice(&self) -> &[Option<Ticks>] {
@@ -2539,23 +2434,25 @@ mod classification_tests {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
         assert!(belt.add_item(MultiStack::new(1, 1)));
         let initial_front = belt.empty_space_front();
+        let current_tick = 100;
 
-        let result = belt.advance_internal(1);
+        let result = belt.advance_internal(1, current_tick);
 
         // Item should have moved forward
         assert!(belt.empty_space_front() < initial_front);
-        // Result should indicate not awake (item not at front yet)
-        assert!(!result.is_awake || result.wake_at_tick.is_some());
+        // Result should have a scheduled wake (item not at front yet)
+        assert!(result.wake_at_tick.is_some());
     }
 
     #[test]
     fn advance_internal_item_reaches_front() {
         let mut belt = belt_with_slots(3, ITEM_SIZE); // Short belt
         assert!(belt.add_item(MultiStack::new(1, 1)));
+        let current_tick = 100;
 
         // Advance enough ticks for item to reach front
         let ticks_needed = (belt.empty_space_front() / ITEM_SIZE) as u64 + 1;
-        let result = belt.advance_internal(ticks_needed);
+        let result = belt.advance_internal(ticks_needed, current_tick);
 
         // Item should be at front
         assert_eq!(belt.empty_space_front(), 0);
@@ -2650,15 +2547,16 @@ mod classification_tests {
         assert!(belts[2].add_item(MultiStack::new(1, 1)));
 
         let mut arrays = BeltSleepArrays::new();
-        arrays.add(); // Belt 0
-        arrays.add(); // Belt 1
-        arrays.add(); // Belt 2
+        arrays.add(); // Belt 0 - wake_at_tick = Some(1)
+        arrays.add(); // Belt 1 - wake_at_tick = Some(1)
+        arrays.add(); // Belt 2 - wake_at_tick = Some(1)
 
         let belt_ids = vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)];
+        // Use current_tick = 1 so belts are due (wake_at_tick <= current_tick)
         let result = arrays.classify_batch(
             &belt_ids,
             &belts,
-            0,                    // current_tick
+            1,                    // current_tick = 1, belts scheduled at tick 1 are due
             |bid| bid.idx() == 1, // Belt 1 has input
             |_| false,            // No outputs
             |_| true,             // All batchable
@@ -2673,44 +2571,52 @@ mod classification_tests {
     }
 
     #[test]
-    fn classify_batch_skips_sleeping() {
+    fn classify_batch_classifies_all_provided_belts() {
+        // classify_batch now assumes the caller has pre-filtered to due belts.
+        // It classifies ALL provided belts regardless of wake status.
         let belts = vec![belt_with_slots(10, ITEM_SIZE)];
         let mut arrays = BeltSleepArrays::new();
         arrays.add();
-        arrays.clear_awake(BeltId::new(0, 0)); // Mark as sleeping
+        arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Belt is sleeping
 
         let belt_ids = vec![BeltId::new(0, 0)];
+        // Even though belt has no wake scheduled, it will be classified
+        // (caller is responsible for pre-filtering via drain_due_belts)
         let result = arrays.classify_batch(&belt_ids, &belts, 0, |_| false, |_| false, |_| true);
 
-        assert_eq!(result.sleeping.len(), 1);
-        assert_eq!(result.sleeping[0], BeltId::new(0, 0));
-        assert!(result.empty_no_input.is_empty());
+        // Belt is empty with no input, so classified as empty_no_input
+        assert_eq!(result.empty_no_input.len(), 1);
+        assert_eq!(result.empty_no_input[0], BeltId::new(0, 0));
+        assert!(result.sleeping.is_empty());
     }
 
     #[test]
-    fn classify_batch_includes_timed_wake_due() {
-        let belts = vec![belt_with_slots(10, ITEM_SIZE)];
+    fn drain_due_belts_returns_only_due_belts() {
+        // The wake filtering now happens in drain_due_belts, not classify_batch.
+        // This test verifies drain_due_belts correctly filters by wake_at_tick.
         let mut arrays = BeltSleepArrays::new();
-        arrays.add();
-        arrays.clear_awake(BeltId::new(0, 0)); // Mark as not awake
-        arrays.wake_later(BeltId::new(0, 0), 10); // But schedule wake at tick 10
+        arrays.add(); // Belt 0: wake_at_tick = Some(1)
+        arrays.add(); // Belt 1: wake_at_tick = Some(1)
+        arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Clear belt 0's wake
+        arrays.wake(BeltId::new(0, 0), 10); // Schedule belt 0 for tick 10
 
-        let belt_ids = vec![BeltId::new(0, 0)];
+        // At tick 5, only belt 1 is due (belt 0 is at tick 10)
+        let due = arrays.drain_due_belts(5);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0], BeltId::new(1, 0));
 
-        // At tick 5, belt is still sleeping (wake_at_tick > current_tick)
-        let result = arrays.classify_batch(&belt_ids, &belts, 5, |_| false, |_| false, |_| true);
-        assert_eq!(result.sleeping.len(), 1);
-        assert!(result.empty_no_input.is_empty());
+        // Belt 1's wake is now cleared (one-shot), reschedule it for tick 15
+        arrays.wake(BeltId::new(1, 0), 15);
 
-        // At tick 10, belt should be classified (wake_at_tick <= current_tick)
-        let result = arrays.classify_batch(&belt_ids, &belts, 10, |_| false, |_| false, |_| true);
-        assert!(result.sleeping.is_empty());
-        assert_eq!(result.empty_no_input.len(), 1);
+        // At tick 10, belt 0 is due
+        let due = arrays.drain_due_belts(10);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0], BeltId::new(0, 0));
 
-        // At tick 15, belt should also be classified (wake_at_tick < current_tick)
-        let result = arrays.classify_batch(&belt_ids, &belts, 15, |_| false, |_| false, |_| true);
-        assert!(result.sleeping.is_empty());
-        assert_eq!(result.empty_no_input.len(), 1);
+        // At tick 15, belt 1 is due
+        let due = arrays.drain_due_belts(15);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0], BeltId::new(1, 0));
     }
 
     #[test]
@@ -2723,8 +2629,7 @@ mod classification_tests {
             (
                 BeltId::new(0, 0),
                 BeltAdvanceResult {
-                    is_awake: false,
-                    wake_at_tick: Some(5),
+                    wake_at_tick: Some(15), // Now absolute tick
                     item_newly_at_front: false,
                     space_newly_at_back: false,
                 },
@@ -2732,7 +2637,6 @@ mod classification_tests {
             (
                 BeltId::new(1, 0),
                 BeltAdvanceResult {
-                    is_awake: true,
                     wake_at_tick: None,
                     item_newly_at_front: true,
                     space_newly_at_back: false,
@@ -2742,11 +2646,9 @@ mod classification_tests {
 
         arrays.apply_advance_results(&results, 10);
 
-        assert!(!arrays.is_awake(BeltId::new(0, 0)));
-        assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), Some(15)); // 10 + 5
+        assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), Some(15));
         assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 10);
 
-        assert!(arrays.is_awake(BeltId::new(1, 0)));
         assert_eq!(arrays.wake_at_tick(BeltId::new(1, 0)), None);
         assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 10);
     }
@@ -2756,13 +2658,11 @@ mod classification_tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add();
         arrays.add();
-        arrays.wake_later(BeltId::new(0, 0), 100);
-        arrays.wake_later(BeltId::new(1, 0), 200);
+        arrays.wake(BeltId::new(0, 0), 100);
+        arrays.wake(BeltId::new(1, 0), 200);
 
         arrays.set_sleeping_batch(&[BeltId::new(0, 0), BeltId::new(1, 0)], 50);
 
-        assert!(!arrays.is_awake(BeltId::new(0, 0)));
-        assert!(!arrays.is_awake(BeltId::new(1, 0)));
         assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), None);
         assert_eq!(arrays.wake_at_tick(BeltId::new(1, 0)), None);
         assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 50);

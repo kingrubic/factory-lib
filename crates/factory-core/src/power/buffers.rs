@@ -4,14 +4,15 @@
 //! Factories use network satisfaction directly and do not use power buffers.
 
 use crate::power::PowerNetworkId;
-use factory_types::{Energy, PowerConsumerId, StationId};
+use factory_types::{Energy, PowerConsumerId, SegmentLocalStationId};
 
 /// Type of power consumer (for wake event routing).
 /// Currently only stations use power buffers; factories use network satisfaction directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerConsumerType {
     /// Station with variable consumption (per-trip energy).
-    Station(StationId),
+    /// Uses segment-local station ID since power buffers are segment-local.
+    Station(SegmentLocalStationId),
 }
 
 /// Segment-local energy storage for station power consumers.
@@ -49,7 +50,7 @@ impl StationPowerBuffers {
         &mut self,
         network_id: Option<PowerNetworkId>,
         buffer_capacity: Energy,
-        station_id: StationId,
+        station_id: SegmentLocalStationId,
     ) -> PowerConsumerId {
         let id = PowerConsumerId(self.energy_buffers.len());
         self.energy_buffers.push(0);

@@ -3,8 +3,7 @@ use crate::drone::station::StationConfig;
 use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
 use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
-    BatchType, BufferedNodeId, ComponentId, ExecutionStep, LayerStep, SccBlock, WakeEvent,
-    WakeQueue, partition_into_batches,
+    BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
 pub use crate::logistics::StorageId;
 use crate::logistics::buffer::{BeltSink, BeltSource};
@@ -43,8 +42,6 @@ pub struct Segment {
     pub(super) belt_sleep_arrays: BeltSleepArrays,
     /// Current simulation tick (for lazy evaluation scheduling).
     pub(super) current_tick: Ticks,
-    /// Wake event queue for lazy evaluation.
-    wake_queue: WakeQueue,
 
     // === Execution Order ===
     /// Pre-computed topological execution order (sources first, sinks last).
@@ -137,9 +134,6 @@ impl PartialEq for Segment {
             && self.network_satisfactions == other.network_satisfactions
             && self.network_power_delivered == other.network_power_delivered
 
-            // Wake queue (pending events affect execution)
-            && self.wake_queue == other.wake_queue
-
             // Drone logistics state
             && self.station_arrays == other.station_arrays
             && self.drone_queues == other.drone_queues
@@ -186,7 +180,7 @@ impl Segment {
         let mut belt_sleep_arrays = BeltSleepArrays::new();
         for belt in &belts {
             let ss = belt.sleep_state();
-            belt_sleep_arrays.add_with_state(ss.is_awake, ss.wake_at_tick, ss.last_computed_tick);
+            belt_sleep_arrays.add_with_state(ss.wake_at_tick, ss.last_computed_tick);
         }
 
         let mut segment = Self {
@@ -199,7 +193,6 @@ impl Segment {
             connection_buffers,
             belt_sleep_arrays,
             current_tick: 0,
-            wake_queue: WakeQueue::new(),
             // Execution order (will be computed below)
             execution_order: Vec::new(),
             order_dirty: true,
@@ -361,12 +354,11 @@ impl Segment {
     pub fn add_belt(&mut self, belt: Belt) -> BeltId {
         let belt_id = BeltId::new(self.belts.len() as u32, 0);
         // Extract sleep state before moving belt
-        let is_awake = belt.sleep_state().is_awake;
         let wake_at_tick = belt.sleep_state().wake_at_tick;
         let last_computed_tick = belt.sleep_state().last_computed_tick;
         self.belts.push(belt);
         self.belt_sleep_arrays
-            .add_with_state(is_awake, wake_at_tick, last_computed_tick);
+            .add_with_state(wake_at_tick, last_computed_tick);
         self.order_dirty = true;
         belt_id
     }
@@ -442,11 +434,12 @@ impl Segment {
         network_id: DroneNetworkId,
         power_network_id: Option<PowerNetworkId>,
     ) -> GlobalStationId {
-        // Register station as power consumer (uses station ID as placeholder; will be updated)
+        // Register station as power consumer using the segment-local index
+        let local_idx = self.station_arrays.len() as u32;
         let consumer_id = self.power_buffers.add_station_consumer(
             power_network_id,
             config.energy_buffer_capacity,
-            factory_types::StationId(self.station_arrays.len()),
+            SegmentLocalStationId(local_idx),
         );
 
         // Add to station arrays with segment ID for GlobalStationId construction
@@ -895,25 +888,13 @@ impl Segment {
         // 3. Advance global tick counter
         self.current_tick = self.current_tick.wrapping_add(1);
 
-        // 4. Process deferred wake events for this tick
-        self.wake_queue.process_deferred(self.current_tick);
+        // 4. Collect components due to run this tick (clears their wake_at_tick)
+        //    Work set is fixed at tick start - no mid-tick additions
+        let due_factories = self.process_factory_timed_wakes();
+        let due_belts = self.process_belt_timed_wakes();
 
-        // 5. Process pending wake events → set is_awake in SoA
-        let pending_wake_phase = tracing::trace_span!("process_pending_wakes").entered();
-        let pending_events = self.wake_queue.drain_pending();
-        for event in pending_events {
-            self.handle_wake_event(event);
-        }
-        pending_wake_phase.exit();
-
-        // 6. Process factory timed wakes (sets is_awake via drain_awake_factories)
-        self.process_factory_timed_wakes();
-
-        // 7. Process belt timed wakes (sets is_awake via drain_awake_belts)
-        self.process_belt_timed_wakes();
-
-        // 8. Execute components using batched execution
-        self.run_batched(networks);
+        // 5. Execute components using batched execution
+        self.run_batched(networks, &due_factories, &due_belts);
     }
 
     // =========================================================================
@@ -925,34 +906,73 @@ impl Segment {
     /// Executes components in topological layers, grouping independent components
     /// within each layer for cache-efficient batch processing.
     ///
-    /// Assumes wake event processing (deferred → pending → timed) has already been done
-    /// by run_interpreted() before this is called. This method only does layer execution
-    /// with inter-layer wake event flushing.
-    fn run_batched(&mut self, networks: &[&PowerNetwork]) {
+    /// Takes pre-computed lists of components due to run this tick.
+    /// Work set is fixed at tick start - no mid-tick additions (deferred wakes only).
+    fn run_batched(
+        &mut self,
+        networks: &[&PowerNetwork],
+        due_factories: &[FactoryId],
+        due_belts: &[BeltId],
+    ) {
         let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
+
+        // Store due lists for batch filtering
+        // Convert to HashSet for O(1) lookup during batch execution
+        let due_factory_set: std::collections::HashSet<FactoryId> =
+            due_factories.iter().copied().collect();
+        let due_belt_set: std::collections::HashSet<BeltId> = due_belts.iter().copied().collect();
 
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
 
         // Layer-by-Layer Execution
+        // No inter-layer flushing needed - work set is fixed at tick start
         let num_layers = self.batch_schedule.layers.len();
         for layer_idx in 0..num_layers {
-            self.execute_layer(layer_idx, current_tick, networks);
-
-            // After each layer, flush wake events to enable same-tick reactions
-            self.flush_pending_wake_events();
+            self.execute_layer(
+                layer_idx,
+                current_tick,
+                networks,
+                &due_factory_set,
+                &due_belt_set,
+            );
         }
-
-        // wake_bitmap is cleared by run_interpreted after run_batched().
     }
 
-    /// Flush pending wake events to bitmap (preserve queue order).
-    pub(super) fn flush_pending_wake_events(&mut self) {
-        let _span = tracing::trace_span!("flush_pending_wake_events").entered();
-        for event in self.wake_queue.drain_pending() {
-            self.handle_wake_event(event);
-        }
+    /// Collect all factory and belt IDs in a layer as HashSets.
+    ///
+    /// Used by compiled execution to run all layer components unconditionally.
+    pub(super) fn collect_layer_components(
+        &self,
+        layer_idx: usize,
+    ) -> (
+        std::collections::HashSet<FactoryId>,
+        std::collections::HashSet<BeltId>,
+    ) {
+        let layer = match self.batch_schedule.layers.get(layer_idx) {
+            Some(l) => l,
+            None => {
+                return (
+                    std::collections::HashSet::new(),
+                    std::collections::HashSet::new(),
+                );
+            }
+        };
+
+        let factories: std::collections::HashSet<FactoryId> = layer
+            .factory_batches
+            .iter()
+            .flat_map(|b| b.ids.iter().copied())
+            .collect();
+
+        let belts: std::collections::HashSet<BeltId> = layer
+            .belt_batches
+            .iter()
+            .flat_map(|b| b.ids.iter().copied())
+            .collect();
+
+        (factories, belts)
     }
 
     /// Execute all components in a single layer using stable step order.
@@ -961,6 +981,8 @@ impl Segment {
         layer_idx: usize,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        due_factory_set: &std::collections::HashSet<FactoryId>,
+        due_belt_set: &std::collections::HashSet<BeltId>,
     ) {
         let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
         // Clone the layer to avoid borrow issues
@@ -970,7 +992,14 @@ impl Segment {
         };
 
         for step in &layer.steps {
-            self.execute_batch_step(step, current_tick, &layer, networks);
+            self.execute_batch_step(
+                step,
+                current_tick,
+                &layer,
+                networks,
+                due_factory_set,
+                due_belt_set,
+            );
         }
     }
 
@@ -981,29 +1010,39 @@ impl Segment {
         current_tick: Ticks,
         layer: &BatchLayer,
         networks: &[&PowerNetwork],
+        due_factory_set: &std::collections::HashSet<FactoryId>,
+        due_belt_set: &std::collections::HashSet<BeltId>,
     ) {
         let _span = tracing::trace_span!("execute_batch_step").entered();
         match *step {
             BatchStep::BeltBatch(idx) => {
                 if let Some(batch) = layer.belt_batches.get(idx) {
-                    self.execute_belt_batch_full(batch, current_tick);
+                    self.execute_belt_batch(batch, current_tick, due_belt_set);
                 }
             }
             BatchStep::FactoryBatch(idx) => {
                 if let Some(batch) = layer.factory_batches.get(idx) {
-                    self.execute_factory_batch_full(batch, current_tick, networks);
+                    self.execute_factory_batch(batch, current_tick, networks, due_factory_set);
                 }
             }
             BatchStep::RouterBatch(idx) => {
                 if let Some(batch) = layer.router_batches.get(idx) {
-                    self.execute_router_batch_full(batch, current_tick);
+                    self.execute_router_batch(batch, current_tick);
                 }
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
-            BatchStep::Scalar(step) => self.run_step_scalar(step, current_tick, networks),
+            BatchStep::Scalar(step) => {
+                self.run_step_scalar(step, current_tick, networks, due_factory_set, due_belt_set)
+            }
             BatchStep::SccBlock(idx) => {
                 if let Some(block) = self.batch_schedule.scc_blocks.get(idx).cloned() {
-                    self.execute_scc_block(&block, current_tick, networks);
+                    self.execute_scc_block(
+                        &block,
+                        current_tick,
+                        networks,
+                        due_factory_set,
+                        due_belt_set,
+                    );
                 }
             }
         }
@@ -1015,55 +1054,68 @@ impl Segment {
         block: &SccBlock,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        due_factory_set: &std::collections::HashSet<FactoryId>,
+        due_belt_set: &std::collections::HashSet<BeltId>,
     ) {
         let _span = tracing::trace_span!("execute_scc_block").entered();
         for step in &block.steps {
             match *step {
                 BatchStep::BeltBatch(idx) => {
                     if let Some(batch) = block.belt_batches.get(idx) {
-                        self.execute_belt_batch_full(batch, current_tick);
+                        self.execute_belt_batch(batch, current_tick, due_belt_set);
                     }
                 }
                 BatchStep::FactoryBatch(idx) => {
                     if let Some(batch) = block.factory_batches.get(idx) {
-                        self.execute_factory_batch_full(batch, current_tick, networks);
+                        self.execute_factory_batch(batch, current_tick, networks, due_factory_set);
                     }
                 }
                 BatchStep::RouterBatch(idx) => {
                     if let Some(batch) = block.router_batches.get(idx) {
-                        self.execute_router_batch_full(batch, current_tick);
+                        self.execute_router_batch(batch, current_tick);
                     }
                 }
                 BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
                 BatchStep::Scalar(step) => {
                     self.batch_metrics.scc_components_total += 1;
                     self.batch_metrics.scc_components_scalar += 1;
-                    self.run_step_scalar(step, current_tick, networks);
+                    self.run_step_scalar(
+                        step,
+                        current_tick,
+                        networks,
+                        due_factory_set,
+                        due_belt_set,
+                    );
                 }
                 BatchStep::SccBlock(_) => {} // Nested SCC blocks are not expected
             }
-            self.flush_pending_wake_events();
+            // No inter-step flushing needed - work set is fixed at tick start
         }
     }
 
     /// Execute a belt batch with runtime classification.
-    fn execute_belt_batch_full(&mut self, batch: &BatchGroup<BeltId>, current_tick: Ticks) {
-        let _span = tracing::trace_span!("execute_belt_batch_full").entered();
-        // Filter to only awake belts (drain_awake_belts already set is_awake for timed wakes)
-        let awake_belts: Vec<BeltId> = batch
+    fn execute_belt_batch(
+        &mut self,
+        batch: &BatchGroup<BeltId>,
+        current_tick: Ticks,
+        due_belt_set: &std::collections::HashSet<BeltId>,
+    ) {
+        let _span = tracing::trace_span!("execute_belt_batch").entered();
+        // Filter to only due belts (from drain_due_belts at tick start)
+        let due_belts: Vec<BeltId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&bid| self.belt_sleep_arrays.is_awake(bid))
+            .filter(|bid| due_belt_set.contains(bid))
             .collect();
 
-        if awake_belts.is_empty() {
+        if due_belts.is_empty() {
             return;
         }
 
         // === Phase 1: Classify using BeltSleepArrays::classify_batch() ===
         let classified = self.belt_sleep_arrays.classify_batch(
-            &awake_belts,
+            &due_belts,
             &self.belts,
             current_tick,
             |bid| self.belt_has_input(bid),
@@ -1103,7 +1155,7 @@ impl Segment {
                 self.batch_metrics.single_element_batches += 1;
             }
         }
-        self.batch_metrics.components_executed += awake_belts.len() as u64;
+        self.batch_metrics.components_executed += due_belts.len() as u64;
 
         // === Phase 2: Execute by classification ===
 
@@ -1116,23 +1168,47 @@ impl Segment {
             .set_sleeping_batch(&classified.stalled, current_tick);
 
         // 3. Belts that can advance internally → batch advance
-        let advance_results = self.execute_can_advance_batch(&classified.can_advance);
+        let advance_results = self.execute_can_advance_batch(&classified.can_advance, current_tick);
         self.belt_sleep_arrays
             .apply_advance_results(&advance_results, current_tick);
 
-        // Emit wake events from advance results
-        for (bid, result) in &advance_results {
-            if result.item_newly_at_front {
-                self.wake_queue.push(WakeEvent::ItemAtFront { belt: *bid });
+        // Wake downstream components from advance results (for next tick)
+        // First collect wake targets to avoid borrowing issues
+        let next_tick = current_tick + 1;
+        let wake_targets: Vec<(Option<GraphNode>, Option<GraphNode>)> = advance_results
+            .iter()
+            .map(|(bid, result)| {
+                if let Some(&edge_idx) = self.belt_to_graph_edge.get(bid)
+                    && let Some(edge) = self.graph_edges.get(edge_idx)
+                {
+                    let front_target = if result.item_newly_at_front {
+                        Some(edge.wake_on_front_item)
+                    } else {
+                        None
+                    };
+                    let back_target = if result.space_newly_at_back {
+                        Some(edge.wake_on_back_space)
+                    } else {
+                        None
+                    };
+                    return (front_target, back_target);
+                }
+                (None, None)
+            })
+            .collect();
+
+        for (front_target, back_target) in wake_targets {
+            if let Some(node) = front_target {
+                self.wake_graph_node(node, next_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
-            if result.space_newly_at_back {
-                self.wake_queue.push(WakeEvent::SpaceAtBack { belt: *bid });
+            if let Some(node) = back_target {
+                self.wake_graph_node(node, next_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
 
-        // 4. Empty belts with input → run full endpoint path for same-tick intake
+        // 4. Empty belts with input → run full endpoint path
         for &bid in &classified.empty_with_input {
             self.run_belt_scalar(bid, current_tick, 0);
         }
@@ -1157,13 +1233,14 @@ impl Segment {
     fn execute_can_advance_batch(
         &mut self,
         belt_ids: &[BeltId],
+        current_tick: Ticks,
     ) -> Vec<(BeltId, crate::logistics::BeltAdvanceResult)> {
         use crate::logistics::BeltAdvanceResult;
         let mut results = Vec::with_capacity(belt_ids.len());
 
         for &bid in belt_ids {
             if let Some(belt) = self.belts.get_mut(bid.idx()) {
-                let result: BeltAdvanceResult = belt.advance_internal(1);
+                let result: BeltAdvanceResult = belt.advance_internal(1, current_tick);
                 results.push((bid, result));
             }
         }
@@ -1172,29 +1249,30 @@ impl Segment {
     }
 
     /// Execute a factory batch with runtime classification.
-    fn execute_factory_batch_full(
+    fn execute_factory_batch(
         &mut self,
         batch: &BatchGroup<FactoryId>,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        due_factory_set: &std::collections::HashSet<FactoryId>,
     ) {
-        let _span = tracing::trace_span!("execute_factory_batch_full").entered();
-        // Filter to only awake factories (check SoA - drain_awake_factories already set is_awake)
-        let awake_factories: Vec<FactoryId> = batch
+        let _span = tracing::trace_span!("execute_factory_batch").entered();
+        // Filter to only due factories (from drain_due_factories at tick start)
+        let due_factories: Vec<FactoryId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&fid| self.factory_arrays.is_awake(fid))
+            .filter(|fid| due_factory_set.contains(fid))
             .collect();
 
-        if awake_factories.is_empty() {
+        if due_factories.is_empty() {
             return;
         }
 
         // === Phase 1: Classify using FactoryArrays::classify_batch() ===
         let classify_factories_span = tracing::trace_span!("classify_factories").entered();
         let classified = self.factory_arrays.classify_batch(
-            &awake_factories,
+            &due_factories,
             current_tick,
             |fid| self.factory_satisfaction(fid),
             &self.connection_buffers,
@@ -1221,12 +1299,12 @@ impl Segment {
                 self.batch_metrics.single_element_batches += 1;
             }
         }
-        self.batch_metrics.components_executed += awake_factories.len() as u64;
+        self.batch_metrics.components_executed += due_factories.len() as u64;
 
         // === Phase 2: Execute by classification ===
 
-        // 1. No power → batch clear awake flags
-        self.factory_arrays.clear_awake_batch(&classified.no_power);
+        // 1. No power → these factories will wake when power is available
+        //    (handled by wake_factories_on_network when power is restored)
 
         // 2. Mid-cycle unblocked → batch decrement via FactoryArrays::run_mid_cycle_batch()
         let mid_cycle_result = self
@@ -1287,13 +1365,13 @@ impl Segment {
         }
 
         // === Phase 3: Wake downstream belts for factories that produced ===
-        // Use SoA directly - belt_sleep_arrays.wake_now() sets is_awake flag
+        // Schedule wakes for next tick (deferred wakes only)
+        let next_tick = current_tick + 1;
         let wake_downstream_span = tracing::trace_span!("wake_downstream_belts").entered();
         for fid in completing_factories {
             let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
             for downstream_belt in downstream_belts {
-                self.belt_sleep_arrays
-                    .wake_now(downstream_belt, self.current_tick);
+                self.belt_sleep_arrays.wake(downstream_belt, next_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1302,8 +1380,7 @@ impl Segment {
         for fid in starting_result.produced_immediate {
             let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
             for downstream_belt in downstream_belts {
-                self.belt_sleep_arrays
-                    .wake_now(downstream_belt, self.current_tick);
+                self.belt_sleep_arrays.wake(downstream_belt, next_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1314,8 +1391,7 @@ impl Segment {
         for fid in &starting_result.started {
             let upstream_belts: Vec<BeltId> = self.factory_upstream_belts(*fid).to_vec();
             for upstream_belt in upstream_belts {
-                self.belt_sleep_arrays
-                    .wake_now(upstream_belt, self.current_tick);
+                self.belt_sleep_arrays.wake(upstream_belt, next_tick);
                 self.batch_metrics.wake_events_emitted += 1;
             }
         }
@@ -1341,24 +1417,27 @@ impl Segment {
     /// 5. **Round-robin state isolation**: Each router's RR indices are stored
     ///    in `RouterArrays` and only accessed by that router, so batch execution
     ///    order doesn't affect RR fairness within a router.
-    fn execute_router_batch_full(&mut self, batch: &BatchGroup<RouterId>, _current_tick: Ticks) {
-        let _span = tracing::trace_span!("execute_router_batch_full").entered();
+    fn execute_router_batch(&mut self, batch: &BatchGroup<RouterId>, current_tick: Ticks) {
+        let _span = tracing::trace_span!("execute_router_batch").entered();
 
-        // Filter to only awake routers (check SoA directly - routers only have is_awake, no timed wakes)
-        let awake_routers: Vec<RouterId> = batch
+        // Filter to only due routers (check wake_at_tick <= current_tick)
+        let due_routers: Vec<RouterId> = batch
             .ids
             .iter()
             .copied()
-            .filter(|&rid| self.router_arrays.is_awake(rid))
+            .filter(|&rid| self.router_arrays.should_run(rid, current_tick))
             .collect();
 
-        if awake_routers.is_empty() {
+        if due_routers.is_empty() {
             return;
         }
 
+        // Clear scheduled wakes for routers we're about to run (one-shot)
+        self.router_arrays.clear_scheduled_wake_batch(&due_routers);
+
         // === Phase 1: Classify using RouterArrays::classify_batch() ===
         let classified = self.router_arrays.classify_batch(
-            &awake_routers,
+            &due_routers,
             |_rid| true, // All routers in a batch are batchable by definition
             &self.connection_buffers,
         );
@@ -1377,12 +1456,10 @@ impl Segment {
                 self.batch_metrics.single_element_batches += 1;
             }
         }
-        self.batch_metrics.components_executed += awake_routers.len() as u64;
+        self.batch_metrics.components_executed += due_routers.len() as u64;
 
         // === Phase 2: Execute by classification ===
-
-        // 1. No work → batch clear awake flags
-        self.router_arrays.clear_awake_batch(&classified.no_work);
+        // (No special handling for no_work - wake already cleared above)
 
         // 2. Has work → should be empty (all routers classify as NoWork or NeedsScalar)
         debug_assert!(
@@ -1392,7 +1469,7 @@ impl Segment {
 
         // 3. Needs scalar → run buffer-based routing
         for &rid in &classified.needs_scalar {
-            self.run_router_scalar(rid, 0);
+            self.run_router_scalar(rid, 0, current_tick);
         }
     }
 
@@ -1411,9 +1488,10 @@ impl Segment {
             .map(|edge| edge.belt)
             .collect();
 
-        // Wake all downstream belts
+        // Wake all downstream belts for next tick
+        let next_tick = self.current_tick + 1;
         for belt_id in downstream_belts {
-            self.belt_sleep_arrays.wake_now(belt_id, self.current_tick);
+            self.belt_sleep_arrays.wake(belt_id, next_tick);
         }
     }
 
@@ -1423,28 +1501,32 @@ impl Segment {
         step: ExecutionStep,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        due_factory_set: &std::collections::HashSet<FactoryId>,
+        due_belt_set: &std::collections::HashSet<BeltId>,
     ) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
 
-        // Check wake state via SoA directly (no bitmap lookup)
-        let is_awake = match step {
+        // Check if component is due to run (was collected by drain_due_* at tick start)
+        // Note: drain_due_* already cleared wake_at_tick, so we can't use should_run() here.
+        // Instead, we check membership in the due sets.
+        let is_due = match step {
             ExecutionStep::Node(graph_node) => match graph_node {
-                GraphNode::Factory(fid) => self.factory_arrays.is_awake(fid),
-                GraphNode::Router(rid) => self.router_arrays.is_awake(rid),
+                GraphNode::Factory(fid) => due_factory_set.contains(&fid),
+                GraphNode::Router(rid) => self.router_arrays.should_run(rid, current_tick),
                 GraphNode::Storage(_) => true, // Storages are passive, always run if in order
                 GraphNode::StationSlot(_, _) => false, // Handled at World level
             },
-            ExecutionStep::Belt(bid) => {
-                self.belt_sleep_arrays.is_awake(bid)
-                    || self
-                        .belt_sleep_arrays
-                        .wake_at_tick(bid)
-                        .is_some_and(|t| t <= current_tick)
-            }
+            ExecutionStep::Belt(bid) => due_belt_set.contains(&bid),
         };
 
-        if !is_awake {
+        if !is_due {
             return;
+        }
+
+        // Note: wake_at_tick was already cleared by drain_due_* for factories and belts.
+        // Only routers need their wake cleared here (they don't go through drain_due_*).
+        if let ExecutionStep::Node(GraphNode::Router(rid)) = step {
+            self.router_arrays.clear_scheduled_wake(rid);
         }
 
         self.batch_metrics.components_executed += 1;
@@ -1496,14 +1578,12 @@ impl Segment {
                 let satisfaction = self.factory_satisfaction(factory_id);
                 if satisfaction == 0 {
                     // No power available - factory makes no progress
-                    // Clear wake state so it waits for power wake event
-                    self.factory_arrays.clear_scheduled_wake(factory_id);
+                    // It will be woken via wake_factories_on_network when power is restored
                     return;
                 }
 
-                // Collect wake targets from edges
-                let (upstream_targets, downstream_belt_ids) =
-                    self.collect_factory_wake_targets_with_belt_ids(factory_id);
+                // Collect downstream belt IDs for wake
+                let (_, downstream_belt_ids) = self.collect_factory_belt_neighbors(factory_id);
 
                 // Get power delivered for this factory's network
                 let power_delivered = self.factory_power_delivered(factory_id);
@@ -1514,19 +1594,15 @@ impl Segment {
                     current_tick,
                     satisfaction,
                     power_delivered,
-                    &mut self.wake_queue,
-                    &upstream_targets,
-                    &[], // We'll handle downstream wake via bitmap directly
                     networks,
                     &mut self.connection_buffers,
                 );
 
-                // If produced items, wake downstream belts (same tick)
-                // Must use wake_component to set both is_awake and bitmap
-                // so that batched execution's classify_batch sees them as awake
+                // If produced items, wake downstream belts for next tick
                 if produced {
+                    let next_tick = current_tick + 1;
                     for belt_id in downstream_belt_ids {
-                        self.wake_component(ComponentId::Belt(belt_id));
+                        self.belt_sleep_arrays.wake(belt_id, next_tick);
                     }
                 }
             }
@@ -1544,9 +1620,10 @@ impl Segment {
                     .map(|edge| edge.belt)
                     .collect();
 
-                // Wake all downstream belts
+                // Wake all downstream belts for next tick
+                let next_tick = current_tick + 1;
                 for belt_id in downstream_belts {
-                    self.belt_sleep_arrays.wake_now(belt_id, self.current_tick);
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
                 }
             }
             NodeId::StationSlot(_, _) => {
@@ -1578,56 +1655,77 @@ impl Segment {
             }
         };
 
-        // Get current sleep state from arrays
-        let is_awake = self.belt_sleep_arrays.is_awake(belt_id);
-        let wake_at_tick = self.belt_sleep_arrays.wake_at_tick(belt_id);
-
-        // Run the belt with SoA method
+        // Run the belt
         let belt = match self.belts.get_mut(belt_id.idx()) {
             Some(b) => b,
             None => return,
         };
 
-        let result = belt.run_lazy_soa(
-            1,
-            endpoints,
-            current_tick,
-            &mut self.wake_queue,
-            belt_id,
-            is_awake,
-            wake_at_tick,
-        );
+        let result = belt.run_lazy(1, endpoints, current_tick);
 
-        // If transferred items, wake downstream component
-        if result.transferred
-            && let Some(edge) = graph_edge
-        {
-            // Wake the destination node (set both is_awake flag and bitmap)
-            // Station slots are handled at World level, so skip waking them here
-            let component = match edge.to.node {
-                GraphNode::Factory(fid) => Some(ComponentId::Node(GraphNode::Factory(fid))),
-                GraphNode::Storage(sid) => Some(ComponentId::Node(GraphNode::Storage(sid))),
-                GraphNode::StationSlot(_, _) => None, // Handled at World level
-                GraphNode::Router(rid) => Some(ComponentId::Node(GraphNode::Router(rid))),
-            };
-            if let Some(comp) = component {
-                self.wake_component(comp);
+        // Clear the one-shot wake that was just processed
+        self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
+
+        // Schedule the next wake if provided
+        if let Some(wake_tick) = result.wake_at_tick {
+            self.belt_sleep_arrays.wake(belt_id, wake_tick);
+        }
+
+        // Mark the belt as computed
+        self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+
+        // Wake downstream/upstream based on state changes
+        if let Some(edge) = graph_edge {
+            let next_tick = current_tick + 1;
+
+            // If transferred items, wake downstream consumer
+            // Note: We use `transferred` rather than `item_newly_at_front` because
+            // `transferred` indicates items were pushed to the sink (e.g., router buffer),
+            // which is when the consumer should be woken.
+            if result.transferred {
+                match edge.to.node {
+                    GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
+                        self.wake_graph_node(edge.to.node, next_tick);
+                    }
+                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
+            }
+
+            // If item newly at front, also wake downstream (redundant for most cases,
+            // but needed for belts that advance items without pulling from a sink)
+            if result.item_newly_at_front {
+                match edge.wake_on_front_item {
+                    GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
+                        self.wake_graph_node(edge.wake_on_front_item, next_tick);
+                    }
+                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
+            }
+
+            // If space newly at back, wake upstream producer
+            if result.space_newly_at_back {
+                match edge.wake_on_back_space {
+                    GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
+                        self.wake_graph_node(edge.wake_on_back_space, next_tick);
+                    }
+                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
             }
         }
     }
 
     /// Runs a single router for scalar fallback.
-    fn run_router_scalar(&mut self, router_id: RouterId, _order_idx: usize) {
+    fn run_router_scalar(&mut self, router_id: RouterId, _order_idx: usize, current_tick: Ticks) {
         let _span = tracing::trace_span!("run_router_scalar").entered();
-        // Clear awake flag before running
-        self.router_arrays.clear_awake(router_id);
+        // Clear scheduled wake before running (one-shot)
+        self.router_arrays.clear_scheduled_wake(router_id);
 
         // Execute buffer-based routing
-        self.run_router_buffer_scalar(router_id);
+        self.run_router_buffer_scalar(router_id, current_tick);
     }
 
     /// Runs a router using the buffer-based model (graph-unified).
-    fn run_router_buffer_scalar(&mut self, router_id: RouterId) {
+    fn run_router_buffer_scalar(&mut self, router_id: RouterId, current_tick: Ticks) {
         // Check if there's any work to do
         if !self
             .router_arrays
@@ -1658,10 +1756,11 @@ impl Segment {
             .router_arrays
             .execute_buffer_routing(router_id, &mut self.connection_buffers);
 
-        // If items were routed, wake downstream belts
+        // If items were routed, wake downstream belts for next tick
         if routed {
+            let next_tick = current_tick + 1;
             for belt_id in downstream_belts {
-                self.wake_component(ComponentId::Belt(belt_id));
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
             }
         }
     }
@@ -1685,112 +1784,96 @@ impl Segment {
             GraphNode::StationSlot(g, s) => {
                 self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx, networks)
             }
-            GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx),
+            GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx, current_tick),
         }
     }
 
-    /// Collects wake targets and downstream belt IDs for a factory.
-    fn collect_factory_wake_targets_with_belt_ids(
-        &self,
-        factory_id: FactoryId,
-    ) -> (Vec<ComponentId>, Vec<BeltId>) {
+    /// Collects upstream and downstream belt IDs for a factory.
+    fn collect_factory_belt_neighbors(&self, factory_id: FactoryId) -> (Vec<BeltId>, Vec<BeltId>) {
         let graph_node = GraphNode::Factory(factory_id);
-        let mut upstream_targets = Vec::new();
+        let mut upstream_belt_ids = Vec::new();
         let mut downstream_belt_ids = Vec::new();
 
         for edge in &self.graph_edges {
             if edge.to.node == graph_node {
-                upstream_targets.push(ComponentId::Belt(edge.belt));
+                upstream_belt_ids.push(edge.belt);
             }
             if edge.from.node == graph_node {
                 downstream_belt_ids.push(edge.belt);
             }
         }
 
-        (upstream_targets, downstream_belt_ids)
+        (upstream_belt_ids, downstream_belt_ids)
     }
 
-    /// Handles a wake event by setting bits in the wake bitmap.
-    fn handle_wake_event(&mut self, event: WakeEvent) {
-        match event {
-            WakeEvent::ItemsArrived { target } | WakeEvent::SpaceAvailable { target } => {
-                self.wake_component(target);
-            }
-            WakeEvent::ItemAtFront { belt } => {
-                // Wake the node at the front of this belt
-                if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
-                    let target = self.graph_edges[graph_edge_idx].wake_on_front_item;
-                    self.wake_component(target.into());
-                }
-            }
-            WakeEvent::SpaceAtBack { belt } => {
-                // Wake the node at the back of this belt
-                if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt) {
-                    let target = self.graph_edges[graph_edge_idx].wake_on_back_space;
-                    self.wake_component(target.into());
-                }
-            }
-            WakeEvent::NetworkPowerRestored { network } => {
-                // Wake all factories bound to this network
-                for i in 0..self.factory_arrays.len() {
-                    let factory_id = FactoryId::new(i as u32, 0);
-                    if let Some(config) = self.factory_arrays.config(factory_id)
-                        && config.network_id == Some(network)
-                    {
-                        self.wake_component(ComponentId::Node(GraphNode::Factory(factory_id)));
-                    }
-                }
-            }
-            // Station power events are handled at World level, not in segment
-            WakeEvent::StationPowerAvailable { .. } => {}
-        }
-    }
-
-    /// Wakes a component by setting its is_awake flag in SoA arrays.
-    fn wake_component(&mut self, component: ComponentId) {
-        // Set the component's is_awake flag and schedule wake
-        let current_tick = self.current_tick;
-        match component {
-            ComponentId::Belt(id) => self.belt_sleep_arrays.wake_now(id, current_tick),
-            ComponentId::Node(graph_node) => match graph_node {
-                GraphNode::Factory(id) => {
-                    self.factory_arrays.wake_now(id, self.current_tick);
-                }
-                GraphNode::Router(id) => self.router_arrays.wake(id),
-                GraphNode::Storage(_) => {}        // Storages are passive
-                GraphNode::StationSlot(_, _) => {} // Handled at World level
-            },
-        }
-    }
-
-    /// Process factory timed wakes using drain_awake_factories.
+    /// Wakes a graph node for a specific tick.
     ///
-    /// This sets is_awake = true for factories with wake_at_tick <= current_tick,
-    /// using the wake wheel for O(k) performance in large segments.
-    fn process_factory_timed_wakes(&mut self) {
+    /// Dispatches to the appropriate SoA arrays based on node type.
+    fn wake_graph_node(&mut self, node: GraphNode, tick: Ticks) {
+        match node {
+            GraphNode::Factory(fid) => self.factory_arrays.wake(fid, tick),
+            GraphNode::Storage(_) => {
+                // Storages are passive - no wake state needed
+            }
+            GraphNode::Router(rid) => self.router_arrays.wake(rid, tick),
+            GraphNode::StationSlot(_, _) => {
+                // Station slots wake is handled separately
+            }
+        }
+    }
+
+    /// Wakes a station (marks as awake for current tick).
+    ///
+    /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
+    pub fn wake_station(&mut self, station_id: SegmentLocalStationId) {
+        self.station_arrays.wake(station_id);
+    }
+
+    /// Wakes all factories on a given power network for next tick.
+    ///
+    /// Called when a power network's satisfaction transitions from 0 to >0.
+    pub fn wake_factories_on_network(&mut self, network_id: PowerNetworkId) {
+        let next_tick = self.current_tick + 1;
+        // Iterate over all factories and wake those on this network
+        for i in 0..self.factory_arrays.len() {
+            let fid = FactoryId::new(i as u32, 0);
+            // config() returns None for dead factories, so this check filters them out
+            if let Some(config) = self.factory_arrays.config(fid)
+                && config.network_id == Some(network_id)
+            {
+                self.factory_arrays.wake(fid, next_tick);
+            }
+        }
+    }
+
+    /// Process factory timed wakes using drain_due_factories.
+    ///
+    /// Returns factories with wake_at_tick <= current_tick.
+    /// Uses the wake wheel for O(k) performance in large segments.
+    fn process_factory_timed_wakes(&mut self) -> Vec<FactoryId> {
         let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
 
-        // drain_awake_factories sets is_awake = true for factories due to wake
+        // drain_due_factories returns factories due to wake
         // Uses hybrid dispatch:
         // - n < WAKE_LIST_THRESHOLD: O(n) SoA scan
         // - n >= WAKE_LIST_THRESHOLD: O(k) wake wheel
-        let _awake_factories = self.factory_arrays.drain_awake_factories(current_tick);
+        self.factory_arrays.drain_due_factories(current_tick)
     }
 
-    /// Process belt timed wakes using drain_awake_belts.
+    /// Process belt timed wakes using drain_due_belts.
     ///
-    /// This sets is_awake = true for belts with wake_at_tick <= current_tick,
-    /// using the wake wheel for O(k) performance in large segments.
-    fn process_belt_timed_wakes(&mut self) {
+    /// Returns belts with wake_at_tick <= current_tick.
+    /// Uses the wake wheel for O(k) performance in large segments.
+    fn process_belt_timed_wakes(&mut self) -> Vec<BeltId> {
         let _span = trace_span!("process_belt_timed_wakes").entered();
         let current_tick = self.current_tick;
 
-        // drain_awake_belts sets is_awake = true for belts due to wake
+        // drain_due_belts returns belts due to wake
         // Uses hybrid dispatch:
         // - n < BELT_WAKE_LIST_THRESHOLD: O(n) SoA scan
         // - n >= BELT_WAKE_LIST_THRESHOLD: O(k) wake wheel
-        let _awake_belts = self.belt_sleep_arrays.drain_awake_belts(current_tick);
+        self.belt_sleep_arrays.drain_due_belts(current_tick)
     }
 
     /// Returns a reference to the segment's power buffers.
@@ -1890,16 +1973,6 @@ impl Segment {
         self.current_tick = tick;
         // Sleep states are now serialized/deserialized, so components preserve their
         // exact state from serialization and will behave identically.
-    }
-
-    /// Returns a reference to the wake queue.
-    pub fn wake_queue(&self) -> &WakeQueue {
-        &self.wake_queue
-    }
-
-    /// Returns a mutable reference to the wake queue.
-    pub fn wake_queue_mut(&mut self) -> &mut WakeQueue {
-        &mut self.wake_queue
     }
 
     /// Check if belt has an input source (node outputs to belt).
@@ -3015,8 +3088,8 @@ impl Segment {
                     // Convert Stack to MultiStack for the buffer
                     let multi_stack = crate::logistics::MultiStack::from(stack);
                     if input_buffer.accept_stack(&multi_stack) {
-                        // Wake the factory since it received input (event-driven wake)
-                        self.factory_arrays.wake_now(fid, self.current_tick);
+                        // Wake the factory for next tick since it received input
+                        self.factory_arrays.wake(fid, self.current_tick + 1);
                     }
                 }
             }

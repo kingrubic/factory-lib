@@ -35,24 +35,6 @@ pub fn batch_check_zero(items: &[usize]) -> u64 {
     result
 }
 
-/// Batch set awake flags.
-pub fn batch_set_awake(is_awake: &mut [bool], indices: &[usize]) {
-    for &idx in indices {
-        if let Some(flag) = is_awake.get_mut(idx) {
-            *flag = true;
-        }
-    }
-}
-
-/// Batch clear awake flags.
-pub fn batch_clear_awake(is_awake: &mut [bool], indices: &[usize]) {
-    for &idx in indices {
-        if let Some(flag) = is_awake.get_mut(idx) {
-            *flag = false;
-        }
-    }
-}
-
 /// Batch schedule wake times.
 pub fn batch_schedule_wake(wake_at_tick: &mut [Option<Ticks>], indices: &[usize], tick: Ticks) {
     for &idx in indices {
@@ -116,32 +98,6 @@ mod tests {
         assert_eq!(mask & 32, 32); // bit 5
         assert_eq!(mask & 128, 128); // bit 7
         assert_eq!(mask & 2, 0); // bit 1 not set
-    }
-
-    #[test]
-    fn test_batch_set_awake() {
-        let mut awake = vec![false; 10];
-        batch_set_awake(&mut awake, &[1, 3, 5, 9]);
-
-        assert!(!awake[0]);
-        assert!(awake[1]);
-        assert!(!awake[2]);
-        assert!(awake[3]);
-        assert!(!awake[4]);
-        assert!(awake[5]);
-        assert!(awake[9]);
-    }
-
-    #[test]
-    fn test_batch_clear_awake() {
-        let mut awake = vec![true; 10];
-        batch_clear_awake(&mut awake, &[0, 2, 4]);
-
-        assert!(!awake[0]);
-        assert!(awake[1]);
-        assert!(!awake[2]);
-        assert!(awake[3]);
-        assert!(!awake[4]);
     }
 
     #[test]

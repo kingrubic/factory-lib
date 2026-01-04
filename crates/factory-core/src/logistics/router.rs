@@ -10,7 +10,7 @@
 //! - **ConnectionBufferArrays**: Unified pool for all connection buffers (in segment)
 //! - **InputStackBuffer / OutputStackBuffer**: Single-stack buffers for router connections
 //! - **Router**: Temporary execution type for buffer-to-buffer routing
-//! - Routers are event-driven (no timed wakes) and sleep when inputs are empty or outputs are full
+//! - Routers use timed wakes via `wake_at_tick` and sleep when inputs are empty or outputs are full
 //!
 //! # Buffer Model
 //!
@@ -130,7 +130,7 @@
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, MultiStack};
 use crate::utils::PackedBitmap;
-use factory_types::RouterId;
+use factory_types::{RouterId, Ticks};
 
 // =============================================================================
 // Router Port Kind
@@ -209,9 +209,9 @@ pub struct RouterClassificationResult {
 /// // Create a merger with 2 RR inputs and 1 priority output
 /// let merger = router_arrays.add_buffer_only(0, 2, 1, 0);
 ///
-/// // Wake both routers for initial execution
-/// router_arrays.wake(splitter);
-/// router_arrays.wake(merger);
+/// // Wake both routers for initial execution at tick 1
+/// router_arrays.wake(splitter, 1);
+/// router_arrays.wake(merger, 1);
 ///
 /// // Check round-robin state
 /// let (input_idx, output_idx) = router_arrays.rr_indices(splitter);
@@ -235,8 +235,8 @@ pub struct RouterArrays {
     free_list: Vec<u32>,
 
     // === HOT PATH (every tick) ===
-    /// Wake state - checked every tick to skip sleeping routers
-    is_awake: Vec<bool>,
+    /// Wake state - router runs when wake_at_tick <= current_tick
+    wake_at_tick: Vec<Option<Ticks>>,
 
     // === WARM PATH (execution) ===
     /// Current round-robin index for inputs (persistent across ticks).
@@ -263,12 +263,12 @@ impl RouterArrays {
 
     /// Returns the number of routers tracked.
     pub fn len(&self) -> usize {
-        self.is_awake.len()
+        self.wake_at_tick.len()
     }
 
     /// Returns true if there are no routers.
     pub fn is_empty(&self) -> bool {
-        self.is_awake.is_empty()
+        self.wake_at_tick.is_empty()
     }
 
     /// Adds a router with the specified connection counts.
@@ -285,12 +285,12 @@ impl RouterArrays {
         num_priority_outputs: usize,
         num_rr_outputs: usize,
     ) -> RouterId {
-        let idx = self.is_awake.len();
+        let idx = self.wake_at_tick.len();
         let id = RouterId::new(idx as u32, 0);
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.is_awake.push(true); // Start awake
+        self.wake_at_tick.push(Some(1)); // Schedule for tick 1
 
         // Pre-allocate connection ID vectors (to be populated later)
         self.priority_input_connections
@@ -370,14 +370,14 @@ impl RouterArrays {
         num_rr_outputs: usize,
         input_rr_index: usize,
         output_rr_index: usize,
-        is_awake: bool,
+        wake_at_tick: Option<Ticks>,
     ) -> RouterId {
-        let idx = self.is_awake.len();
+        let idx = self.wake_at_tick.len();
         let id = RouterId::new(idx as u32, 0);
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.is_awake.push(is_awake);
+        self.wake_at_tick.push(wake_at_tick);
 
         // Pre-allocate connection ID vectors (to be populated later)
         self.priority_input_connections
@@ -463,7 +463,7 @@ impl RouterArrays {
         self.rr_output_connections[idx].clear();
 
         self.is_alive.clear_bit(idx);
-        self.is_awake[idx] = false;
+        self.wake_at_tick[idx] = None;
         self.dead_count += 1;
         self.free_list.push(id.index);
         Some(buffer_ids)
@@ -483,25 +483,33 @@ impl RouterArrays {
 
     // === Sleep State Methods ===
 
-    /// Returns whether a router is awake.
+    /// Returns true if the router should run at the given tick.
     #[inline]
-    pub fn is_awake(&self, id: RouterId) -> bool {
-        self.is_awake.get(id.idx()).copied().unwrap_or(false)
+    pub fn should_run(&self, id: RouterId, current_tick: Ticks) -> bool {
+        self.wake_at_tick
+            .get(id.idx())
+            .copied()
+            .flatten()
+            .is_some_and(|t| t <= current_tick)
     }
 
-    /// Wakes a router.
+    /// Schedules a router to run at the given tick.
+    /// If already scheduled for an earlier tick, keeps the earlier wake.
     #[inline]
-    pub fn wake(&mut self, id: RouterId) {
-        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-            *slot = true;
+    pub fn wake(&mut self, id: RouterId, tick: Ticks) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
+            match *slot {
+                Some(existing) if existing <= tick => (),
+                _ => *slot = Some(tick),
+            }
         }
     }
 
-    /// Clears the awake flag for a router.
+    /// Clears a scheduled wake for a router.
     #[inline]
-    pub fn clear_awake(&mut self, id: RouterId) {
-        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-            *slot = false;
+    pub fn clear_scheduled_wake(&mut self, id: RouterId) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
+            *slot = None;
         }
     }
 
@@ -666,10 +674,10 @@ impl RouterArrays {
         result
     }
 
-    /// Clear awake flag for a batch of routers.
-    pub fn clear_awake_batch(&mut self, router_ids: &[RouterId]) {
+    /// Clear scheduled wake for a batch of routers.
+    pub fn clear_scheduled_wake_batch(&mut self, router_ids: &[RouterId]) {
         for &rid in router_ids {
-            self.clear_awake(rid);
+            self.clear_scheduled_wake(rid);
         }
     }
 

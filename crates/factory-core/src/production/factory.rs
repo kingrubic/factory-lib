@@ -206,7 +206,7 @@
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
-use crate::execution::{ComponentId, SleepState, WakeEvent, WakeQueue};
+use crate::execution::SleepState;
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};
 use crate::utils::PackedBitmap;
@@ -319,9 +319,7 @@ pub struct FactoryArrays {
     free_list: Vec<u32>,
 
     // === HOT PATH (every tick) ===
-    /// SleepState.is_awake - checked every tick
-    is_awake: Vec<bool>,
-    /// SleepState.wake_at_tick - checked during wake_timed_components
+    /// Scheduled wake tick - component runs when wake_at_tick <= current_tick
     wake_at_tick: Vec<Option<Ticks>>,
     /// Remaining ticks until cycle completes (fast-forward capable)
     remaining_ticks_in_cycle: Vec<Ticks>,
@@ -371,12 +369,12 @@ impl FactoryArrays {
 
     /// Returns the number of factories tracked.
     pub fn len(&self) -> usize {
-        self.is_awake.len()
+        self.wake_at_tick.len()
     }
 
     /// Returns true if there are no factories.
     pub fn is_empty(&self) -> bool {
-        self.is_awake.is_empty()
+        self.wake_at_tick.is_empty()
     }
 
     /// Adds a factory's execution state to the arrays.
@@ -402,8 +400,7 @@ impl FactoryArrays {
             let generation = self.generations[idx].wrapping_add(1);
             self.generations[idx] = generation;
             self.is_alive.set(idx);
-            self.is_awake[idx] = true;
-            self.wake_at_tick[idx] = None;
+            self.wake_at_tick[idx] = Some(1); // Schedule for tick 1
             self.remaining_ticks_in_cycle[idx] = 0;
             self.last_computed_tick[idx] = 0;
             self.cycle_wait_ticks[idx] = ticks_per_cycle - 1;
@@ -416,7 +413,7 @@ impl FactoryArrays {
             FactoryId::new(reuse_idx, generation)
         } else {
             // Append new slot
-            let idx = self.is_awake.len();
+            let idx = self.wake_at_tick.len();
             let id = FactoryId::new(idx as u32, 0);
 
             // Set flag when crossing wake wheel threshold (need catch-up scan)
@@ -427,8 +424,7 @@ impl FactoryArrays {
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            self.is_awake.push(true); // Start awake
-            self.wake_at_tick.push(None);
+            self.wake_at_tick.push(Some(1)); // Schedule for tick 1
             self.remaining_ticks_in_cycle.push(0);
             self.last_computed_tick.push(0);
             self.cycle_wait_ticks.push(ticks_per_cycle - 1);
@@ -468,12 +464,11 @@ impl FactoryArrays {
             ticks_per_cycle >= 1,
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
         );
-        let idx = self.is_awake.len();
+        let idx = self.wake_at_tick.len();
         let id = FactoryId::new(idx as u32, 0);
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.is_awake.push(sleep_state.is_awake);
         self.wake_at_tick.push(sleep_state.wake_at_tick);
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
         self.last_computed_tick.push(sleep_state.last_computed_tick);
@@ -490,18 +485,14 @@ impl FactoryArrays {
         id
     }
 
-    /// Returns whether a factory is awake.
+    /// Returns whether a factory should run at the given tick.
     #[inline]
-    pub fn is_awake(&self, id: FactoryId) -> bool {
-        self.is_awake.get(id.idx()).copied().unwrap_or(false)
-    }
-
-    /// Sets whether a factory is awake.
-    #[inline]
-    fn set_awake(&mut self, id: FactoryId, awake: bool) {
-        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-            *slot = awake;
-        }
+    pub fn should_run(&self, id: FactoryId, current_tick: Ticks) -> bool {
+        self.wake_at_tick
+            .get(id.idx())
+            .copied()
+            .flatten()
+            .is_some_and(|t| t <= current_tick)
     }
 
     // === Tombstone Methods ===
@@ -526,7 +517,6 @@ impl FactoryArrays {
         }
         let idx = id.idx();
         self.is_alive.clear_bit(idx);
-        self.is_awake[idx] = false;
         self.wake_at_tick[idx] = None;
         self.dead_count += 1;
         self.free_list.push(id.index);
@@ -551,40 +541,28 @@ impl FactoryArrays {
         self.wake_at_tick.get(id.idx()).copied().flatten()
     }
 
-    /// Schedules a timed wake for a factory at a future tick.
-    /// Does NOT set is_awake - use `wake_now()` for event-driven wakes.
-    /// De-duplicates: skips if already scheduled for the same tick.
+    /// Schedules a factory to run at a specific tick.
+    /// If already scheduled for an earlier or same tick, keeps the earlier wake.
     /// Inserts to wake wheel for O(k) scanning in large segments.
     #[inline]
-    pub fn wake_later(&mut self, id: FactoryId, later: Ticks) {
-        // Schedule wake_at_tick (dedup: skip if already scheduled for same tick)
+    pub fn wake(&mut self, id: FactoryId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            if *slot == Some(later) {
-                return;
+            // Keep earlier wake if already scheduled
+            match *slot {
+                Some(existing) if existing <= tick => return,
+                _ => *slot = Some(tick),
             }
-            *slot = Some(later);
         }
 
         // Insert to wake wheel if large enough
         if self.len() >= WAKE_LIST_THRESHOLD {
-            self.wake_wheel.insert(later, id);
+            self.wake_wheel.insert(tick, id);
         }
-        // NOTE: Don't set may_have_unwheeled_wakes here - only set when adding factories
-    }
-
-    /// Wakes a factory immediately for event-driven processing.
-    /// Sets is_awake AND schedules wake_at_tick so it runs this tick.
-    #[inline]
-    pub fn wake_now(&mut self, id: FactoryId, now: Ticks) {
-        self.set_awake(id, true);
-        self.wake_later(id, now + 1);
     }
 
     /// Clears a scheduled wake for a factory.
-    /// Also clears the awake flag since the factory should sleep.
     #[inline]
     pub fn clear_scheduled_wake(&mut self, id: FactoryId) {
-        self.set_awake(id, false);
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = None;
         }
@@ -734,8 +712,8 @@ impl FactoryArrays {
     /// This method:
     /// 1. Processes the wake wheel bucket for current_tick
     /// 2. Filters entries against SoA wake_at_tick (handles stale/cancelled wakes)
-    /// 3. Marks factories awake and clears their scheduled wake
-    pub fn drain_awake_factories(&mut self, current_tick: Ticks) -> Vec<FactoryId> {
+    /// 3. Clears their scheduled wake (one-shot)
+    pub fn drain_due_factories(&mut self, current_tick: Ticks) -> Vec<FactoryId> {
         let mut result = Vec::with_capacity(WAKE_LIST_THRESHOLD);
 
         // Use scan for small factories OR if we grew past threshold with missing wheel entries
@@ -743,18 +721,11 @@ impl FactoryArrays {
 
         if use_scan {
             for i in 0..self.len() {
-                let fid = FactoryId::new(i as u32, 0);
-                let is_awake = self.is_awake.get(i).copied().unwrap_or(false);
                 let wake_at_tick = self.wake_at_tick.get(i).copied().flatten();
-                let timed_wake_due = wake_at_tick.is_some_and(|t| t <= current_tick);
-
-                if is_awake || timed_wake_due {
-                    // Mark awake in SoA (for batch filtering)
-                    if let Some(slot) = self.is_awake.get_mut(i) {
-                        *slot = true;
-                    }
-                    // Clear scheduled wake (one-shot) for timed wakes
-                    if timed_wake_due && let Some(slot) = self.wake_at_tick.get_mut(i) {
+                if wake_at_tick.is_some_and(|t| t <= current_tick) {
+                    let fid = FactoryId::new(i as u32, 0);
+                    // Clear scheduled wake (one-shot)
+                    if let Some(slot) = self.wake_at_tick.get_mut(i) {
                         *slot = None;
                     }
                     result.push(fid);
@@ -771,19 +742,10 @@ impl FactoryArrays {
                 if let Some(wake_tick) = self.wake_at_tick.get(id.idx()).copied().flatten()
                     && wake_tick <= current_tick
                 {
-                    // Mark awake in SoA
-                    if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-                        *slot = true;
-                    }
                     // Clear scheduled wake (one-shot)
                     if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
                         *slot = None;
                     }
-                    result.push(id);
-                }
-                // Also check if factory was event-woken (is_awake already true)
-                else if self.is_awake.get(id.idx()).copied().unwrap_or(false) {
-                    // Already awake from event, include it but don't double-clear
                     result.push(id);
                 }
             }
@@ -791,20 +753,22 @@ impl FactoryArrays {
         result
     }
 
-    /// Returns a SleepState struct for the given factory (for API compatibility).
+    /// Returns a SleepState struct for the given factory.
     pub fn sleep_state(&self, id: FactoryId) -> SleepState {
         SleepState {
-            is_awake: self.is_awake.get(id.idx()).copied().unwrap_or(true),
             wake_at_tick: self.wake_at_tick.get(id.idx()).copied().flatten(),
             last_computed_tick: self.last_computed_tick.get(id.idx()).copied().unwrap_or(0),
         }
     }
 
     /// Lazy execution: runs the factory only if it has work to do.
-    /// Returns true if the factory did meaningful work this tick.
+    /// Returns true if the factory did meaningful work this tick (produced output).
     ///
     /// Uses `ConnectionBufferArrays` for I/O operations. All factories must have
     /// their buffer IDs populated (via SegmentBuilder, mutations, or manual setup).
+    ///
+    /// Note: This function handles internal factory state only. The caller (Segment)
+    /// is responsible for waking downstream components when output is produced.
     #[allow(clippy::too_many_arguments)]
     pub fn run_lazy(
         &mut self,
@@ -812,9 +776,6 @@ impl FactoryArrays {
         current_tick: Ticks,
         satisfaction: u64,
         network_power_delivered: u64,
-        wake_queue: &mut WakeQueue,
-        upstream_targets: &[ComponentId],
-        downstream_targets: &[ComponentId],
         networks: &[&PowerNetwork],
         buffers: &mut ConnectionBufferArrays,
     ) -> bool {
@@ -835,24 +796,8 @@ impl FactoryArrays {
             return false;
         }
 
-        // Get state from SoA
-        let is_awake = self.is_awake(id);
-        let wake_at_tick = self.wake_at_tick(id);
+        // Get state from SoA - component should already be scheduled via drain_due_factories
         let mut remaining = self.remaining_ticks_in_cycle(id);
-
-        // Fast path 1: mid-cycle sleeping until a specific tick
-        if !is_awake
-            && remaining > 0
-            && let Some(wake_tick) = wake_at_tick
-            && current_tick < wake_tick
-        {
-            return false; // Mid-cycle, skip execution until wake tick
-        }
-
-        // Fast path 2: idle, waiting for event (inputs/outputs)
-        if !is_awake && remaining == 0 && wake_at_tick.is_none() {
-            return false; // Idle, waiting for wake event
-        }
 
         // Fast-forward remaining_ticks_in_cycle using exact power accounting.
         let was_mid_cycle = remaining > 0;
@@ -863,8 +808,7 @@ impl FactoryArrays {
             remaining = remaining.saturating_sub(effective_elapsed);
         }
 
-        // Clear awake flag (we're processing now)
-        self.set_awake(id, false);
+        // Mark computed and update power tracking
         self.mark_computed(id, current_tick);
         self.set_last_observed_power(id, network_power_delivered);
 
@@ -880,12 +824,9 @@ impl FactoryArrays {
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
             self.emit_outputs(id, &config.output_products, buffers);
-            for &target in downstream_targets {
-                wake_queue.push(WakeEvent::ItemsArrived { target });
-            }
             self.clear_scheduled_wake(id);
             self.set_remaining_ticks_in_cycle(id, 0);
-            self.wake_later(id, current_tick + 1);
+            self.wake(id, current_tick + 1);
             return true;
         }
 
@@ -897,12 +838,9 @@ impl FactoryArrays {
             if remaining == 0 {
                 // Cycle completes; push products to outputs
                 self.emit_outputs(id, &config.output_products, buffers);
-                for &target in downstream_targets {
-                    wake_queue.push(WakeEvent::ItemsArrived { target });
-                }
                 self.clear_scheduled_wake(id);
                 self.set_remaining_ticks_in_cycle(id, 0);
-                self.wake_later(id, current_tick + 1);
+                self.wake(id, current_tick + 1);
                 return true;
             } else {
                 // Still mid-cycle: sleep until expected completion based on current satisfaction
@@ -917,7 +855,7 @@ impl FactoryArrays {
                     // Zero satisfaction - but we shouldn't get here with remaining > 0
                     remaining
                 };
-                self.wake_later(id, current_tick + expected_ticks);
+                self.wake(id, current_tick + expected_ticks);
                 self.set_remaining_ticks_in_cycle(id, remaining);
                 return false;
             }
@@ -961,19 +899,14 @@ impl FactoryArrays {
             }
         }
 
-        // Wake upstream: input connections have space now
-        for &target in upstream_targets {
-            wake_queue.push(WakeEvent::SpaceAvailable { target });
-        }
+        // Note: Caller (Segment) is responsible for waking upstream belts
 
         remaining = self.cycle_wait_ticks(id);
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately
             self.emit_outputs(id, &config.output_products, buffers);
-            for &target in downstream_targets {
-                wake_queue.push(WakeEvent::ItemsArrived { target });
-            }
+            // Note: Caller (Segment) is responsible for waking downstream belts
             self.clear_scheduled_wake(id);
         } else {
             // Multi-tick cycle: sleep until expected completion based on current satisfaction
@@ -984,10 +917,10 @@ impl FactoryArrays {
                 let scaled = remaining * POWER_SCALE;
                 scaled.div_ceil(satisfaction)
             } else {
-                // Zero satisfaction - will be woken by PowerAvailable event
+                // Zero satisfaction - will be woken by next tick when power arrives
                 remaining
             };
-            self.wake_later(id, current_tick + expected_ticks);
+            self.wake(id, current_tick + expected_ticks);
         }
 
         self.set_remaining_ticks_in_cycle(id, remaining);
@@ -1397,7 +1330,7 @@ impl FactoryArrays {
     /// Returns grouped factory IDs by their execution state.
     ///
     /// Caller is responsible for filtering to only awake factories (e.g., via wake_bitmap).
-    /// This method does not check is_awake since it may have been cleared by drain_awake_factories.
+    /// This method does not check is_awake since it may have been cleared by drain_due_factories.
     pub fn classify_batch(
         &self,
         factory_ids: &[FactoryId],
@@ -1614,12 +1547,11 @@ impl FactoryArrays {
             {
                 let _wake_span = tracing::trace_span!("post_simd_wake_scheduling").entered();
                 for &(fid, _) in factories {
-                    self.set_awake(fid, false);
                     self.mark_computed(fid, current_tick);
 
                     let new_remaining = self.remaining_ticks_in_cycle(fid);
                     if new_remaining > 0 {
-                        self.wake_later(fid, current_tick + new_remaining);
+                        self.wake(fid, current_tick + new_remaining);
                     }
                 }
             }
@@ -1650,12 +1582,12 @@ impl FactoryArrays {
             {
                 let _wake_span = tracing::trace_span!("post_simd_wake_scheduling").entered();
                 for &(fid, _) in factories {
-                    self.set_awake(fid, false);
+                    self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
                     self.mark_computed(fid, current_tick);
 
                     let new_remaining = self.remaining_ticks_in_cycle(fid);
                     if new_remaining > 0 {
-                        self.wake_later(fid, current_tick + new_remaining);
+                        self.wake(fid, current_tick + new_remaining);
                     }
                 }
             }
@@ -1676,13 +1608,13 @@ impl FactoryArrays {
                 let new_remaining = remaining.saturating_sub(tick_progress);
                 self.set_remaining_ticks_in_cycle(fid, new_remaining);
 
-                // Clear awake, update last_computed
-                self.set_awake(fid, false);
+                // Clear wake, update last_computed
+                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
                 self.mark_computed(fid, current_tick);
 
                 if new_remaining > 0 {
                     // Schedule wake when cycle will complete
-                    self.wake_later(fid, current_tick + new_remaining);
+                    self.wake(fid, current_tick + new_remaining);
                 }
             }
 
@@ -1714,11 +1646,10 @@ impl FactoryArrays {
                 produced.push(fid);
             }
 
-            self.set_awake(fid, false);
             self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
             self.mark_computed(fid, current_tick);
             // Schedule wake next tick to attempt a new cycle
-            self.wake_later(fid, current_tick + 1);
+            self.wake(fid, current_tick + 1);
         }
 
         produced
@@ -1739,7 +1670,7 @@ impl FactoryArrays {
         for &fid in factories {
             // Get config for this factory
             let Some(config) = self.config(fid).cloned() else {
-                self.set_awake(fid, false);
+                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
                 continue;
             };
 
@@ -1750,7 +1681,7 @@ impl FactoryArrays {
                 &config.output_products,
                 buffers,
             ) {
-                self.set_awake(fid, false);
+                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
                 continue;
             }
 
@@ -1766,14 +1697,14 @@ impl FactoryArrays {
                 // 1-tick cycle: emit immediately
                 self.emit_outputs(fid, &config.output_products, buffers);
                 self.clear_scheduled_wake(fid);
-                self.wake_later(fid, current_tick + 1);
+                self.wake(fid, current_tick + 1);
                 result.produced_immediate.push(fid);
             } else {
                 // Multi-tick cycle: schedule wake for completion
-                self.wake_later(fid, current_tick + remaining);
+                self.clear_scheduled_wake(fid); // One-shot: clear timed wake after firing
+                self.wake(fid, current_tick + remaining);
             }
 
-            self.set_awake(fid, false);
             self.mark_computed(fid, current_tick);
         }
 
@@ -1790,16 +1721,6 @@ impl FactoryArrays {
     #[cfg(test)]
     pub fn remaining_ticks_slice_mut(&mut self) -> &mut [Ticks] {
         &mut self.remaining_ticks_in_cycle
-    }
-
-    #[cfg(test)]
-    pub fn is_awake_slice(&self) -> &[bool] {
-        &self.is_awake
-    }
-
-    #[cfg(test)]
-    pub fn is_awake_slice_mut(&mut self) -> &mut [bool] {
-        &mut self.is_awake
     }
 
     #[cfg(test)]
@@ -2024,7 +1945,6 @@ mod tests {
     /// Helper to run a factory for one tick using run_lazy at 100% power.
     fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
         use crate::power::POWER_SCALE;
-        let mut wake_queue = WakeQueue::new();
         // Cumulative power at 100% = tick * POWER_SCALE
         let power_delivered = tick * POWER_SCALE;
         fixture.arrays.run_lazy(
@@ -2032,9 +1952,6 @@ mod tests {
             tick,
             POWER_SCALE,
             power_delivered,
-            &mut wake_queue,
-            &[],
-            &[],
             &[], // networks - empty for tests without power generation
             &mut fixture.buffers,
         );
@@ -2092,7 +2009,7 @@ mod tests {
             .set_item_filter(Some(vec![99])); // disallow output type
 
         // Wake factory to process
-        fixture.arrays.wake_later(fid, 1);
+        fixture.arrays.wake(fid, 1);
 
         for tick in 5..10 {
             run_tick(&mut fixture, fid, tick);
@@ -2113,6 +2030,14 @@ mod tests {
 
     #[test]
     fn completes_cycle_and_emits_products() {
+        // Test that a factory correctly completes a cycle over multiple ticks.
+        // run_tick() calls run_lazy() directly, so the factory runs every tick
+        // (unlike in Segment which respects wake scheduling).
+        //
+        // With ticks_per_cycle=3, cycle_wait_ticks=2:
+        // - Tick 0: Start cycle, consume 2 inputs, remaining = 2
+        // - Tick 1: Fast-forward (power_received = POWER_SCALE), remaining = 2-1=1,
+        //           then apply tick progress (1), remaining = 0, emit outputs
         let mut fixture = TestFixture::new();
         let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 3);
         fixture
@@ -2123,12 +2048,8 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        for tick in 0..2 {
-            run_tick(&mut fixture, fid, tick);
-        }
-        // With lazy evaluation, remaining stays at 2 while sleeping (only updates when run)
-        // The factory started cycle on tick 0, set remaining = cycle_wait_ticks = 2
-        // It sleeps through tick 1 waiting for wake at tick 2
+        // Tick 0: Start cycle, consume inputs
+        run_tick(&mut fixture, fid, 0);
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 2);
         assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
         assert_eq!(
@@ -2142,8 +2063,8 @@ mod tests {
             0
         );
 
-        run_tick(&mut fixture, fid, 2);
-        // On tick 2, factory wakes, fast-forwards remaining to 0, emits outputs
+        // Tick 1: Complete cycle (fast-forward + tick progress), emit outputs
+        run_tick(&mut fixture, fid, 1);
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
         assert_eq!(
             fixture
@@ -2254,11 +2175,11 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Wake for tick 100
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         let entries1 = arrays.wake_wheel.total_entries();
 
         // Wake again for same tick - should not add another wheel entry
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         let entries2 = arrays.wake_wheel.total_entries();
 
         assert_eq!(
@@ -2268,31 +2189,27 @@ mod tests {
     }
 
     #[test]
-    fn factory_arrays_reschedule_later() {
+    fn factory_arrays_reschedule_later_keeps_earlier() {
+        // With "keep earlier wake" semantics, calling wake() with a later tick
+        // does NOT override an earlier scheduled wake. This prevents accidentally
+        // missing wakes when multiple code paths schedule the same component.
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Schedule wake for tick 100
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
 
-        // Reschedule to tick 200
-        arrays.wake_later(fid, 200);
+        // Attempt to reschedule to tick 200 - should be ignored (keep earlier)
+        arrays.wake(fid, 200);
 
-        // SoA should show tick 200
-        assert_eq!(arrays.wake_at_tick(fid), Some(200));
+        // SoA should still show tick 100 (earlier wake kept)
+        assert_eq!(arrays.wake_at_tick(fid), Some(100));
 
-        // Process tick 100 - old entry is stale, SoA filter catches it
-        let awake = arrays.drain_awake_factories(100);
-        assert!(
-            awake.is_empty(),
-            "Stale entry should be filtered by SoA check"
-        );
-
-        // Process tick 200 - should wake
-        let awake = arrays.drain_awake_factories(200);
+        // Process tick 100 - should wake
+        let awake = arrays.drain_due_factories(100);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2303,19 +2220,19 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Schedule wake for tick 200
-        arrays.wake_later(fid, 200);
+        arrays.wake(fid, 200);
 
         // Reschedule to tick 100 (earlier)
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
 
         // SoA should show tick 100
         assert_eq!(arrays.wake_at_tick(fid), Some(100));
 
         // Process tick 100 - should wake
-        let awake = arrays.drain_awake_factories(100);
+        let awake = arrays.drain_due_factories(100);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2326,10 +2243,10 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Schedule wake for tick 100
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
 
         // Cancel it
         arrays.clear_scheduled_wake(fid);
@@ -2338,7 +2255,7 @@ mod tests {
         assert_eq!(arrays.wake_at_tick(fid), None);
 
         // Process tick 100 - stale entry filtered
-        let awake = arrays.drain_awake_factories(100);
+        let awake = arrays.drain_due_factories(100);
         assert!(awake.is_empty(), "Cancelled wake should not fire");
     }
 
@@ -2348,17 +2265,17 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear the initial awake state
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
-        // Schedule wake at tick 51 (wake() only schedules, doesn't set is_awake)
-        arrays.wake_later(fid, 51);
+        // Schedule wake at tick 51
+        arrays.wake(fid, 51);
 
-        // wake() does NOT set is_awake - only schedules wake_at_tick
-        assert!(!arrays.is_awake(fid));
+        // should_run is false before the scheduled tick
+        assert!(!arrays.should_run(fid, 50));
         assert_eq!(arrays.wake_at_tick(fid), Some(51));
 
         // Wake again with same tick - should be de-duplicated (no-op)
-        arrays.wake_later(fid, 51);
+        arrays.wake(fid, 51);
 
         assert_eq!(
             arrays.wake_at_tick(fid),
@@ -2373,17 +2290,18 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear the initial awake state
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
-        // Schedule wake at tick 51 (wake() only schedules, doesn't set is_awake)
-        arrays.wake_later(fid, 51);
+        // Schedule wake at tick 51
+        arrays.wake(fid, 51);
 
-        assert!(!arrays.is_awake(fid), "wake() should not set is_awake");
+        // should_run is false before the scheduled tick, true at/after
+        assert!(
+            !arrays.should_run(fid, 50),
+            "should not run before wake tick"
+        );
+        assert!(arrays.should_run(fid, 51), "should run at wake tick");
         assert_eq!(arrays.wake_at_tick(fid), Some(51));
-
-        // For event-driven wakes, caller must also set is_awake
-        arrays.set_awake(fid, true);
-        assert!(arrays.is_awake(fid));
     }
 
     #[test]
@@ -2402,7 +2320,6 @@ mod tests {
             power_output_per_tick: None,
         };
         let sleep_state = SleepState {
-            is_awake: false,
             wake_at_tick: Some(100),
             last_computed_tick: 95,
         };
@@ -2416,7 +2333,7 @@ mod tests {
 
         // Process the same bucket tick - entry fires because wake_at_tick <= now
         // This tests the <= semantics (100 <= 100)
-        let awake = arrays.drain_awake_factories(100);
+        let awake = arrays.drain_due_factories(100);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2439,7 +2356,6 @@ mod tests {
             power_output_per_tick: None,
         };
         let sleep_state = SleepState {
-            is_awake: false,
             wake_at_tick: Some(100), // Overdue
             last_computed_tick: 95,
         };
@@ -2447,7 +2363,7 @@ mod tests {
 
         // Processing tick 4196 (same bucket as 100: 4196 & 4095 = 100)
         // The entry (100, fid) is due because 100 <= 4196
-        let awake = arrays.drain_awake_factories(4196);
+        let awake = arrays.drain_due_factories(4196);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2457,38 +2373,30 @@ mod tests {
         let mut arrays = FactoryArrays::new();
 
         // No factories scheduled for tick 100
-        let awake = arrays.drain_awake_factories(100);
+        let awake = arrays.drain_due_factories(100);
         assert!(awake.is_empty());
     }
 
     #[test]
-    fn factory_arrays_reschedule_storm() {
+    fn factory_arrays_wake_storm_keeps_earliest() {
+        // With "keep earlier wake" semantics, many wake() calls keep the earliest.
+        // This tests that the first wake (tick 0) is preserved despite later calls.
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
-        // Reschedule 100 times to different ticks
+        // Schedule 100 wakes at increasing ticks - only first should stick
         for tick in 0..100 {
-            arrays.wake_later(fid, tick * 10);
+            arrays.wake(fid, tick * 10);
         }
 
-        // Final SoA should show last scheduled tick
-        assert_eq!(arrays.wake_at_tick(fid), Some(990));
+        // SoA should show first scheduled tick (0) since it's earliest
+        assert_eq!(arrays.wake_at_tick(fid), Some(0));
 
-        // Processing earlier ticks should find stale entries
-        for tick in 0..99 {
-            let awake = arrays.drain_awake_factories(tick * 10);
-            assert!(
-                awake.is_empty(),
-                "Stale entry at tick {} should be filtered",
-                tick * 10
-            );
-        }
-
-        // Processing final tick should wake
-        let awake = arrays.drain_awake_factories(990);
+        // Processing tick 0 should wake
+        let awake = arrays.drain_due_factories(0);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2503,10 +2411,10 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 3);
 
         // Clear initial awake state
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Schedule a wake while small
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
 
         // Wake wheel should be empty (we skipped insertion for small factory)
         assert_eq!(
@@ -2516,14 +2424,14 @@ mod tests {
         );
 
         // Flag is NOT set during wake() - it's only set when adding factories past threshold.
-        // For small factory counts, drain_awake_factories always uses O(n) scan anyway.
+        // For small factory counts, drain_due_factories always uses O(n) scan anyway.
         assert!(
             !arrays.may_have_unwheeled_wakes,
             "Flag should not be set for small factory wakes"
         );
 
-        // drain_awake_factories should still work (uses scan for small counts)
-        let awake = arrays.drain_awake_factories(100);
+        // drain_due_factories should still work (uses scan for small counts)
+        let awake = arrays.drain_due_factories(100);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2534,8 +2442,8 @@ mod tests {
 
         // Start with one factory and schedule a wake while small
         let first_fid = sample_factory_legacy(&mut arrays, 3);
-        arrays.set_awake(first_fid, false);
-        arrays.wake_later(first_fid, 100);
+        arrays.clear_scheduled_wake(first_fid);
+        arrays.wake(first_fid, 100);
 
         // Verify we're small (flag is NOT set during wake - only when crossing threshold)
         assert!(arrays.len() < WAKE_LIST_THRESHOLD);
@@ -2546,7 +2454,7 @@ mod tests {
         // so we need to add WAKE_LIST_THRESHOLD factories total to trigger threshold crossing.
         for _ in 0..WAKE_LIST_THRESHOLD {
             let fid = sample_factory_legacy(&mut arrays, 3);
-            arrays.set_awake(fid, false);
+            arrays.clear_scheduled_wake(fid);
         }
 
         // Now we've crossed the threshold (1 + 1024 = 1025 factories)
@@ -2558,8 +2466,8 @@ mod tests {
             "Flag should be set when crossing threshold"
         );
 
-        // drain_awake_factories should use scan (because of flag) and find the wake
-        let awake = arrays.drain_awake_factories(100);
+        // drain_due_factories should use scan (because of flag) and find the wake
+        let awake = arrays.drain_due_factories(100);
         assert!(
             awake.contains(&first_fid),
             "Catch-up scan should find wake scheduled while small"
@@ -2574,7 +2482,7 @@ mod tests {
         // Future drains (if still large and flag is false) would use wake wheel
         // Schedule a new wake - this time it should go to the wheel
         let new_fid = FactoryId::new((arrays.len() - 1) as u32, 0);
-        arrays.wake_later(new_fid, 200);
+        arrays.wake(new_fid, 200);
 
         // Wake wheel should now have an entry
         assert!(
@@ -2600,36 +2508,33 @@ mod tests {
         let fid = sample_factory_legacy(&mut arrays, 100); // 100-tick cycle
 
         // Clear initial awake state
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Factory starts cycle at tick 0, schedules wake at tick 100
         // (Simulating: factory consumed inputs, scheduled completion)
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         arrays.set_remaining_ticks_in_cycle(fid, 100);
 
-        // At tick 50, power drops - power system wakes the factory (event-driven)
-        // (Simulating: StationPowerBuffers detects buffer empty, emits wake event)
-        arrays.set_awake(fid, true); // Event-driven wakes set is_awake
-        arrays.wake_later(fid, 51);
+        // At tick 50, power drops - power system schedules wake for tick 51
+        // (Simulating: StationPowerBuffers detects buffer empty, schedules wake)
+        arrays.wake(fid, 51); // Earlier wake replaces tick 100
 
-        // Factory should be awake
-        assert!(arrays.is_awake(fid));
-        // wake_at_tick is 51
+        // wake_at_tick is now 51 (earlier wake wins)
         assert_eq!(arrays.wake_at_tick(fid), Some(51));
+        assert!(arrays.should_run(fid, 51));
 
         // Process tick 51 - factory wakes up, sees no power
-        let awake = arrays.drain_awake_factories(51);
+        let awake = arrays.drain_due_factories(51);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
 
-        // Factory clears its scheduled wake and waits for NetworkPowerRestored
-        // (No scheduled wake - waiting for event)
+        // Factory clears its scheduled wake and waits for power restore event
+        // (No scheduled wake - waiting for power)
         arrays.clear_scheduled_wake(fid);
-        arrays.set_awake(fid, false);
 
         // The old wheel entry for tick 100 is now stale
         // Process tick 100 - should NOT wake (factory is sleeping, wake_at_tick = None)
-        let awake = arrays.drain_awake_factories(100);
+        let awake = arrays.drain_due_factories(100);
         assert!(
             awake.is_empty(),
             "Stale wake at tick 100 should be filtered"
@@ -2641,32 +2546,31 @@ mod tests {
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 100);
 
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Factory was mid-cycle with remaining=50, power dropped at tick 50
         // Remaining work = 50 more ticks
         arrays.set_remaining_ticks_in_cycle(fid, 50);
 
-        // Power returns at tick 200 - power system emits NetworkPowerRestored event
+        // Power returns at tick 200 - power system schedules wake for tick 201
         // (Simulating: PowerNetwork distributes energy via satisfaction ratio)
-        arrays.set_awake(fid, true); // Event-driven wakes set is_awake
-        arrays.wake_later(fid, 201);
+        arrays.wake(fid, 201);
 
-        // Factory should be awake
-        assert!(arrays.is_awake(fid));
+        // Factory should run at tick 201
+        assert!(arrays.should_run(fid, 201));
         assert_eq!(arrays.wake_at_tick(fid), Some(201));
 
         // Process tick 201 - factory wakes and reschedules for completion
-        let awake = arrays.drain_awake_factories(201);
+        let awake = arrays.drain_due_factories(201);
         assert_eq!(awake.len(), 1);
 
         // Factory resumes: schedules wake at 201 + 50 = 251
-        arrays.set_awake(fid, false);
-        arrays.wake_later(fid, 251);
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 251);
         arrays.mark_computed(fid, 201);
 
         // Process tick 251 - factory completes cycle
-        let awake = arrays.drain_awake_factories(251);
+        let awake = arrays.drain_due_factories(251);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
 
@@ -2680,23 +2584,23 @@ mod tests {
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 100);
 
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         // Factory starts cycle at tick 0, schedules completion at tick 100
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         arrays.set_remaining_ticks_in_cycle(fid, 100);
         arrays.mark_computed(fid, 0);
 
         // Power drops at tick 30 (30 ticks of work done)
         // Factory wakes, remaining = 100 - 30 = 70
-        arrays.wake_later(fid, 31);
-        let awake = arrays.drain_awake_factories(31);
+        arrays.wake(fid, 31);
+        let awake = arrays.drain_due_factories(31);
         assert_eq!(awake.len(), 1);
 
         // Factory sees no power, updates remaining (fast-forward)
         // In real run_lazy: remaining = remaining - (current_tick - last_computed) = 100 - 30 = 70
         // Factory then sleeps (no power)
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
         arrays.clear_scheduled_wake(fid);
         arrays.set_remaining_ticks_in_cycle(fid, 70);
         arrays.mark_computed(fid, 30);
@@ -2705,22 +2609,22 @@ mod tests {
         // Tick 100, 200, etc. - factory is NOT in any bucket (no scheduled wake)
 
         // Power returns at tick 500
-        arrays.wake_later(fid, 501);
-        let awake = arrays.drain_awake_factories(501);
+        arrays.wake(fid, 501);
+        let awake = arrays.drain_due_factories(501);
         assert_eq!(awake.len(), 1);
 
         // Factory resumes with remaining = 70 (NOT 0!)
         // Total cycle should take 30 (before dropout) + 70 (after restore) = 100 active ticks
         // Wall clock: 0-30 (active), 30-500 (paused), 500-570 (active) = 600 total but only 100 active
-        arrays.set_awake(fid, false);
-        arrays.wake_later(fid, 570); // 500 + 70 = 570
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 570); // 500 + 70 = 570
         arrays.mark_computed(fid, 500);
 
         // Verify the scheduled wake is correct
         assert_eq!(arrays.wake_at_tick(fid), Some(570));
 
         // Process tick 570 - factory completes
-        let awake = arrays.drain_awake_factories(570);
+        let awake = arrays.drain_due_factories(570);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
     }
@@ -2730,45 +2634,45 @@ mod tests {
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 100);
 
-        arrays.set_awake(fid, false);
-        arrays.wake_later(fid, 100);
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 100);
         arrays.set_remaining_ticks_in_cycle(fid, 100);
 
         // First dropout at tick 20 (20 ticks done, 80 remaining)
-        arrays.wake_later(fid, 21);
-        let _ = arrays.drain_awake_factories(21);
-        arrays.set_awake(fid, false);
+        arrays.wake(fid, 21);
+        let _ = arrays.drain_due_factories(21);
+        arrays.clear_scheduled_wake(fid);
         arrays.clear_scheduled_wake(fid);
         arrays.set_remaining_ticks_in_cycle(fid, 80);
 
         // First restore at tick 50
-        arrays.wake_later(fid, 51);
-        let _ = arrays.drain_awake_factories(51);
-        arrays.set_awake(fid, false);
-        arrays.wake_later(fid, 130); // 50 + 80 = 130
+        arrays.wake(fid, 51);
+        let _ = arrays.drain_due_factories(51);
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 130); // 50 + 80 = 130
 
         // Second dropout at tick 70 (20 more ticks done, 60 remaining)
-        arrays.wake_later(fid, 71);
-        let _ = arrays.drain_awake_factories(71);
-        arrays.set_awake(fid, false);
+        arrays.wake(fid, 71);
+        let _ = arrays.drain_due_factories(71);
+        arrays.clear_scheduled_wake(fid);
         arrays.clear_scheduled_wake(fid);
         arrays.set_remaining_ticks_in_cycle(fid, 60);
 
         // Stale entry at tick 130 should be filtered
-        let awake = arrays.drain_awake_factories(130);
+        let awake = arrays.drain_due_factories(130);
         assert!(
             awake.is_empty(),
             "Stale wake at tick 130 should be filtered"
         );
 
         // Second restore at tick 200
-        arrays.wake_later(fid, 201);
-        let _ = arrays.drain_awake_factories(201);
-        arrays.set_awake(fid, false);
-        arrays.wake_later(fid, 260); // 200 + 60 = 260
+        arrays.wake(fid, 201);
+        let _ = arrays.drain_due_factories(201);
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 260); // 200 + 60 = 260
 
         // Final completion at tick 260
-        let awake = arrays.drain_awake_factories(260);
+        let awake = arrays.drain_due_factories(260);
         assert_eq!(awake.len(), 1);
         assert_eq!(awake[0], fid);
 
@@ -2785,12 +2689,11 @@ mod tests {
 
         let mut fixture = TestFixture::new();
         let (fid, _, _) = sample_factory(&mut fixture, 100); // 100-tick cycle
-        let mut wake_queue = WakeQueue::new();
 
         // Start mid-cycle with remaining=80
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
         fixture.arrays.mark_computed(fid, 0);
-        fixture.arrays.wake_later(fid, 1);
+        fixture.arrays.wake(fid, 1);
 
         // At 50% power, 20 elapsed ticks should give 10 effective ticks
         // power_received = 20 * 512 = 10240, effective = 10240 >> 10 = 10
@@ -2800,9 +2703,6 @@ mod tests {
             20,
             POWER_SCALE / 2,
             power_delivered,
-            &mut wake_queue,
-            &[],
-            &[],
             &[],
             &mut fixture.buffers,
         );
@@ -2821,12 +2721,11 @@ mod tests {
 
         let mut fixture = TestFixture::new();
         let (fid, _, _) = sample_factory(&mut fixture, 100);
-        let mut wake_queue = WakeQueue::new();
 
         // Start mid-cycle
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
         fixture.arrays.mark_computed(fid, 0);
-        fixture.arrays.wake_later(fid, 1);
+        fixture.arrays.wake(fid, 1);
 
         // At 25% power (256/1024), 1 elapsed tick gives 0 effective ticks
         // power_received = 256, effective = 256 >> 10 = 0
@@ -2836,9 +2735,6 @@ mod tests {
             1,
             POWER_SCALE / 4,
             power_delivered,
-            &mut wake_queue,
-            &[],
-            &[],
             &[],
             &mut fixture.buffers,
         );
@@ -2857,12 +2753,11 @@ mod tests {
 
         let mut fixture = TestFixture::new();
         let (fid, _, _) = sample_factory(&mut fixture, 100);
-        let mut wake_queue = WakeQueue::new();
 
         // Start mid-cycle
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
         fixture.arrays.mark_computed(fid, 0);
-        fixture.arrays.wake_later(fid, 1);
+        fixture.arrays.wake(fid, 1);
 
         // At 25% power (256/1024), 4 elapsed ticks gives 1 effective tick
         // power_received = 4 * 256 = 1024, effective = 1024 >> 10 = 1
@@ -2872,9 +2767,6 @@ mod tests {
             4,
             POWER_SCALE / 4,
             power_delivered,
-            &mut wake_queue,
-            &[],
-            &[],
             &[],
             &mut fixture.buffers,
         );
@@ -2906,13 +2798,12 @@ mod tests {
 
         let mut fixture = TestFixture::new();
         let (fid, _, _) = sample_factory(&mut fixture, 200); // 200-tick cycle
-        let mut wake_queue = WakeQueue::new();
 
         // Start mid-cycle with remaining=100
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 100);
         fixture.arrays.mark_computed(fid, 0);
         fixture.arrays.set_last_observed_power(fid, 0); // Start with 0 observed power
-        fixture.arrays.wake_later(fid, 1);
+        fixture.arrays.wake(fid, 1);
 
         // Simulate: 50 ticks at 100% + 50 ticks at 50%
         // Accumulated power = (50 × 1024) + (50 × 512) = 51200 + 25600 = 76800
@@ -2928,9 +2819,6 @@ mod tests {
             100,
             current_satisfaction,
             power_delivered,
-            &mut wake_queue,
-            &[],
-            &[],
             &[],
             &mut fixture.buffers,
         );
@@ -3107,17 +2995,17 @@ mod tests {
         // Set up fid0: mid-cycle
         fixture.arrays.set_remaining_ticks_in_cycle(fid0, 5);
         fixture.arrays.mark_computed(fid0, 99);
-        fixture.arrays.wake_later(fid0, 100);
+        fixture.arrays.wake(fid0, 100);
 
         // Set up fid1: completing
         fixture.arrays.set_remaining_ticks_in_cycle(fid1, 1);
         fixture.arrays.mark_computed(fid1, 99);
-        fixture.arrays.wake_later(fid1, 100);
+        fixture.arrays.wake(fid1, 100);
 
         // Set up fid2: starting (has inputs)
         fixture.arrays.set_remaining_ticks_in_cycle(fid2, 0);
         fixture.arrays.mark_computed(fid2, 99);
-        fixture.arrays.wake_later(fid2, 100);
+        fixture.arrays.wake(fid2, 100);
         fixture
             .buffers
             .get_mut(input_buf2)
@@ -3129,7 +3017,7 @@ mod tests {
         // Set up fid3: I/O blocked (no inputs)
         fixture.arrays.set_remaining_ticks_in_cycle(fid3, 0);
         fixture.arrays.mark_computed(fid3, 99);
-        fixture.arrays.wake_later(fid3, 100);
+        fixture.arrays.wake(fid3, 100);
 
         let factory_ids = vec![fid0, fid1, fid2, fid3];
         let result =
@@ -3163,10 +3051,10 @@ mod tests {
 
         // Set up mid-cycle state but factory is asleep
         // classify_batch doesn't check is_awake - caller is responsible for pre-filtering
-        // (drain_awake_factories clears is_awake before classify_batch is called)
+        // (drain_due_factories clears is_awake before classify_batch is called)
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99);
-        arrays.set_awake(fid, false);
+        arrays.clear_scheduled_wake(fid);
 
         let factory_ids = vec![fid];
         let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE, &buffers);
@@ -3195,8 +3083,8 @@ mod tests {
         // Set up mid-cycle state
         arrays.set_remaining_ticks_in_cycle(fid0, 5);
         arrays.set_remaining_ticks_in_cycle(fid1, 3);
-        arrays.wake_later(fid0, 100);
-        arrays.wake_later(fid1, 100);
+        arrays.wake(fid0, 100);
+        arrays.wake(fid1, 100);
 
         let factories = vec![(fid0, POWER_SCALE), (fid1, POWER_SCALE)];
         arrays.run_mid_cycle_batch(&factories, 100);
@@ -3205,9 +3093,9 @@ mod tests {
         assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 4);
         assert_eq!(arrays.remaining_ticks_in_cycle(fid1), 2);
 
-        // Factories should be asleep now
-        assert!(!arrays.is_awake(fid0));
-        assert!(!arrays.is_awake(fid1));
+        // Factories should not run at tick 100 (wakes scheduled for later)
+        assert!(!arrays.should_run(fid0, 100));
+        assert!(!arrays.should_run(fid1, 100));
 
         // Wake should be scheduled directly on the factories
         assert_eq!(arrays.wake_at_tick(fid0), Some(104));
@@ -3226,7 +3114,7 @@ mod tests {
 
         // Set up completing state
         arrays.set_remaining_ticks_in_cycle(fid, 1);
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
 
         let produced = arrays.run_completing_batch(&[fid], 100, &mut buffers);
 
@@ -3245,8 +3133,8 @@ mod tests {
             .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
-        // Factory should be asleep with wake scheduled
-        assert!(!arrays.is_awake(fid));
+        // Factory should not run at tick 100 (wake scheduled for 101)
+        assert!(!arrays.should_run(fid, 100));
         assert_eq!(arrays.wake_at_tick(fid), Some(101));
     }
 
@@ -3264,7 +3152,7 @@ mod tests {
 
         // Set up starting state
         arrays.set_remaining_ticks_in_cycle(fid, 0);
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         // Add inputs to buffer
         buffers
             .get_mut(input_buffer_id)
@@ -3291,8 +3179,8 @@ mod tests {
         // Remaining should be cycle_wait_ticks = 4
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 4);
 
-        // Factory should be asleep with wake scheduled for completion
-        assert!(!arrays.is_awake(fid));
+        // Factory should not run at tick 100 (wake scheduled for 104)
+        assert!(!arrays.should_run(fid, 100));
         assert_eq!(arrays.wake_at_tick(fid), Some(104));
     }
 
@@ -3310,7 +3198,7 @@ mod tests {
 
         // Set up starting state
         arrays.set_remaining_ticks_in_cycle(fid, 0);
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         // Add inputs to buffer
         buffers
             .get_mut(input_buffer_id)
@@ -3337,8 +3225,8 @@ mod tests {
             .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
-        // Factory should be asleep with wake scheduled for next cycle attempt
-        assert!(!arrays.is_awake(fid));
+        // Factory should not run at tick 100 (wake scheduled for 101)
+        assert!(!arrays.should_run(fid, 100));
         assert_eq!(arrays.wake_at_tick(fid), Some(101));
     }
 
@@ -3356,7 +3244,7 @@ mod tests {
 
         // Set up starting state but without inputs
         arrays.set_remaining_ticks_in_cycle(fid, 0);
-        arrays.wake_later(fid, 100);
+        arrays.wake(fid, 100);
         // No inputs added to buffer!
 
         let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
@@ -3368,8 +3256,8 @@ mod tests {
         // Remaining should still be 0
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
 
-        // Factory should be asleep (cleared because it couldn't start)
-        assert!(!arrays.is_awake(fid));
+        // Factory should have no scheduled wake (cleared because it couldn't start)
+        assert_eq!(arrays.wake_at_tick(fid), None);
     }
 
     #[test]
@@ -3378,17 +3266,19 @@ mod tests {
         let fid0 = sample_factory_legacy(&mut arrays, 10);
         let fid1 = sample_factory_legacy(&mut arrays, 10);
 
-        // Set up awake with scheduled wakes
-        arrays.wake_later(fid0, 100);
-        arrays.wake_later(fid1, 100);
+        // Set up scheduled wakes
+        arrays.wake(fid0, 100);
+        arrays.wake(fid1, 100);
 
-        assert!(arrays.is_awake(fid0));
-        assert!(arrays.is_awake(fid1));
+        // Should be ready to run at tick 100
+        assert!(arrays.should_run(fid0, 100));
+        assert!(arrays.should_run(fid1, 100));
 
         arrays.clear_awake_batch(&[fid0, fid1]);
 
-        assert!(!arrays.is_awake(fid0));
-        assert!(!arrays.is_awake(fid1));
+        // Should no longer run at any tick
+        assert!(!arrays.should_run(fid0, 100));
+        assert!(!arrays.should_run(fid1, 100));
         assert_eq!(arrays.wake_at_tick(fid0), None);
         assert_eq!(arrays.wake_at_tick(fid1), None);
     }
@@ -3399,10 +3289,9 @@ mod tests {
     fn slice_accessors_return_correct_data() {
         let mut arrays = FactoryArrays::new();
         let _fid0 = sample_factory_legacy(&mut arrays, 10);
-        let _fid1 = sample_factory_legacy(&mut arrays, 20);
+        let fid1 = sample_factory_legacy(&mut arrays, 20);
 
         assert_eq!(arrays.remaining_ticks_slice().len(), 2);
-        assert_eq!(arrays.is_awake_slice().len(), 2);
         assert_eq!(arrays.wake_at_tick_slice().len(), 2);
         assert_eq!(arrays.last_computed_tick_slice().len(), 2);
 
@@ -3410,7 +3299,7 @@ mod tests {
         arrays.remaining_ticks_slice_mut()[0] = 42;
         assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId::new(0, 0)), 42);
 
-        arrays.is_awake_slice_mut()[1] = false;
-        assert!(!arrays.is_awake(FactoryId::new(1, 0)));
+        arrays.wake(fid1, 100);
+        assert!(arrays.should_run(fid1, 100));
     }
 }

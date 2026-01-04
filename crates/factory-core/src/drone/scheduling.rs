@@ -435,7 +435,7 @@ mod tests {
     use crate::logistics::{ConnectionBufferArrays, RouterArrays};
     use crate::production::FactoryArrays;
     use crate::world::segment::Segment;
-    use factory_types::{Coordinates, SegmentId};
+    use factory_types::{Coordinates, SegmentId, SegmentLocalStationId};
 
     /// Creates test infrastructure: stations, flights, and segment with power buffers.
     fn setup_supplier_demander() -> (StationArrays, FlightArrays, Vec<Segment>) {
@@ -465,7 +465,8 @@ mod tests {
         stations.bind_to_segment(id0, segment_id);
         let consumer_id0 = segments[0].power_buffers_mut().add_station_consumer(
             None, // No power network in tests
-            1000, id0,
+            1000,
+            SegmentLocalStationId(0),
         );
         stations.set_power_consumer_id(id0, consumer_id0);
         // Add energy directly to segment power buffer
@@ -483,9 +484,11 @@ mod tests {
 
         // Bind station to segment and register as power consumer
         stations.bind_to_segment(id1, segment_id);
-        let consumer_id1 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id1);
+        let consumer_id1 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(1),
+        );
         stations.set_power_consumer_id(id1, consumer_id1);
         segments[0]
             .power_buffers_mut()
@@ -549,9 +552,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
         stations.bind_to_segment(id0, segment_id);
-        let consumer_id0 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id0);
+        let consumer_id0 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(0),
+        );
         stations.set_power_consumer_id(id0, consumer_id0);
 
         // Station 1: Supplier with push enabled and only 1 drone
@@ -562,9 +567,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
         stations.bind_to_segment(id1, segment_id);
-        let consumer_id1 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id1);
+        let consumer_id1 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(1),
+        );
         stations.set_power_consumer_id(id1, consumer_id1);
         segments[0]
             .power_buffers_mut()
@@ -680,9 +687,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
         stations.bind_to_segment(id0, segment_id);
-        let consumer_id0 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id0);
+        let consumer_id0 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(0),
+        );
         stations.set_power_consumer_id(id0, consumer_id0);
         // Don't add energy - station can't afford any trips!
 
@@ -694,9 +703,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
         stations.bind_to_segment(id1, segment_id);
-        let consumer_id1 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id1);
+        let consumer_id1 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(1),
+        );
         stations.set_power_consumer_id(id1, consumer_id1);
         if let Some(state) = stations.slot_state_mut(id1, factory_types::StationSlotId(0)) {
             state.item_count = 50;
@@ -740,9 +751,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
         stations.bind_to_segment(id0, segment_id);
-        let consumer_id0 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id0);
+        let consumer_id0 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(0),
+        );
         stations.set_power_consumer_id(id0, consumer_id0);
         segments[0]
             .power_buffers_mut()
@@ -756,9 +769,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
         stations.bind_to_segment(id1, segment_id);
-        let consumer_id1 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id1);
+        let consumer_id1 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(1),
+        );
         stations.set_power_consumer_id(id1, consumer_id1);
         segments[0]
             .power_buffers_mut()
@@ -804,9 +819,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
         stations.bind_to_segment(id0, segment_id);
-        let consumer_id0 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id0);
+        let consumer_id0 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(0),
+        );
         stations.set_power_consumer_id(id0, consumer_id0);
         segments[0]
             .power_buffers_mut()
@@ -820,9 +837,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id1 = stations.add(config1, Coordinates::new(100.0, 0.0), DroneNetworkId(0));
         stations.bind_to_segment(id1, segment_id);
-        let consumer_id1 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id1);
+        let consumer_id1 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(1),
+        );
         stations.set_power_consumer_id(id1, consumer_id1);
         segments[0]
             .power_buffers_mut()
@@ -839,9 +858,11 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let id2 = stations.add(config2, Coordinates::new(10.0, 0.0), DroneNetworkId(0));
         stations.bind_to_segment(id2, segment_id);
-        let consumer_id2 = segments[0]
-            .power_buffers_mut()
-            .add_station_consumer(None, 1000, id2);
+        let consumer_id2 = segments[0].power_buffers_mut().add_station_consumer(
+            None,
+            1000,
+            SegmentLocalStationId(2),
+        );
         stations.set_power_consumer_id(id2, consumer_id2);
         segments[0]
             .power_buffers_mut()
