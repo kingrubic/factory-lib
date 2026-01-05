@@ -263,6 +263,51 @@ pub struct BeltRunResult {
     pub space_newly_at_back: bool,
 }
 
+/// Pre-execution state snapshot for detecting state transitions.
+///
+/// Used by belt advancement methods to track whether items reach the front
+/// or space opens at the back during execution, which triggers wake events.
+struct BeltStateSnapshot {
+    had_front_item: bool,
+    had_back_space: bool,
+}
+
+impl BeltStateSnapshot {
+    /// Capture current belt state for later transition detection.
+    #[inline]
+    fn capture(belt: &Belt) -> Self {
+        Self {
+            had_front_item: belt.empty_space_front == 0 && !belt.items.is_empty(),
+            had_back_space: belt.empty_space_back >= ITEM_SIZE,
+        }
+    }
+
+    /// Detect transitions and build advance result.
+    #[inline]
+    fn into_advance_result(self, belt: &Belt, current_tick: Ticks) -> BeltAdvanceResult {
+        let has_front_item = belt.empty_space_front == 0 && !belt.items.is_empty();
+        let has_back_space = belt.empty_space_back >= ITEM_SIZE;
+        BeltAdvanceResult {
+            wake_at_tick: belt.compute_next_wake(current_tick),
+            item_newly_at_front: !self.had_front_item && has_front_item,
+            space_newly_at_back: !self.had_back_space && has_back_space,
+        }
+    }
+
+    /// Detect transitions and build run result (includes transferred flag).
+    #[inline]
+    fn into_run_result(self, belt: &Belt, current_tick: Ticks, transferred: bool) -> BeltRunResult {
+        let has_front_item = belt.empty_space_front == 0 && !belt.items.is_empty();
+        let has_back_space = belt.empty_space_back >= ITEM_SIZE;
+        BeltRunResult {
+            transferred,
+            wake_at_tick: belt.compute_next_wake(current_tick),
+            item_newly_at_front: !self.had_front_item && has_front_item,
+            space_newly_at_back: !self.had_back_space && has_back_space,
+        }
+    }
+}
+
 /**
  * Represents an item on a conveyor belt. Each item keeps track of what it is carrying, the
  * distance to the next item (if any), and the size of the contiguous group it belongs to. This
@@ -554,6 +599,8 @@ impl Belt {
 
         loop {
             // Phase 1: spend movement closing any leading gap before we can present a stack.
+            // Note: Uses `<` (not `<=`) because when distance == gap, we want to continue
+            // to allow "immediate" item presentation (allow_immediate = true when distance == 0).
             if self.empty_space_front > 0 && distance_to_move > 0 {
                 if distance_to_move < self.empty_space_front {
                     self.empty_space_front -= distance_to_move;
@@ -653,6 +700,45 @@ impl Belt {
         (consumed, blocked)
     }
 
+    /// Consume front gap, transferring space to back.
+    ///
+    /// Returns `(remaining_distance, consumed_distance)`. If the gap fully absorbs the distance,
+    /// remaining is 0. Otherwise, remaining is `distance - gap` and consumed equals the old gap.
+    #[inline]
+    fn consume_front_gap(&mut self, distance: u32) -> (u32, u32) {
+        if distance <= self.empty_space_front {
+            self.empty_space_front -= distance;
+            self.empty_space_back += distance;
+            (0, distance)
+        } else {
+            let consumed = self.empty_space_front;
+            self.empty_space_back += consumed;
+            self.empty_space_front = 0;
+            (distance - consumed, consumed)
+        }
+    }
+
+    /// Update group metadata for a contiguous range of items.
+    ///
+    /// Sets `group_size` for all items in the range. If `tail_next_dist` is `Some`, also
+    /// updates `next_item_dist` to `Some(0)` for non-tail items and `tail_next_dist` for tail.
+    #[inline]
+    fn update_group_metadata(
+        &mut self,
+        start: usize,
+        end: usize,
+        group_size: u32,
+        tail_next_dist: Option<Option<u32>>,
+    ) {
+        for idx in start..=end {
+            let item = &mut self.items[idx];
+            item.group_size = group_size;
+            if let Some(tail_dist) = tail_next_dist {
+                item.next_item_dist = if idx < end { Some(0) } else { tail_dist };
+            }
+        }
+    }
+
     fn advance_without_connections(&mut self, mut distance_to_move: u32) {
         // This helper models belt motion when neither input nor output connections participate.
         // It consumes leading empty space first, then repeatedly merges the head group with the
@@ -663,15 +749,11 @@ impl Belt {
         }
 
         // First, burn any empty slots at the belt head. No stacks move until the gap is gone.
-        if distance_to_move <= self.empty_space_front {
-            self.empty_space_front -= distance_to_move;
-            self.empty_space_back += distance_to_move;
+        let (remaining, _) = self.consume_front_gap(distance_to_move);
+        if remaining == 0 {
             return;
         }
-
-        distance_to_move -= self.empty_space_front;
-        self.empty_space_back += self.empty_space_front;
-        self.empty_space_front = 0;
+        distance_to_move = remaining;
 
         if self.items.is_empty() {
             return;
@@ -728,44 +810,34 @@ impl Belt {
                 if remaining == 0 {
                     // Entire neighbor collapsed into the head stack; rewrite metadata to
                     // describe the new single group that now spans the gap we just closed.
-                    for idx in group_start..=group_tail_index {
-                        let item = &mut self.items[idx];
-                        item.group_size = group_size;
-                        if idx < group_tail_index {
-                            item.next_item_dist = Some(0);
-                        } else {
-                            item.next_item_dist = tail_next_dist;
-                        }
-                    }
+                    self.update_group_metadata(
+                        group_start,
+                        group_tail_index,
+                        group_size,
+                        Some(tail_next_dist),
+                    );
                 } else {
+                    // The first item grows to include the surviving trailing stacks.
                     let new_tail_index = next_group_start + remaining as usize - 1;
                     let new_group_size = group_size + remaining;
-                    for idx in group_start..=new_tail_index {
-                        // The first item grows to include the surviving trailing stacks, while
-                        // the trailing items remain individual belt slots.
-                        let item = &mut self.items[idx];
-                        item.group_size = new_group_size;
-                        if idx < new_tail_index {
-                            item.next_item_dist = Some(0);
-                        } else {
-                            item.next_item_dist = tail_next_dist;
-                        }
-                    }
+                    self.update_group_metadata(
+                        group_start,
+                        new_tail_index,
+                        new_group_size,
+                        Some(tail_next_dist),
+                    );
                 }
             } else {
+                // Different stack types: we only shrink the distance between the two groups.
+                // Every slot now belongs to one larger group so the head continues marching.
                 let new_tail_index = next_group_tail;
                 let new_group_size = group_size + next_group_size;
-                for idx in group_start..=new_tail_index {
-                    // Different stack types: we only shrink the distance between the two groups.
-                    // Every slot now belongs to one larger group so the head continues marching.
-                    let item = &mut self.items[idx];
-                    item.group_size = new_group_size;
-                    if idx < new_tail_index {
-                        item.next_item_dist = Some(0);
-                    } else {
-                        item.next_item_dist = tail_next_dist;
-                    }
-                }
+                self.update_group_metadata(
+                    group_start,
+                    new_tail_index,
+                    new_group_size,
+                    Some(tail_next_dist),
+                );
             }
         }
     }
@@ -824,11 +896,9 @@ impl Belt {
         }
 
         let group_head_index = self.items.len() - tail_group_size as usize;
+        let group_tail_index = self.items.len() - 1;
         let new_group_size = tail_group_size + 1;
-        for idx in group_head_index..self.items.len() {
-            let item = &mut self.items[idx];
-            item.group_size = new_group_size;
-        }
+        self.update_group_metadata(group_head_index, group_tail_index, new_group_size, None);
 
         self.items.push_back(BeltItem {
             stack,
@@ -924,6 +994,35 @@ impl Belt {
         }
     }
 
+    /// Classify belt for batch execution based on state and endpoint availability.
+    ///
+    /// This is the core classification logic shared by batch and single classification.
+    pub fn classify(&self, has_input: bool, has_output: bool) -> BeltBatchClassification {
+        match self.basic_state() {
+            BeltBasicState::Empty => {
+                if has_input {
+                    BeltBatchClassification::EmptyWithInput
+                } else {
+                    BeltBatchClassification::EmptyNoInput
+                }
+            }
+            BeltBasicState::HasItems => {
+                if has_input || has_output {
+                    BeltBatchClassification::NeedsEndpointRun
+                } else {
+                    BeltBatchClassification::CanAdvanceInternal
+                }
+            }
+            BeltBasicState::ItemAtFront => {
+                if has_output {
+                    BeltBatchClassification::NeedsOutputDrain
+                } else {
+                    BeltBatchClassification::StalledNoOutput
+                }
+            }
+        }
+    }
+
     /// Advance belt without any endpoint interaction.
     /// Returns sleep state result for the caller to apply.
     ///
@@ -932,26 +1031,10 @@ impl Belt {
     ///
     /// Returns an absolute wake_at_tick (current_tick + relative ticks).
     pub fn advance_internal(&mut self, ticks: Ticks, current_tick: Ticks) -> BeltAdvanceResult {
-        // Track state before
-        let had_front_item = self.peek_front_stack().is_some();
-        let had_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        // Advance items internally
+        let snapshot = BeltStateSnapshot::capture(self);
         let distance = (ticks as u32) * self.speed;
         self.advance_without_connections(distance);
-
-        // Track state after
-        let has_front_item = self.peek_front_stack().is_some();
-        let has_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        // Compute next wake time (absolute)
-        let wake_at_tick = self.compute_next_wake(current_tick);
-
-        BeltAdvanceResult {
-            wake_at_tick,
-            item_newly_at_front: !had_front_item && has_front_item,
-            space_newly_at_back: !had_back_space && has_back_space,
-        }
+        snapshot.into_advance_result(self, current_tick)
     }
 
     /// Fast-path advance for freely-flowing belts.
@@ -972,11 +1055,8 @@ impl Belt {
         ticks: Ticks,
         current_tick: Ticks,
     ) -> BeltAdvanceResult {
+        let snapshot = BeltStateSnapshot::capture(self);
         let distance = (ticks as u32) * self.speed;
-
-        // Track state before
-        let had_front_item = self.empty_space_front == 0 && !self.items.is_empty();
-        let had_back_space = self.empty_space_back >= ITEM_SIZE;
 
         // Fast-path: just update the two integers (no group collision possible)
         debug_assert!(
@@ -986,18 +1066,7 @@ impl Belt {
         self.empty_space_front -= distance;
         self.empty_space_back += distance;
 
-        // Track state after
-        let has_front_item = self.empty_space_front == 0 && !self.items.is_empty();
-        let has_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        // Compute next wake time
-        let wake_at_tick = self.compute_next_wake(current_tick);
-
-        BeltAdvanceResult {
-            wake_at_tick,
-            item_newly_at_front: !had_front_item && has_front_item,
-            space_newly_at_back: !had_back_space && has_back_space,
-        }
+        snapshot.into_advance_result(self, current_tick)
     }
 
     /// Compute next absolute wake tick based on current belt state.
@@ -1024,29 +1093,9 @@ impl Belt {
         endpoints: BeltEndpoints<'_>,
         current_tick: Ticks,
     ) -> BeltRunResult {
-        // Track state before running for event detection
-        let had_front_item = self.peek_front_stack().is_some();
-        let had_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        // Run normal belt logic
+        let snapshot = BeltStateSnapshot::capture(self);
         let transferred = self.run_with_endpoints(ticks, endpoints);
-
-        // Detect state changes
-        let has_front_item = self.peek_front_stack().is_some();
-        let has_back_space = self.empty_space_back >= ITEM_SIZE;
-
-        let item_newly_at_front = !had_front_item && has_front_item;
-        let space_newly_at_back = !had_back_space && has_back_space;
-
-        // Calculate next wake time (absolute)
-        let wake_at_tick = self.compute_next_wake(current_tick);
-
-        BeltRunResult {
-            transferred,
-            wake_at_tick,
-            item_newly_at_front,
-            space_newly_at_back,
-        }
+        snapshot.into_run_result(self, current_tick, transferred)
     }
 
     /// Returns an iterator over the belt items as (stack, next_item_dist, group_size) tuples.
@@ -2183,30 +2232,14 @@ impl BeltSleepArrays {
             let has_input = has_input_fn(bid);
             let has_output = has_output_fn(bid);
 
-            match belt.basic_state() {
-                BeltBasicState::Empty => {
-                    if has_input {
-                        result.empty_with_input.push(bid);
-                    } else {
-                        result.empty_no_input.push(bid);
-                    }
-                }
-                BeltBasicState::HasItems => {
-                    if has_input || has_output {
-                        // Must run full endpoint path to handle both input and output connections
-                        result.needs_endpoint_run.push(bid);
-                    } else {
-                        // Items not at front yet, can advance internally
-                        result.can_advance.push(bid);
-                    }
-                }
-                BeltBasicState::ItemAtFront => {
-                    if has_output {
-                        result.needs_output.push(bid);
-                    } else {
-                        result.stalled.push(bid);
-                    }
-                }
+            match belt.classify(has_input, has_output) {
+                BeltBatchClassification::EmptyNoInput => result.empty_no_input.push(bid),
+                BeltBatchClassification::EmptyWithInput => result.empty_with_input.push(bid),
+                BeltBatchClassification::CanAdvanceInternal => result.can_advance.push(bid),
+                BeltBatchClassification::NeedsEndpointRun => result.needs_endpoint_run.push(bid),
+                BeltBatchClassification::NeedsOutputDrain => result.needs_output.push(bid),
+                BeltBatchClassification::StalledNoOutput => result.stalled.push(bid),
+                BeltBatchClassification::NeedsScalar => result.scalar.push(bid),
             }
         }
 
@@ -2227,35 +2260,10 @@ impl BeltSleepArrays {
         has_output: bool,
         is_batchable: bool,
     ) -> BeltBatchClassification {
-        use BeltBatchClassification::*;
-
         if !is_batchable {
-            return NeedsScalar;
+            return BeltBatchClassification::NeedsScalar;
         }
-
-        match belt.basic_state() {
-            BeltBasicState::Empty => {
-                if has_input {
-                    EmptyWithInput
-                } else {
-                    EmptyNoInput
-                }
-            }
-            BeltBasicState::HasItems => {
-                if has_input || has_output {
-                    NeedsEndpointRun
-                } else {
-                    CanAdvanceInternal
-                }
-            }
-            BeltBasicState::ItemAtFront => {
-                if has_output {
-                    NeedsOutputDrain
-                } else {
-                    StalledNoOutput
-                }
-            }
-        }
+        belt.classify(has_input, has_output)
     }
 
     /// Apply batch results from belt advancement.
