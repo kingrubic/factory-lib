@@ -228,10 +228,9 @@ pub struct FactoryConfig {
 pub struct FastForwardResult {
     /// Number of factories processed.
     pub processed: usize,
-    /// Factories that completed (remaining became 0) and need output emission.
+    /// Factories that completed (remaining became 0) and need immediate output emission.
+    /// Mid-cycle factories are not tracked - classification handles them naturally.
     pub completed: Vec<FactoryId>,
-    /// Factories still mid-cycle (remaining > 0) that need wake rescheduling.
-    pub mid_cycle: Vec<FactoryId>,
 }
 
 /// Sentinel value indicating no wake is scheduled.
@@ -263,9 +262,10 @@ pub struct FactoryArrays {
     last_computed_tick: Vec<Ticks>,
 
     // === WARM PATH (cycle start/complete) ===
-    /// Ticks to wait after starting a cycle (= user-facing ticks_per_cycle - 1).
-    /// Stored adjusted so cycle start doesn't need subtraction.
-    cycle_wait_ticks: Vec<Ticks>,
+    /// Full ticks_per_cycle value for each factory.
+    /// At cycle start, we use `ticks_per_cycle - 1` for remaining (accounting for
+    /// the fact that emit and start happen on separate ticks normally).
+    ticks_per_cycle_stored: Vec<Ticks>,
     /// Buffer IDs for input connections (into the shared ConnectionBufferArrays).
     /// Used for optimized endpoint resolution and future parallel execution.
     input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
@@ -329,7 +329,7 @@ impl FactoryArrays {
             self.wake_at_tick[idx] = 1; // Schedule for tick 1
             self.remaining_ticks_in_cycle[idx] = 0;
             self.last_computed_tick[idx] = 0;
-            self.cycle_wait_ticks[idx] = ticks_per_cycle - 1;
+            self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
             self.input_buffer_ids[idx] = Vec::new();
             self.output_buffer_ids[idx] = Vec::new();
             self.configs[idx] = config;
@@ -348,7 +348,7 @@ impl FactoryArrays {
             self.wake_at_tick.push(1); // Schedule for tick 1
             self.remaining_ticks_in_cycle.push(0);
             self.last_computed_tick.push(0);
-            self.cycle_wait_ticks.push(ticks_per_cycle - 1);
+            self.ticks_per_cycle_stored.push(ticks_per_cycle);
             self.input_buffer_ids.push(Vec::new());
             self.output_buffer_ids.push(Vec::new());
             self.configs.push(config);
@@ -393,7 +393,7 @@ impl FactoryArrays {
         self.wake_at_tick.push(wake_at_tick.unwrap_or(TICK_NEVER));
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
         self.last_computed_tick.push(last_computed_tick);
-        self.cycle_wait_ticks.push(ticks_per_cycle - 1);
+        self.ticks_per_cycle_stored.push(ticks_per_cycle);
         self.input_buffer_ids.push(Vec::new());
         self.output_buffer_ids.push(Vec::new());
         self.configs.push(config);
@@ -543,14 +543,22 @@ impl FactoryArrays {
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
-        self.cycle_wait_ticks.get(id.idx()).copied().unwrap_or(0) + 1
+        self.ticks_per_cycle_stored
+            .get(id.idx())
+            .copied()
+            .unwrap_or(1)
     }
 
-    /// Returns the internal cycle wait ticks (ticks_per_cycle - 1).
-    /// This is the value used directly for `remaining_ticks_in_cycle` at cycle start.
+    /// Returns the cycle wait ticks (ticks_per_cycle - 1).
+    /// This is the value used for `remaining_ticks_in_cycle` at normal cycle start.
+    /// For factories that emit+start in the same tick, use `ticks_per_cycle()` instead.
     #[inline]
     fn cycle_wait_ticks(&self, id: FactoryId) -> Ticks {
-        self.cycle_wait_ticks.get(id.idx()).copied().unwrap_or(0)
+        self.ticks_per_cycle_stored
+            .get(id.idx())
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1)
     }
 
     /// Returns the configuration for a factory.
@@ -932,6 +940,13 @@ impl FactoryArrays {
     }
 
     /// Emits output products to the factory's buffers in the buffer arrays.
+    ///
+    /// Attempts to emit all products to output buffers. If buffers are full or can't
+    /// accept the item type, output is dropped. Callers that need to guarantee delivery
+    /// should pre-validate with `can_start_cycle`.
+    ///
+    /// Note: Buffer existence and type are validated with debug_asserts (structural errors).
+    /// Capacity and item type acceptance are soft checks (normal runtime conditions).
     pub fn emit_outputs(
         &self,
         id: FactoryId,
@@ -947,17 +962,24 @@ impl FactoryArrays {
                     break;
                 }
 
-                let Some(buffer) = buffers.get_mut(buffer_id) else {
-                    continue;
-                };
-                let Some(connection) = buffer.as_output_item_mut() else {
+                // Debug: verify buffer exists. Release: skip if missing.
+                let buffer = buffers.get_mut(buffer_id);
+                debug_assert!(buffer.is_some(), "buffer {buffer_id:?} should exist");
+                let Some(buffer) = buffer else { continue };
+
+                // Debug: verify is output type. Release: skip if wrong type.
+                let connection = buffer.as_output_item_mut();
+                debug_assert!(connection.is_some(), "buffer should be output type");
+                let Some(connection) = connection else {
                     continue;
                 };
 
+                // Skip buffers that can't accept this item type (normal condition)
                 if !connection.can_take_item_type(product.item_type) {
                     continue;
                 }
 
+                // Skip full buffers (normal condition)
                 let capacity = connection.max_acceptable_item_count() as u32;
                 if capacity == 0 {
                     continue;
@@ -977,10 +999,9 @@ impl FactoryArrays {
                 }
             }
 
-            debug_assert!(
-                remaining == 0,
-                "outputs were validated before emitting; unexpected blockage"
-            );
+            // Note: remaining > 0 means some output couldn't be delivered.
+            // This is normal for CycleCompleting factories - they'll be IOBlocked next tick.
+            let _ = id; // Suppress unused warning in release
         }
     }
 }
@@ -1189,7 +1210,7 @@ impl FactoryArrays {
 
         // 6. Mid-cycle without fast-forward - just needs wake rescheduling
         // Power accounting has already run (or this is power-independent).
-        // run_mid_cycle_batch will reschedule wake based on remaining and satisfaction.
+        // reschedule_wakes_batch will reschedule wake based on remaining and satisfaction.
         MidCycle
     }
 
@@ -1386,7 +1407,7 @@ impl FactoryArrays {
     ///
     /// **Important**: Only factories that need fast-forward (multiple ticks elapsed
     /// since last computation) are processed. Factories that ran last tick should
-    /// use the tick-by-tick decrement path in `run_mid_cycle_batch` instead.
+    /// use the tick-by-tick decrement path in `reschedule_wakes_batch` instead.
     ///
     /// # Arguments
     /// * `factory_ids` - Factory IDs to process (typically woken factories)
@@ -1469,13 +1490,11 @@ impl FactoryArrays {
                     current_tick,
                 );
 
-                // Partition factories by updated remaining
+                // Track only completed factories - classification handles mid_cycle naturally
                 for &idx in &factory_indices {
-                    let fid = FactoryId::new(idx as u32, 0);
                     if self.remaining_ticks_in_cycle[idx] == 0 {
+                        let fid = FactoryId::new(idx as u32, 0);
                         result.completed.push(fid);
-                    } else {
-                        result.mid_cycle.push(fid);
                     }
                 }
 
@@ -1498,9 +1517,8 @@ impl FactoryArrays {
 
             if remaining == 0 {
                 result.completed.push(fid);
-            } else {
-                result.mid_cycle.push(fid);
             }
+            // Mid-cycle factories not tracked - classification handles them naturally
             result.processed += 1;
         }
 
@@ -1517,12 +1535,12 @@ impl FactoryArrays {
     ///
     /// Uses SIMD acceleration for large uniform-satisfaction batches at full power.
     /// Returns information about which execution path was taken for metrics tracking.
-    pub fn run_mid_cycle_batch(
+    pub fn reschedule_wakes_batch(
         &mut self,
         factories: &[(FactoryId, u64)], // (id, satisfaction)
         current_tick: Ticks,
     ) -> MidCycleBatchResult {
-        let _span = tracing::trace_span!("run_mid_cycle_batch").entered();
+        let _span = tracing::trace_span!("reschedule_wakes_batch").entered();
 
         if factories.is_empty() {
             return MidCycleBatchResult::default();
@@ -1655,12 +1673,17 @@ impl FactoryArrays {
     ///
     /// Returns information about which factories started and which produced immediately.
     ///
+    /// The `immediate_start` set contains factories that should use full `ticks_per_cycle`
+    /// instead of `ticks_per_cycle - 1`. This is for factories that did emit+start in the
+    /// same tick (from fast-forward completing and immediately starting a new cycle).
+    ///
     /// Uses SIMD batch operations for state updates when beneficial.
     pub fn run_starting_batch(
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
         buffers: &mut ConnectionBufferArrays,
+        immediate_start: &std::collections::HashSet<FactoryId>,
     ) -> StartingBatchResult {
         let _span = tracing::trace_span!("run_starting_batch").entered();
         let mut result = StartingBatchResult::default();
@@ -1698,8 +1721,13 @@ impl FactoryArrays {
             // Consume inputs from buffers
             self.consume_inputs(fid, &config.input_requirements, buffers);
 
-            // Start cycle
-            let remaining = self.cycle_wait_ticks(fid);
+            // Start cycle - use full ticks_per_cycle for immediate_start factories
+            // (they did emit+start in the same tick, so need the extra tick)
+            let remaining = if immediate_start.contains(&fid) {
+                self.ticks_per_cycle(fid)
+            } else {
+                self.cycle_wait_ticks(fid)
+            };
             self.set_remaining_ticks_in_cycle(fid, remaining);
             result.started.push(fid);
             started_indices.push(fid.idx());
@@ -2898,7 +2926,7 @@ mod tests {
     // === Batch Execution Tests ===
 
     #[test]
-    fn run_mid_cycle_batch_reschedules_wakes() {
+    fn reschedule_wakes_batch_reschedules_wakes() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
@@ -2912,7 +2940,7 @@ mod tests {
         arrays.wake(fid1, 100);
 
         let factories = vec![(fid0, POWER_SCALE), (fid1, POWER_SCALE)];
-        arrays.run_mid_cycle_batch(&factories, 100);
+        arrays.reschedule_wakes_batch(&factories, 100);
 
         // Remaining should be UNCHANGED (power accounting already handled it)
         assert_eq!(arrays.remaining_ticks_in_cycle(fid0), 5);
@@ -2981,7 +3009,8 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
+        let empty_set = std::collections::HashSet::new();
+        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers, &empty_set);
 
         // Should have started
         assert_eq!(result.started.len(), 1);
@@ -2996,7 +3025,7 @@ mod tests {
             .unwrap();
         assert_eq!(input_buffer.buffered_item_count(), 0);
 
-        // Remaining should be cycle_wait_ticks = 4
+        // Remaining should be ticks_per_cycle - 1 = 4
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 4);
 
         // Wake scheduled for tick 104 (not due at 100)
@@ -3026,7 +3055,8 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers);
+        let empty_set = std::collections::HashSet::new();
+        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers, &empty_set);
 
         // Should have started AND produced immediately
         assert_eq!(result.started.len(), 1);

@@ -11,8 +11,12 @@
 fail-fast = true
 # Number of retries for flaky tests (0 = no retries)
 retries = 0
+# Default timeout for tests (terminate after 2 seconds)
+slow-timeout = { period = "2s", terminate-after = 1 }
 
 [profile.ci]
 # CI profile: don't fail fast so we see all failures
 fail-fast = false
 retries = 0
+# Longer timeout for CI
+slow-timeout = { period = "8s", terminate-after = 1 }

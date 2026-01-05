@@ -1311,43 +1311,58 @@ impl Segment {
         }
         fast_forward_span.exit();
 
-        // Build set of factories already processed by fast-forward
-        let fast_forwarded_set: std::collections::HashSet<FactoryId> = ff_result
-            .completed
-            .iter()
-            .chain(ff_result.mid_cycle.iter())
-            .copied()
-            .collect();
+        // === Phase 0b: Immediately emit outputs for completed factories (if possible) ===
+        // Only emit if output space is available. Factories that can't emit will go
+        // through classification as IO blocked.
+        // Track which factories actually emitted for timing adjustment later.
+        let emit_span = tracing::trace_span!("immediate_emit").entered();
+        let mut actually_emitted: Vec<FactoryId> = Vec::new();
+        for &fid in &ff_result.completed {
+            if let Some(config) = self.factory_arrays.config(fid).cloned() {
+                // Check if outputs are available (can_start_cycle with empty inputs)
+                if self.factory_arrays.can_start_cycle(
+                    fid,
+                    &[], // No input check needed
+                    &config.output_products,
+                    &self.connection_buffers,
+                ) {
+                    self.factory_arrays.emit_outputs(
+                        fid,
+                        &config.output_products,
+                        &mut self.connection_buffers,
+                    );
+                    actually_emitted.push(fid);
+                }
+                // If outputs not available, factory will be classified as IO blocked
+            }
+        }
+        // Wake downstream belts for factories that actually emitted
+        {
+            let factory_to_downstream = &self.factory_to_downstream_belts;
+            let belt_sleep = &mut self.belt_sleep_arrays;
+            let metrics = &mut self.batch_metrics;
+            let next_tick = current_tick + 1;
+            for &fid in &actually_emitted {
+                if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                    for &belt in belts {
+                        belt_sleep.wake(belt, next_tick);
+                        metrics.wake_events_emitted += 1;
+                    }
+                }
+            }
+        }
+        emit_span.exit();
 
-        // Filter out factories already processed by fast-forward
-        let factories_to_classify: Vec<FactoryId> = due_factories
-            .iter()
-            .copied()
-            .filter(|fid| !fast_forwarded_set.contains(fid))
-            .collect();
-
-        // === Phase 1: Classify using FactoryArrays::classify_batch() ===
+        // === Phase 1: Classify ALL due factories (no exclusion needed) ===
+        // Since we emitted immediately above, remaining = 0 now means "ready to start"
         let classify_factories_span = tracing::trace_span!("classify_factories").entered();
-        let mut classified = self.factory_arrays.classify_batch(
-            &factories_to_classify,
+        let classified = self.factory_arrays.classify_batch(
+            &due_factories,
             current_tick,
             |fid| self.factory_satisfaction(fid),
             &self.connection_buffers,
         );
         classify_factories_span.exit();
-
-        // Add factories that completed via fast-forward to the completing batch.
-        // These factories had remaining > 0 before fast-forward, so they need output emission.
-        classified
-            .completing
-            .extend(ff_result.completed.iter().copied());
-
-        // Mid-cycle factories from fast-forward need wake rescheduling.
-        // Look up satisfaction for each factory.
-        for &fid in &ff_result.mid_cycle {
-            let satisfaction = self.factory_satisfaction(fid);
-            classified.mid_cycle.push((fid, satisfaction));
-        }
 
         // Record metrics
         self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
@@ -1374,10 +1389,10 @@ impl Segment {
         // 1. No power → these factories will wake when power is available
         //    (handled by wake_factories_on_network when power is restored)
 
-        // 2. Mid-cycle unblocked → batch decrement via FactoryArrays::run_mid_cycle_batch()
+        // 2. Mid-cycle unblocked → batch reschedule via FactoryArrays::reschedule_wakes_batch()
         let mid_cycle_result = self
             .factory_arrays
-            .run_mid_cycle_batch(&classified.mid_cycle, current_tick);
+            .reschedule_wakes_batch(&classified.mid_cycle, current_tick);
 
         // Record SIMD path metrics
         if mid_cycle_result.simd_uniform {
@@ -1402,10 +1417,14 @@ impl Segment {
         );
 
         // 4. Cycle starting → batch input consumption via FactoryArrays::run_starting_batch()
+        // Pass actually_emitted set so factories that did emit+start same tick use full ticks_per_cycle
+        let immediate_start_set: std::collections::HashSet<FactoryId> =
+            actually_emitted.iter().copied().collect();
         let starting_result = self.factory_arrays.run_starting_batch(
             &classified.starting,
             current_tick,
             &mut self.connection_buffers,
+            &immediate_start_set,
         );
 
         // 4b. Report power capacity online for fuel generators that started
@@ -1426,20 +1445,29 @@ impl Segment {
         // Schedule wakes for next tick (deferred wakes only)
         let next_tick = current_tick + 1;
         let wake_downstream_span = tracing::trace_span!("wake_downstream_belts").entered();
+
+        // Split borrows to avoid .to_vec() allocation
+        let factory_to_downstream = &self.factory_to_downstream_belts;
+        let factory_to_upstream = &self.factory_to_upstream_belts;
+        let belt_sleep = &mut self.belt_sleep_arrays;
+        let metrics = &mut self.batch_metrics;
+
         for fid in completing_factories {
-            let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
-            for downstream_belt in downstream_belts {
-                self.belt_sleep_arrays.wake(downstream_belt, next_tick);
-                self.batch_metrics.wake_events_emitted += 1;
+            if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                for &belt in belts {
+                    belt_sleep.wake(belt, next_tick);
+                    metrics.wake_events_emitted += 1;
+                }
             }
         }
 
         // Wake downstream belts for immediate outputs from 1-tick starts
         for fid in starting_result.produced_immediate {
-            let downstream_belts: Vec<BeltId> = self.factory_downstream_belts(fid).to_vec();
-            for downstream_belt in downstream_belts {
-                self.belt_sleep_arrays.wake(downstream_belt, next_tick);
-                self.batch_metrics.wake_events_emitted += 1;
+            if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                for &belt in belts {
+                    belt_sleep.wake(belt, next_tick);
+                    metrics.wake_events_emitted += 1;
+                }
             }
         }
         wake_downstream_span.exit();
@@ -1447,10 +1475,11 @@ impl Segment {
         // Wake upstream belts for factories that started (may pull more items)
         let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
         for fid in &starting_result.started {
-            let upstream_belts: Vec<BeltId> = self.factory_upstream_belts(*fid).to_vec();
-            for upstream_belt in upstream_belts {
-                self.belt_sleep_arrays.wake(upstream_belt, next_tick);
-                self.batch_metrics.wake_events_emitted += 1;
+            if let Some(belts) = factory_to_upstream.get(fid.idx()) {
+                for &belt in belts {
+                    belt_sleep.wake(belt, next_tick);
+                    metrics.wake_events_emitted += 1;
+                }
             }
         }
         wake_upstream_span.exit();
@@ -1598,22 +1627,6 @@ impl Segment {
                 self.run_belt_scalar(belt_id, current_tick, 0);
             }
         }
-    }
-
-    /// Get downstream belts from a factory (O(1) lookup via precomputed index).
-    fn factory_downstream_belts(&self, factory_id: FactoryId) -> &[BeltId] {
-        self.factory_to_downstream_belts
-            .get(factory_id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Get upstream belts to a factory (O(1) lookup via precomputed index).
-    fn factory_upstream_belts(&self, factory_id: FactoryId) -> &[BeltId] {
-        self.factory_to_upstream_belts
-            .get(factory_id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
     }
 
     // =========================================================================
