@@ -3,7 +3,6 @@
 //! Contains the World orchestrator and Segment struct, which both
 //! client and server execute identically for deterministic simulation.
 
-pub mod compiled_segment;
 pub mod graph;
 pub mod mutation;
 mod orchestrator;

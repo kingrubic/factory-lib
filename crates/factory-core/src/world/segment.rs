@@ -58,11 +58,6 @@ pub struct Segment {
     /// Pending logistics requests for rejection handling.
     pending_requests: HashMap<RequestId, PendingRequest>,
 
-    // === Compiled Execution (Mega-Factory Mode) ===
-    /// Compiled segment state (when segment is compiled into mega-factory mode).
-    /// See [`compiled_segment`](super::compiled_segment) for compilation methods.
-    pub(super) compiled_state: Option<crate::execution::CompiledSegmentState>,
-
     // === Batch Execution ===
     /// Pre-computed batch schedule for grouping independent components.
     /// Rebuilt when topology changes (alongside execution_order).
@@ -199,8 +194,6 @@ impl Segment {
             station_arrays: SegmentStationArrays::new(),
             drone_queues: DroneQueues::new(),
             pending_requests: HashMap::new(),
-            // Compiled execution (not compiled by default)
-            compiled_state: None,
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
@@ -841,32 +834,6 @@ impl Segment {
     /// online/offline transitions atomically during execution.
     pub fn run(&mut self, networks: &[&PowerNetwork]) {
         let _span = trace_span!("segment_run", segment_id = self.id.0).entered();
-
-        // Check compilation state and dispatch accordingly
-        if let Some(ref compiled) = self.compiled_state {
-            if compiled.needs_decompilation() {
-                // Soft mode: decompile and fall through to interpreted execution
-                self.compiled_state = None;
-            } else if compiled.is_interrupted() {
-                // Hard mode: check if resumption conditions are now satisfied
-                if self.check_resumption_conditions() {
-                    // Resume compiled execution
-                    if let Some(ref mut compiled) = self.compiled_state {
-                        compiled.resume();
-                    }
-                    self.run_compiled(networks);
-                    return;
-                }
-                // Still interrupted, skip execution
-                return;
-            } else if compiled.is_running() {
-                // Compiled mode: run compiled execution
-                self.run_compiled(networks);
-                return;
-            }
-        }
-
-        // Fall through to interpreted execution
         self.run_interpreted(networks);
     }
 
@@ -942,49 +909,6 @@ impl Segment {
                 &due_router_set,
             );
         }
-    }
-
-    /// Collect all factory, belt, and router IDs in a layer as HashSets.
-    ///
-    /// Used by compiled execution to run all layer components unconditionally.
-    pub(super) fn collect_layer_components(
-        &self,
-        layer_idx: usize,
-    ) -> (
-        std::collections::HashSet<FactoryId>,
-        std::collections::HashSet<BeltId>,
-        std::collections::HashSet<RouterId>,
-    ) {
-        let layer = match self.batch_schedule.layers.get(layer_idx) {
-            Some(l) => l,
-            None => {
-                return (
-                    std::collections::HashSet::new(),
-                    std::collections::HashSet::new(),
-                    std::collections::HashSet::new(),
-                );
-            }
-        };
-
-        let factories: std::collections::HashSet<FactoryId> = layer
-            .factory_batches
-            .iter()
-            .flat_map(|b| b.ids.iter().copied())
-            .collect();
-
-        let belts: std::collections::HashSet<BeltId> = layer
-            .belt_batches
-            .iter()
-            .flat_map(|b| b.ids.iter().copied())
-            .collect();
-
-        let routers: std::collections::HashSet<RouterId> = layer
-            .router_batches
-            .iter()
-            .flat_map(|b| b.ids.iter().copied())
-            .collect();
-
-        (factories, belts, routers)
     }
 
     /// Execute all components in a single layer using stable step order.

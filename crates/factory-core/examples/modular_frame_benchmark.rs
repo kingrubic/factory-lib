@@ -19,7 +19,6 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::execution::CompilationMode;
 use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::utils::SegmentBuilder;
 use factory_core::utils::builders::FactoryBuilder;
@@ -53,15 +52,10 @@ const MF_ASSEMBLERS_PER_SEGMENT: usize = 30;
 
 // === Configuration ===
 
-/// Warmup ticks before compilation (run interpreted first to fill pipelines).
-/// Pipeline has 6 stages × 30 tick belt transit = 180 ticks minimum for full fill.
-const COMPILE_WARMUP_TICKS: u64 = 200;
-
 struct BenchmarkConfig {
     scale_divisor: usize,
     num_ticks: u64,
     thread_count: usize,
-    compile_segments: bool,
 }
 
 impl Default for BenchmarkConfig {
@@ -70,7 +64,6 @@ impl Default for BenchmarkConfig {
             scale_divisor: 10, // 1/10 scale by default
             num_ticks: 1000,
             thread_count: 4,
-            compile_segments: false,
         }
     }
 }
@@ -111,9 +104,6 @@ fn parse_args() -> BenchmarkConfig {
                     config.thread_count = args[i].parse().unwrap_or(config.thread_count);
                 }
             }
-            "--compile" | "-c" => {
-                config.compile_segments = true;
-            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -135,11 +125,6 @@ fn print_help() {
     eprintln!("    -s, --scale <N>    Scale divisor (default: 10, 1=full ~41k factories, max 30)");
     eprintln!("    -t, --ticks <N>    Simulation duration in ticks (default: 1000)");
     eprintln!("    -j, --threads <N>  Worker threads (default: 4)");
-    eprintln!("    -c, --compile      Use compiled segment execution (mega-factory mode)");
-    eprintln!(
-        "                       Runs {} tick warmup first to fill pipelines",
-        COMPILE_WARMUP_TICKS
-    );
     eprintln!("    -h, --help         Print help");
     eprintln!();
     eprintln!("PRODUCTION CHAIN:");
@@ -555,12 +540,6 @@ fn main() {
         miners + smelters + plate_const + rod_const + screw_const + rip_assemblers + mf_assemblers;
     let total_factories = factories_per_segment * NUM_SEGMENTS;
 
-    let mode_str = if config.compile_segments {
-        format!("compiled ({} tick warmup)", COMPILE_WARMUP_TICKS)
-    } else {
-        "interpreted".to_string()
-    };
-
     eprintln!("Modular Frame Benchmark");
     eprintln!("=======================");
     eprintln!("Segments: {} (independent)", NUM_SEGMENTS);
@@ -571,7 +550,6 @@ fn main() {
     eprintln!("Total Factories: {}", total_factories);
     eprintln!("Ticks: {}", config.num_ticks);
     eprintln!("Threads: {}", config.thread_count);
-    eprintln!("Execution: {}", mode_str);
     eprintln!();
     eprintln!("Per-Segment Factories:");
     eprintln!("  Miners: {}", miners);
@@ -589,7 +567,7 @@ fn main() {
     // Create power network
     let network_id = world.add_power_network(create_power_network(total_factories));
 
-    // Build and add segments (compile after warmup if needed)
+    // Build and add segments
     let mut segment_ids = Vec::new();
 
     for i in 0..NUM_SEGMENTS {
@@ -598,61 +576,12 @@ fn main() {
         segment_ids.push(seg_id);
     }
 
+    eprintln!("World built.");
+
     let start = Instant::now();
 
-    // Warmup phase: run interpreted to fill pipelines, then compile
-    if config.compile_segments {
-        eprintln!(
-            "World built. Warming up for {} ticks (interpreted)...",
-            COMPILE_WARMUP_TICKS
-        );
-        for _ in 0..COMPILE_WARMUP_TICKS {
-            world.run();
-        }
-
-        // Now compile segments
-        eprintln!("Compiling segments...");
-        for (i, &seg_id) in segment_ids.iter().enumerate() {
-            if let Some(seg) = world.segment(seg_id) {
-                let mut guard = seg.lock().unwrap();
-                if let Err(e) = guard.compile(CompilationMode::Soft) {
-                    eprintln!("Failed to compile segment {} after warmup: {:?}", i, e);
-                    std::process::exit(1);
-                }
-
-                // Debug: print compiled state info for first segment
-                if i == 0
-                    && let Some(compiled) = guard.compiled_state()
-                {
-                    eprintln!("Compiled segment 0:");
-                    eprintln!("  Source factories: {}", compiled.source_factory_ids.len());
-                    eprintln!("  Exit factories: {}", compiled.exit_factory_ids.len());
-                    eprintln!(
-                        "  Entry zone layers: 0..{} ({} layers)",
-                        compiled.entry_zone_end, compiled.entry_zone_end
-                    );
-                    eprintln!(
-                        "  Exit zone layers: {}..{} ({} layers)",
-                        compiled.exit_zone_start,
-                        guard.batch_schedule().layers.len(),
-                        guard.batch_schedule().layers.len() - compiled.exit_zone_start
-                    );
-                    eprintln!("  Total layers: {}", guard.batch_schedule().layers.len());
-                }
-            }
-        }
-    } else {
-        eprintln!("World built.");
-    }
-
-    let remaining_ticks = if config.compile_segments {
-        config.num_ticks.saturating_sub(COMPILE_WARMUP_TICKS)
-    } else {
-        config.num_ticks
-    };
-
-    eprintln!("Running {} ticks...", remaining_ticks);
-    for _ in 0..remaining_ticks {
+    eprintln!("Running {} ticks...", config.num_ticks);
+    for _ in 0..config.num_ticks {
         world.run();
     }
 
@@ -666,19 +595,10 @@ fn main() {
     // That's 7 stages with 10 ticks each = 70 ticks minimum, plus belt transit time
     let min_ticks_for_output = 200;
     if config.num_ticks >= min_ticks_for_output && stats.total_mf_produced == 0 {
-        if config.compile_segments {
-            eprintln!(
-                "Note: Compiled mode skips belt/edge processing, so items don't flow to storage."
-            );
-            eprintln!(
-                "      This benchmark demonstrates compilation, not end-to-end production flow."
-            );
-        } else {
-            eprintln!(
-                "Warning: No Modular Frames produced after {} ticks. Check factory configuration.",
-                config.num_ticks
-            );
-        }
+        eprintln!(
+            "Warning: No Modular Frames produced after {} ticks. Check factory configuration.",
+            config.num_ticks
+        );
     }
 
     eprintln!();

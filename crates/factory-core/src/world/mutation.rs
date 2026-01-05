@@ -259,8 +259,6 @@ pub struct CommitResult {
     pub router_id_map: HashMap<PendingRouterId, RouterId>,
     /// Mapping from pending belt IDs to actual belt IDs.
     pub belt_id_map: HashMap<PendingBeltId, BeltId>,
-    /// Whether the segment was decompiled before mutation.
-    pub was_decompiled: bool,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
@@ -711,12 +709,6 @@ impl<'a> SegmentMutation<'a> {
         let mut result = CommitResult::default();
         let segment = self.segment;
         let pending = self.pending;
-
-        // Auto-decompile if the segment is compiled
-        if segment.is_compiled() {
-            segment.decompile();
-            result.was_decompiled = true;
-        }
 
         // Phase 1: Apply all additions (order matters for pending ID resolution)
         // Collect operations by type for ordered processing
@@ -1373,6 +1365,5 @@ mod tests {
         let result = mutation.commit().unwrap();
         assert!(result.factory_id_map.is_empty());
         assert!(result.storage_id_map.is_empty());
-        assert!(!result.was_decompiled);
     }
 }

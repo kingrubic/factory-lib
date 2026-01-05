@@ -5,15 +5,12 @@
 //! - **Wave-based execution**: Cross-segment dependencies and parallel wave
 //!   computation via `SegmentDependencyGraph`.
 //! - **Thread pool**: Thread count configuration via `ThreadPool`.
-//! - **Compiled execution**: Replace per-tick component execution with
-//!   simplified edge-node execution for optimized segments.
 //! - **Batch execution**: Group independent components for cache-efficient
 //!   execution via `BatchSchedule` and topological layers.
 //! - **Batch operations**: Scalar batch operations for array manipulation.
 
 mod batch;
 mod batch_ops;
-mod compiled;
 mod lazy;
 mod thread_pool;
 mod waves;
@@ -28,11 +25,6 @@ pub use batch::{
 pub use batch_ops::{
     batch_check_zero, batch_clear_scheduled_wake, batch_decrement_remaining, batch_mark_computed,
     batch_schedule_wake,
-};
-
-// Compiled segment execution
-pub use compiled::{
-    CompilationMode, CompiledExecutionState, CompiledSegmentState, InterruptionReason,
 };
 
 // Lazy evaluation (sleep/wake system)
