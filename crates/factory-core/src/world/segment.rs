@@ -1888,15 +1888,10 @@ impl Segment {
     /// Process belt timed wakes using drain_due_belts.
     ///
     /// Returns belts with wake_at_tick <= current_tick.
-    /// Uses the wake wheel for O(k) performance in large segments.
+    /// Uses O(n) linear scan over belt sleep state.
     pub(super) fn process_belt_timed_wakes(&mut self) -> Vec<BeltId> {
         let _span = trace_span!("process_belt_timed_wakes").entered();
         let current_tick = self.current_tick;
-
-        // drain_due_belts returns belts due to wake
-        // Uses hybrid dispatch:
-        // - n < BELT_WAKE_LIST_THRESHOLD: O(n) SoA scan
-        // - n >= BELT_WAKE_LIST_THRESHOLD: O(k) wake wheel
         self.belt_sleep_arrays.drain_due_belts(current_tick)
     }
 

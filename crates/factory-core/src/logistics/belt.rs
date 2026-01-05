@@ -1972,80 +1972,6 @@ mod tests {
 // Belt Sleep Arrays (SoA storage for belt sleep/wake state)
 // =============================================================================
 
-// === Wake Wheel Constants ===
-const BELT_WHEEL_SIZE: usize = 4096; // Power of 2 for fast modulo
-const BELT_WHEEL_MASK: usize = BELT_WHEEL_SIZE - 1; // 4095, for & instead of %
-
-/// Threshold for switching from O(n) scan to wake wheel.
-/// Below this, direct SoA scan has better cache locality.
-pub const BELT_WAKE_LIST_THRESHOLD: usize = 1024;
-
-/// Timing wheel for O(1) scheduled wake management for belts.
-///
-/// Bucket index = tick & BELT_WHEEL_MASK.
-/// Stores (absolute_tick, id) to handle far-future wakes beyond wheel size.
-///
-/// The SoA `wake_at_tick` field remains the source of truth; the wheel is a
-/// secondary index for efficient per-tick scanning.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BeltWakeWheel {
-    buckets: Box<[Vec<(Ticks, BeltId)>; BELT_WHEEL_SIZE]>,
-}
-
-impl Default for BeltWakeWheel {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BeltWakeWheel {
-    /// Creates a new empty wake wheel.
-    pub fn new() -> Self {
-        // Initialize with empty vectors
-        let buckets: Vec<Vec<(Ticks, BeltId)>> = (0..BELT_WHEEL_SIZE).map(|_| Vec::new()).collect();
-        Self {
-            buckets: buckets.try_into().unwrap_or_else(|_| {
-                // Fallback: create boxed array manually
-                Box::new(std::array::from_fn(|_| Vec::new()))
-            }),
-        }
-    }
-
-    /// Inserts a wake entry for the given tick and belt.
-    /// O(1) - just pushes to the appropriate bucket.
-    #[inline]
-    pub fn insert(&mut self, tick: Ticks, id: BeltId) {
-        let idx = (tick as usize) & BELT_WHEEL_MASK;
-        self.buckets[idx].push((tick, id));
-    }
-
-    /// Processes a bucket for the given tick.
-    ///
-    /// Returns entries where `stored_tick <= now` (due entries).
-    /// Entries where `stored_tick > now` (far-future) are kept in the bucket.
-    ///
-    /// The caller should filter the returned entries against the SoA
-    /// `wake_at_tick` field to handle stale/cancelled wakes.
-    pub fn process_bucket(&mut self, now: Ticks) -> Vec<(Ticks, BeltId)> {
-        let idx = (now as usize) & BELT_WHEEL_MASK;
-        let bucket = std::mem::take(&mut self.buckets[idx]);
-
-        // Partition: due entries vs far-future entries
-        let (due, keep): (Vec<_>, Vec<_>) = bucket.into_iter().partition(|(tick, _)| *tick <= now);
-
-        // Re-store far-future entries
-        self.buckets[idx] = keep;
-
-        due
-    }
-
-    /// Returns the number of entries across all buckets (for debugging/metrics).
-    #[allow(dead_code)]
-    pub fn total_entries(&self) -> usize {
-        self.buckets.iter().map(|b| b.len()).sum()
-    }
-}
-
 /// SoA storage for belt sleep/wake state.
 /// Indexed by BeltId.0 (dense indices within segment).
 #[derive(Debug, Default, PartialEq)]
@@ -2067,12 +1993,6 @@ pub struct BeltSleepArrays {
     // === WARM PATH ===
     /// Last computed tick - for lazy observation
     last_computed_tick: Vec<Ticks>,
-
-    // === WAKE WHEEL ===
-    /// Timing wheel for O(k) wake scanning in large segments.
-    wake_wheel: BeltWakeWheel,
-    /// Flag indicating wakes may exist in SoA but not in wheel (after threshold crossing).
-    may_have_unwheeled_wakes: bool,
 }
 
 impl BeltSleepArrays {
@@ -2096,38 +2016,22 @@ impl BeltSleepArrays {
     /// Note: Unlike FactoryArrays/RouterArrays, this doesn't do slot reuse
     /// because Belt storage is managed separately in Segment::belts.
     pub fn add(&mut self) {
-        // Detect threshold crossing for wake wheel
-        let was_below = self.alive_count() < BELT_WAKE_LIST_THRESHOLD;
-
         let idx = self.wake_at_tick.len();
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
         self.wake_at_tick.push(Some(1)); // Schedule for tick 1
         self.last_computed_tick.push(0);
-
-        // If we crossed the threshold, we may have wakes in SoA not in wheel
-        if was_below && self.alive_count() >= BELT_WAKE_LIST_THRESHOLD {
-            self.may_have_unwheeled_wakes = true;
-        }
     }
 
     /// Adds a belt with initial state (for deserialization).
     pub fn add_with_state(&mut self, wake_at_tick: Option<Ticks>, last_computed_tick: Ticks) {
-        // Detect threshold crossing for wake wheel
-        let was_below = self.alive_count() < BELT_WAKE_LIST_THRESHOLD;
-
         let idx = self.wake_at_tick.len();
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
         self.wake_at_tick.push(wake_at_tick);
         self.last_computed_tick.push(last_computed_tick);
-
-        // If we crossed the threshold, we may have wakes in SoA not in wheel
-        if was_below && self.alive_count() >= BELT_WAKE_LIST_THRESHOLD {
-            self.may_have_unwheeled_wakes = true;
-        }
     }
 
     // === Tombstone Methods ===
@@ -2178,20 +2082,14 @@ impl BeltSleepArrays {
 
     /// Schedules a belt to run at the given tick.
     /// If already scheduled for an earlier tick, keeps the earlier wake.
-    /// Inserts to wake wheel for O(k) scanning in large segments.
     #[inline]
     pub fn wake(&mut self, id: BeltId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             // Keep earlier wake if already scheduled
             match *slot {
-                Some(existing) if existing <= tick => return,
+                Some(existing) if existing <= tick => (),
                 _ => *slot = Some(tick),
             }
-        }
-
-        // Insert to wake wheel if above threshold
-        if self.alive_count() >= BELT_WAKE_LIST_THRESHOLD {
-            self.wake_wheel.insert(tick, id);
         }
     }
 
@@ -2204,44 +2102,23 @@ impl BeltSleepArrays {
     }
 
     /// Drains belts that should run at the current tick.
-    /// Scan O(n) for small segments, wheel O(k) for large segments.
-    /// Clears wake_at_tick for due wakes (one-shot).
+    /// Uses O(n) linear scan. Clears wake_at_tick for due wakes (one-shot).
     pub fn drain_due_belts(&mut self, current_tick: Ticks) -> Vec<BeltId> {
-        let mut result = Vec::with_capacity(BELT_WAKE_LIST_THRESHOLD);
+        let mut result = Vec::new();
 
-        let use_scan =
-            self.alive_count() < BELT_WAKE_LIST_THRESHOLD || self.may_have_unwheeled_wakes;
-
-        if use_scan {
-            // O(n) scan
-            for i in 0..self.len() {
-                if !self.is_alive.get(i) {
-                    continue;
-                }
-                let timed_wake_due = self.wake_at_tick[i].is_some_and(|t| t <= current_tick);
-
-                if timed_wake_due {
-                    self.wake_at_tick[i] = None; // One-shot: clear after firing
-                    let bid = BeltId {
-                        index: i as u32,
-                        generation: self.generations[i],
-                    };
-                    result.push(bid);
-                }
+        for i in 0..self.len() {
+            if !self.is_alive.get(i) {
+                continue;
             }
-            self.may_have_unwheeled_wakes = false;
-        } else {
-            // O(k) wheel
-            let due_entries = self.wake_wheel.process_bucket(current_tick);
-            for (_, id) in due_entries {
-                if let Some(wake_tick) = self.wake_at_tick.get(id.idx()).copied().flatten()
-                    && wake_tick <= current_tick
-                {
-                    if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-                        *slot = None; // One-shot: clear after firing
-                    }
-                    result.push(id);
-                }
+            let timed_wake_due = self.wake_at_tick[i].is_some_and(|t| t <= current_tick);
+
+            if timed_wake_due {
+                self.wake_at_tick[i] = None; // One-shot: clear after firing
+                let bid = BeltId {
+                    index: i as u32,
+                    generation: self.generations[i],
+                };
+                result.push(bid);
             }
         }
         result
@@ -2316,7 +2193,7 @@ impl BeltSleepArrays {
                 }
                 BeltBasicState::HasItems => {
                     if has_input || has_output {
-                        // Must run full endpoint path to allow same-tick intake/drain
+                        // Must run full endpoint path to handle both input and output connections
                         result.needs_endpoint_run.push(bid);
                     } else {
                         // Items not at front yet, can advance internally

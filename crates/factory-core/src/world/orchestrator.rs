@@ -1709,7 +1709,7 @@ mod tests {
 
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Factory starts, remaining = 1
-        // Tick 1: Factory emits 5 items, 1 is delivered same-tick to storage
+        // Tick 1: Factory emits 5 items, 1 is delivered to storage (wave 0 runs before wave 1)
         world.run();
         world.run();
 
@@ -1732,7 +1732,7 @@ mod tests {
             );
         }
 
-        // Storage should have 1 item (same-tick delivery)
+        // Storage should have 1 item (cross-segment transfer via wave ordering)
         assert_eq!(
             world
                 .segment(segment_1_id)
@@ -1742,7 +1742,7 @@ mod tests {
                 .storages()[0]
                 .total_item_count(),
             1,
-            "Storage should have received 1 item same-tick"
+            "Storage should have received 1 item via cross-segment transfer"
         );
 
         // Run more ticks to transfer remaining items

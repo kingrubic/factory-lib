@@ -241,8 +241,6 @@ pub struct BatchExecutionMetrics {
 
     // Wake events
     pub wake_events_emitted: u64,
-    pub wake_events_same_tick: u64, // Wakes that fired in same tick (good)
-    pub wake_events_deferred: u64,  // Wakes scheduled for future tick
 
     // SIMD path tracking (for mid-cycle batches)
     pub simd_uniform_batches: u64, // Times SIMD uniform path was taken (>= 8 factories, full power)
