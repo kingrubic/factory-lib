@@ -23,3 +23,6 @@ Cargo.lock
 
 # Tracing output files from chrome tracing
 *_benchmark.json
+
+# JSON files in root directory
+/*.json

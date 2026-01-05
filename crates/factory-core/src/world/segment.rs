@@ -74,7 +74,7 @@ pub struct Segment {
     factory_to_upstream_belts: Vec<Vec<BeltId>>,
     /// Pre-computed downstream belts for each factory (edges where from.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
-    factory_to_downstream_belts: Vec<Vec<BeltId>>,
+    pub(super) factory_to_downstream_belts: Vec<Vec<BeltId>>,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -1366,14 +1366,12 @@ impl Segment {
 
         // Record metrics
         self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
-        self.batch_metrics.factories_completing += classified.completing.len() as u64;
-        self.batch_metrics.factories_starting += classified.starting.len() as u64;
+        self.batch_metrics.factories_completing += classified.cycle_transition.len() as u64;
         self.batch_metrics.factories_io_blocked += classified.io_blocked.len() as u64;
         self.batch_metrics.factories_no_power += classified.no_power.len() as u64;
         self.batch_metrics.scalar_fallbacks += classified.io_blocked.len() as u64;
 
-        let batch_size =
-            classified.mid_cycle.len() + classified.completing.len() + classified.starting.len();
+        let batch_size = classified.mid_cycle.len() + classified.cycle_transition.len();
         if batch_size > 0 {
             self.batch_metrics.batches_executed += 1;
             self.batch_metrics.total_batch_size += batch_size as u64;
@@ -1389,7 +1387,7 @@ impl Segment {
         // 1. No power → these factories will wake when power is available
         //    (handled by wake_factories_on_network when power is restored)
 
-        // 2. Mid-cycle unblocked → batch reschedule via FactoryArrays::reschedule_wakes_batch()
+        // 2. Mid-cycle → batch reschedule via FactoryArrays::reschedule_wakes_batch()
         let mid_cycle_result = self
             .factory_arrays
             .reschedule_wakes_batch(&classified.mid_cycle, current_tick);
@@ -1409,26 +1407,38 @@ impl Segment {
                 mid_cycle_result.factories_processed as u64;
         }
 
-        // 3. Cycle completing → batch output emission via FactoryArrays::run_completing_batch()
-        let completing_factories = self.factory_arrays.run_completing_batch(
-            &classified.completing,
+        // 3. Cycle transition → atomic emit + start
+        // Filter to factories that need to emit (remaining > 0, not already emitted in Phase 0b)
+        let need_emit: Vec<FactoryId> = classified
+            .cycle_transition
+            .iter()
+            .filter(|&&fid| self.factory_arrays.remaining_ticks_in_cycle(fid) > 0)
+            .copied()
+            .collect();
+
+        // Emit outputs for factories completing this tick (those with remaining > 0)
+        let emitted = self.factory_arrays.emit_outputs_batch(
+            &need_emit,
             current_tick,
             &mut self.connection_buffers,
         );
 
-        // 4. Cycle starting → batch input consumption via FactoryArrays::run_starting_batch()
-        // Pass actually_emitted set so factories that did emit+start same tick use full ticks_per_cycle
-        let immediate_start_set: std::collections::HashSet<FactoryId> =
-            actually_emitted.iter().copied().collect();
-        let starting_result = self.factory_arrays.run_starting_batch(
-            &classified.starting,
+        // Start new cycle for all cycle_transition factories
+        let started = self.factory_arrays.consume_start_batch(
+            &classified.cycle_transition,
             current_tick,
             &mut self.connection_buffers,
-            &immediate_start_set,
         );
 
-        // 4b. Report power capacity online for fuel generators that started
-        for &fid in &starting_result.started {
+        // Combine all factories that emitted (Phase 0b + Phase 2)
+        let all_emitted: Vec<FactoryId> = actually_emitted
+            .iter()
+            .chain(emitted.iter())
+            .copied()
+            .collect();
+
+        // 4. Report power capacity online for fuel generators that started
+        for &fid in &started {
             if let Some(config) = self.factory_arrays.config(fid)
                 && let Some(power_output) = config.power_output_per_tick
                 && let Some(network_id) = config.network_id
@@ -1452,17 +1462,7 @@ impl Segment {
         let belt_sleep = &mut self.belt_sleep_arrays;
         let metrics = &mut self.batch_metrics;
 
-        for fid in completing_factories {
-            if let Some(belts) = factory_to_downstream.get(fid.idx()) {
-                for &belt in belts {
-                    belt_sleep.wake(belt, next_tick);
-                    metrics.wake_events_emitted += 1;
-                }
-            }
-        }
-
-        // Wake downstream belts for immediate outputs from 1-tick starts
-        for fid in starting_result.produced_immediate {
+        for fid in all_emitted {
             if let Some(belts) = factory_to_downstream.get(fid.idx()) {
                 for &belt in belts {
                     belt_sleep.wake(belt, next_tick);
@@ -1474,7 +1474,7 @@ impl Segment {
 
         // Wake upstream belts for factories that started (may pull more items)
         let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
-        for fid in &starting_result.started {
+        for fid in &started {
             if let Some(belts) = factory_to_upstream.get(fid.idx()) {
                 for &belt in belts {
                     belt_sleep.wake(belt, next_tick);
@@ -1916,7 +1916,7 @@ impl Segment {
     ///
     /// Returns factories with wake_at_tick <= current_tick.
     /// Uses O(n) scan over the wake_at_tick array.
-    fn process_factory_timed_wakes(&mut self) -> Vec<FactoryId> {
+    pub(super) fn process_factory_timed_wakes(&mut self) -> Vec<FactoryId> {
         let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
         self.factory_arrays.drain_due_factories(current_tick)
@@ -1926,7 +1926,7 @@ impl Segment {
     ///
     /// Returns belts with wake_at_tick <= current_tick.
     /// Uses the wake wheel for O(k) performance in large segments.
-    fn process_belt_timed_wakes(&mut self) -> Vec<BeltId> {
+    pub(super) fn process_belt_timed_wakes(&mut self) -> Vec<BeltId> {
         let _span = trace_span!("process_belt_timed_wakes").entered();
         let current_tick = self.current_tick;
 
@@ -1941,7 +1941,7 @@ impl Segment {
     ///
     /// Returns routers with wake_at_tick <= current_tick.
     /// Uses the wake wheel for O(k) performance in large segments.
-    fn process_router_timed_wakes(&mut self) -> Vec<RouterId> {
+    pub(super) fn process_router_timed_wakes(&mut self) -> Vec<RouterId> {
         let _span = trace_span!("process_router_timed_wakes").entered();
         let current_tick = self.current_tick;
 

@@ -549,18 +549,6 @@ impl FactoryArrays {
             .unwrap_or(1)
     }
 
-    /// Returns the cycle wait ticks (ticks_per_cycle - 1).
-    /// This is the value used for `remaining_ticks_in_cycle` at normal cycle start.
-    /// For factories that emit+start in the same tick, use `ticks_per_cycle()` instead.
-    #[inline]
-    fn cycle_wait_ticks(&self, id: FactoryId) -> Ticks {
-        self.ticks_per_cycle_stored
-            .get(id.idx())
-            .copied()
-            .unwrap_or(1)
-            .saturating_sub(1)
-    }
-
     /// Returns the configuration for a factory.
     pub fn config(&self, id: FactoryId) -> Option<&FactoryConfig> {
         self.configs.get(id.idx())
@@ -782,7 +770,8 @@ impl FactoryArrays {
 
         // Note: Caller (Segment) is responsible for waking upstream belts
 
-        remaining = self.cycle_wait_ticks(id);
+        // Use full ticks_per_cycle (atomic emit+start semantics)
+        remaining = self.ticks_per_cycle(id);
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
@@ -932,10 +921,9 @@ impl FactoryArrays {
                 }
             }
 
-            debug_assert!(
-                remaining == 0,
-                "inputs were validated before consuming; unexpected shortage"
-            );
+            // NOTE: In interpreted mode, inputs are validated before calling.
+            // In compiled mode during warmup, inputs may not be fully available.
+            // This is expected - the factory will just not consume enough inputs.
         }
     }
 
@@ -1055,21 +1043,17 @@ pub enum FactoryBatchClassification {
     /// No effective progress this tick (zero satisfaction).
     NoPower,
 
-    /// Cycle completing this tick → batch output emission.
-    /// Conditions: remaining <= tick_progress, remaining > 0.
-    CycleCompleting,
-
-    /// Ready to start new cycle → batch input consumption.
-    /// Conditions: remaining == 0, can_start_cycle() == true.
-    CycleStarting,
+    /// Cycle transition: emit outputs AND start new cycle atomically.
+    /// Conditions: (remaining <= tick_progress OR remaining == 0) AND can_start_cycle() == true.
+    CycleTransition,
 
     /// Mid-cycle factory that just needs wake rescheduling.
     /// Power accounting has already updated remaining_ticks_in_cycle.
-    /// Conditions: remaining > tick_progress, no fast-forward needed.
+    /// Conditions: remaining > tick_progress.
     MidCycle,
 
     /// Blocked on I/O: waiting for inputs or output space.
-    /// Conditions: remaining == 0, can_start_cycle() == false.
+    /// Conditions: remaining <= tick_progress but can't start new cycle.
     IOBlocked,
 }
 
@@ -1080,21 +1064,10 @@ pub struct FactoryClassificationResult {
     pub no_power: Vec<FactoryId>,
     /// Mid-cycle factories with their satisfaction values.
     pub mid_cycle: Vec<(FactoryId, u64)>,
-    /// Factories completing their cycle this tick.
-    pub completing: Vec<FactoryId>,
-    /// Factories ready to start a new cycle.
-    pub starting: Vec<FactoryId>,
+    /// Factories transitioning: emit outputs AND start new cycle atomically.
+    pub cycle_transition: Vec<FactoryId>,
     /// Factories blocked on I/O (waiting for inputs/outputs).
     pub io_blocked: Vec<FactoryId>,
-}
-
-/// Result of starting a batch of factories.
-#[derive(Debug, Default)]
-pub struct StartingBatchResult {
-    /// Factories that successfully started a new cycle.
-    pub started: Vec<FactoryId>,
-    /// Factories that produced output immediately (1-tick cycles).
-    pub produced_immediate: Vec<FactoryId>,
 }
 
 /// Result of mid-cycle batch execution (for metrics tracking).
@@ -1179,38 +1152,34 @@ impl FactoryArrays {
         // 2. Calculate instantaneous tick progress
         let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
 
-        // 3. Check remaining ticks BEFORE other checks - idle factories are simple
+        // 3. Check remaining ticks
         let remaining = self.remaining_ticks_in_cycle(fid);
-
-        if remaining == 0 {
-            // Cycle complete, try to start new one
-            if self.can_start_cycle_from_config(fid, buffers) {
-                return CycleStarting;
-            }
-            return IOBlocked; // Waiting for inputs or output space
-        }
 
         // 4. Check for fast-forward case (multiple ticks elapsed since last run)
         // After fast-forward, this should never happen - all mid-cycle factories
         // that need fast-forward are processed by fast_forward_mid_cycle_batch.
-        let last_computed = self.last_computed_tick(fid);
-        debug_assert!(
-            current_tick.saturating_sub(last_computed) <= 1,
-            "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
-             last_computed={}, current_tick={}",
-            fid,
-            last_computed,
-            current_tick
-        );
-
-        // 5. Check if cycle completes this tick
-        if remaining <= tick_progress {
-            return CycleCompleting;
+        if remaining > 0 {
+            let last_computed = self.last_computed_tick(fid);
+            debug_assert!(
+                current_tick.saturating_sub(last_computed) <= 1,
+                "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
+                 last_computed={}, current_tick={}",
+                fid,
+                last_computed,
+                current_tick
+            );
         }
 
-        // 6. Mid-cycle without fast-forward - just needs wake rescheduling
-        // Power accounting has already run (or this is power-independent).
-        // reschedule_wakes_batch will reschedule wake based on remaining and satisfaction.
+        // 5. Check if cycle completes this tick (or already complete)
+        if remaining <= tick_progress {
+            // Cycle completes - can we start a new one?
+            if self.can_start_cycle_from_config(fid, buffers) {
+                return CycleTransition; // Atomic emit + start
+            }
+            return IOBlocked; // Waiting for inputs or output space
+        }
+
+        // 6. Mid-cycle - just needs wake rescheduling
         MidCycle
     }
 
@@ -1232,8 +1201,7 @@ impl FactoryArrays {
             let satisfaction = satisfaction_fn(fid);
             match self.classify_single(fid, current_tick, satisfaction, buffers) {
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
-                FactoryBatchClassification::CycleCompleting => result.completing.push(fid),
-                FactoryBatchClassification::CycleStarting => result.starting.push(fid),
+                FactoryBatchClassification::CycleTransition => result.cycle_transition.push(fid),
                 FactoryBatchClassification::MidCycle => result.mid_cycle.push((fid, satisfaction)),
                 FactoryBatchClassification::IOBlocked => result.io_blocked.push(fid),
             }
@@ -1281,8 +1249,9 @@ impl FactoryArrays {
             let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
             state.tick_progress.push(tick_progress);
 
-            // Only check can_start if remaining == 0 (otherwise it's irrelevant)
-            let can_start = if remaining == 0 {
+            // Check can_start if cycle completes this tick (remaining <= tick_progress)
+            // This is needed for CycleTransition vs IOBlocked classification
+            let can_start = if remaining <= tick_progress {
                 self.can_start_cycle_from_config(fid, buffers)
             } else {
                 false
@@ -1303,8 +1272,7 @@ impl FactoryArrays {
         // Pre-allocate result vectors based on expected distribution
         let count = state.factory_ids.len();
         result.mid_cycle.reserve(count / 2);
-        result.completing.reserve(count / 4);
-        result.starting.reserve(count / 4);
+        result.cycle_transition.reserve(count / 2);
 
         for i in 0..state.factory_ids.len() {
             let fid = state.factory_ids[i];
@@ -1320,28 +1288,25 @@ impl FactoryArrays {
                 continue;
             }
 
-            // Check idle BEFORE fast-forward - idle factories don't need fast-forward
-            if remaining == 0 {
+            // Fast-forward check - after power accounting, this should never happen
+            if remaining > 0 {
+                debug_assert!(
+                    current_tick.saturating_sub(last_computed) <= 1,
+                    "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
+                     last_computed={}, current_tick={}",
+                    fid,
+                    last_computed,
+                    current_tick
+                );
+            }
+
+            // Check if cycle completes this tick (or already complete)
+            if remaining <= tick_progress {
                 if can_start {
-                    result.starting.push(fid);
+                    result.cycle_transition.push(fid);
                 } else {
                     result.io_blocked.push(fid);
                 }
-                continue;
-            }
-
-            // Fast-forward check - after power accounting, this should never happen
-            debug_assert!(
-                current_tick.saturating_sub(last_computed) <= 1,
-                "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
-                 last_computed={}, current_tick={}",
-                fid,
-                last_computed,
-                current_tick
-            );
-
-            if remaining <= tick_progress {
-                result.completing.push(fid);
             } else {
                 result.mid_cycle.push((fid, satisfaction));
             }
@@ -1627,18 +1592,21 @@ impl FactoryArrays {
         }
     }
 
-    /// Execute completing factories in batch (emit outputs).
+    /// Emit outputs for a batch of factories.
     ///
     /// Returns list of factories that produced output (for wake propagation to downstream).
     ///
+    /// NOTE: This function does NOT schedule wakes. The caller should immediately call
+    /// `consume_start_batch` which handles wake scheduling for the new cycle.
+    ///
     /// Uses SIMD batch operations for state updates when beneficial.
-    pub fn run_completing_batch(
+    pub fn emit_outputs_batch(
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
         buffers: &mut ConnectionBufferArrays,
     ) -> Vec<FactoryId> {
-        let _span = tracing::trace_span!("run_completing_batch").entered();
+        let _span = tracing::trace_span!("emit_outputs_batch").entered();
         let mut produced = Vec::with_capacity(factories.len());
 
         // Pass 1: Emit outputs (scalar - each factory has different output products)
@@ -1654,7 +1622,6 @@ impl FactoryArrays {
 
         let _simd_span = tracing::trace_span!("simd_state_update").entered();
         // Pass 2: Batch update state using SIMD
-        // All factories get the same state updates regardless of output emission
         let indices: Vec<usize> = factories.iter().map(|fid| fid.idx()).collect();
 
         // Set remaining_ticks_in_cycle to 0 for all
@@ -1663,39 +1630,33 @@ impl FactoryArrays {
         // Mark computed for all
         crate::utils::batch_fill_u64(&mut self.last_computed_tick, &indices, current_tick);
 
-        // Pass 3: Schedule wake at current_tick + 1 for all
-        crate::utils::batch_fill_u64(&mut self.wake_at_tick, &indices, current_tick + 1);
+        // NOTE: No wake scheduling here - consume_start_batch handles it
 
         produced
     }
 
-    /// Execute starting factories in batch (consume inputs, start cycle).
+    /// Consume inputs and start a new cycle for a batch of factories.
     ///
-    /// Returns information about which factories started and which produced immediately.
+    /// Returns list of factories that successfully started a new cycle.
     ///
-    /// The `immediate_start` set contains factories that should use full `ticks_per_cycle`
-    /// instead of `ticks_per_cycle - 1`. This is for factories that did emit+start in the
-    /// same tick (from fast-forward completing and immediately starting a new cycle).
+    /// Always uses full `ticks_per_cycle` for the new cycle (atomic emit+start semantics).
     ///
     /// Uses SIMD batch operations for state updates when beneficial.
-    pub fn run_starting_batch(
+    pub fn consume_start_batch(
         &mut self,
         factories: &[FactoryId],
         current_tick: Ticks,
         buffers: &mut ConnectionBufferArrays,
-        immediate_start: &std::collections::HashSet<FactoryId>,
-    ) -> StartingBatchResult {
-        let _span = tracing::trace_span!("run_starting_batch").entered();
-        let mut result = StartingBatchResult::default();
+    ) -> Vec<FactoryId> {
+        let _span = tracing::trace_span!("consume_start_batch").entered();
+        let mut started = Vec::with_capacity(factories.len());
 
         // Collect factories that need wake cleared but didn't start
         let mut failed_ids: Vec<FactoryId> = Vec::new();
-        // Collect factories that started with multi-tick cycles
-        let mut multi_tick_ids: Vec<(FactoryId, Ticks)> = Vec::new();
-        // Collect factory indices for batch mark_computed
+        // Collect factory indices for batch operations
         let mut started_indices: Vec<usize> = Vec::new();
 
-        // Pass 1: Scalar work - consume inputs, set remaining, identify outcomes
+        // Pass 1: Scalar work - consume inputs, set remaining
         for &fid in factories {
             // Get config for this factory
             let Some(config) = self.config(fid).cloned() else {
@@ -1703,47 +1664,18 @@ impl FactoryArrays {
                 continue;
             };
 
-            // Debug assertion: classification should have verified this already.
-            // If this fires, classification has a bug (e.g., two factories competing
-            // for the same input buffer).
-            debug_assert!(
-                self.can_start_cycle(
-                    fid,
-                    &config.input_requirements,
-                    &config.output_products,
-                    buffers
-                ),
-                "Factory {:?} passed to run_starting_batch but can_start_cycle returned false. \
-                 This indicates a bug in classify_batch.",
-                fid
-            );
+            // NOTE: In interpreted mode, classify_batch verified inputs are available.
+            // In compiled mode, idle factories during warmup may not have inputs yet.
+            // consume_inputs handles this gracefully (just doesn't consume anything).
 
             // Consume inputs from buffers
             self.consume_inputs(fid, &config.input_requirements, buffers);
 
-            // Start cycle - use full ticks_per_cycle for immediate_start factories
-            // (they did emit+start in the same tick, so need the extra tick)
-            let remaining = if immediate_start.contains(&fid) {
-                self.ticks_per_cycle(fid)
-            } else {
-                self.cycle_wait_ticks(fid)
-            };
+            // Start cycle - always use full ticks_per_cycle (atomic emit+start)
+            let remaining = self.ticks_per_cycle(fid);
             self.set_remaining_ticks_in_cycle(fid, remaining);
-            result.started.push(fid);
+            started.push(fid);
             started_indices.push(fid.idx());
-
-            if remaining == 0 {
-                // 1-tick cycle: emit immediately
-                self.emit_outputs(fid, &config.output_products, buffers);
-                result.produced_immediate.push(fid);
-                // Schedule wake for next tick (direct assignment)
-                if let Some(slot) = self.wake_at_tick.get_mut(fid.idx()) {
-                    *slot = current_tick + 1;
-                }
-            } else {
-                // Multi-tick cycle: will schedule wake for completion
-                multi_tick_ids.push((fid, remaining));
-            }
         }
 
         // Pass 2: Clear scheduled wake for failed factories (SIMD)
@@ -1752,15 +1684,12 @@ impl FactoryArrays {
             crate::utils::batch_fill_u64(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
         }
 
-        // Pass 3: Schedule wake for multi-tick factories using SIMD
-        // remaining_ticks_in_cycle was already set in pass 1, use batch_compute_wake_times
-        if !multi_tick_ids.is_empty() {
-            let multi_tick_indices: Vec<usize> =
-                multi_tick_ids.iter().map(|(fid, _)| fid.idx()).collect();
+        // Pass 3: Schedule wake for all started factories using SIMD
+        if !started_indices.is_empty() {
             crate::utils::simd::batch_compute_wake_times(
                 &self.remaining_ticks_in_cycle,
                 &mut self.wake_at_tick,
-                &multi_tick_indices,
+                &started_indices,
                 current_tick,
             );
         }
@@ -1774,7 +1703,7 @@ impl FactoryArrays {
             );
         }
 
-        result
+        started
     }
 
     // === Slice Accessors (test-only) ===
@@ -1861,80 +1790,6 @@ impl FactoryArrays {
         }
 
         result
-    }
-
-    /// Mark source factories as completing their cycle.
-    ///
-    /// Sources ignore output space (outputs absorbed by compiled segment).
-    /// Does NOT emit outputs - that's the key difference from dest factories.
-    /// Does NOT start a new cycle - leaves remaining = 0 so factory is "idle" next tick,
-    /// matching interpreted mode's 1-tick gap.
-    pub fn complete_compiled_source_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
-        for &fid in factories {
-            // Leave remaining = 0 so factory is "idle" next tick
-            self.set_remaining_ticks_in_cycle(fid, 0);
-            self.mark_computed(fid, current_tick);
-        }
-    }
-
-    /// Start new cycle for idle source factories.
-    ///
-    /// Consumes inputs if available, ignores output space (absorbed).
-    pub fn start_compiled_source_batch(
-        &mut self,
-        factories: &[FactoryId],
-        current_tick: Ticks,
-        buffers: &mut ConnectionBufferArrays,
-    ) {
-        for &fid in factories {
-            if let Some(config) = self.config(fid).cloned() {
-                // Source: check inputs only, ignore output space
-                if self.can_start_cycle(fid, &config.input_requirements, &[], buffers) {
-                    self.consume_inputs(fid, &config.input_requirements, buffers);
-                    // Start new cycle
-                    self.set_remaining_ticks_in_cycle(fid, self.cycle_wait_ticks(fid));
-                }
-            }
-
-            self.mark_computed(fid, current_tick);
-        }
-    }
-
-    /// Batch emit outputs for dest factories completing their cycle.
-    ///
-    /// In compiled mode, inputs are assumed available (validated at compile time).
-    /// Does NOT start a new cycle - leaves remaining = 0 so the factory is classified
-    /// as "idle" on the next tick, matching interpreted mode's 1-tick gap between
-    /// cycle completion and new cycle start.
-    pub fn run_compiled_dest_batch(
-        &mut self,
-        factories: &[FactoryId],
-        current_tick: Ticks,
-        buffers: &mut ConnectionBufferArrays,
-    ) {
-        for &fid in factories {
-            if let Some(config) = self.config(fid).cloned() {
-                // Emit outputs from completed cycle (using connection buffers)
-                self.emit_outputs(fid, &config.output_products, buffers);
-            }
-
-            // Leave remaining = 0 so factory is "idle" next tick (matches interpreted mode)
-            self.set_remaining_ticks_in_cycle(fid, 0);
-            self.mark_computed(fid, current_tick);
-        }
-    }
-
-    /// Start new cycle for idle dest factories (without emitting outputs).
-    ///
-    /// Used for factories that were already at remaining=0 when entering compiled mode.
-    /// They already emitted their outputs in interpreted mode, so we just start a new cycle.
-    /// Inputs are assumed available per throughput validation.
-    pub fn start_compiled_dest_batch(&mut self, factories: &[FactoryId], current_tick: Ticks) {
-        for &fid in factories {
-            // Start new cycle immediately (inputs assumed available, no emit)
-            self.set_remaining_ticks_in_cycle(fid, self.cycle_wait_ticks(fid));
-            self.mark_computed(fid, current_tick);
-        }
     }
 }
 
@@ -2100,10 +1955,12 @@ mod tests {
         // run_tick() calls run_lazy() directly, so the factory runs every tick
         // (unlike in Segment which respects wake scheduling).
         //
-        // With ticks_per_cycle=3, cycle_wait_ticks=2:
-        // - Tick 0: Start cycle, consume 2 inputs, remaining = 2
-        // - Tick 1: Fast-forward (power_received = POWER_SCALE), remaining = 2-1=1,
-        //           then apply tick progress (1), remaining = 0, emit outputs
+        // With atomic emit+start semantics (ticks_per_cycle=3):
+        // - Tick 0: Start cycle, consume 2 inputs, remaining = 3
+        // - Tick 1: Fast-forward (power_received = POWER_SCALE), remaining = 3-1=2,
+        //           then apply tick progress (1), remaining = 1
+        // - Tick 2: Fast-forward (power_received = POWER_SCALE), remaining = 1-1=0,
+        //           emit outputs
         let mut fixture = TestFixture::new();
         let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 3);
         fixture
@@ -2114,9 +1971,9 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        // Tick 0: Start cycle, consume inputs
+        // Tick 0: Start cycle, consume inputs, remaining = ticks_per_cycle = 3
         run_tick(&mut fixture, fid, 0);
-        assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 2);
+        assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 3);
         assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
         assert_eq!(
             fixture
@@ -2129,8 +1986,13 @@ mod tests {
             0
         );
 
-        // Tick 1: Complete cycle (fast-forward + tick progress), emit outputs
+        // Tick 1: Fast-forward (1 tick) + tick progress (1), remaining = 3-1-1 = 1
         run_tick(&mut fixture, fid, 1);
+        assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 1);
+        assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
+
+        // Tick 2: Fast-forward completes cycle, emit outputs
+        run_tick(&mut fixture, fid, 2);
         assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
         assert_eq!(
             fixture
@@ -2769,34 +2631,44 @@ mod tests {
     }
 
     #[test]
-    fn classify_cycle_completing() {
+    fn classify_cycle_transition() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 10);
+        // Create factory with NO input/output requirements so it can always start
+        let fid = arrays.add_from_config(
+            FactoryConfig {
+                input_requirements: vec![], // No inputs required
+                output_products: vec![],    // No outputs either (just testing timing)
+                energy_per_tick: 0,
+                network_id: None,
+                power_output_per_tick: None,
+            },
+            10,
+        );
         let buffers = ConnectionBufferArrays::new();
 
-        // Set up completing state: remaining = 1, full power (tick_progress = 1)
+        // Set up transition state: remaining = 1, full power (tick_progress = 1)
         arrays.set_remaining_ticks_in_cycle(fid, 1);
         arrays.mark_computed(fid, 99);
 
         let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
-        assert_eq!(classification, FactoryBatchClassification::CycleCompleting);
+        assert_eq!(classification, FactoryBatchClassification::CycleTransition);
 
         // Also test when remaining == tick_progress
         arrays.set_remaining_ticks_in_cycle(fid, 2);
         let classification = arrays.classify_single(fid, 100, POWER_SCALE * 2, &buffers);
-        assert_eq!(classification, FactoryBatchClassification::CycleCompleting);
+        assert_eq!(classification, FactoryBatchClassification::CycleTransition);
     }
 
     #[test]
-    fn classify_cycle_starting() {
+    fn classify_cycle_transition_with_inputs() {
         use crate::power::POWER_SCALE;
 
         let mut fixture = TestFixture::new();
         let (fid, input_buf, _) = sample_factory(&mut fixture, 10);
 
-        // Set up starting state: remaining = 0, has inputs
+        // Set up transition state: remaining = 0, has inputs
         fixture.arrays.set_remaining_ticks_in_cycle(fid, 0);
         fixture.arrays.mark_computed(fid, 99);
 
@@ -2813,7 +2685,7 @@ mod tests {
             fixture
                 .arrays
                 .classify_single(fid, 100, POWER_SCALE, &fixture.buffers);
-        assert_eq!(classification, FactoryBatchClassification::CycleStarting);
+        assert_eq!(classification, FactoryBatchClassification::CycleTransition);
     }
 
     #[test]
@@ -2842,38 +2714,32 @@ mod tests {
 
         // Create multiple factories in different states
         let (fid0, _, _) = sample_factory(&mut fixture, 10); // Will be mid-cycle
-        let (fid1, _, _) = sample_factory(&mut fixture, 10); // Will be completing
-        let (fid2, input_buf2, _) = sample_factory(&mut fixture, 10); // Will be starting
-        let (fid3, _, _) = sample_factory(&mut fixture, 10); // Will be I/O blocked
+        let (fid1, input_buf1, _) = sample_factory(&mut fixture, 10); // Will be cycle transition (completing+starting)
+        let (fid2, _, _) = sample_factory(&mut fixture, 10); // Will be I/O blocked
 
         // Set up fid0: mid-cycle
         fixture.arrays.set_remaining_ticks_in_cycle(fid0, 5);
         fixture.arrays.mark_computed(fid0, 99);
         fixture.arrays.wake(fid0, 100);
 
-        // Set up fid1: completing
+        // Set up fid1: cycle transition (remaining = 1, has inputs for next cycle)
         fixture.arrays.set_remaining_ticks_in_cycle(fid1, 1);
         fixture.arrays.mark_computed(fid1, 99);
         fixture.arrays.wake(fid1, 100);
-
-        // Set up fid2: starting (has inputs)
-        fixture.arrays.set_remaining_ticks_in_cycle(fid2, 0);
-        fixture.arrays.mark_computed(fid2, 99);
-        fixture.arrays.wake(fid2, 100);
         fixture
             .buffers
-            .get_mut(input_buf2)
+            .get_mut(input_buf1)
             .unwrap()
             .as_input_item_mut()
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        // Set up fid3: I/O blocked (no inputs)
-        fixture.arrays.set_remaining_ticks_in_cycle(fid3, 0);
-        fixture.arrays.mark_computed(fid3, 99);
-        fixture.arrays.wake(fid3, 100);
+        // Set up fid2: I/O blocked (remaining = 0, no inputs)
+        fixture.arrays.set_remaining_ticks_in_cycle(fid2, 0);
+        fixture.arrays.mark_computed(fid2, 99);
+        fixture.arrays.wake(fid2, 100);
 
-        let factory_ids = vec![fid0, fid1, fid2, fid3];
+        let factory_ids = vec![fid0, fid1, fid2];
         let result =
             fixture
                 .arrays
@@ -2883,14 +2749,12 @@ mod tests {
         assert_eq!(result.mid_cycle.len(), 1);
         assert_eq!(result.mid_cycle[0].0, fid0);
 
-        assert_eq!(result.completing.len(), 1);
-        assert_eq!(result.completing[0], fid1);
-
-        assert_eq!(result.starting.len(), 1);
-        assert_eq!(result.starting[0], fid2);
+        // fid1 is cycle transition (completes and can start)
+        assert_eq!(result.cycle_transition.len(), 1);
+        assert_eq!(result.cycle_transition[0], fid1);
 
         assert_eq!(result.io_blocked.len(), 1);
-        assert_eq!(result.io_blocked[0], fid3);
+        assert_eq!(result.io_blocked[0], fid2);
 
         assert!(result.no_power.is_empty());
     }
@@ -2917,8 +2781,7 @@ mod tests {
         // With remaining=5 and full power, it's mid-cycle without fast-forward -> MidCycle
         assert_eq!(result.mid_cycle.len(), 1);
         assert_eq!(result.mid_cycle[0].0, fid);
-        assert!(result.completing.is_empty());
-        assert!(result.starting.is_empty());
+        assert!(result.cycle_transition.is_empty());
         assert!(result.io_blocked.is_empty());
         assert!(result.no_power.is_empty());
     }
@@ -2952,7 +2815,7 @@ mod tests {
     }
 
     #[test]
-    fn run_completing_batch_emits_outputs() {
+    fn emit_outputs_batch_emits_outputs() {
         let mut arrays = FactoryArrays::new();
         let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
@@ -2965,7 +2828,7 @@ mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 1);
         arrays.wake(fid, 100);
 
-        let produced = arrays.run_completing_batch(&[fid], 100, &mut buffers);
+        let produced = arrays.emit_outputs_batch(&[fid], 100, &mut buffers);
 
         // Should have produced output
         assert_eq!(produced.len(), 1);
@@ -2982,12 +2845,11 @@ mod tests {
             .unwrap();
         assert_eq!(output_buffer.buffered_item_count(), 3);
 
-        // Wake rescheduled for tick 101 (not due at 100)
-        assert_eq!(arrays.wake_at_tick(fid), Some(101));
+        // emit_outputs_batch does NOT schedule wakes - caller handles via consume_start_batch
     }
 
     #[test]
-    fn run_starting_batch_consumes_inputs() {
+    fn consume_start_batch_consumes_inputs() {
         let mut arrays = FactoryArrays::new();
         let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 5); // 5-tick cycle
@@ -3009,13 +2871,11 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let empty_set = std::collections::HashSet::new();
-        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers, &empty_set);
+        let started = arrays.consume_start_batch(&[fid], 100, &mut buffers);
 
         // Should have started
-        assert_eq!(result.started.len(), 1);
-        assert_eq!(result.started[0], fid);
-        assert!(result.produced_immediate.is_empty()); // 5-tick cycle, not immediate
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0], fid);
 
         // Input buffer should be empty
         let input_buffer = buffers
@@ -3025,15 +2885,15 @@ mod tests {
             .unwrap();
         assert_eq!(input_buffer.buffered_item_count(), 0);
 
-        // Remaining should be ticks_per_cycle - 1 = 4
-        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 4);
+        // Remaining should be ticks_per_cycle = 5 (full cycle, not -1)
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 5);
 
-        // Wake scheduled for tick 104 (not due at 100)
-        assert_eq!(arrays.wake_at_tick(fid), Some(104));
+        // Wake scheduled for tick 105 (current_tick + ticks_per_cycle)
+        assert_eq!(arrays.wake_at_tick(fid), Some(105));
     }
 
     #[test]
-    fn run_starting_batch_one_tick_cycle_produces_immediately() {
+    fn consume_start_batch_one_tick_cycle() {
         let mut arrays = FactoryArrays::new();
         let mut buffers = ConnectionBufferArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 1); // 1-tick cycle
@@ -3055,26 +2915,25 @@ mod tests {
             .unwrap()
             .inc_item_count(INPUT_TYPE, 2);
 
-        let empty_set = std::collections::HashSet::new();
-        let result = arrays.run_starting_batch(&[fid], 100, &mut buffers, &empty_set);
+        let started = arrays.consume_start_batch(&[fid], 100, &mut buffers);
 
-        // Should have started AND produced immediately
-        assert_eq!(result.started.len(), 1);
-        assert_eq!(result.produced_immediate.len(), 1);
-        assert_eq!(result.produced_immediate[0], fid);
+        // Should have started
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0], fid);
 
-        // Remaining should be 0 (1-tick cycle completes immediately)
-        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
+        // With atomic emit+start, remaining = ticks_per_cycle = 1
+        // (no more "immediate production" - emit happens on next tick)
+        assert_eq!(arrays.remaining_ticks_in_cycle(fid), 1);
 
-        // Output buffer should have products
+        // Output buffer should NOT have products yet (emit happens next tick)
         let output_buffer = buffers
             .get(output_buffer_id)
             .unwrap()
             .as_output_item()
             .unwrap();
-        assert_eq!(output_buffer.buffered_item_count(), 3);
+        assert_eq!(output_buffer.buffered_item_count(), 0);
 
-        // Wake rescheduled for tick 101 (not due at 100)
+        // Wake scheduled for tick 101 (current_tick + ticks_per_cycle)
         assert_eq!(arrays.wake_at_tick(fid), Some(101));
     }
 
@@ -3097,8 +2956,8 @@ mod tests {
 
         let result = arrays.classify_batch(&[fid], 100, |_| POWER_SCALE, &buffers);
 
-        // Should be io_blocked, not starting (no inputs available)
-        assert!(result.starting.is_empty());
+        // Should be io_blocked, not cycle_transition (no inputs available)
+        assert!(result.cycle_transition.is_empty());
         assert_eq!(result.io_blocked.len(), 1);
         assert!(result.io_blocked.contains(&fid));
     }

@@ -1169,6 +1169,10 @@ mod tests {
         let segment = factories_only_segment(factory_arrays);
 
         let segment_id = world.add_segment(segment);
+        // With atomic emit+start, a 1-tick cycle needs 2 ticks:
+        // Tick 0: Start cycle, remaining = 1
+        // Tick 1: Complete cycle, emit output
+        world.run();
         world.run();
 
         // Check connection buffer for factory output
@@ -1202,7 +1206,10 @@ mod tests {
 
         let segment_id = world.add_segment(segment);
 
-        // Run for 1 tick - should generate power, calculate satisfaction, then run factory
+        // With atomic emit+start, a 1-tick cycle needs 2 ticks:
+        // Tick 0: Generate power, start cycle, remaining = 1
+        // Tick 1: Complete cycle, emit output
+        world.run();
         world.run();
 
         // Factory should have produced output (satisfaction = 100%)
@@ -1359,8 +1366,10 @@ mod tests {
             .unwrap()
             .add_constant_generator(200);
 
-        // Run another tick - power should be available, factory should wake and produce
-        // (satisfaction transitions from 0 to 100%, triggering broadcast wake)
+        // With atomic emit+start, a 1-tick cycle needs 2 ticks after power arrives:
+        // Tick 2: Power available, factory wakes, starts cycle, remaining = 1
+        // Tick 3: Complete cycle, emit output
+        world.run();
         world.run();
 
         // Factory should have produced output (power arrived, factory woke)
@@ -1672,7 +1681,10 @@ mod tests {
         // Verify wave computation: segment 1 depends on segment 0
         assert_eq!(world.wave_count(), 2, "Should have 2 waves");
 
-        // Run first tick: factory produces 5 items, 1 is delivered same-tick to storage
+        // With atomic emit+start, a 1-tick cycle needs 2 ticks:
+        // Tick 0: Factory starts, remaining = 1
+        // Tick 1: Factory emits 5 items, 1 is delivered same-tick to storage
+        world.run();
         world.run();
 
         // Factory output should have 4 items buffered (5 produced, 1 transferred)
@@ -1993,7 +2005,10 @@ mod tests {
         let segment = factories_only_segment(factory_arrays);
         let segment_id = world.add_segment(segment);
 
-        // Run a tick to verify setup works
+        // With atomic emit+start, a 1-tick cycle needs 2 ticks:
+        // Tick 0: Start cycle, remaining = 1
+        // Tick 1: Complete cycle, emit output
+        world.run();
         world.run();
 
         // Factory should have produced (power available)

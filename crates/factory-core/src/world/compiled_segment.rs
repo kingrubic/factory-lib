@@ -371,28 +371,43 @@ impl Segment {
         self.current_tick = self.current_tick.wrapping_add(1);
         let current_tick = self.current_tick;
 
+        // === 0. Collect due components at tick start (like interpreted mode) ===
+        // Work set is fixed at tick start - wakes scheduled during this tick run next tick.
+        // This ensures compiled and interpreted modes have identical timing.
+        let due_factories = self.process_factory_timed_wakes();
+        let due_belts = self.process_belt_timed_wakes();
+        let due_routers = self.process_router_timed_wakes();
+        let due_factory_set: std::collections::HashSet<FactoryId> =
+            due_factories.into_iter().collect();
+        let due_belt_set: std::collections::HashSet<crate::logistics::BeltId> =
+            due_belts.into_iter().collect();
+        let due_router_set: std::collections::HashSet<crate::logistics::RouterId> =
+            due_routers.into_iter().collect();
+
         // === 1. Run Entry Zone Layers ===
         // These layers feed source factories from external inputs
+        // Force-wake entry zone components (external interface)
         {
             let _entry_span = tracing::trace_span!("entry_zone").entered();
             for layer_idx in 0..compiled.entry_zone_end {
                 self.wake_layer_components(layer_idx);
-                // In compiled mode, all layer components are due to run
-                let (due_factories, due_belts, due_routers) =
+                // In compiled mode, entry zone components are forced to run
+                let (zone_factories, zone_belts, zone_routers) =
                     self.collect_layer_components(layer_idx);
                 self.execute_layer(
                     layer_idx,
                     current_tick,
                     networks,
-                    &due_factories,
-                    &due_belts,
-                    &due_routers,
+                    &zone_factories,
+                    &zone_belts,
+                    &zone_routers,
                 );
             }
         }
 
         // === 2. Run Source Factories ===
-        // Consume from entry zone, outputs absorbed
+        // Source factories have no inputs, but emit outputs to feed exit factories
+        let mut source_emitted: Vec<FactoryId> = Vec::new();
         if !compiled.source_factory_ids.is_empty() {
             let _source_span = tracing::trace_span!("source_factories").entered();
             let classified = self.factory_arrays.classify_compiled_batch(
@@ -404,22 +419,67 @@ impl Segment {
 
             // Mid-cycle factories: classify_compiled_batch already applied fast-forward
             // with satisfaction scaling and updated remaining_ticks. Nothing more to do.
-            // They'll be re-classified next tick.
 
-            // Cycle complete: mark complete, don't start new cycle (1-tick gap like interpreted mode)
-            self.factory_arrays
-                .complete_compiled_source_batch(&classified.cycle_complete, current_tick);
+            // Emit outputs for cycle_complete (those that just finished a cycle)
+            source_emitted = self.factory_arrays.emit_outputs_batch(
+                &classified.cycle_complete,
+                current_tick,
+                &mut self.connection_buffers,
+            );
 
-            // Idle factories: try to start new cycle (consume inputs if available)
-            self.factory_arrays.start_compiled_source_batch(
-                &classified.idle,
+            // Combine cycle_complete and idle - atomic emit+start means both transition together
+            let transitioning: Vec<_> = classified
+                .cycle_complete
+                .iter()
+                .chain(classified.idle.iter())
+                .copied()
+                .collect();
+
+            // Start new cycle for all transitioning source factories (no inputs to consume)
+            self.factory_arrays.consume_start_batch(
+                &transitioning,
                 current_tick,
                 &mut self.connection_buffers,
             );
         }
 
+        // Wake downstream belts for source factories that emitted (for NEXT tick)
+        // This matches interpreted mode's wake scheduling behavior
+        {
+            let next_tick = current_tick + 1;
+            let factory_to_downstream = &self.factory_to_downstream_belts;
+            let belt_sleep = &mut self.belt_sleep_arrays;
+            for fid in source_emitted {
+                if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                    for &belt in belts {
+                        belt_sleep.wake(belt, next_tick);
+                    }
+                }
+            }
+        }
+
+        // === 2.5. Run Internal Layers ===
+        // These layers transport items from source factory outputs to exit factory inputs.
+        // NO force-wake here - only run components that were due at tick start.
+        // This ensures the same tick-by-tick timing as interpreted mode.
+        {
+            let _internal_span = tracing::trace_span!("internal_layers").entered();
+            for layer_idx in compiled.entry_zone_end..compiled.exit_zone_start {
+                // Use due sets from tick start (NOT force-wake)
+                self.execute_layer(
+                    layer_idx,
+                    current_tick,
+                    networks,
+                    &due_factory_set,
+                    &due_belt_set,
+                    &due_router_set,
+                );
+            }
+        }
+
         // === 3. Run Exit Factories ===
-        // Inputs assumed available (throughput validated), emit outputs
+        // Exit factories need inputs from internal layers to start cycles
+        let mut exit_emitted: Vec<FactoryId> = Vec::new();
         if !compiled.exit_factory_ids.is_empty() {
             let _exit_span = tracing::trace_span!("exit_factories").entered();
             let classified = self.factory_arrays.classify_compiled_batch(
@@ -429,35 +489,68 @@ impl Segment {
                 power_delivered,
             );
 
-            // Cycle complete: emit outputs, don't start new cycle (1-tick gap like interpreted mode)
-            self.factory_arrays.run_compiled_dest_batch(
+            // Mid-cycle factories: nothing more to do
+
+            // Emit outputs for cycle_complete (those that just finished a cycle)
+            exit_emitted = self.factory_arrays.emit_outputs_batch(
                 &classified.cycle_complete,
                 current_tick,
                 &mut self.connection_buffers,
             );
 
-            // Idle factories: just start new cycle (no emit - they already emitted before)
-            self.factory_arrays
-                .start_compiled_dest_batch(&classified.idle, current_tick);
+            // Filter to factories that can actually start (have inputs available)
+            // This handles warmup period when items are still flowing through internal layers
+            let can_start: Vec<_> = classified
+                .cycle_complete
+                .iter()
+                .chain(classified.idle.iter())
+                .filter(|&&fid| {
+                    self.factory_arrays
+                        .can_start_cycle_from_config(fid, &self.connection_buffers)
+                })
+                .copied()
+                .collect();
+
+            // Start new cycle only for factories that have inputs
+            self.factory_arrays.consume_start_batch(
+                &can_start,
+                current_tick,
+                &mut self.connection_buffers,
+            );
+        }
+
+        // Wake downstream belts for exit factories that emitted (for NEXT tick)
+        {
+            let next_tick = current_tick + 1;
+            let factory_to_downstream = &self.factory_to_downstream_belts;
+            let belt_sleep = &mut self.belt_sleep_arrays;
+            for fid in exit_emitted {
+                if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                    for &belt in belts {
+                        belt_sleep.wake(belt, next_tick);
+                    }
+                }
+            }
         }
 
         // === 4. Run Exit Zone Layers ===
         // These layers drain from exit factories to storage
+        // Force-wake exit zone components (external interface)
         {
             let _exit_zone_span = tracing::trace_span!("exit_zone").entered();
             let num_layers = self.batch_schedule().layers.len();
             for layer_idx in compiled.exit_zone_start..num_layers {
                 self.wake_layer_components(layer_idx);
-                // In compiled mode, all layer components are due to run
-                let (due_factories, due_belts, due_routers) =
+                // In compiled mode, exit zone components are forced to run
+                let (zone_factories, zone_belts, zone_routers) =
                     self.collect_layer_components(layer_idx);
                 self.execute_layer(
                     layer_idx,
                     current_tick,
                     networks,
-                    &due_factories,
-                    &due_belts,
-                    &due_routers,
+                    &zone_factories,
+                    &zone_belts,
+                    &zone_routers,
                 );
             }
         }

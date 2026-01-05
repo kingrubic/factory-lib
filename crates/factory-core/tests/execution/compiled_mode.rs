@@ -538,9 +538,12 @@ fn compiled_and_interpreted_produce_same_items() {
         run_and_count_storage(&mut world, segment_id, TEST_TICKS)
     };
 
+    // Compiled and interpreted modes must produce exactly the same number of items.
+    // The timing is now identical: internal layer components only run when scheduled
+    // (not force-woken), matching interpreted mode's wake-based execution.
     assert_eq!(
-        interpreted_items, compiled_items,
-        "Compiled and interpreted modes should produce the same number of items. \
+        compiled_items, interpreted_items,
+        "Compiled and interpreted modes must produce identical results. \
          Interpreted: {}, Compiled: {}",
         interpreted_items, compiled_items
     );
@@ -816,10 +819,11 @@ fn compiled_mode_with_multiple_exit_factories() {
     // Run compiled for remaining ticks (to match 300 total)
     let compiled_items = run_and_count_storage(&mut world2, segment_id2, 150);
 
+    // Compiled and interpreted modes must produce exactly the same number of items.
     assert_eq!(
-        interpreted_items, compiled_items,
-        "Multiple exit factories: Interpreted ({}) should equal Compiled ({})",
-        interpreted_items, compiled_items
+        compiled_items, interpreted_items,
+        "Multiple exit factories: Compiled ({}) must equal Interpreted ({})",
+        compiled_items, interpreted_items
     );
 }
 
@@ -887,22 +891,23 @@ fn compiled_mode_timing_matches_interpreted() {
         (items, last_tick)
     };
 
-    // The key assertion: same number of items produced
+    // Compiled and interpreted modes must produce exactly the same number of items.
+    // This is the critical invariant: same input → same output.
     assert_eq!(
-        interpreted_items, compiled_items,
-        "Timing test: Interpreted ({}) should equal Compiled ({}) at {} ticks",
-        interpreted_items, compiled_items, TICKS
+        compiled_items, interpreted_items,
+        "Timing test: Compiled ({}) must equal Interpreted ({}) at {} ticks",
+        compiled_items, interpreted_items, TICKS
     );
 
-    // With deferred wakes, interpreted mode may have slightly later last_computed_tick
-    // due to wake propagation delays. Compiled mode runs factories unconditionally.
-    // We just verify that both modes are reasonably close (within a few ticks).
-    let tick_diff = compiled_tick.abs_diff(interpreted_tick);
+    // Note: last_computed_tick may differ between modes because:
+    // - Interpreted mode only updates it when the factory is in the "due" set
+    // - Compiled mode updates it during classify_compiled_batch for fast-forward
+    // The important invariant is that item counts match exactly.
+    // We just verify that compiled_tick is at least as current as interpreted_tick.
     assert!(
-        tick_diff <= 10,
-        "Factory last computed tick difference should be small: Interpreted {}, Compiled {} (diff: {})",
+        compiled_tick >= interpreted_tick,
+        "Factory last_computed_tick should be current: Interpreted {}, Compiled {}",
         interpreted_tick,
-        compiled_tick,
-        tick_diff
+        compiled_tick
     );
 }

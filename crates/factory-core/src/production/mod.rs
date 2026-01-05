@@ -2,7 +2,7 @@ pub mod factory;
 
 pub use factory::{
     FactoryArrays, FactoryBatchClassification, FactoryClassificationResult, FactoryConfig,
-    FastForwardResult, MidCycleBatchResult, StartingBatchResult, TICK_NEVER,
+    FastForwardResult, MidCycleBatchResult, TICK_NEVER,
 };
 
 // Re-export ID types from factory-types for convenience
