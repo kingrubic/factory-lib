@@ -1065,6 +1065,7 @@ impl Segment {
         }
 
         // === Phase 1: Classify using BeltSleepArrays::classify_batch() ===
+        let classify_belts_span = tracing::trace_span!("classify_belts").entered();
         let classified = self.belt_sleep_arrays.classify_batch(
             &due_belts,
             &self.belts,
@@ -1073,6 +1074,7 @@ impl Segment {
             |bid| self.belt_has_output(bid),
             |_bid| true, // For now, all are batchable (conflict detection done at schedule build)
         );
+        classify_belts_span.exit();
 
         // Record metrics
         self.batch_metrics.belts_empty +=
@@ -1600,11 +1602,13 @@ impl Segment {
         // Note: wake_at_tick was already cleared by drain_due_routers
 
         // === Phase 1: Classify using RouterArrays::classify_batch() ===
+        let classify_routers_span = tracing::trace_span!("classify_routers").entered();
         let classified = self.router_arrays.classify_batch(
             &due_routers,
             |_rid| true, // All routers in a batch are batchable by definition
             &self.connection_buffers,
         );
+        classify_routers_span.exit();
 
         // Record metrics
         self.batch_metrics.routers_has_work += classified.has_work.len() as u64;
