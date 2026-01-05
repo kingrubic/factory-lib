@@ -466,6 +466,32 @@ impl World {
             }
         }
 
+        // If destination is a factory, ensure it has an input buffer allocated
+        // for the specified input index
+        if to_is_factory
+            && let BufferedNodeId::Factory(fid) = to_node
+            && let Some(segment_arc) = self.segments.get(to_segment.0)
+        {
+            let mut segment = segment_arc.lock().unwrap();
+
+            // Get current input buffer count
+            let current_input_count = segment.factory_arrays().input_buffer_ids(fid).len();
+
+            // Allocate input buffers up to and including the required index
+            if to_input_idx >= current_input_count {
+                let buffers_needed = to_input_idx - current_input_count + 1;
+                for _ in 0..buffers_needed {
+                    // Allocate input buffer with default capacity (100 items, no filter)
+                    let buffer_id = segment
+                        .connection_buffers_mut()
+                        .allocate_input_item(100, None);
+                    segment
+                        .factory_arrays_mut()
+                        .add_input_buffer_id(fid, buffer_id);
+                }
+            }
+        }
+
         let edge = CrossSegmentEdge::new(
             from_segment,
             to_segment,
