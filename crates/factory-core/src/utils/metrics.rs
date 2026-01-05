@@ -142,11 +142,33 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
         0.0
     };
 
+    // Active belt executions (excluding sleeping/stalled)
+    let total_active_belts =
+        total_belts_can_advance + total_belts_endpoint_run + total_belts_needs_output;
+
     eprintln!();
-    eprintln!("Belt SIMD Viability Analysis:");
-    eprintln!("  CanAdvanceInternal Batches (SIMD target):");
-    eprintln!("    Invocations: {}", total_belts_can_advance_invocations);
-    eprintln!("    Total belts processed: {}", total_belts_can_advance);
+    eprintln!("Belt Execution Metrics:");
+    eprintln!("  Total belt executions: {}", total_active_belts);
+    eprintln!("  Classification Distribution:");
+    eprintln!(
+        "    CanAdvanceInternal (no endpoints): {} ({:.1}%)",
+        total_belts_can_advance, can_advance_pct
+    );
+    eprintln!(
+        "    NeedsEndpointRun (has endpoints): {}",
+        total_belts_endpoint_run
+    );
+    eprintln!(
+        "    NeedsOutputDrain (item at front): {}",
+        total_belts_needs_output
+    );
+    eprintln!("    Empty (sleeping): {}", total_belts_empty);
+    eprintln!("    Stalled (no output): {}", total_belts_stalled);
+    eprintln!("  SIMD Viability (CanAdvanceInternal only):");
+    eprintln!(
+        "    Batch invocations: {}",
+        total_belts_can_advance_invocations
+    );
     eprintln!(
         "    Avg batch size: {:.2} (need >= 8 for SIMD)",
         avg_belts_can_advance_batch
@@ -155,15 +177,6 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
         "    Max batch size: {} (burst potential)",
         max_belts_can_advance_batch
     );
-    eprintln!("  Belt Classification Distribution:");
-    eprintln!(
-        "    CanAdvanceInternal: {} ({:.1}%)",
-        total_belts_can_advance, can_advance_pct
-    );
-    eprintln!("    Empty (sleeping): {}", total_belts_empty);
-    eprintln!("    NeedsEndpointRun: {}", total_belts_endpoint_run);
-    eprintln!("    NeedsOutput: {}", total_belts_needs_output);
-    eprintln!("    Stalled: {}", total_belts_stalled);
     eprintln!("  Wake Sources:");
     eprintln!("    Timed wakes: {}", total_belts_timed_wakes);
     eprintln!("    Event wakes: {}", total_belts_event_wakes);
@@ -181,15 +194,5 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
             total_belts_group_colliding,
             100.0 - freely_flowing_pct
         );
-    }
-
-    // SIMD viability verdict
-    eprintln!();
-    if avg_belts_can_advance_batch >= 8.0 {
-        eprintln!("  VERDICT: SIMD likely beneficial (avg batch >= 8)");
-    } else if max_belts_can_advance_batch >= 32 {
-        eprintln!("  VERDICT: SIMD may help bursts (max batch >= 32, but avg < 8)");
-    } else {
-        eprintln!("  VERDICT: SIMD unlikely beneficial (avg batch < 8, max < 32)");
     }
 }

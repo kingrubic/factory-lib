@@ -890,11 +890,13 @@ impl Segment {
 
         // Store due lists for batch filtering
         // Convert to HashSet for O(1) lookup during batch execution
+        let build_due_sets_span = tracing::trace_span!("build_due_sets").entered();
         let due_factory_set: std::collections::HashSet<FactoryId> =
             due_factories.iter().copied().collect();
         let due_belt_set: std::collections::HashSet<BeltId> = due_belts.iter().copied().collect();
         let due_router_set: std::collections::HashSet<RouterId> =
             due_routers.iter().copied().collect();
+        build_due_sets_span.exit();
 
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
@@ -1053,12 +1055,14 @@ impl Segment {
     ) {
         let _span = tracing::trace_span!("execute_belt_batch").entered();
         // Filter to only due belts (from drain_due_belts at tick start)
+        let filter_due_span = tracing::trace_span!("filter_due_belts").entered();
         let due_belts: Vec<BeltId> = batch
             .ids
             .iter()
             .copied()
             .filter(|bid| due_belt_set.contains(bid))
             .collect();
+        filter_due_span.exit();
 
         if due_belts.is_empty() {
             return;
@@ -1353,12 +1357,14 @@ impl Segment {
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
         // Filter to only due factories (from drain_due_factories at tick start)
+        let filter_due_span = tracing::trace_span!("filter_due_factories").entered();
         let due_factories: Vec<FactoryId> = batch
             .ids
             .iter()
             .copied()
             .filter(|fid| due_factory_set.contains(fid))
             .collect();
+        filter_due_span.exit();
 
         if due_factories.is_empty() {
             return;
@@ -1588,12 +1594,14 @@ impl Segment {
 
         // Filter to only due routers (from drain_due_routers at tick start)
         // Note: drain_due_routers already cleared wake_at_tick, so we check set membership
+        let filter_due_span = tracing::trace_span!("filter_due_routers").entered();
         let due_routers: Vec<RouterId> = batch
             .ids
             .iter()
             .copied()
             .filter(|rid| due_router_set.contains(rid))
             .collect();
+        filter_due_span.exit();
 
         if due_routers.is_empty() {
             return;
