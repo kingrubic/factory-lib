@@ -211,6 +211,12 @@ pub struct BatchExecutionMetrics {
     pub belts_empty: u64,
     pub belts_stalled: u64,
 
+    // Belt fast-path tracking (for batch optimization viability)
+    /// Belts where distance <= empty_space_front (pure arithmetic, SIMD-batchable)
+    pub belts_freely_flowing: u64,
+    /// Belts where distance > empty_space_front (group merging required, scalar)
+    pub belts_group_colliding: u64,
+
     // Belt batch size tracking (for SIMD viability analysis)
     /// Sum of can_advance batch sizes across all invocations (for avg calculation)
     pub belts_can_advance_batch_size_sum: u64,
@@ -282,6 +288,17 @@ impl BatchExecutionMetrics {
         } else {
             self.belts_can_advance_batch_size_sum as f64
                 / self.belts_can_advance_batch_invocations as f64
+        }
+    }
+
+    /// Fraction of can_advance belts that are freely flowing (SIMD-batchable).
+    /// Returns 0.0 if no belts have been classified.
+    pub fn belt_freely_flowing_rate(&self) -> f64 {
+        let total = self.belts_freely_flowing + self.belts_group_colliding;
+        if total == 0 {
+            0.0
+        } else {
+            self.belts_freely_flowing as f64 / total as f64
         }
     }
 

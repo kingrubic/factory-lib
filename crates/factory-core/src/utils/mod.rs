@@ -2,12 +2,14 @@
 //!
 //! This module provides:
 //! - `builders`: Production-ready builders for constructing segments from compact descriptions
+//! - `metrics`: Batch execution metrics printing for benchmarks
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
 //! - `simd`: Portable SIMD wrappers for batch operations (AVX2 on x86_64)
 //! - `wake_wheel`: Timing wheel for O(k) wake scheduling (preserved for future use)
 //! - `test`: Test-only helpers for common test patterns (behind `#[cfg(test)]`)
 
 pub mod builders;
+pub mod metrics;
 pub mod packed_bitmap;
 pub mod simd;
 pub mod wake_wheel;
@@ -27,6 +29,7 @@ pub type FactorySpec = FactoryBuilder;
 /// Deprecated alias for `RouterBuilder`. Use `RouterBuilder` instead.
 #[deprecated(since = "0.1.0", note = "Renamed to RouterBuilder")]
 pub type RouterSpec = RouterBuilder;
+pub use metrics::print_batch_metrics;
 pub use packed_bitmap::PackedBitmap;
 pub use simd::{batch_decrement_u64, batch_decrement_u64_variable};
 

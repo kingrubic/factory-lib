@@ -860,6 +860,26 @@ impl Belt {
         self.empty_space_back
     }
 
+    /// Returns true if the belt can advance without group collisions.
+    ///
+    /// A belt is "freely flowing" when `distance <= empty_space_front`,
+    /// meaning items can move forward without colliding with each other.
+    /// This is the fast path that only requires two integer updates.
+    ///
+    /// # Arguments
+    /// * `ticks` - Number of ticks to advance (typically 1)
+    #[inline]
+    pub fn is_freely_flowing(&self, ticks: Ticks) -> bool {
+        let distance = (ticks as u32) * self.speed;
+        distance <= self.empty_space_front
+    }
+
+    /// Returns the distance items would move in the given number of ticks.
+    #[inline]
+    pub fn distance_per_ticks(&self, ticks: Ticks) -> u32 {
+        (ticks as u32) * self.speed
+    }
+
     /// Returns the wake_at_tick for initialization.
     pub fn wake_at_tick(&self) -> Option<Ticks> {
         self.wake_at_tick
@@ -925,6 +945,52 @@ impl Belt {
         let has_back_space = self.empty_space_back >= ITEM_SIZE;
 
         // Compute next wake time (absolute)
+        let wake_at_tick = self.compute_next_wake(current_tick);
+
+        BeltAdvanceResult {
+            wake_at_tick,
+            item_newly_at_front: !had_front_item && has_front_item,
+            space_newly_at_back: !had_back_space && has_back_space,
+        }
+    }
+
+    /// Fast-path advance for freely-flowing belts.
+    ///
+    /// PRECONDITION: `self.is_freely_flowing(ticks)` must be true.
+    /// This means `distance <= empty_space_front`, so no group collisions occur.
+    ///
+    /// This is an optimized version of `advance_internal` that skips the
+    /// group-collision checks in `advance_without_connections`. It performs
+    /// only two integer updates: decrement front, increment back.
+    ///
+    /// # Safety
+    /// Caller must verify `is_freely_flowing(ticks)` before calling.
+    /// Calling with `distance > empty_space_front` will produce incorrect results.
+    #[inline]
+    pub fn advance_freely_flowing(
+        &mut self,
+        ticks: Ticks,
+        current_tick: Ticks,
+    ) -> BeltAdvanceResult {
+        let distance = (ticks as u32) * self.speed;
+
+        // Track state before
+        let had_front_item = self.empty_space_front == 0 && !self.items.is_empty();
+        let had_back_space = self.empty_space_back >= ITEM_SIZE;
+
+        // Fast-path: just update the two integers (no group collision possible)
+        debug_assert!(
+            distance <= self.empty_space_front,
+            "advance_freely_flowing called with distance > empty_space_front"
+        );
+        self.empty_space_front -= distance;
+        self.empty_space_back += distance;
+
+        // Track state after
+        let has_front_item = self.empty_space_front == 0 && !self.items.is_empty();
+        let has_back_space = self.empty_space_back >= ITEM_SIZE;
+
+        // Compute next wake time
         let wake_at_tick = self.compute_next_wake(current_tick);
 
         BeltAdvanceResult {

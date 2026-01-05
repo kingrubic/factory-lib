@@ -860,6 +860,9 @@ impl Segment {
         let due_belts = self.process_belt_timed_wakes();
         let due_routers = self.process_router_timed_wakes();
 
+        // Track belt timed wakes for SIMD viability analysis
+        self.batch_metrics.belts_timed_wakes += due_belts.len() as u64;
+
         // 5. Execute components using batched execution
         self.run_batched(networks, &due_factories, &due_belts, &due_routers);
     }
@@ -1184,9 +1187,38 @@ impl Segment {
         current_tick: Ticks,
     ) -> Vec<(BeltId, crate::logistics::BeltAdvanceResult)> {
         use crate::logistics::BeltAdvanceResult;
-        let mut results = Vec::with_capacity(belt_ids.len());
+
+        // Phase 1: Classify belts into freely_flowing vs group_colliding
+        let mut freely_flowing: Vec<BeltId> = Vec::new();
+        let mut group_colliding: Vec<BeltId> = Vec::new();
 
         for &bid in belt_ids {
+            if let Some(belt) = self.belts.get(bid.idx()) {
+                if belt.is_freely_flowing(1) {
+                    freely_flowing.push(bid);
+                } else {
+                    group_colliding.push(bid);
+                }
+            }
+        }
+
+        // Track metrics for optimization viability analysis
+        self.batch_metrics.belts_freely_flowing += freely_flowing.len() as u64;
+        self.batch_metrics.belts_group_colliding += group_colliding.len() as u64;
+
+        let mut results = Vec::with_capacity(belt_ids.len());
+
+        // Phase 2a: Execute freely-flowing belts using fast-path
+        // Uses advance_freely_flowing() which skips group-collision checks
+        for &bid in &freely_flowing {
+            if let Some(belt) = self.belts.get_mut(bid.idx()) {
+                let result: BeltAdvanceResult = belt.advance_freely_flowing(1, current_tick);
+                results.push((bid, result));
+            }
+        }
+
+        // Phase 2b: Execute group-colliding belts (must remain scalar)
+        for &bid in &group_colliding {
             if let Some(belt) = self.belts.get_mut(bid.idx()) {
                 let result: BeltAdvanceResult = belt.advance_internal(1, current_tick);
                 results.push((bid, result));
@@ -1271,6 +1303,7 @@ impl Segment {
                     for &belt in belts {
                         belt_sleep.wake(belt, next_tick);
                         metrics.wake_events_emitted += 1;
+                        metrics.belts_event_wakes += 1;
                     }
                 }
             }
@@ -1391,6 +1424,7 @@ impl Segment {
                 for &belt in belts {
                     belt_sleep.wake(belt, next_tick);
                     metrics.wake_events_emitted += 1;
+                    metrics.belts_event_wakes += 1;
                 }
             }
         }
@@ -1403,6 +1437,7 @@ impl Segment {
                 for &belt in belts {
                     belt_sleep.wake(belt, next_tick);
                     metrics.wake_events_emitted += 1;
+                    metrics.belts_event_wakes += 1;
                 }
             }
         }
@@ -1508,6 +1543,7 @@ impl Segment {
         let next_tick = self.current_tick + 1;
         for belt_id in downstream_belts {
             self.belt_sleep_arrays.wake(belt_id, next_tick);
+            self.batch_metrics.belts_event_wakes += 1;
         }
     }
 
@@ -1598,6 +1634,7 @@ impl Segment {
                     let next_tick = current_tick + 1;
                     for belt_id in downstream_belt_ids {
                         self.belt_sleep_arrays.wake(belt_id, next_tick);
+                        self.batch_metrics.belts_event_wakes += 1;
                     }
                 }
             }
@@ -1619,6 +1656,7 @@ impl Segment {
                 let next_tick = current_tick + 1;
                 for belt_id in downstream_belts {
                     self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
                 }
             }
             NodeId::StationSlot(_, _) => {
@@ -1751,6 +1789,7 @@ impl Segment {
             let next_tick = current_tick + 1;
             for belt_id in downstream_belts {
                 self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
         }
     }
