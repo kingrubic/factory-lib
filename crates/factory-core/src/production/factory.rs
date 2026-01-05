@@ -223,9 +223,9 @@ pub struct FactoryConfig {
     pub power_output_per_tick: Option<Power>,
 }
 
-/// Result of applying power accounting to a batch of factories.
+/// Result of fast-forwarding mid-cycle factories.
 #[derive(Debug, Default)]
-pub struct PowerAccountingResult {
+pub struct FastForwardResult {
     /// Number of factories processed.
     pub processed: usize,
     /// Factories that completed (remaining became 0) and need output emission.
@@ -1170,8 +1170,8 @@ impl FactoryArrays {
         }
 
         // 4. Check for fast-forward case (multiple ticks elapsed since last run)
-        // After power accounting, this should never happen - all mid-cycle factories
-        // that need fast-forward are processed by apply_power_accounting_batch.
+        // After fast-forward, this should never happen - all mid-cycle factories
+        // that need fast-forward are processed by fast_forward_mid_cycle_batch.
         let last_computed = self.last_computed_tick(fid);
         debug_assert!(
             current_tick.saturating_sub(last_computed) <= 1,
@@ -1377,11 +1377,12 @@ impl FactoryArrays {
         }
     }
 
-    /// Apply power accounting to a batch of factories before classification.
+    /// Fast-forward mid-cycle factories that have been sleeping.
     ///
-    /// This method groups factories by network_id and applies SIMD batch power
-    /// accounting to update `remaining_ticks_in_cycle` based on accumulated
-    /// power since last computation.
+    /// This method catches up factories that have elapsed multiple ticks since
+    /// their last computation. It handles two cases:
+    /// - Powered factories: SIMD batch power accounting based on accumulated power
+    /// - Power-independent factories: simple elapsed-tick decrement
     ///
     /// **Important**: Only factories that need fast-forward (multiple ticks elapsed
     /// since last computation) are processed. Factories that ran last tick should
@@ -1393,16 +1394,16 @@ impl FactoryArrays {
     /// * `network_power_delivered` - Slice of cumulative power delivered, indexed by network ID
     ///
     /// # Returns
-    /// Number of factories processed with power accounting.
-    pub fn apply_power_accounting_batch(
+    /// Factories that completed or need wake rescheduling.
+    pub fn fast_forward_mid_cycle_batch(
         &mut self,
         factory_ids: &[FactoryId],
         current_tick: Ticks,
         network_power_delivered: &[u64],
-    ) -> PowerAccountingResult {
-        let _span = tracing::trace_span!("apply_power_accounting_batch").entered();
+    ) -> FastForwardResult {
+        let _span = tracing::trace_span!("fast_forward_mid_cycle_batch").entered();
 
-        let mut result = PowerAccountingResult::default();
+        let mut result = FastForwardResult::default();
 
         if factory_ids.is_empty() {
             return result;

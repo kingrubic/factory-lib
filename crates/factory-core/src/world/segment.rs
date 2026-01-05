@@ -1293,38 +1293,37 @@ impl Segment {
             return;
         }
 
-        // === Phase 0: Power Accounting (SIMD) ===
-        // Apply power accounting to catch up factories that have been sleeping.
-        // This updates remaining_ticks_in_cycle based on power_delivered delta.
-        // TODO: investigate moving into power network update phase
-        let power_accounting_span = tracing::trace_span!("power_accounting").entered();
+        // === Phase 0: Fast-forward mid-cycle factories ===
+        // Catch up factories that have been sleeping by advancing their remaining ticks.
+        // This handles both powered (SIMD) and power-independent (simple decrement) cases.
+        let fast_forward_span = tracing::trace_span!("fast_forward_mid_cycle").entered();
         let network_power_delivered: Vec<u64> = networks
             .iter()
             .map(|n| n.power_delivered(current_tick))
             .collect();
-        let power_result = self.factory_arrays.apply_power_accounting_batch(
+        let ff_result = self.factory_arrays.fast_forward_mid_cycle_batch(
             &due_factories,
             current_tick,
             &network_power_delivered,
         );
-        if power_result.processed > 0 {
-            self.batch_metrics.simd_factories_processed += power_result.processed as u64;
+        if ff_result.processed > 0 {
+            self.batch_metrics.simd_factories_processed += ff_result.processed as u64;
         }
-        power_accounting_span.exit();
+        fast_forward_span.exit();
 
-        // Build set of factories already processed by power accounting
-        let power_accounted_set: std::collections::HashSet<FactoryId> = power_result
+        // Build set of factories already processed by fast-forward
+        let fast_forwarded_set: std::collections::HashSet<FactoryId> = ff_result
             .completed
             .iter()
-            .chain(power_result.mid_cycle.iter())
+            .chain(ff_result.mid_cycle.iter())
             .copied()
             .collect();
 
-        // Filter out factories already processed by power accounting
+        // Filter out factories already processed by fast-forward
         let factories_to_classify: Vec<FactoryId> = due_factories
             .iter()
             .copied()
-            .filter(|fid| !power_accounted_set.contains(fid))
+            .filter(|fid| !fast_forwarded_set.contains(fid))
             .collect();
 
         // === Phase 1: Classify using FactoryArrays::classify_batch() ===
@@ -1337,15 +1336,15 @@ impl Segment {
         );
         classify_factories_span.exit();
 
-        // Add factories that completed via power accounting to the completing batch.
-        // These factories had remaining > 0 before power accounting, so they need output emission.
+        // Add factories that completed via fast-forward to the completing batch.
+        // These factories had remaining > 0 before fast-forward, so they need output emission.
         classified
             .completing
-            .extend(power_result.completed.iter().copied());
+            .extend(ff_result.completed.iter().copied());
 
-        // Mid-cycle factories from power accounting need wake rescheduling.
+        // Mid-cycle factories from fast-forward need wake rescheduling.
         // Look up satisfaction for each factory.
-        for &fid in &power_result.mid_cycle {
+        for &fid in &ff_result.mid_cycle {
             let satisfaction = self.factory_satisfaction(fid);
             classified.mid_cycle.push((fid, satisfaction));
         }
