@@ -540,6 +540,22 @@ impl FactoryArrays {
         }
     }
 
+    /// Calculate expected ticks to completion based on remaining work and power satisfaction.
+    ///
+    /// At full power (>= POWER_SCALE), returns remaining unchanged.
+    /// At partial power, scales: `remaining * POWER_SCALE / satisfaction` (ceiled).
+    /// At zero power, returns `None` - caller decides behavior.
+    #[inline]
+    fn calculate_expected_ticks(remaining: Ticks, satisfaction: u64) -> Option<Ticks> {
+        if satisfaction >= POWER_SCALE {
+            Some(remaining)
+        } else if satisfaction > 0 {
+            Some((remaining * POWER_SCALE).div_ceil(satisfaction))
+        } else {
+            None // Zero power - caller decides
+        }
+    }
+
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
@@ -713,17 +729,8 @@ impl FactoryArrays {
                 return true;
             } else {
                 // Still mid-cycle: sleep until expected completion based on current satisfaction
-                // At partial satisfaction, we need more real ticks to accumulate enough power.
-                // expected_ticks = remaining * POWER_SCALE / satisfaction (ceiled)
-                let expected_ticks = if satisfaction >= POWER_SCALE {
-                    remaining
-                } else if satisfaction > 0 {
-                    let scaled = remaining * POWER_SCALE;
-                    scaled.div_ceil(satisfaction)
-                } else {
-                    // Zero satisfaction - but we shouldn't get here with remaining > 0
-                    remaining
-                };
+                let expected_ticks =
+                    Self::calculate_expected_ticks(remaining, satisfaction).unwrap_or(remaining);
                 self.wake(id, current_tick + expected_ticks);
                 self.set_remaining_ticks_in_cycle(id, remaining);
                 return false;
@@ -779,15 +786,8 @@ impl FactoryArrays {
             self.wake(id, current_tick + 1);
         } else {
             // Multi-tick cycle: sleep until expected completion based on current satisfaction.
-            // At partial satisfaction, we need more real ticks to accumulate enough power.
-            let expected_ticks = if satisfaction >= POWER_SCALE {
-                remaining
-            } else if satisfaction > 0 {
-                (remaining * POWER_SCALE).div_ceil(satisfaction)
-            } else {
-                // Zero satisfaction - wake next tick when power might arrive
-                1
-            };
+            let expected_ticks =
+                Self::calculate_expected_ticks(remaining, satisfaction).unwrap_or(1);
             self.wake(id, current_tick + expected_ticks);
         }
 
@@ -1083,51 +1083,6 @@ pub struct MidCycleBatchResult {
     pub factories_processed: usize,
 }
 
-/// Gathered state for bulk classification.
-///
-/// Packs factory state contiguously for cache-friendly iteration during
-/// classification. This is beneficial for large batches (>= 64 factories)
-/// where the gather overhead is amortized across many classifications.
-#[derive(Debug, Default)]
-pub struct BulkClassificationState {
-    /// Factory IDs being classified
-    pub factory_ids: Vec<FactoryId>,
-    /// Satisfaction values (parallel to factory_ids)
-    pub satisfactions: Vec<u64>,
-    /// Last computed tick values (parallel to factory_ids)
-    pub last_computed: Vec<Ticks>,
-    /// Remaining ticks in cycle (parallel to factory_ids)
-    pub remaining: Vec<Ticks>,
-    /// Tick progress values (satisfaction >> POWER_SHIFT)
-    pub tick_progress: Vec<Ticks>,
-    /// Can start cycle flags (parallel to factory_ids)
-    pub can_start: Vec<bool>,
-}
-
-impl BulkClassificationState {
-    /// Creates a new bulk state with the given capacity.
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            factory_ids: Vec::with_capacity(capacity),
-            satisfactions: Vec::with_capacity(capacity),
-            last_computed: Vec::with_capacity(capacity),
-            remaining: Vec::with_capacity(capacity),
-            tick_progress: Vec::with_capacity(capacity),
-            can_start: Vec::with_capacity(capacity),
-        }
-    }
-
-    /// Clears all vectors for reuse.
-    pub fn clear(&mut self) {
-        self.factory_ids.clear();
-        self.satisfactions.clear();
-        self.last_computed.clear();
-        self.remaining.clear();
-        self.tick_progress.clear();
-        self.can_start.clear();
-    }
-}
-
 impl FactoryArrays {
     // === Batch Classification API ===
 
@@ -1208,127 +1163,6 @@ impl FactoryArrays {
         }
 
         result
-    }
-
-    /// Gather state for bulk classification.
-    ///
-    /// Phase 1: Gather all state arrays into contiguous buffers.
-    /// This improves cache locality for the classification phase.
-    pub fn gather_bulk_state(
-        &self,
-        factory_ids: &[FactoryId],
-        satisfaction_fn: impl Fn(FactoryId) -> u64,
-        state: &mut BulkClassificationState,
-        buffers: &ConnectionBufferArrays,
-    ) {
-        state.clear();
-
-        let count = factory_ids.len();
-
-        // Pre-size for efficiency
-        state.factory_ids.reserve(count);
-        state.satisfactions.reserve(count);
-        state.last_computed.reserve(count);
-        state.remaining.reserve(count);
-        state.tick_progress.reserve(count);
-        state.can_start.reserve(count);
-
-        // Gather pass: collect all hot-path state into contiguous buffers
-        for &fid in factory_ids {
-            state.factory_ids.push(fid);
-
-            let satisfaction = satisfaction_fn(fid);
-            state.satisfactions.push(satisfaction);
-
-            let last_computed = self.last_computed_tick(fid);
-            state.last_computed.push(last_computed);
-
-            let remaining = self.remaining_ticks_in_cycle(fid);
-            state.remaining.push(remaining);
-
-            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
-            state.tick_progress.push(tick_progress);
-
-            // Check can_start if cycle completes this tick (remaining <= tick_progress)
-            // This is needed for CycleTransition vs IOBlocked classification
-            let can_start = if remaining <= tick_progress {
-                self.can_start_cycle_from_config(fid, buffers)
-            } else {
-                false
-            };
-            state.can_start.push(can_start);
-        }
-    }
-
-    /// Classify factories from bulk-gathered state.
-    ///
-    /// Phase 2: Classify from contiguous buffers (cache-friendly).
-    pub fn classify_from_bulk_state(
-        state: &BulkClassificationState,
-        current_tick: Ticks,
-    ) -> FactoryClassificationResult {
-        let mut result = FactoryClassificationResult::default();
-
-        // Pre-allocate result vectors based on expected distribution
-        let count = state.factory_ids.len();
-        result.mid_cycle.reserve(count / 2);
-        result.cycle_transition.reserve(count / 2);
-
-        for i in 0..state.factory_ids.len() {
-            let fid = state.factory_ids[i];
-            let satisfaction = state.satisfactions[i];
-            let last_computed = state.last_computed[i];
-            let remaining = state.remaining[i];
-            let tick_progress = state.tick_progress[i];
-            let can_start = state.can_start[i];
-
-            // Classification logic (inlined for cache efficiency)
-            if tick_progress == 0 {
-                result.no_power.push(fid);
-                continue;
-            }
-
-            // Fast-forward check - after power accounting, this should never happen
-            if remaining > 0 {
-                debug_assert!(
-                    current_tick.saturating_sub(last_computed) <= 1,
-                    "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
-                     last_computed={}, current_tick={}",
-                    fid,
-                    last_computed,
-                    current_tick
-                );
-            }
-
-            // Check if cycle completes this tick (or already complete)
-            if remaining <= tick_progress {
-                if can_start {
-                    result.cycle_transition.push(fid);
-                } else {
-                    result.io_blocked.push(fid);
-                }
-            } else {
-                result.mid_cycle.push((fid, satisfaction));
-            }
-        }
-
-        result
-    }
-
-    /// Classify factories using bulk gathering for better cache locality.
-    ///
-    /// This is the recommended method for large batches (>= 64 factories).
-    /// For smaller batches, `classify_batch` may be faster due to less overhead.
-    pub fn classify_batch_bulk(
-        &self,
-        factory_ids: &[FactoryId],
-        current_tick: Ticks,
-        satisfaction_fn: impl Fn(FactoryId) -> u64,
-        state: &mut BulkClassificationState,
-        buffers: &ConnectionBufferArrays,
-    ) -> FactoryClassificationResult {
-        self.gather_bulk_state(factory_ids, satisfaction_fn, state, buffers);
-        Self::classify_from_bulk_state(state, current_tick)
     }
 
     /// Check if factory can start a new cycle by reading config internally.
@@ -1568,13 +1402,10 @@ impl FactoryArrays {
                 let remaining = self.remaining_ticks_in_cycle(fid);
 
                 if remaining > 0 {
-                    // Compute expected ticks to complete based on current satisfaction
-                    let expected_ticks = if satisfaction >= POWER_SCALE {
-                        remaining
-                    } else if satisfaction > 0 {
-                        (remaining * POWER_SCALE).div_ceil(satisfaction)
-                    } else {
-                        // No power - don't schedule wake, will be woken by power-available event
+                    // Zero power: skip (will be woken by power-available event)
+                    let Some(expected_ticks) =
+                        Self::calculate_expected_ticks(remaining, satisfaction)
+                    else {
                         continue;
                     };
 
@@ -1727,83 +1558,6 @@ impl FactoryArrays {
     pub fn last_computed_tick_slice(&self) -> &[Ticks] {
         &self.last_computed_tick
     }
-
-    // === Compiled-Mode Batch Execution API ===
-    //
-    // These methods are optimized for compiled segment execution where:
-    // - All factories share the same power satisfaction
-    // - No wake scheduling is needed (factories execute every tick)
-    // - Source factories don't emit outputs (absorbed by segment)
-    // - Dest factories don't check inputs (provided by segment)
-
-    /// Classify factories for compiled batch execution.
-    ///
-    /// Simpler than `classify_batch` - no blocked check, single satisfaction/power.
-    /// Fast-forwards elapsed time and classifies into mid_cycle vs cycle_complete.
-    ///
-    /// IMPORTANT: Only classifies as `cycle_complete` if the factory was mid-cycle
-    /// and reached 0 after fast-forward. Factories that start at remaining=0
-    /// go to `idle` (need to start a new cycle, not emit outputs).
-    pub fn classify_compiled_batch(
-        &mut self,
-        factory_ids: &[FactoryId],
-        current_tick: Ticks,
-        satisfaction: u64,
-        network_power_delivered: u64,
-    ) -> CompiledClassificationResult {
-        let mut result = CompiledClassificationResult::default();
-
-        // Skip all if no power
-        if satisfaction == 0 {
-            return result;
-        }
-
-        for &fid in factory_ids {
-            let mut remaining = self.remaining_ticks_in_cycle(fid);
-            let was_mid_cycle = remaining > 0;
-
-            // Fast-forward using exact power accounting.
-            // power_received = network_power_delivered - last_observed_power
-            // effective_ticks = power_received >> POWER_SHIFT
-            if remaining > 0 {
-                let last_observed = self.last_observed_power(fid);
-                let power_received = network_power_delivered.saturating_sub(last_observed);
-                let effective_ticks = power_received >> POWER_SHIFT;
-                remaining = remaining.saturating_sub(effective_ticks);
-            }
-
-            // Update state
-            self.set_remaining_ticks_in_cycle(fid, remaining);
-            self.mark_computed(fid, current_tick);
-            self.set_last_observed_power(fid, network_power_delivered);
-
-            // Classify based on whether cycle completed THIS tick
-            if remaining > 0 {
-                result.mid_cycle.push(fid);
-            } else if was_mid_cycle {
-                // Factory was mid-cycle and just completed → emit outputs
-                result.cycle_complete.push(fid);
-            } else {
-                // Factory was already at remaining=0 → needs to start new cycle (no emit)
-                result.idle.push(fid);
-            }
-        }
-
-        result
-    }
-}
-
-/// Result of compiled-mode classification.
-#[derive(Debug, Default)]
-pub struct CompiledClassificationResult {
-    /// Factories still mid-cycle (remaining_ticks > 0).
-    pub mid_cycle: Vec<FactoryId>,
-    /// Factories that completed their cycle this tick (was mid-cycle, now remaining=0).
-    /// These should emit outputs and start a new cycle.
-    pub cycle_complete: Vec<FactoryId>,
-    /// Factories that were already idle (remaining=0 before fast-forward).
-    /// These should just start a new cycle without emitting outputs.
-    pub idle: Vec<FactoryId>,
 }
 
 #[cfg(test)]

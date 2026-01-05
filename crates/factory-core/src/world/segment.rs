@@ -1159,24 +1159,137 @@ impl Segment {
             }
         }
 
-        // 4. Empty belts with input → run full endpoint path
-        for &bid in &classified.empty_with_input {
-            self.run_belt_scalar(bid, current_tick, 0);
+        // 4-7. Execute belts needing I/O using batched approach
+        // Collect all belt IDs that need endpoint runs into a single batch
+        let mut io_belts: Vec<BeltId> = Vec::with_capacity(
+            classified.empty_with_input.len()
+                + classified.needs_endpoint_run.len()
+                + classified.needs_output.len()
+                + classified.scalar.len(),
+        );
+        io_belts.extend(&classified.empty_with_input);
+        io_belts.extend(&classified.needs_endpoint_run);
+        io_belts.extend(&classified.needs_output);
+        io_belts.extend(&classified.scalar);
+
+        if !io_belts.is_empty() {
+            self.execute_belt_io_batch(&io_belts, current_tick);
+        }
+    }
+
+    /// Execute a batch of belts that need I/O (endpoint interactions).
+    ///
+    /// This is optimized for batch execution by:
+    /// 1. Pre-gathering edge indices (avoids HashMap lookups in hot loop)
+    /// 2. Running I/O in a tight loop with single tracing span
+    /// 3. Batching post-I/O operations (wake scheduling, mark_computed)
+    /// 4. Batching wake propagation
+    fn execute_belt_io_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
+        use crate::logistics::BeltRunResult;
+
+        let _span = tracing::trace_span!("execute_belt_io_batch", count = belt_ids.len()).entered();
+
+        // Phase 1: Pre-gather edge indices to avoid HashMap lookups in hot loop
+        let edge_indices: Vec<Option<usize>> = belt_ids
+            .iter()
+            .map(|bid| self.belt_to_graph_edge.get(bid).copied())
+            .collect();
+
+        // Phase 2: Run I/O for each belt, collecting results
+        // This is the unavoidably scalar part - each belt has different endpoints
+        let mut results: Vec<(BeltId, BeltRunResult, Option<usize>)> =
+            Vec::with_capacity(belt_ids.len());
+
+        for (i, &belt_id) in belt_ids.iter().enumerate() {
+            let edge_idx = edge_indices[i];
+            let graph_edge = edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
+
+            let endpoints = if let Some(ref edge) = graph_edge {
+                endpoints_for_graph_edge(edge, &mut self.connection_buffers, &mut self.storages)
+            } else {
+                BeltEndpoints {
+                    input: None,
+                    output: None,
+                }
+            };
+
+            let belt = match self.belts.get_mut(belt_id.idx()) {
+                Some(b) => b,
+                None => continue,
+            };
+
+            let result = belt.run_lazy(1, endpoints, current_tick);
+            results.push((belt_id, result, edge_idx));
         }
 
-        // 5. Belts that need full endpoint runs
-        for &bid in &classified.needs_endpoint_run {
-            self.run_belt_scalar(bid, current_tick, 0);
+        // Phase 3: Batch update wake scheduling and mark_computed
+        // This avoids per-belt method call overhead
+        {
+            let _batch_span = tracing::trace_span!("batch_wake_update").entered();
+            for &(belt_id, ref result, _) in &results {
+                // Schedule the next wake if provided
+                if let Some(wake_tick) = result.wake_at_tick {
+                    self.belt_sleep_arrays.wake(belt_id, wake_tick);
+                }
+                // Mark as computed
+                self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+            }
         }
 
-        // 6. Belts needing output drain
-        for &bid in &classified.needs_output {
-            self.run_belt_scalar(bid, current_tick, 0);
-        }
+        // Phase 4: Batch wake propagation
+        // First collect all wake targets, then wake them (to avoid borrow conflicts)
+        {
+            let _wake_span = tracing::trace_span!("batch_wake_propagation").entered();
+            let next_tick = current_tick + 1;
 
-        // 7. Scalar belts → run individually
-        for &bid in &classified.scalar {
-            self.run_belt_scalar(bid, current_tick, 0);
+            // Collect wake targets
+            let mut wake_targets: Vec<GraphNode> = Vec::new();
+            for &(_, ref result, edge_idx) in &results {
+                if let Some(idx) = edge_idx
+                    && let Some(edge) = self.graph_edges.get(idx)
+                {
+                    // Wake downstream on transfer
+                    if result.transferred {
+                        match edge.to.node {
+                            GraphNode::Factory(_)
+                            | GraphNode::Storage(_)
+                            | GraphNode::Router(_) => {
+                                wake_targets.push(edge.to.node);
+                            }
+                            GraphNode::StationSlot(_, _) => {}
+                        }
+                    }
+
+                    // Wake downstream on item at front
+                    if result.item_newly_at_front {
+                        match edge.wake_on_front_item {
+                            GraphNode::Factory(_)
+                            | GraphNode::Storage(_)
+                            | GraphNode::Router(_) => {
+                                wake_targets.push(edge.wake_on_front_item);
+                            }
+                            GraphNode::StationSlot(_, _) => {}
+                        }
+                    }
+
+                    // Wake upstream on space at back
+                    if result.space_newly_at_back {
+                        match edge.wake_on_back_space {
+                            GraphNode::Factory(_)
+                            | GraphNode::Storage(_)
+                            | GraphNode::Router(_) => {
+                                wake_targets.push(edge.wake_on_back_space);
+                            }
+                            GraphNode::StationSlot(_, _) => {}
+                        }
+                    }
+                }
+            }
+
+            // Now wake all targets
+            for node in wake_targets {
+                self.wake_graph_node(node, next_tick);
+            }
         }
     }
 

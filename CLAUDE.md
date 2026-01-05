@@ -5,11 +5,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build and Test Commands
 
 ```bash
-# Run all tests
-cargo test
+# Run all tests (nextest for unit/integration, cargo test for doctests)
+cargo nextest run
+cargo test --doc
 
 # Run a specific test
-cargo test <test_name>
+cargo nextest run <test_name>
 
 # Build
 cargo build
