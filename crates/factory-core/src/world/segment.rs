@@ -1344,8 +1344,7 @@ impl Segment {
             .extend(power_result.completed.iter().copied());
 
         // Mid-cycle factories from power accounting need wake rescheduling.
-        // They've already been processed (remaining updated, marked computed).
-        // Just add them to mid_cycle for wake scheduling.
+        // Look up satisfaction for each factory.
         for &fid in &power_result.mid_cycle {
             let satisfaction = self.factory_satisfaction(fid);
             classified.mid_cycle.push((fid, satisfaction));
@@ -1355,11 +1354,9 @@ impl Segment {
         self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
         self.batch_metrics.factories_completing += classified.completing.len() as u64;
         self.batch_metrics.factories_starting += classified.starting.len() as u64;
-        self.batch_metrics.factories_runnable += classified.runnable.len() as u64;
         self.batch_metrics.factories_io_blocked += classified.io_blocked.len() as u64;
         self.batch_metrics.factories_no_power += classified.no_power.len() as u64;
-        self.batch_metrics.scalar_fallbacks +=
-            (classified.runnable.len() + classified.io_blocked.len()) as u64;
+        self.batch_metrics.scalar_fallbacks += classified.io_blocked.len() as u64;
 
         let batch_size =
             classified.mid_cycle.len() + classified.completing.len() + classified.starting.len();
@@ -1424,16 +1421,6 @@ impl Segment {
                     network.report_capacity_online(power_output);
                 }
             }
-        }
-
-        // 5. Runnable (fast-forward) → run scalar
-        for &fid in &classified.runnable {
-            self.run_node_scalar(NodeId::Factory(fid), current_tick, 0, networks);
-        }
-
-        // 6. I/O blocked → run scalar (may become unblocked mid-tick)
-        for &fid in &classified.io_blocked {
-            self.run_node_scalar(NodeId::Factory(fid), current_tick, 0, networks);
         }
 
         // === Phase 3: Wake downstream belts for factories that produced ===

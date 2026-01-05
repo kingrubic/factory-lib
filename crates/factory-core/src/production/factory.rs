@@ -1031,8 +1031,7 @@ impl FactoryArrays {
 /// requirements, enabling batch processing for cache-efficient execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryBatchClassification {
-    /// No effective progress this tick (zero satisfaction OR brownout).
-    /// Covers both `satisfaction == 0` and `tick_progress == 0`.
+    /// No effective progress this tick (zero satisfaction).
     NoPower,
 
     /// Cycle completing this tick → batch output emission.
@@ -1043,13 +1042,10 @@ pub enum FactoryBatchClassification {
     /// Conditions: remaining == 0, can_start_cycle() == true.
     CycleStarting,
 
-    /// Needs scalar processing: either fast-forward or edge case mid-cycle.
-    ///
-    /// - Fast-forward: multiple ticks elapsed since last computation
-    /// - Mid-cycle: remaining > tick_progress without fast-forward (rare edge case)
-    ///
-    /// Must run scalar to correctly handle state updates.
-    Runnable,
+    /// Mid-cycle factory that just needs wake rescheduling.
+    /// Power accounting has already updated remaining_ticks_in_cycle.
+    /// Conditions: remaining > tick_progress, no fast-forward needed.
+    MidCycle,
 
     /// Blocked on I/O: waiting for inputs or output space.
     /// Conditions: remaining == 0, can_start_cycle() == false.
@@ -1067,8 +1063,6 @@ pub struct FactoryClassificationResult {
     pub completing: Vec<FactoryId>,
     /// Factories ready to start a new cycle.
     pub starting: Vec<FactoryId>,
-    /// Factories needing fast-forward (scalar path for time accumulation).
-    pub runnable: Vec<FactoryId>,
     /// Factories blocked on I/O (waiting for inputs/outputs).
     pub io_blocked: Vec<FactoryId>,
 }
@@ -1164,21 +1158,7 @@ impl FactoryArrays {
         // 2. Calculate instantaneous tick progress
         let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
 
-        // 3. Partial power (0 < satisfaction < POWER_SCALE) needs scalar path for accumulation
-        // At partial satisfaction, factories accumulate power over multiple ticks.
-        // The scalar path handles this via last_observed_power tracking.
-        if tick_progress == 0 {
-            return Runnable; // Use scalar path for power accumulation
-        }
-
-        // 4. Check for fast-forward case (multiple ticks elapsed since last run)
-        let last_computed = self.last_computed_tick(fid);
-        if current_tick.saturating_sub(last_computed) > 1 {
-            // Need scalar path to handle accumulated time correctly
-            return Runnable;
-        }
-
-        // 5. Check remaining ticks
+        // 3. Check remaining ticks BEFORE other checks - idle factories are simple
         let remaining = self.remaining_ticks_in_cycle(fid);
 
         if remaining == 0 {
@@ -1189,15 +1169,28 @@ impl FactoryArrays {
             return IOBlocked; // Waiting for inputs or output space
         }
 
-        // 6. Check if cycle completes this tick
+        // 4. Check for fast-forward case (multiple ticks elapsed since last run)
+        // After power accounting, this should never happen - all mid-cycle factories
+        // that need fast-forward are processed by apply_power_accounting_batch.
+        let last_computed = self.last_computed_tick(fid);
+        debug_assert!(
+            current_tick.saturating_sub(last_computed) <= 1,
+            "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
+             last_computed={}, current_tick={}",
+            fid,
+            last_computed,
+            current_tick
+        );
+
+        // 5. Check if cycle completes this tick
         if remaining <= tick_progress {
             return CycleCompleting;
         }
 
-        // 7. Mid-cycle without fast-forward - edge case, use scalar path
-        // In normal operation, mid-cycle factories go through power accounting.
-        // This path handles rare cases like first tick after creation.
-        Runnable
+        // 6. Mid-cycle without fast-forward - just needs wake rescheduling
+        // Power accounting has already run (or this is power-independent).
+        // run_mid_cycle_batch will reschedule wake based on remaining and satisfaction.
+        MidCycle
     }
 
     /// Classify a set of factories for batch execution.
@@ -1220,7 +1213,7 @@ impl FactoryArrays {
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
                 FactoryBatchClassification::CycleCompleting => result.completing.push(fid),
                 FactoryBatchClassification::CycleStarting => result.starting.push(fid),
-                FactoryBatchClassification::Runnable => result.runnable.push(fid),
+                FactoryBatchClassification::MidCycle => result.mid_cycle.push((fid, satisfaction)),
                 FactoryBatchClassification::IOBlocked => result.io_blocked.push(fid),
             }
         }
@@ -1306,11 +1299,7 @@ impl FactoryArrays {
                 continue;
             }
 
-            if current_tick.saturating_sub(last_computed) > 1 {
-                result.runnable.push(fid);
-                continue;
-            }
-
+            // Check idle BEFORE fast-forward - idle factories don't need fast-forward
             if remaining == 0 {
                 if can_start {
                     result.starting.push(fid);
@@ -1319,6 +1308,16 @@ impl FactoryArrays {
                 }
                 continue;
             }
+
+            // Fast-forward check - after power accounting, this should never happen
+            debug_assert!(
+                current_tick.saturating_sub(last_computed) <= 1,
+                "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
+                 last_computed={}, current_tick={}",
+                fid,
+                last_computed,
+                current_tick
+            );
 
             if remaining <= tick_progress {
                 result.completing.push(fid);
@@ -1410,9 +1409,12 @@ impl FactoryArrays {
         }
 
         // Group factories by network_id for batched power accounting.
-        // Key: network index (usize), Value: list of (factory_id_index, array_index) pairs
+        // Key: network index (usize), Value: list of factory_id indices
         let mut network_groups: std::collections::HashMap<usize, Vec<usize>> =
             std::collections::HashMap::new();
+
+        // Power-independent factories (no network_id) - just need elapsed-tick decrement
+        let mut power_independent: Vec<usize> = Vec::new();
 
         for (i, &fid) in factory_ids.iter().enumerate() {
             let idx = fid.idx();
@@ -1420,17 +1422,20 @@ impl FactoryArrays {
             // Only process factories that need fast-forward:
             // 1. Multiple ticks elapsed since last computation
             // 2. Mid-cycle (remaining > 0)
-            // 3. Has power requirement (network_id is Some)
             let last_computed = self.last_computed_tick[idx];
             let needs_fast_forward = current_tick.saturating_sub(last_computed) > 1;
             let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
 
-            if needs_fast_forward
-                && is_mid_cycle
-                && let Some(config) = self.config(fid)
-                && let Some(network_id) = config.network_id
-            {
-                network_groups.entry(network_id.0).or_default().push(i);
+            if needs_fast_forward && is_mid_cycle {
+                if let Some(config) = self.config(fid)
+                    && let Some(network_id) = config.network_id
+                {
+                    // Powered factory - group by network for SIMD power accounting
+                    network_groups.entry(network_id.0).or_default().push(i);
+                } else {
+                    // Power-independent factory - runs at 100% satisfaction
+                    power_independent.push(i);
+                }
             }
         }
 
@@ -1456,7 +1461,7 @@ impl FactoryArrays {
                     power_delivered,
                 );
 
-                // Mark as computed so factories won't be classified as Runnable.
+                // Mark as computed
                 crate::utils::batch_fill_u64(
                     &mut self.last_computed_tick,
                     &factory_indices,
@@ -1475,6 +1480,27 @@ impl FactoryArrays {
 
                 result.processed += factory_indices.len();
             }
+        }
+
+        // Process power-independent factories (no network_id, run at 100% satisfaction)
+        // Simple elapsed-tick decrement: remaining -= (current_tick - last_computed)
+        for &i in &power_independent {
+            let fid = factory_ids[i];
+            let idx = fid.idx();
+
+            let last_computed = self.last_computed_tick[idx];
+            let elapsed = current_tick.saturating_sub(last_computed);
+            let remaining = self.remaining_ticks_in_cycle[idx].saturating_sub(elapsed);
+
+            self.remaining_ticks_in_cycle[idx] = remaining;
+            self.last_computed_tick[idx] = current_tick;
+
+            if remaining == 0 {
+                result.completed.push(fid);
+            } else {
+                result.mid_cycle.push(fid);
+            }
+            result.processed += 1;
         }
 
         result
@@ -2674,7 +2700,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_partial_power_uses_scalar_path() {
+    fn classify_partial_power_uses_mid_cycle() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
@@ -2685,19 +2711,19 @@ mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99);
 
-        // Partial satisfaction (50%) -> Runnable (scalar path for power accumulation)
-        // At 50% satisfaction, tick_progress = 512 >> 10 = 0, but factories can
-        // accumulate power over multiple ticks, so we use the scalar path.
+        // Partial satisfaction (50%) -> MidCycle (power accounting handles accumulation)
+        // At 50% satisfaction, tick_progress = 512 >> 10 = 0. These factories
+        // go to mid_cycle for wake rescheduling based on remaining and satisfaction.
         let partial_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2, &buffers);
-        assert_eq!(partial_classification, FactoryBatchClassification::Runnable);
+        assert_eq!(partial_classification, FactoryBatchClassification::MidCycle);
 
-        // Even lower satisfaction (just above zero) -> still Runnable
+        // Even lower satisfaction (just above zero) -> still MidCycle
         let low_classification = arrays.classify_single(fid, 100, 1, &buffers);
-        assert_eq!(low_classification, FactoryBatchClassification::Runnable);
+        assert_eq!(low_classification, FactoryBatchClassification::MidCycle);
     }
 
     #[test]
-    fn classify_mid_cycle_uses_scalar_path() {
+    fn classify_mid_cycle_without_fast_forward() {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
@@ -2705,12 +2731,12 @@ mod tests {
         let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state: remaining = 5, full power
-        // This is an edge case (no fast-forward needed), so goes to Runnable (scalar path)
+        // No fast-forward needed, so goes to MidCycle for wake rescheduling
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99); // Last computed was tick 99, now is tick 100
 
         let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
-        assert_eq!(classification, FactoryBatchClassification::Runnable);
+        assert_eq!(classification, FactoryBatchClassification::MidCycle);
     }
 
     #[test]
@@ -2780,22 +2806,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_runnable_fast_forward() {
-        use crate::power::POWER_SCALE;
-
-        let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 10);
-        let buffers = ConnectionBufferArrays::new();
-
-        // Set up fast-forward case: last_computed is 5 ticks ago
-        arrays.set_remaining_ticks_in_cycle(fid, 5);
-        arrays.mark_computed(fid, 95); // Current tick is 100, so elapsed = 5 > 1
-
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
-        assert_eq!(classification, FactoryBatchClassification::Runnable);
-    }
-
-    #[test]
     fn batch_classification_groups_correctly() {
         use crate::power::POWER_SCALE;
 
@@ -2840,10 +2850,9 @@ mod tests {
                 .arrays
                 .classify_batch(&factory_ids, 100, |_| POWER_SCALE, &fixture.buffers);
 
-        // fid0 is mid-cycle without fast-forward, goes to runnable (scalar path)
-        assert!(result.mid_cycle.is_empty());
-        assert_eq!(result.runnable.len(), 1);
-        assert_eq!(result.runnable[0], fid0);
+        // fid0 is mid-cycle without fast-forward, goes to mid_cycle for wake rescheduling
+        assert_eq!(result.mid_cycle.len(), 1);
+        assert_eq!(result.mid_cycle[0].0, fid0);
 
         assert_eq!(result.completing.len(), 1);
         assert_eq!(result.completing[0], fid1);
@@ -2876,12 +2885,11 @@ mod tests {
         let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE, &buffers);
 
         // Factory is classified based on state, regardless of is_awake flag
-        // With remaining=5 and full power, it's mid-cycle without fast-forward -> Runnable
-        assert!(result.mid_cycle.is_empty());
+        // With remaining=5 and full power, it's mid-cycle without fast-forward -> MidCycle
+        assert_eq!(result.mid_cycle.len(), 1);
+        assert_eq!(result.mid_cycle[0].0, fid);
         assert!(result.completing.is_empty());
         assert!(result.starting.is_empty());
-        assert_eq!(result.runnable.len(), 1);
-        assert_eq!(result.runnable[0], fid);
         assert!(result.io_blocked.is_empty());
         assert!(result.no_power.is_empty());
     }
