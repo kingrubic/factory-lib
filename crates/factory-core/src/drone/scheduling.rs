@@ -1,8 +1,8 @@
-//! Legacy drone trip scheduling logic for testing.
+//! Test helpers for drone trip scheduling logic.
 //!
 //! This module implements the hybrid pull/push scheduling algorithm using
-//! world-level StationArrays. Production code uses segment-local scheduling
-//! via `Segment::generate_logistics_requests`.
+//! world-level StationArrays. Production code uses network-controlled scheduling
+//! via `DroneNetwork::schedule_trips`.
 //!
 //! These functions are preserved for unit testing the scheduling algorithm:
 //! 1. PULL phase: Demanders with available drones find closest suppliers

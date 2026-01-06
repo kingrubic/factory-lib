@@ -1,4 +1,6 @@
-use crate::drone::messages::{CapacityUpdate, LogisticsRequest, LogisticsResponse};
+use crate::drone::messages::{
+    CapacityUpdate, DemandRequest, DispatchFailure, DispatchFailureReason, LogisticsResponse,
+};
 use crate::drone::station::StationConfig;
 use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
 use crate::execution::{
@@ -16,7 +18,7 @@ use crate::production::{FactoryArrays, FactoryId};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, RequestId, SegmentId,
+    Coordinates, DroneNetworkId, GlobalStationId, ItemType, RequestId, SegmentId,
     SegmentLocalStationId, StationSlotId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
@@ -662,6 +664,21 @@ impl Segment {
             .map(|s| s.available_to_supply())
             .unwrap_or(0);
 
+        // Get station config for drone parameters and push_enabled
+        let Some(config) = self.station_arrays.config(station_id) else {
+            return;
+        };
+
+        // Get slot config for push_enabled
+        let push_enabled = config
+            .slots
+            .get(slot_id.0)
+            .is_some_and(|s| s.is_push_enabled());
+
+        let available_drones = self.station_arrays.available_drones(station_id);
+        let consumer_id = self.station_arrays.power_consumer_id(station_id);
+        let available_energy = self.power_buffers.buffer_level(consumer_id);
+
         let update = CapacityUpdate {
             supplier: GlobalStationId {
                 segment_id: self.id,
@@ -673,6 +690,11 @@ impl Segment {
             coordinates,
             network_id,
             tick,
+            push_enabled,
+            available_drones,
+            available_energy,
+            drone_speed: config.drone_speed,
+            energy_per_distance: config.energy_per_distance,
         };
 
         self.drone_queues.push_capacity_update(update);
@@ -730,19 +752,21 @@ impl Segment {
     }
 
     // =========================================================================
-    // Drone Logistics - Outgoing Request Generation
+    // Drone Logistics - Demand Request Generation (Network-Controlled Dispatch)
     // =========================================================================
 
-    /// Generates logistics requests for all demanding stations.
+    /// Generates demand requests for all demanding stations.
+    ///
+    /// This does NOT dispatch drones - the network decides who dispatches
+    /// and notifies via DispatchNotification.
     ///
     /// For each awake station with demand slots needing items:
-    /// 1. Looks up a suitable supplier from the local cache
-    /// 2. Checks energy availability and deducts cost
-    /// 3. Dispatches a drone and submits a request
-    pub fn generate_logistics_requests(&mut self) {
+    /// 1. Collects demand information (item type, quantity, min_batch)
+    /// 2. Reports drone/energy availability (for PULL vs PUSH decision)
+    /// 3. Submits DemandRequest to network
+    pub fn generate_demand_requests(&mut self) {
         let current_tick = self.current_tick;
 
-        // Iterate over awake stations
         for station_idx in 0..self.station_arrays.len() {
             let station_id = SegmentLocalStationId(station_idx as u32);
 
@@ -750,12 +774,12 @@ impl Segment {
                 continue;
             }
 
-            self.process_station_demands(station_id, current_tick);
+            self.process_station_demand_requests(station_id, current_tick);
         }
     }
 
-    /// Processes demand slots for a single station.
-    fn process_station_demands(&mut self, station_id: SegmentLocalStationId, tick: Ticks) {
+    /// Processes demand slots for a single station, generating DemandRequests.
+    fn process_station_demand_requests(&mut self, station_id: SegmentLocalStationId, tick: Ticks) {
         let Some(config) = self.station_arrays.config(station_id) else {
             return;
         };
@@ -766,57 +790,29 @@ impl Segment {
         let demander_coords = self.station_arrays.coordinates(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
 
-        // Get demand slots needing items
-        let demand_info: Vec<_> = self.collect_demand_slots(station_id);
+        // Check drone and energy availability (for PULL vs PUSH decision)
+        let has_available_drone = self.station_arrays.available_drones(station_id) > 0;
+        let available_energy = self.power_buffers.buffer_level(consumer_id);
 
-        for (slot_id, item_type, needed) in demand_info {
-            // Check if we have available drones
-            if self.station_arrays.available_drones(station_id) == 0 {
-                break; // No more drones available
-            }
+        // Get demand slots needing items (with min_batch from slot config)
+        let demand_info = self.collect_demand_slots_with_min_batch(station_id);
 
-            // Use local cache as optimization to avoid submitting obviously-doomed requests.
-            // The network will do the authoritative matching using its own cache.
-            let supplier_info = self
+        for (slot_id, item_type, needed, min_batch) in demand_info {
+            // Use local cache as optimization to skip obviously-doomed requests
+            let has_potential_supplier = self
                 .drone_queues
                 .supplier_cache()
                 .find_supplier(item_type, 1, demander_coords)
-                .map(|(_, _, cap)| cap.available);
+                .is_some();
 
-            let Some(available) = supplier_info else {
-                continue; // No suitable supplier in local cache
-            };
-
-            // Calculate WORST-CASE energy budget (max possible trip distance).
-            // Network will refund excess after matching actual supplier.
-            let max_energy_budget = self.calculate_max_trip_energy(station_id);
-
-            // Check if we can afford worst-case trip
-            if self.power_buffers.buffer_level(consumer_id) < max_energy_budget {
-                // Mark as waiting for power
-                self.power_buffers.mark_waiting_for_power(consumer_id);
-                continue;
+            if !has_potential_supplier {
+                continue; // No potential supplier in local cache
             }
 
-            // Pre-pay max budget and dispatch drone
-            if !self
-                .power_buffers
-                .consume_amount(consumer_id, max_energy_budget)
-            {
-                continue;
-            }
-            if !self.station_arrays.dispatch_drone(station_id) {
-                // Failed to dispatch, refund energy
-                self.power_buffers
-                    .add_energy(consumer_id, max_energy_budget);
-                continue;
-            }
-
-            // Create request (no target_supplier - network will match)
+            // Create demand request (NO drone dispatch, NO energy deduction)
             let request_id = self.next_request_id();
-            let quantity = needed.min(available);
 
-            let request = LogisticsRequest {
+            let request = DemandRequest {
                 request_id,
                 network_id,
                 demander: GlobalStationId {
@@ -826,14 +822,16 @@ impl Segment {
                 demander_slot: slot_id,
                 demander_coords,
                 item_type,
-                quantity,
-                energy_budget: max_energy_budget,
+                quantity: needed,
+                min_batch,
                 tick,
-                energy_per_distance,
+                has_available_drone,
                 drone_speed,
+                energy_per_distance,
+                available_energy,
             };
 
-            // Track pending request for rejection handling
+            // Track pending request for timeout/failure handling
             self.pending_requests.insert(
                 request_id,
                 PendingRequest {
@@ -844,15 +842,15 @@ impl Segment {
             );
 
             // Submit request to drone network
-            self.drone_queues.push_request(request);
+            self.drone_queues.push_demand_request(request);
         }
     }
 
-    /// Collects demand slot information for a station.
-    fn collect_demand_slots(
+    /// Collects demand slot information including min_batch for each slot.
+    fn collect_demand_slots_with_min_batch(
         &self,
         station_id: SegmentLocalStationId,
-    ) -> Vec<(StationSlotId, factory_types::ItemType, u32)> {
+    ) -> Vec<(StationSlotId, ItemType, u32, u32)> {
         let Some(config) = self.station_arrays.config(station_id) else {
             return Vec::new();
         };
@@ -871,24 +869,77 @@ impl Segment {
             if let Some(state) = self.station_arrays.slot_state(station_id, slot_id) {
                 let needed = state.space_needed(slot_config.capacity);
                 if needed > 0 {
-                    slots.push((slot_id, item_type, needed));
+                    slots.push((slot_id, item_type, needed, slot_config.min_batch_size));
                 }
             }
         }
         slots
     }
 
-    /// Calculates the worst-case energy budget for a trip (using max trip distance).
+    /// Processes incoming dispatch notifications from the network.
     ///
-    /// When submitting requests, segments pre-pay for worst-case energy.
-    /// The network refunds the excess after matching the actual supplier.
-    fn calculate_max_trip_energy(&self, station_id: SegmentLocalStationId) -> Energy {
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return 0;
-        };
-        // Round-trip energy cost based on max trip distance
-        let round_trip = config.max_trip_distance * 2.0;
-        (round_trip as Energy) * config.energy_per_distance
+    /// For each notification:
+    /// - If this segment is the dispatcher, try to dispatch the drone
+    /// - On success: deduct energy, dispatch drone
+    /// - On failure: send DispatchFailure back to network
+    pub fn drain_incoming_dispatches(&mut self) {
+        // Collect dispatches to process (to avoid borrow issues)
+        let dispatches: Vec<_> = self.drone_queues.drain_incoming_dispatches().collect();
+
+        for dispatch in dispatches {
+            // Only process dispatches for this segment
+            if dispatch.dispatcher.segment_id != self.id {
+                continue;
+            }
+
+            let station_id = dispatch.dispatcher.local_id;
+            let consumer_id = self.station_arrays.power_consumer_id(station_id);
+
+            // Try to dispatch drone - fail immediately if can't
+            if self.station_arrays.available_drones(station_id) == 0 {
+                self.drone_queues.push_dispatch_failure(DispatchFailure {
+                    request_id: dispatch.request_id,
+                    reason: DispatchFailureReason::NoDroneAvailable,
+                });
+                continue;
+            }
+
+            if self.power_buffers.buffer_level(consumer_id) < dispatch.energy_cost {
+                self.drone_queues.push_dispatch_failure(DispatchFailure {
+                    request_id: dispatch.request_id,
+                    reason: DispatchFailureReason::InsufficientEnergy,
+                });
+                continue;
+            }
+
+            // Execute dispatch: deduct energy and dispatch drone
+            if !self
+                .power_buffers
+                .consume_amount(consumer_id, dispatch.energy_cost)
+            {
+                self.drone_queues.push_dispatch_failure(DispatchFailure {
+                    request_id: dispatch.request_id,
+                    reason: DispatchFailureReason::InsufficientEnergy,
+                });
+                continue;
+            }
+
+            if !self.station_arrays.dispatch_drone(station_id) {
+                // Failed to dispatch drone, refund energy
+                self.power_buffers
+                    .add_energy(consumer_id, dispatch.energy_cost);
+                self.drone_queues.push_dispatch_failure(DispatchFailure {
+                    request_id: dispatch.request_id,
+                    reason: DispatchFailureReason::NoDroneAvailable,
+                });
+                continue;
+            }
+
+            // Dispatch successful - clear pending request tracking if demander is in this segment
+            if dispatch.demander.segment_id == self.id {
+                self.pending_requests.remove(&dispatch.request_id);
+            }
+        }
     }
 
     // =========================================================================
@@ -924,6 +975,13 @@ impl Segment {
         let coordinates = self.station_arrays.coordinates(station_id);
         let network_id = self.station_arrays.network_id(station_id);
 
+        // Station-level info (shared across all slots)
+        let available_drones = self.station_arrays.available_drones(station_id);
+        let consumer_id = self.station_arrays.power_consumer_id(station_id);
+        let available_energy = self.power_buffers.buffer_level(consumer_id);
+        let drone_speed = config.drone_speed;
+        let energy_per_distance = config.energy_per_distance;
+
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
             // Skip unconfigured or non-supply slots
             let Some(item_type) = slot_config.item_type else {
@@ -951,6 +1009,11 @@ impl Segment {
                 coordinates,
                 network_id,
                 tick,
+                push_enabled: slot_config.is_push_enabled(),
+                available_drones,
+                available_energy,
+                drone_speed,
+                energy_per_distance,
             };
 
             self.drone_queues.push_capacity_update(update);

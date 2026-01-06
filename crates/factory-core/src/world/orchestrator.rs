@@ -5,7 +5,8 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DroneReturn, LogisticsRequest, LogisticsResponse,
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
+    DispatchNotification, DroneReturn, LogisticsRequest, LogisticsResponse,
 };
 use crate::execution::{
     BufferedNodeId, CrossSegmentEdge, CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool,
@@ -23,8 +24,13 @@ use crate::world::graph::GraphNode;
 /// Pre-extracting these allows the segment phase and drone network phase
 /// to run concurrently without contending on segment access.
 struct CollectedPending {
+    /// Legacy logistics requests (to be removed after migration).
     requests: Vec<LogisticsRequest>,
     capacity: Vec<CapacityUpdate>,
+    /// NEW: Demand requests for network-controlled scheduling.
+    demand_requests: Vec<DemandRequest>,
+    /// NEW: Dispatch failures from segments that couldn't execute.
+    dispatch_failures: Vec<DispatchFailure>,
 }
 
 /// Collected outputs from drone network processing.
@@ -33,11 +39,15 @@ struct CollectedPending {
 /// enabling lock-free double-buffered queue design.
 #[derive(Default)]
 struct NetworkOutputs {
-    /// Pending requests collected from segments (for network processing).
+    /// Pending requests collected from segments (for network processing) - LEGACY.
     pending_requests: Vec<LogisticsRequest>,
     /// Pending capacity updates collected from segments (for network processing).
     pending_capacity: Vec<CapacityUpdate>,
-    /// Responses from networks to route back to demander segments.
+    /// Pending demand requests collected from segments - NEW.
+    pending_demand_requests: Vec<DemandRequest>,
+    /// Pending dispatch failures from segments - NEW.
+    pending_dispatch_failures: Vec<DispatchFailure>,
+    /// Responses from networks to route back to demander segments - LEGACY.
     responses: Vec<(SegmentId, LogisticsResponse)>,
     /// Pickups from networks to route to supplier segments.
     pickups: Vec<(SegmentId, CargoPickup)>,
@@ -45,6 +55,8 @@ struct NetworkOutputs {
     cargo: Vec<(SegmentId, CargoDelivery)>,
     /// Drone returns from networks to route to owner segments.
     returns: Vec<(SegmentId, DroneReturn)>,
+    /// NEW: Dispatch notifications from networks to route to dispatcher segments.
+    dispatches: Vec<(SegmentId, DispatchNotification)>,
 }
 
 /// The world contains all segments, power networks, and drone logistics.
@@ -590,6 +602,8 @@ impl World {
         let mut collected = CollectedPending {
             requests: Vec::new(),
             capacity: Vec::new(),
+            demand_requests: Vec::new(),
+            dispatch_failures: Vec::new(),
         };
         for segment_arc in &self.segments {
             let mut segment = segment_arc.lock().unwrap();
@@ -599,6 +613,13 @@ impl World {
             collected
                 .capacity
                 .extend(segment.drone_queues_mut().drain_pending_capacity());
+            // NEW: Collect demand requests and dispatch failures
+            collected
+                .demand_requests
+                .extend(segment.drone_queues_mut().drain_pending_demand_requests());
+            collected
+                .dispatch_failures
+                .extend(segment.drone_queues_mut().drain_pending_dispatch_failures());
         }
         collected
     }
@@ -615,6 +636,8 @@ impl World {
         let mut outputs = NetworkOutputs {
             pending_requests: collected.requests,
             pending_capacity: collected.capacity,
+            pending_demand_requests: collected.demand_requests,
+            pending_dispatch_failures: collected.dispatch_failures,
             ..Default::default()
         };
 
@@ -634,16 +657,35 @@ impl World {
                 .filter(|r| r.network_id == network_id)
                 .cloned()
                 .collect();
+            // NEW: Filter demand requests for this network
+            let network_demand_requests: Vec<_> = outputs
+                .pending_demand_requests
+                .iter()
+                .filter(|r| r.network_id == network_id)
+                .cloned()
+                .collect();
+
+            // NEW: Filter dispatch failures for this network
+            let network_failures = outputs.pending_dispatch_failures.to_vec();
 
             let mut network = network_arc.lock().unwrap();
+
+            // Handle dispatch failures from previous tick - re-schedule failed demands
+            network.handle_dispatch_failures(&network_failures);
 
             // Ingest capacity updates
             network.ingest_capacity_updates(&network_capacity);
 
-            // Process requests and collect responses/pickups
-            let (responses, pickups) = network.process_requests(&network_requests);
+            // LEGACY: Process logistics requests (to be removed after migration)
+            let (responses, legacy_pickups) = network.process_requests(&network_requests);
             outputs.responses.extend(responses);
-            outputs.pickups.extend(pickups);
+            outputs.pickups.extend(legacy_pickups);
+
+            // NEW: Ingest demand requests and run scheduling
+            network.ingest_demand_requests(&network_demand_requests);
+            let (dispatches, new_pickups) = network.schedule_trips();
+            outputs.dispatches.extend(dispatches);
+            outputs.pickups.extend(new_pickups);
 
             // Advance flights and collect deliveries/returns
             let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
@@ -725,6 +767,7 @@ impl World {
         // 1. Drain incoming messages from drone networks
         for segment_arc in &self.segments {
             let mut segment = segment_arc.lock().unwrap();
+            segment.drain_incoming_dispatches();
             segment.drain_incoming_pickups();
             segment.drain_incoming_cargo();
             segment.drain_drone_returns();
@@ -772,7 +815,7 @@ impl World {
         // 3. Generate outgoing messages
         for segment_arc in &self.segments {
             let mut segment = segment_arc.lock().unwrap();
-            segment.generate_logistics_requests();
+            segment.generate_demand_requests();
             segment.maybe_broadcast_capacity_updates();
         }
     }
@@ -864,6 +907,16 @@ impl World {
                     .unwrap()
                     .drone_queues_mut()
                     .push_drone_return(drone_return);
+            }
+        }
+        // NEW: Route dispatch notifications to dispatcher segments
+        for (segment_id, dispatch) in outputs.dispatches {
+            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .drone_queues_mut()
+                    .push_dispatch(dispatch);
             }
         }
 

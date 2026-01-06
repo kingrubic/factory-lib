@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use crate::drone::messages::CapacityUpdate;
-use factory_types::{Coordinates, GlobalStationId, ItemType, StationSlotId, Ticks};
+use factory_types::{Coordinates, Energy, GlobalStationId, ItemType, StationSlotId, Ticks};
 
 /// Cached capacity information for a supplier slot.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,6 +21,16 @@ pub struct CachedCapacity {
     pub coordinates: Coordinates,
     /// Tick when this capacity was cached.
     pub cached_at: Ticks,
+    /// Whether this slot has push mode enabled.
+    pub push_enabled: bool,
+    /// Number of drones available at this station.
+    pub available_drones: u16,
+    /// Energy available at this station.
+    pub available_energy: Energy,
+    /// Drone speed for this station.
+    pub drone_speed: f32,
+    /// Energy cost per unit distance for this station.
+    pub energy_per_distance: Energy,
 }
 
 /// Per-network cache of supplier capacities.
@@ -108,6 +118,53 @@ impl SupplierCache {
         results
     }
 
+    /// Find push-capable suppliers for item type, sorted by distance to demander.
+    ///
+    /// Returns suppliers that:
+    /// - Have push_enabled = true
+    /// - Have at least `min_qty` items available
+    /// - Have at least one drone available
+    /// - Have sufficient energy for the trip (based on distance)
+    ///
+    /// Results are sorted by distance (closest first).
+    pub fn find_push_suppliers(
+        &self,
+        item_type: ItemType,
+        min_qty: u32,
+        demander_coords: Coordinates,
+        min_energy_needed: impl Fn(f32, Energy) -> Energy, // (distance, energy_per_distance) -> energy
+    ) -> Vec<(GlobalStationId, StationSlotId, CachedCapacity, f32)> {
+        let mut results: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|((cached_item_type, _, _), capacity)| {
+                if *cached_item_type != item_type {
+                    return false;
+                }
+                if capacity.available < min_qty {
+                    return false;
+                }
+                if !capacity.push_enabled {
+                    return false;
+                }
+                if capacity.available_drones == 0 {
+                    return false;
+                }
+                // Check energy - supplier needs enough for round-trip
+                let distance = demander_coords.distance_to(&capacity.coordinates);
+                let energy_needed = min_energy_needed(distance, capacity.energy_per_distance);
+                capacity.available_energy >= energy_needed
+            })
+            .map(|((_, station_id, slot_id), capacity)| {
+                let distance = demander_coords.distance_to(&capacity.coordinates);
+                (*station_id, *slot_id, *capacity, distance)
+            })
+            .collect();
+
+        results.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+        results
+    }
+
     /// Update cache from segment capacity broadcasts.
     ///
     /// Each update replaces the existing entry (if any) for that supplier/slot combination.
@@ -119,6 +176,11 @@ impl SupplierCache {
                 available: update.available,
                 coordinates: update.coordinates,
                 cached_at: current_tick,
+                push_enabled: update.push_enabled,
+                available_drones: update.available_drones,
+                available_energy: update.available_energy,
+                drone_speed: update.drone_speed,
+                energy_per_distance: update.energy_per_distance,
             };
 
             if update.available > 0 {
@@ -187,6 +249,31 @@ mod tests {
         }
     }
 
+    /// Creates a CapacityUpdate for testing with default push-related fields.
+    fn make_capacity_update(
+        supplier: GlobalStationId,
+        slot_id: StationSlotId,
+        item_type: ItemType,
+        available: u32,
+        coordinates: Coordinates,
+        tick: Ticks,
+    ) -> CapacityUpdate {
+        CapacityUpdate {
+            supplier,
+            slot_id,
+            item_type,
+            available,
+            coordinates,
+            network_id: DroneNetworkId(0),
+            tick,
+            push_enabled: false,
+            available_drones: 2,
+            available_energy: 1000,
+            drone_speed: 10.0,
+            energy_per_distance: 1,
+        }
+    }
+
     #[test]
     fn empty_cache_returns_none() {
         let cache = SupplierCache::new();
@@ -198,15 +285,14 @@ mod tests {
     fn find_single_supplier() {
         let mut cache = SupplierCache::new();
 
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 100,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 0,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )];
 
         cache.apply_updates(&updates, 0);
 
@@ -224,24 +310,22 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         let updates = vec![
-            CapacityUpdate {
-                supplier: make_station(0, 0),
-                slot_id: StationSlotId(0),
-                item_type: 42,
-                available: 100,
-                coordinates: Coordinates::new(100.0, 0.0), // Far
-                network_id: DroneNetworkId(0),
-                tick: 0,
-            },
-            CapacityUpdate {
-                supplier: make_station(1, 0),
-                slot_id: StationSlotId(0),
-                item_type: 42,
-                available: 50,
-                coordinates: Coordinates::new(10.0, 0.0), // Close
-                network_id: DroneNetworkId(0),
-                tick: 0,
-            },
+            make_capacity_update(
+                make_station(0, 0),
+                StationSlotId(0),
+                42,
+                100,
+                Coordinates::new(100.0, 0.0), // Far
+                0,
+            ),
+            make_capacity_update(
+                make_station(1, 0),
+                StationSlotId(0),
+                42,
+                50,
+                Coordinates::new(10.0, 0.0), // Close
+                0,
+            ),
         ];
 
         cache.apply_updates(&updates, 0);
@@ -258,15 +342,14 @@ mod tests {
     fn filter_by_min_quantity() {
         let mut cache = SupplierCache::new();
 
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 10,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 0,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            10,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )];
 
         cache.apply_updates(&updates, 0);
 
@@ -284,28 +367,26 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         // Add entry
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 100,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 0,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )];
         cache.apply_updates(&updates, 0);
         assert_eq!(cache.len(), 1);
 
         // Update with zero capacity
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 0,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 1,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            0,
+            Coordinates::new(10.0, 0.0),
+            1,
+        )];
         cache.apply_updates(&updates, 1);
         assert_eq!(cache.len(), 0);
     }
@@ -315,24 +396,22 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         let updates = [
-            CapacityUpdate {
-                supplier: make_station(0, 0),
-                slot_id: StationSlotId(0),
-                item_type: 42,
-                available: 100,
-                coordinates: Coordinates::new(10.0, 0.0),
-                network_id: DroneNetworkId(0),
-                tick: 0,
-            },
-            CapacityUpdate {
-                supplier: make_station(1, 0),
-                slot_id: StationSlotId(0),
-                item_type: 42,
-                available: 50,
-                coordinates: Coordinates::new(20.0, 0.0),
-                network_id: DroneNetworkId(0),
-                tick: 5,
-            },
+            make_capacity_update(
+                make_station(0, 0),
+                StationSlotId(0),
+                42,
+                100,
+                Coordinates::new(10.0, 0.0),
+                0,
+            ),
+            make_capacity_update(
+                make_station(1, 0),
+                StationSlotId(0),
+                42,
+                50,
+                Coordinates::new(20.0, 0.0),
+                5,
+            ),
         ];
 
         cache.apply_updates(&updates[0..1], 0);
@@ -357,24 +436,22 @@ mod tests {
 
         // Same station, same item, different slots
         let updates = vec![
-            CapacityUpdate {
-                supplier: make_station(0, 0),
-                slot_id: StationSlotId(0),
-                item_type: 42,
-                available: 100,
-                coordinates: Coordinates::new(10.0, 0.0),
-                network_id: DroneNetworkId(0),
-                tick: 0,
-            },
-            CapacityUpdate {
-                supplier: make_station(0, 0),
-                slot_id: StationSlotId(1),
-                item_type: 42,
-                available: 200,
-                coordinates: Coordinates::new(10.0, 0.0),
-                network_id: DroneNetworkId(0),
-                tick: 0,
-            },
+            make_capacity_update(
+                make_station(0, 0),
+                StationSlotId(0),
+                42,
+                100,
+                Coordinates::new(10.0, 0.0),
+                0,
+            ),
+            make_capacity_update(
+                make_station(0, 0),
+                StationSlotId(1),
+                42,
+                200,
+                Coordinates::new(10.0, 0.0),
+                0,
+            ),
         ];
 
         cache.apply_updates(&updates, 0);
@@ -385,15 +462,14 @@ mod tests {
     fn decrement_capacity_reduces_available() {
         let mut cache = SupplierCache::new();
 
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 100,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 0,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )];
 
         cache.apply_updates(&updates, 0);
 
@@ -415,15 +491,14 @@ mod tests {
     fn decrement_capacity_removes_when_zero() {
         let mut cache = SupplierCache::new();
 
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 50,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 0,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            50,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )];
 
         cache.apply_updates(&updates, 0);
         assert_eq!(cache.len(), 1);
@@ -441,15 +516,14 @@ mod tests {
     fn decrement_capacity_saturates_at_zero() {
         let mut cache = SupplierCache::new();
 
-        let updates = vec![CapacityUpdate {
-            supplier: make_station(0, 0),
-            slot_id: StationSlotId(0),
-            item_type: 42,
-            available: 30,
-            coordinates: Coordinates::new(10.0, 0.0),
-            network_id: DroneNetworkId(0),
-            tick: 0,
-        }];
+        let updates = vec![make_capacity_update(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            30,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )];
 
         cache.apply_updates(&updates, 0);
 

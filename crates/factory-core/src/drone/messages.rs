@@ -16,6 +16,8 @@ use factory_types::{
 ///
 /// Broadcast periodically (every N ticks) to advertise available items.
 /// The network aggregates these and broadcasts to all segment supplier caches.
+///
+/// Includes station-level drone/energy info for PUSH scheduling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapacityUpdate {
     /// The supplier station broadcasting this capacity.
@@ -32,6 +34,16 @@ pub struct CapacityUpdate {
     pub network_id: DroneNetworkId,
     /// Tick when this update was generated.
     pub tick: Ticks,
+    /// Whether this slot has push mode enabled.
+    pub push_enabled: bool,
+    /// Number of drones available at this station (shared across all slots).
+    pub available_drones: u16,
+    /// Energy available in this station's buffer (shared across all slots).
+    pub available_energy: Energy,
+    /// Drone speed for this station.
+    pub drone_speed: f32,
+    /// Energy cost per unit distance for this station.
+    pub energy_per_distance: Energy,
 }
 
 // =============================================================================
@@ -71,6 +83,112 @@ pub struct LogisticsRequest {
     pub energy_per_distance: Energy,
     /// Drone speed (distance units per tick) for this station.
     pub drone_speed: f32,
+}
+
+// =============================================================================
+// Demand Requests (Demander Segment → Network) - NEW
+// =============================================================================
+
+/// Demand request from a station needing items.
+///
+/// Unlike `LogisticsRequest`, this does NOT imply drone dispatch.
+/// The network decides who dispatches (demander for PULL, supplier for PUSH)
+/// and notifies the appropriate segment via `DispatchNotification`.
+///
+/// Priority model:
+/// 1. PULL: If demander has available drones, demander dispatches
+/// 2. PUSH: If demander has no drones, push-enabled supplier dispatches
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemandRequest {
+    /// Unique identifier for tracking this request.
+    pub request_id: RequestId,
+    /// Which drone network this request targets.
+    pub network_id: DroneNetworkId,
+    /// The demanding station.
+    pub demander: GlobalStationId,
+    /// Which slot at the demander needs items.
+    pub demander_slot: StationSlotId,
+    /// Demander station's coordinates (for distance calculation).
+    pub demander_coords: Coordinates,
+    /// Type of item requested.
+    pub item_type: ItemType,
+    /// Quantity requested.
+    pub quantity: u32,
+    /// Minimum batch size threshold.
+    pub min_batch: u32,
+    /// Tick when this request was submitted.
+    pub tick: Ticks,
+    /// Whether demander has available drones (for PULL vs PUSH decision).
+    pub has_available_drone: bool,
+    /// Drone speed if demander has drones.
+    pub drone_speed: f32,
+    /// Energy cost per unit distance if demander has drones.
+    pub energy_per_distance: Energy,
+    /// Available energy in demander's power buffer.
+    pub available_energy: Energy,
+}
+
+// =============================================================================
+// Dispatch Notification (Network → Dispatcher Segment) - NEW
+// =============================================================================
+
+/// Network tells a segment to dispatch a drone.
+///
+/// Sent after the network successfully matches a demand to a supplier.
+/// The dispatcher may be the demander (PULL) or supplier (PUSH).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DispatchNotification {
+    /// The request this dispatch fulfills.
+    pub request_id: RequestId,
+    /// Which station should dispatch the drone.
+    pub dispatcher: GlobalStationId,
+    /// Exact energy cost for the round trip.
+    pub energy_cost: Energy,
+    /// The supplier station (pickup location).
+    pub supplier: GlobalStationId,
+    /// Which slot to pick up from.
+    pub supplier_slot: StationSlotId,
+    /// The demander station (delivery location).
+    pub demander: GlobalStationId,
+    /// Which slot to deliver to.
+    pub demander_slot: StationSlotId,
+    /// Type of item being transported.
+    pub item_type: ItemType,
+    /// Quantity being transported.
+    pub quantity: u32,
+    /// Tick when cargo will arrive at demander.
+    pub arrival_tick: Ticks,
+    /// Flight identifier for tracking.
+    pub flight_id: FlightId,
+    /// Drone speed for this trip.
+    pub drone_speed: f32,
+    /// Where the drone returns after delivery.
+    pub drone_owner: GlobalStationId,
+}
+
+// =============================================================================
+// Dispatch Failure (Dispatcher Segment → Network) - NEW
+// =============================================================================
+
+/// Segment reports it cannot execute a dispatch.
+///
+/// Sent when a segment receives a `DispatchNotification` but cannot dispatch
+/// (no drone available or insufficient energy). Network will re-schedule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DispatchFailure {
+    /// The request that failed to dispatch.
+    pub request_id: RequestId,
+    /// Why the dispatch failed.
+    pub reason: DispatchFailureReason,
+}
+
+/// Reasons why a dispatch might fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchFailureReason {
+    /// Station has no drones available.
+    NoDroneAvailable,
+    /// Station has insufficient energy in buffer.
+    InsufficientEnergy,
 }
 
 // =============================================================================
@@ -197,10 +315,17 @@ mod tests {
             coordinates: Coordinates::new(10.0, 20.0),
             network_id: DroneNetworkId(0),
             tick: 1000,
+            push_enabled: true,
+            available_drones: 5,
+            available_energy: 1000,
+            drone_speed: 10.0,
+            energy_per_distance: 2,
         };
 
         assert_eq!(update.item_type, 42);
         assert_eq!(update.available, 100);
+        assert!(update.push_enabled);
+        assert_eq!(update.available_drones, 5);
     }
 
     #[test]
