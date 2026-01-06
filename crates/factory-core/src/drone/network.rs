@@ -337,8 +337,9 @@ impl DroneNetwork {
                 continue; // Already tried in PULL phase
             }
 
-            // Find push-capable suppliers (currently only considers same-dimension/Regular)
-            let push_suppliers = self.supplier_cache.find_push_suppliers(
+            // Find push-capable suppliers including cross-dimension with warp drones.
+            // Same-dimension suppliers are preferred and returned first.
+            let push_suppliers = self.supplier_cache.find_push_suppliers_any_dimension(
                 request.item_type,
                 request.quantity.min(request.min_batch),
                 request.demander_coords,

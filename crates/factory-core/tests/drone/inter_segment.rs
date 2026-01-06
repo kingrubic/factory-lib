@@ -2242,3 +2242,204 @@ fn warp_drone_returns_to_warp_pool() {
         let _ = final_warp; // Acknowledge we've checked this value
     }
 }
+
+// ============================================================================
+// Test 20: Cross-Dimension PUSH Transfer
+// ============================================================================
+
+/// Helper to build a push-enabled supplier with warp drones.
+#[allow(clippy::too_many_arguments)]
+fn build_warp_push_supplier_segment(
+    segment_id: SegmentId,
+    item_type: ItemType,
+    network_id: factory_core::power::PowerNetworkId,
+    station_coords: Coordinates,
+    initial_items: u32,
+    regular_drones: u16,
+    warp_drones: u16,
+    warp_energy_cost: u64,
+    warp_travel_ticks: u64,
+    drone_network: DroneNetworkId,
+) -> Segment {
+    let mut segment = Segment::with_id(
+        segment_id,
+        vec![],
+        FactoryArrays::new(),
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
+
+    // Push-enabled supplier with warp drones
+    let supplier_config =
+        StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)]) // push_enabled
+            .with_regular_drones(DroneModeConfig::new(regular_drones, 1, 10.0))
+            .with_warp_drones(DroneModeConfig::new(warp_drones, 0, 5.0))
+            .with_warp_energy_cost(warp_energy_cost)
+            .with_warp_travel_ticks(warp_travel_ticks)
+            .with_energy_buffer_capacity(2000)
+            .with_max_trip_distance(500.0);
+    let supplier_id = segment.add_station(
+        supplier_config,
+        station_coords,
+        drone_network,
+        Some(network_id),
+    );
+
+    if initial_items > 0 {
+        segment.station_arrays_mut().add_items(
+            supplier_id.local_id,
+            StationSlotId(0),
+            initial_items,
+        );
+    }
+
+    segment
+}
+
+/// Helper to build a demander with NO drones (relies on PUSH).
+fn build_no_drone_demander_segment(
+    segment_id: SegmentId,
+    item_type: ItemType,
+    network_id: factory_core::power::PowerNetworkId,
+    station_coords: Coordinates,
+    drone_network: DroneNetworkId,
+) -> Segment {
+    let mut segment = Segment::with_id(
+        segment_id,
+        vec![],
+        FactoryArrays::new(),
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
+
+    // Demander with NO drones - must rely on PUSH from supplier
+    let demander_config = StationConfig::new(vec![StationSlotConfig::demand(item_type, 100)])
+        .with_drones(0) // NO drones!
+        .with_energy_buffer_capacity(100)
+        .with_max_trip_distance(500.0);
+    segment.add_station(
+        demander_config,
+        station_coords,
+        drone_network,
+        Some(network_id),
+    );
+
+    segment
+}
+
+/// Tests that cross-dimension PUSH works when supplier has warp drones
+/// and demander has no drones (PULL not possible).
+#[test]
+fn cross_dimension_push_with_warp_drones() {
+    let mut world = World::new();
+
+    let power_net_0 = world.add_power_network(create_segment_power_network());
+    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let _drone_network = world.add_drone_network();
+
+    // Segment 0: Push-enabled supplier in dimension 0 with warp drones
+    let segment_0 = build_warp_push_supplier_segment(
+        SegmentId(0),
+        ITEM_A,
+        power_net_0,
+        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        50,
+        0,   // no regular drones
+        2,   // 2 warp drones for push
+        100, // warp energy cost
+        10,  // warp travel ticks
+        DroneNetworkId(0),
+    );
+    let seg_0_id = world.add_segment(segment_0);
+
+    // Segment 1: Demander in dimension 1 with NO drones (must use PUSH)
+    let segment_1 = build_no_drone_demander_segment(
+        SegmentId(1),
+        ITEM_A,
+        power_net_1,
+        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different!)
+        DroneNetworkId(0),
+    );
+    let seg_1_id = world.add_segment(segment_1);
+
+    // Run simulation - cross-dimension PUSH needs time for cache propagation
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // Demander should have received items via cross-dimension PUSH
+    let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
+    assert!(
+        demander_items > 0,
+        "Cross-dimension PUSH should deliver items via warp, got {}",
+        demander_items
+    );
+
+    // Supplier should have sent items
+    let supplier_items = get_station_slot_items(&world, seg_0_id, 0, 0);
+    assert!(
+        supplier_items < 50,
+        "Supplier should have sent items via cross-dimension PUSH, remaining: {}",
+        supplier_items
+    );
+}
+
+/// Tests that cross-dimension PUSH fails when supplier has no warp drones.
+#[test]
+fn cross_dimension_push_fails_without_warp_drones() {
+    let mut world = World::new();
+
+    let power_net_0 = world.add_power_network(create_segment_power_network());
+    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let _drone_network = world.add_drone_network();
+
+    // Segment 0: Push-enabled supplier with ONLY regular drones (no warp)
+    let segment_0 = build_warp_push_supplier_segment(
+        SegmentId(0),
+        ITEM_A,
+        power_net_0,
+        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        50,
+        2, // regular drones only
+        0, // NO warp drones
+        100,
+        10,
+        DroneNetworkId(0),
+    );
+    let seg_0_id = world.add_segment(segment_0);
+
+    // Segment 1: Demander in dimension 1 with NO drones
+    let segment_1 = build_no_drone_demander_segment(
+        SegmentId(1),
+        ITEM_A,
+        power_net_1,
+        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different!)
+        DroneNetworkId(0),
+    );
+    let seg_1_id = world.add_segment(segment_1);
+
+    // Run simulation
+    for _ in 0..100 {
+        world.run();
+    }
+
+    // No transfer should occur (regular drones can't cross dimensions)
+    let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
+    assert_eq!(
+        demander_items, 0,
+        "Cross-dimension PUSH should fail without warp drones, got {}",
+        demander_items
+    );
+
+    // Supplier should still have all items
+    let supplier_items = get_station_slot_items(&world, seg_0_id, 0, 0);
+    assert_eq!(
+        supplier_items, 50,
+        "Supplier should retain all items (no valid transport), remaining: {}",
+        supplier_items
+    );
+}
