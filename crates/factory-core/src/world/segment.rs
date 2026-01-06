@@ -1,8 +1,5 @@
-use crate::drone::messages::{
-    CapacityUpdate, DemandRequest, DispatchFailure, DispatchFailureReason,
-};
+use crate::drone::SegmentDroneState;
 use crate::drone::station::StationConfig;
-use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
 use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
     BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
@@ -18,8 +15,8 @@ use crate::production::{FactoryArrays, FactoryId};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    Coordinates, DroneNetworkId, GlobalStationId, ItemType, RequestId, SegmentId,
-    SegmentLocalStationId, StationSlotId, Ticks,
+    Coordinates, DroneNetworkId, GlobalStationId, SegmentId, SegmentLocalStationId, StationSlotId,
+    Ticks,
 };
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
@@ -59,12 +56,8 @@ pub struct Segment {
     pub(super) order_dirty: bool,
 
     // === Segment-Local Drone Logistics (for parallel execution) ===
-    /// Segment-local station storage (for parallel drone logistics).
-    station_arrays: SegmentStationArrays,
-    /// IPC queues for communication with drone networks.
-    drone_queues: DroneQueues,
-    /// Pending logistics requests for rejection handling.
-    pending_requests: HashMap<RequestId, PendingRequest>,
+    /// Segment-local drone logistics state (stations, queues, pending requests).
+    drone_state: SegmentDroneState,
 
     // === Batch Execution ===
     /// Pre-computed batch schedule for grouping independent components.
@@ -143,9 +136,7 @@ impl PartialEq for Segment {
             && self.network_power_delivered == other.network_power_delivered
 
             // Drone logistics state
-            && self.station_arrays == other.station_arrays
-            && self.drone_queues == other.drone_queues
-            && self.pending_requests == other.pending_requests
+            && self.drone_state == other.drone_state
 
         // Note: We intentionally skip:
         // - execution_order, wake_bitmap, order_dirty (derived from topology)
@@ -204,9 +195,7 @@ impl Segment {
             execution_order: Vec::new(),
             order_dirty: true,
             // Segment-local drone logistics
-            station_arrays: SegmentStationArrays::new(),
-            drone_queues: DroneQueues::new(),
-            pending_requests: HashMap::new(),
+            drone_state: SegmentDroneState::new(),
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
@@ -393,29 +382,14 @@ impl Segment {
         self.id
     }
 
-    /// Returns a reference to the segment-local station arrays.
-    pub fn station_arrays(&self) -> &SegmentStationArrays {
-        &self.station_arrays
+    /// Returns a reference to the segment-local drone state.
+    pub fn drone_state(&self) -> &SegmentDroneState {
+        &self.drone_state
     }
 
-    /// Returns a mutable reference to the segment-local station arrays.
-    pub fn station_arrays_mut(&mut self) -> &mut SegmentStationArrays {
-        &mut self.station_arrays
-    }
-
-    /// Returns a reference to the drone queues for IPC.
-    pub fn drone_queues(&self) -> &DroneQueues {
-        &self.drone_queues
-    }
-
-    /// Returns a mutable reference to the drone queues for IPC.
-    pub fn drone_queues_mut(&mut self) -> &mut DroneQueues {
-        &mut self.drone_queues
-    }
-
-    /// Returns a reference to pending logistics requests.
-    pub fn pending_requests(&self) -> &HashMap<RequestId, PendingRequest> {
-        &self.pending_requests
+    /// Returns a mutable reference to the segment-local drone state.
+    pub fn drone_state_mut(&mut self) -> &mut SegmentDroneState {
+        &mut self.drone_state
     }
 
     // =========================================================================
@@ -573,7 +547,7 @@ impl Segment {
         power_network_id: Option<PowerNetworkId>,
     ) -> GlobalStationId {
         // Register station as power consumer using the segment-local index
-        let local_idx = self.station_arrays.len() as u32;
+        let local_idx = self.drone_state.station_arrays().len() as u32;
         let consumer_id = self.power_buffers.add_station_consumer(
             power_network_id,
             config.energy_buffer_capacity,
@@ -582,8 +556,8 @@ impl Segment {
 
         // Add to station arrays with segment ID for GlobalStationId construction
         let local_id =
-            self.station_arrays
-                .add(self.id, config, coordinates, network_id, consumer_id);
+            self.drone_state
+                .add_station(self.id, config, coordinates, network_id, consumer_id);
 
         GlobalStationId {
             segment_id: self.id,
@@ -591,451 +565,45 @@ impl Segment {
         }
     }
 
-    /// Generates a new unique request ID for this segment.
-    ///
-    /// Uses segment ID in high bits to ensure uniqueness across segments.
-    fn next_request_id(&self) -> RequestId {
-        // Use segment_id in high 16 bits, counter in low 48 bits
-        let counter = self.pending_requests.len() as u64;
-        let id = ((self.id.0 as u64) << 48) | (counter & 0xFFFF_FFFF_FFFF);
-        RequestId(id)
-    }
-
     // =========================================================================
-    // Drone Logistics - Incoming Message Draining
+    // Drone Logistics - Wrapper Methods
     // =========================================================================
 
     /// Processes incoming cargo deliveries from the drone network.
-    ///
-    /// Called at the start of each tick to receive items from completed drone trips.
-    /// Wakes the station when items arrive.
     pub fn drain_incoming_cargo(&mut self) {
-        for cargo in self.drone_queues.drain_incoming_cargo() {
-            // Only process cargo destined for this segment
-            if cargo.dest_station.segment_id != self.id {
-                continue;
-            }
-
-            let local_id = cargo.dest_station.local_id;
-            self.station_arrays
-                .add_items(local_id, cargo.dest_slot, cargo.quantity);
-
-            // Wake station when items arrive
-            self.station_arrays.wake(local_id);
-        }
+        self.drone_state.drain_incoming_cargo(self.id);
     }
 
     /// Processes cargo pickup notifications from the drone network.
-    ///
-    /// Called at the start of each tick to remove items from supplier stations
-    /// when flights are scheduled. This decrements the supplier's inventory and
-    /// immediately broadcasts updated capacity to prevent stale cache issues.
     pub fn drain_incoming_pickups(&mut self) {
-        let current_tick = self.current_tick;
-
-        // Collect pickups first to avoid borrow conflict with broadcast
-        let pickups: Vec<_> = self.drone_queues.drain_incoming_pickups().collect();
-
-        for pickup in pickups {
-            // Only process pickups for this segment
-            if pickup.supplier.segment_id != self.id {
-                continue;
-            }
-
-            let local_id = pickup.supplier.local_id;
-            self.station_arrays
-                .remove_items(local_id, pickup.slot_id, pickup.quantity);
-
-            // Immediately broadcast updated capacity for this slot to minimize cache staleness
-            self.broadcast_slot_capacity(local_id, pickup.slot_id, pickup.item_type, current_tick);
-        }
-    }
-
-    /// Broadcasts capacity for a single supply slot.
-    ///
-    /// Used for immediate capacity updates after pickups to minimize cache staleness.
-    fn broadcast_slot_capacity(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        item_type: ItemType,
-        tick: Ticks,
-    ) {
-        let coordinates = self.station_arrays.coordinates(station_id);
-        let network_id = self.station_arrays.network_id(station_id);
-
-        let available = self
-            .station_arrays
-            .slot_state(station_id, slot_id)
-            .map(|s| s.available_to_supply())
-            .unwrap_or(0);
-
-        // Get station config for drone parameters and push_enabled
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return;
-        };
-
-        // Get slot config for push_enabled
-        let push_enabled = config
-            .slots
-            .get(slot_id.0)
-            .is_some_and(|s| s.is_push_enabled());
-
-        let available_drones = self.station_arrays.available_drones(station_id);
-        let consumer_id = self.station_arrays.power_consumer_id(station_id);
-        let available_energy = self.power_buffers.buffer_level(consumer_id);
-
-        let available_warp_drones = self
-            .station_arrays
-            .available_drones_for_mode(station_id, factory_types::TransportMode::Warp);
-
-        let update = CapacityUpdate {
-            supplier: GlobalStationId {
-                segment_id: self.id,
-                local_id: station_id,
-            },
-            slot_id,
-            item_type,
-            available,
-            coordinates,
-            network_id,
-            tick,
-            push_enabled,
-            available_drones,
-            available_warp_drones,
-            available_energy,
-            drone_speed: config.regular_drones.drone_speed,
-            warp_drone_speed: config.warp_drones.drone_speed,
-            energy_per_distance: config.regular_drones.energy_per_distance,
-            warp_energy_cost: config.warp_energy_cost,
-            warp_travel_ticks: config.warp_travel_ticks,
-        };
-
-        self.drone_queues.push_capacity_update(update);
+        self.drone_state
+            .drain_incoming_pickups(self.id, self.current_tick, &self.power_buffers);
     }
 
     /// Processes drone return notifications.
-    ///
-    /// Called at the start of each tick to return drones to their owner stations.
-    /// Returns the correct drone type (Regular or Warp) based on transport_mode.
-    /// Wakes the station when a drone becomes available.
     pub fn drain_drone_returns(&mut self) {
-        for ret in self.drone_queues.drain_incoming_drone_returns() {
-            // Only process returns for this segment
-            if ret.owner_station.segment_id != self.id {
-                continue;
-            }
-
-            let local_id = ret.owner_station.local_id;
-            self.station_arrays
-                .return_drone_for_mode(local_id, ret.transport_mode);
-
-            // Wake station - drone now available for new trips
-            self.station_arrays.wake(local_id);
-        }
-    }
-
-    // =========================================================================
-    // Drone Logistics - Demand Request Generation (Network-Controlled Dispatch)
-    // =========================================================================
-
-    /// Generates demand requests for all demanding stations.
-    ///
-    /// This does NOT dispatch drones - the network decides who dispatches
-    /// and notifies via DispatchNotification.
-    ///
-    /// For each awake station with demand slots needing items:
-    /// 1. Collects demand information (item type, quantity, min_batch)
-    /// 2. Reports drone/energy availability (for PULL vs PUSH decision)
-    /// 3. Submits DemandRequest to network
-    pub fn generate_demand_requests(&mut self) {
-        let current_tick = self.current_tick;
-
-        for station_idx in 0..self.station_arrays.len() {
-            let station_id = SegmentLocalStationId(station_idx as u32);
-
-            if !self.station_arrays.is_awake(station_id) {
-                continue;
-            }
-
-            self.process_station_demand_requests(station_id, current_tick);
-        }
-    }
-
-    /// Processes demand slots for a single station, generating DemandRequests.
-    fn process_station_demand_requests(&mut self, station_id: SegmentLocalStationId, tick: Ticks) {
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return;
-        };
-        // Regular drone config
-        let energy_per_distance = config.regular_drones.energy_per_distance;
-        let drone_speed = config.regular_drones.drone_speed;
-        // Warp drone config
-        let warp_drone_speed = config.warp_drones.drone_speed;
-        let warp_energy_cost = config.warp_energy_cost;
-        let warp_travel_ticks = config.warp_travel_ticks;
-
-        let network_id = self.station_arrays.network_id(station_id);
-        let demander_coords = self.station_arrays.coordinates(station_id);
-        let consumer_id = self.station_arrays.power_consumer_id(station_id);
-
-        // Check drone availability for both modes
-        let has_available_drone = self.station_arrays.available_drones(station_id) > 0;
-        let has_available_warp_drone = self
-            .station_arrays
-            .available_drones_for_mode(station_id, factory_types::TransportMode::Warp)
-            > 0;
-        let available_energy = self.power_buffers.buffer_level(consumer_id);
-
-        // Get demand slots needing items (with min_batch from slot config)
-        let demand_info = self.collect_demand_slots_with_min_batch(station_id);
-
-        for (slot_id, item_type, needed, min_batch) in demand_info {
-            // Use local cache as optimization to skip obviously-doomed requests.
-            // Use find_supplier_any_dimension to include cross-dimension suppliers
-            // for warp transport when no same-dimension supplier is available.
-            let has_potential_supplier = self
-                .drone_queues
-                .supplier_cache()
-                .find_supplier_any_dimension(item_type, 1, demander_coords)
-                .is_some();
-
-            if !has_potential_supplier {
-                continue; // No potential supplier in local cache
-            }
-
-            // Create demand request (NO drone dispatch, NO energy deduction)
-            let request_id = self.next_request_id();
-
-            let request = DemandRequest {
-                request_id,
-                network_id,
-                demander: GlobalStationId {
-                    segment_id: self.id,
-                    local_id: station_id,
-                },
-                demander_slot: slot_id,
-                demander_coords,
-                item_type,
-                quantity: needed,
-                min_batch,
-                tick,
-                has_available_drone,
-                has_available_warp_drone,
-                drone_speed,
-                warp_drone_speed,
-                energy_per_distance,
-                warp_energy_cost,
-                warp_travel_ticks,
-                available_energy,
-            };
-
-            // Track pending request for timeout/failure handling
-            self.pending_requests.insert(
-                request_id,
-                PendingRequest {
-                    station_id,
-                    consumer_id,
-                    submitted_at: tick,
-                },
-            );
-
-            // Submit request to drone network
-            self.drone_queues.push_demand_request(request);
-        }
-    }
-
-    /// Collects demand slot information including min_batch for each slot.
-    fn collect_demand_slots_with_min_batch(
-        &self,
-        station_id: SegmentLocalStationId,
-    ) -> Vec<(StationSlotId, ItemType, u32, u32)> {
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return Vec::new();
-        };
-
-        let mut slots = Vec::new();
-        for (slot_idx, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-demand slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_demand() {
-                continue;
-            }
-
-            let slot_id = StationSlotId(slot_idx);
-            if let Some(state) = self.station_arrays.slot_state(station_id, slot_id) {
-                let needed = state.space_needed(slot_config.capacity);
-                if needed > 0 {
-                    slots.push((slot_id, item_type, needed, slot_config.min_batch_size));
-                }
-            }
-        }
-        slots
+        self.drone_state.drain_drone_returns(self.id);
     }
 
     /// Processes incoming dispatch notifications from the network.
-    ///
-    /// For each notification:
-    /// - If this segment is the dispatcher, try to dispatch the drone
-    /// - On success: deduct energy, dispatch drone
-    /// - On failure: send DispatchFailure back to network
     pub fn drain_incoming_dispatches(&mut self) {
-        // Collect dispatches to process (to avoid borrow issues)
-        let dispatches: Vec<_> = self.drone_queues.drain_incoming_dispatches().collect();
-
-        for dispatch in dispatches {
-            // Only process dispatches for this segment
-            if dispatch.dispatcher.segment_id != self.id {
-                continue;
-            }
-
-            let station_id = dispatch.dispatcher.local_id;
-            let consumer_id = self.station_arrays.power_consumer_id(station_id);
-
-            // Try to dispatch drone - fail immediately if can't
-            // Check availability for the specific transport mode requested
-            let available = self
-                .station_arrays
-                .available_drones_for_mode(station_id, dispatch.transport_mode);
-            if available == 0 {
-                self.drone_queues.push_dispatch_failure(DispatchFailure {
-                    request_id: dispatch.request_id,
-                    reason: DispatchFailureReason::NoDroneAvailable,
-                });
-                continue;
-            }
-
-            if self.power_buffers.buffer_level(consumer_id) < dispatch.energy_cost {
-                self.drone_queues.push_dispatch_failure(DispatchFailure {
-                    request_id: dispatch.request_id,
-                    reason: DispatchFailureReason::InsufficientEnergy,
-                });
-                continue;
-            }
-
-            // Execute dispatch: deduct energy and dispatch drone
-            if !self
-                .power_buffers
-                .consume_amount(consumer_id, dispatch.energy_cost)
-            {
-                self.drone_queues.push_dispatch_failure(DispatchFailure {
-                    request_id: dispatch.request_id,
-                    reason: DispatchFailureReason::InsufficientEnergy,
-                });
-                continue;
-            }
-
-            // Dispatch the correct drone type based on transport mode
-            if !self
-                .station_arrays
-                .dispatch_drone_for_mode(station_id, dispatch.transport_mode)
-            {
-                // Failed to dispatch drone, refund energy
-                self.power_buffers
-                    .add_energy(consumer_id, dispatch.energy_cost);
-                self.drone_queues.push_dispatch_failure(DispatchFailure {
-                    request_id: dispatch.request_id,
-                    reason: DispatchFailureReason::NoDroneAvailable,
-                });
-                continue;
-            }
-
-            // Dispatch successful - clear pending request tracking if demander is in this segment
-            if dispatch.demander.segment_id == self.id {
-                self.pending_requests.remove(&dispatch.request_id);
-            }
-        }
+        self.drone_state
+            .drain_incoming_dispatches(self.id, &mut self.power_buffers);
     }
 
-    // =========================================================================
-    // Drone Logistics - Capacity Broadcasting
-    // =========================================================================
+    /// Generates demand requests for all demanding stations.
+    pub fn generate_demand_requests(&mut self) {
+        self.drone_state
+            .generate_demand_requests(self.id, self.current_tick, &self.power_buffers);
+    }
 
     /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
-    ///
-    /// Suppliers advertise their available capacity so demanders can cache it locally.
     pub fn maybe_broadcast_capacity_updates(&mut self) {
-        // Tick down the countdown each call
-        self.drone_queues.tick_broadcast_countdown();
-
-        if !self.drone_queues.should_broadcast_capacity() {
-            return;
-        }
-        self.drone_queues.reset_broadcast_countdown();
-
-        let current_tick = self.current_tick;
-
-        for station_idx in 0..self.station_arrays.len() {
-            let station_id = SegmentLocalStationId(station_idx as u32);
-            self.broadcast_station_capacity(station_id, current_tick);
-        }
-    }
-
-    /// Broadcasts capacity for a single station's supply slots.
-    fn broadcast_station_capacity(&mut self, station_id: SegmentLocalStationId, tick: Ticks) {
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return;
-        };
-
-        let coordinates = self.station_arrays.coordinates(station_id);
-        let network_id = self.station_arrays.network_id(station_id);
-
-        // Station-level info (shared across all slots)
-        let available_drones = self.station_arrays.available_drones(station_id);
-        let available_warp_drones = self
-            .station_arrays
-            .available_drones_for_mode(station_id, factory_types::TransportMode::Warp);
-        let consumer_id = self.station_arrays.power_consumer_id(station_id);
-        let available_energy = self.power_buffers.buffer_level(consumer_id);
-        // Drone configs
-        let drone_speed = config.regular_drones.drone_speed;
-        let warp_drone_speed = config.warp_drones.drone_speed;
-        let energy_per_distance = config.regular_drones.energy_per_distance;
-        let warp_energy_cost = config.warp_energy_cost;
-        let warp_travel_ticks = config.warp_travel_ticks;
-
-        for (slot_idx, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-supply slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_supply() {
-                continue;
-            }
-
-            let slot_id = StationSlotId(slot_idx);
-            let available = self
-                .station_arrays
-                .slot_state(station_id, slot_id)
-                .map(|s| s.available_to_supply())
-                .unwrap_or(0);
-
-            let update = CapacityUpdate {
-                supplier: GlobalStationId {
-                    segment_id: self.id,
-                    local_id: station_id,
-                },
-                slot_id,
-                item_type,
-                available,
-                coordinates,
-                network_id,
-                tick,
-                push_enabled: slot_config.is_push_enabled(),
-                available_drones,
-                available_warp_drones,
-                available_energy,
-                drone_speed,
-                warp_drone_speed,
-                energy_per_distance,
-                warp_energy_cost,
-                warp_travel_ticks,
-            };
-
-            self.drone_queues.push_capacity_update(update);
-        }
+        self.drone_state.maybe_broadcast_capacity_updates(
+            self.id,
+            self.current_tick,
+            &self.power_buffers,
+        );
     }
 
     /// Runs this segment for a single tick using batched execution.
@@ -1221,7 +789,7 @@ impl Segment {
     ///
     /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
     pub fn wake_station(&mut self, station_id: SegmentLocalStationId) {
-        self.station_arrays.wake(station_id);
+        self.drone_state.station_arrays_mut().wake(station_id);
     }
 
     /// Wakes all factories on a given power network for next tick.

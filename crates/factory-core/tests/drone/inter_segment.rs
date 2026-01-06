@@ -250,7 +250,7 @@ fn build_producer_segment_with_supplier(
 
     // Add initial items to supplier station
     if initial_items > 0 {
-        segment.station_arrays_mut().add_items(
+        segment.drone_state_mut().station_arrays_mut().add_items(
             supplier_id.local_id,
             StationSlotId(0),
             initial_items,
@@ -347,6 +347,7 @@ fn drone_transfers_items_between_segments() {
         .unwrap()
         .lock()
         .unwrap()
+        .drone_state()
         .station_arrays()
         .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
         .map(|s| s.item_count)
@@ -444,11 +445,13 @@ fn multi_segment_production_chain() {
     let segment_2_ref = world.segment(seg_2_id).unwrap();
     let segment_2_guard = segment_2_ref.lock().unwrap();
     let demander_c_items = segment_2_guard
+        .drone_state()
         .station_arrays()
         .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
         .map(|s| s.item_count)
         .unwrap_or(0);
     let demander_f_items = segment_2_guard
+        .drone_state()
         .station_arrays()
         .slot_state(factory_types::SegmentLocalStationId(1), StationSlotId(0))
         .map(|s| s.item_count)
@@ -505,7 +508,7 @@ fn build_push_supplier_segment(
 
     // Add initial items to supplier station
     if initial_items > 0 {
-        segment.station_arrays_mut().add_items(
+        segment.drone_state_mut().station_arrays_mut().add_items(
             supplier_id.local_id,
             StationSlotId(0),
             initial_items,
@@ -588,6 +591,7 @@ fn get_station_slot_items(
         .unwrap()
         .lock()
         .unwrap()
+        .drone_state()
         .station_arrays()
         .slot_state(SegmentLocalStationId(station_idx), StationSlotId(slot_idx))
         .map(|s| s.item_count)
@@ -601,6 +605,7 @@ fn get_station_available_drones(world: &World, segment_id: SegmentId, station_id
         .unwrap()
         .lock()
         .unwrap()
+        .drone_state()
         .station_arrays()
         .available_drones(SegmentLocalStationId(station_idx))
 }
@@ -771,9 +776,11 @@ fn bidirectional_transfers_between_segments() {
         DroneNetworkId(0),
         Some(power_net_0),
     );
-    segment_0
-        .station_arrays_mut()
-        .add_items(supplier_a_id.local_id, StationSlotId(0), 30);
+    segment_0.drone_state_mut().station_arrays_mut().add_items(
+        supplier_a_id.local_id,
+        StationSlotId(0),
+        30,
+    );
 
     // Add demander station for ITEM_B
     let demander_b_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_B, 100)])
@@ -811,9 +818,11 @@ fn bidirectional_transfers_between_segments() {
         DroneNetworkId(0),
         Some(power_net_1),
     );
-    segment_1
-        .station_arrays_mut()
-        .add_items(supplier_b_id.local_id, StationSlotId(0), 30);
+    segment_1.drone_state_mut().station_arrays_mut().add_items(
+        supplier_b_id.local_id,
+        StationSlotId(0),
+        30,
+    );
 
     // Add demander station for ITEM_A
     let demander_a_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)])
@@ -1142,9 +1151,11 @@ fn energy_depletion_mid_operation() {
         DroneNetworkId(0),
         Some(power_net_0),
     );
-    segment_0
-        .station_arrays_mut()
-        .add_items(supplier_id.local_id, StationSlotId(0), 100);
+    segment_0.drone_state_mut().station_arrays_mut().add_items(
+        supplier_id.local_id,
+        StationSlotId(0),
+        100,
+    );
     let seg_0_id = world.add_segment(segment_0);
 
     // Segment 1: Demander at distance 50 (energy cost = 50 * 2 * 10 = 1000 round trip)
@@ -1310,6 +1321,7 @@ fn min_batch_size_threshold() {
         .unwrap()
         .lock()
         .unwrap()
+        .drone_state_mut()
         .station_arrays_mut()
         .add_items(SegmentLocalStationId(0), StationSlotId(0), 20);
 
@@ -1365,12 +1377,16 @@ fn multi_slot_station_transfers() {
         DroneNetworkId(0),
         Some(power_net_0),
     );
-    segment_0
-        .station_arrays_mut()
-        .add_items(supplier_id.local_id, StationSlotId(0), 30);
-    segment_0
-        .station_arrays_mut()
-        .add_items(supplier_id.local_id, StationSlotId(1), 30);
+    segment_0.drone_state_mut().station_arrays_mut().add_items(
+        supplier_id.local_id,
+        StationSlotId(0),
+        30,
+    );
+    segment_0.drone_state_mut().station_arrays_mut().add_items(
+        supplier_id.local_id,
+        StationSlotId(1),
+        30,
+    );
     let seg_0_id = world.add_segment(segment_0);
 
     // Segment 1: Station with multiple demand slots
@@ -1493,6 +1509,7 @@ fn production_to_drone_to_consumption_chain() {
             .unwrap()
             .lock()
             .unwrap()
+            .drone_state_mut()
             .station_arrays_mut()
             .add_items(
                 SegmentLocalStationId(0),
@@ -1553,9 +1570,11 @@ fn power_satisfaction_impact_on_drone_operations() {
         DroneNetworkId(0),
         Some(power_net_0),
     );
-    segment_0
-        .station_arrays_mut()
-        .add_items(supplier_id.local_id, StationSlotId(0), 50);
+    segment_0.drone_state_mut().station_arrays_mut().add_items(
+        supplier_id.local_id,
+        StationSlotId(0),
+        50,
+    );
     let _seg_0_id = world.add_segment(segment_0);
 
     // Segment 1: Demander with full power
@@ -1635,7 +1654,7 @@ fn build_warp_supplier_segment(
     );
 
     if initial_items > 0 {
-        segment.station_arrays_mut().add_items(
+        segment.drone_state_mut().station_arrays_mut().add_items(
             supplier_id.local_id,
             StationSlotId(0),
             initial_items,
@@ -1874,6 +1893,7 @@ fn same_dimension_prefers_regular_over_warp() {
     let seg_0_ref = world.segment(seg_0_id).unwrap();
     let seg_0_guard = seg_0_ref.lock().unwrap();
     let warp_drones_seg0 = seg_0_guard
+        .drone_state()
         .station_arrays()
         .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Warp);
     drop(seg_0_guard);
@@ -1929,9 +1949,11 @@ fn warp_fallback_when_regular_energy_insufficient() {
         DroneNetworkId(0),
         Some(power_net_0),
     );
-    segment_0
-        .station_arrays_mut()
-        .add_items(supplier_id.local_id, StationSlotId(0), 50);
+    segment_0.drone_state_mut().station_arrays_mut().add_items(
+        supplier_id.local_id,
+        StationSlotId(0),
+        50,
+    );
     let _seg_0_id = world.add_segment(segment_0);
 
     // Segment 1: Demander at distance 100 with same config
@@ -2181,9 +2203,11 @@ fn warp_drone_returns_to_warp_pool() {
         let seg_0_ref = world.segment(seg_0_id).unwrap();
         let seg_0_guard = seg_0_ref.lock().unwrap();
         let initial_warp = seg_0_guard
+            .drone_state()
             .station_arrays()
             .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Warp);
         let initial_regular = seg_0_guard
+            .drone_state()
             .station_arrays()
             .available_drones(SegmentLocalStationId(0));
         assert_eq!(initial_warp, 1, "Should start with 1 warp drone");
@@ -2205,9 +2229,11 @@ fn warp_drone_returns_to_warp_pool() {
         let seg_1_ref = world.segment(seg_1_id).unwrap();
         let seg_1_guard = seg_1_ref.lock().unwrap();
         let final_warp = seg_1_guard
+            .drone_state()
             .station_arrays()
             .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Warp);
         let final_regular = seg_1_guard
+            .drone_state()
             .station_arrays()
             .available_drones(SegmentLocalStationId(0));
 
@@ -2268,7 +2294,7 @@ fn build_warp_push_supplier_segment(
     );
 
     if initial_items > 0 {
-        segment.station_arrays_mut().add_items(
+        segment.drone_state_mut().station_arrays_mut().add_items(
             supplier_id.local_id,
             StationSlotId(0),
             initial_items,

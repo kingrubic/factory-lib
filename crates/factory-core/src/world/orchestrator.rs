@@ -933,6 +933,7 @@ mod tests {
         world.segments[segment_id.0]
             .lock()
             .unwrap()
+            .drone_state_mut()
             .station_arrays_mut()
             .add_items(supplier_global_id.local_id, StationSlotId(0), 50);
 
@@ -954,6 +955,7 @@ mod tests {
             world.segments[segment_id.0]
                 .lock()
                 .unwrap()
+                .drone_state()
                 .station_arrays()
                 .slot_state(demander_global_id.local_id, StationSlotId(0))
                 .unwrap()
@@ -974,6 +976,7 @@ mod tests {
         let demander_items = world.segments[segment_id.0]
             .lock()
             .unwrap()
+            .drone_state()
             .station_arrays()
             .slot_state(demander_global_id.local_id, StationSlotId(0))
             .unwrap()
@@ -988,6 +991,7 @@ mod tests {
         let supplier_items = world.segments[segment_id.0]
             .lock()
             .unwrap()
+            .drone_state()
             .station_arrays()
             .slot_state(supplier_global_id.local_id, StationSlotId(0))
             .unwrap()
@@ -1060,6 +1064,7 @@ mod tests {
         segments[segment_0_id.0]
             .lock()
             .unwrap()
+            .drone_state_mut()
             .station_arrays_mut()
             .add_items(
                 supplier_global_id.local_id,
@@ -1072,6 +1077,7 @@ mod tests {
             segments[segment_1_id.0]
                 .lock()
                 .unwrap()
+                .drone_state()
                 .drone_queues()
                 .supplier_cache()
                 .is_empty(),
@@ -1086,7 +1092,10 @@ mod tests {
 
         // Now segment 1's cache should have the supplier's capacity
         let segment_1_guard = world.segments[segment_1_id.0].lock().unwrap();
-        let cache = segment_1_guard.drone_queues().supplier_cache();
+        let cache = segment_1_guard
+            .drone_state()
+            .drone_queues()
+            .supplier_cache();
 
         // Try to find the supplier in segment 1's cache
         let demander_coords = Coordinates::new(50.0, 50.0);

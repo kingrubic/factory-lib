@@ -59,15 +59,24 @@ impl World {
         };
         for segment_arc in &self.segments {
             let mut segment = segment_arc.lock().unwrap();
-            collected
-                .capacity
-                .extend(segment.drone_queues_mut().drain_pending_capacity());
-            collected
-                .demand_requests
-                .extend(segment.drone_queues_mut().drain_pending_demand_requests());
-            collected
-                .dispatch_failures
-                .extend(segment.drone_queues_mut().drain_pending_dispatch_failures());
+            collected.capacity.extend(
+                segment
+                    .drone_state_mut()
+                    .drone_queues_mut()
+                    .drain_pending_capacity(),
+            );
+            collected.demand_requests.extend(
+                segment
+                    .drone_state_mut()
+                    .drone_queues_mut()
+                    .drain_pending_demand_requests(),
+            );
+            collected.dispatch_failures.extend(
+                segment
+                    .drone_state_mut()
+                    .drone_queues_mut()
+                    .drain_pending_dispatch_failures(),
+            );
         }
         collected
     }
@@ -145,6 +154,7 @@ impl World {
                 segment_arc
                     .lock()
                     .unwrap()
+                    .drone_state_mut()
                     .drone_queues_mut()
                     .push_pickup(pickup);
             }
@@ -154,6 +164,7 @@ impl World {
                 segment_arc
                     .lock()
                     .unwrap()
+                    .drone_state_mut()
                     .drone_queues_mut()
                     .push_cargo(cargo);
             }
@@ -163,6 +174,7 @@ impl World {
                 segment_arc
                     .lock()
                     .unwrap()
+                    .drone_state_mut()
                     .drone_queues_mut()
                     .push_drone_return(drone_return);
             }
@@ -173,6 +185,7 @@ impl World {
                 segment_arc
                     .lock()
                     .unwrap()
+                    .drone_state_mut()
                     .drone_queues_mut()
                     .push_dispatch(dispatch);
             }
@@ -185,6 +198,7 @@ impl World {
                 segment_arc
                     .lock()
                     .unwrap()
+                    .drone_state_mut()
                     .drone_queues_mut()
                     .get_outgoing_capacity(),
             );
@@ -196,6 +210,7 @@ impl World {
             segment_arc
                 .lock()
                 .unwrap()
+                .drone_state_mut()
                 .drone_queues_mut()
                 .supplier_cache_mut()
                 .apply_updates(&all_capacity_updates, current_tick);
@@ -206,6 +221,7 @@ impl World {
             segment_arc
                 .lock()
                 .unwrap()
+                .drone_state_mut()
                 .drone_queues_mut()
                 .swap_buffers();
         }
