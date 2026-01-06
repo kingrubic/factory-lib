@@ -160,8 +160,8 @@ fn schedule_pull_trips(
                 break;
             }
 
-            // Determine quantity to ship
-            let quantity = supplier_match.available.min(needed).min(min_batch.max(1));
+            // Determine quantity to ship (min_batch is a threshold, not a cap)
+            let quantity = supplier_match.available.min(needed);
 
             // Execute the trip
             if initiate_trip(
@@ -205,22 +205,12 @@ fn schedule_push_trips(
     for supplier_id in suppliers {
         // Only push if supplier has available drones
         while stations.available_drones(supplier_id) > 0 {
-            // Find a supply slot with items to push
+            // Find a push-enabled supply slot with items to push
             let Some((source_slot, item_type, available)) =
-                stations.find_supply_slot_with_items(supplier_id)
+                stations.find_push_supply_slot_with_items(supplier_id)
             else {
                 break;
             };
-
-            // Check if this slot has push enabled
-            let is_push_enabled = stations
-                .slot_config(supplier_id, source_slot)
-                .map(|c| c.is_push_enabled())
-                .unwrap_or(false);
-
-            if !is_push_enabled {
-                continue;
-            }
 
             // Find the closest demander needing this item
             let Some(demander_match) =
@@ -237,16 +227,8 @@ fn schedule_push_trips(
                 break;
             }
 
-            // Get min_batch for supplier slot
-            let min_batch = stations
-                .slot_config(supplier_id, source_slot)
-                .map(|c| c.min_batch_size)
-                .unwrap_or(1);
-
             // Determine quantity to ship
-            let quantity = available
-                .min(demander_match.available_space)
-                .min(min_batch.max(1));
+            let quantity = available.min(demander_match.available_space);
 
             // Execute the trip
             if initiate_trip(

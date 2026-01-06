@@ -659,14 +659,14 @@ impl StationArrays {
         (distance / speed).ceil() as Ticks
     }
 
-    /// Calculates energy cost for a trip from a station.
+    /// Calculates round-trip energy cost for a trip from a station.
     pub fn trip_energy_cost(&self, from: StationId, distance: f32) -> Energy {
         let idx = from.0;
         if idx >= self.configs.len() {
             return Energy::MAX;
         }
         let cost_per_unit = self.configs[idx].energy_per_distance;
-        (distance * cost_per_unit as f32).ceil() as Energy
+        (distance * 2.0 * cost_per_unit as f32).ceil() as Energy
     }
 
     /// Returns true if a station can afford a trip with the given energy cost.
@@ -776,6 +776,33 @@ impl StationArrays {
         None
     }
 
+    /// Finds a push-enabled supply slot with enough items to ship.
+    /// Skips unconfigured slots.
+    pub fn find_push_supply_slot_with_items(
+        &self,
+        station_id: StationId,
+    ) -> Option<(StationSlotId, ItemType, u32)> {
+        let config = self.configs.get(station_id.0)?;
+        let states = self.slot_states.get(station_id.0)?;
+
+        for (i, slot_config) in config.slots.iter().enumerate() {
+            // Skip unconfigured or non-supply slots
+            let Some(item_type) = slot_config.item_type else {
+                continue;
+            };
+            if !slot_config.is_supply() || !slot_config.is_push_enabled() {
+                continue;
+            }
+            let state = &states[i];
+            let available = state.available_to_supply();
+            let min_batch = slot_config.min_batch_size.max(1);
+            if available >= min_batch {
+                return Some((StationSlotId(i), item_type, available));
+            }
+        }
+        None
+    }
+
     /// Finds a supply slot for a specific item type with enough items.
     pub fn find_supply_slot_for_item(
         &self,
@@ -814,7 +841,8 @@ impl StationArrays {
             }
             let state = &states[i];
             let available_space = state.available_to_receive(slot_config.capacity);
-            if available_space > 0 {
+            let min_batch = slot_config.min_batch_size.max(1);
+            if available_space >= min_batch {
                 return Some((StationSlotId(i), available_space));
             }
         }

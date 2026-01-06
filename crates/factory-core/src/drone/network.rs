@@ -125,8 +125,16 @@ impl DroneNetwork {
         let mut pickups = Vec::with_capacity(requests.len());
 
         for request in requests {
-            // Skip requests for other networks
+            // Reject requests for other networks
             if request.network_id != self.id {
+                responses.push((
+                    request.demander.segment_id,
+                    LogisticsResponse::Rejected {
+                        request_id: request.request_id,
+                        reason: RejectionReason::NetworkMismatch,
+                        energy_refund: request.energy_budget,
+                    },
+                ));
                 continue;
             }
 
@@ -169,7 +177,8 @@ impl DroneNetwork {
         // Calculate actual trip energy cost
         let distance = request.demander_coords.distance_to(&capacity.coordinates);
         let round_trip_distance = distance * 2.0;
-        let energy_used = (round_trip_distance as Energy) * request.energy_per_distance;
+        let energy_used =
+            (round_trip_distance * request.energy_per_distance as f32).ceil() as Energy;
 
         // Check if the prepaid budget covers the actual cost
         if energy_used > request.energy_budget {
