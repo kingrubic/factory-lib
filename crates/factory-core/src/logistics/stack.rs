@@ -72,11 +72,20 @@ impl MultiStack {
     /// Converts this MultiStack to a simple Stack.
     ///
     /// This collapses all instances into a single stack by multiplying
-    /// item_count by multiplicity.
+    /// item_count by multiplicity. If the result would overflow u16,
+    /// it saturates at u16::MAX.
     pub fn to_stack(&self) -> Stack {
+        let total = self.item_count as u32 * self.multiplicity;
+        debug_assert!(
+            total <= u16::MAX as u32,
+            "MultiStack::to_stack() overflow: {} items * {} multiplicity = {} exceeds u16::MAX",
+            self.item_count,
+            self.multiplicity,
+            total
+        );
         Stack {
             item_type: self.item_type,
-            item_count: (self.item_count as u32 * self.multiplicity) as u16,
+            item_count: total.min(u16::MAX as u32) as u16,
         }
     }
 }

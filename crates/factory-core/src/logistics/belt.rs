@@ -486,7 +486,10 @@ impl Belt {
         front_item.stack.multiplicity -= 1;
         self.empty_space_front = ITEM_SIZE;
         if front_item.stack.multiplicity == 0 {
-            self.pop_front_entry(true).unwrap();
+            self.pop_front_entry(true).expect(
+                "pop_front_entry must succeed: multiplicity was >0 before decrement, \
+                 so front entry exists",
+            );
         }
         Some(stack)
     }
