@@ -289,10 +289,6 @@ pub struct StationConfig {
     pub warp_travel_ticks: Ticks,
     /// Energy buffer capacity (shared between regular and warp drones).
     pub energy_buffer_capacity: Energy,
-    /// Maximum one-way trip distance (for worst-case energy budget calculation).
-    /// When a segment submits a request, it pre-pays for worst-case energy.
-    /// The network refunds the excess after matching the actual supplier.
-    pub max_trip_distance: f32,
 }
 
 impl StationConfig {
@@ -309,7 +305,6 @@ impl StationConfig {
             warp_energy_cost: 100,
             warp_travel_ticks: 10,
             energy_buffer_capacity: 1000,
-            max_trip_distance: 1000.0,
         }
     }
 
@@ -361,12 +356,6 @@ impl StationConfig {
     /// Sets the energy buffer capacity.
     pub fn with_energy_buffer_capacity(mut self, capacity: Energy) -> Self {
         self.energy_buffer_capacity = capacity;
-        self
-    }
-
-    /// Sets the maximum one-way trip distance.
-    pub fn with_max_trip_distance(mut self, distance: f32) -> Self {
-        self.max_trip_distance = distance;
         self
     }
 
@@ -516,7 +505,6 @@ impl StationArrays {
         energy_per_distance: Energy,
         drone_speed: f32,
         energy_buffer_capacity: Energy,
-        max_trip_distance: f32,
     ) -> Vec<factory_types::GlobalSlotId> {
         // Create unconfigured slot configs
         let slots: Vec<StationSlotConfig> = (0..slot_count)
@@ -527,8 +515,7 @@ impl StationArrays {
             .with_drones(total_drones)
             .with_energy_per_distance(energy_per_distance)
             .with_drone_speed(drone_speed)
-            .with_energy_buffer_capacity(energy_buffer_capacity)
-            .with_max_trip_distance(max_trip_distance);
+            .with_energy_buffer_capacity(energy_buffer_capacity);
 
         let station_id = self.add(config, coordinates, network_id);
 

@@ -1343,13 +1343,11 @@ mod tests {
             .add_items(supplier_global_id.local_id, StationSlotId(0), 50);
 
         // Create demander station at (30, 40) - distance 50
-        // Set max_trip_distance to 100 (covers round-trip of 100) so energy budget = 200
         let demander_config = StationConfig::new(vec![StationSlotConfig::demand(1, 100)])
             .with_drones(1)
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
-            .with_energy_buffer_capacity(1000)
-            .with_max_trip_distance(100.0);
+            .with_energy_buffer_capacity(1000);
         let demander_global_id = world.segments[segment_id.0].lock().unwrap().add_station(
             demander_config,
             Coordinates::new(30.0, 40.0),

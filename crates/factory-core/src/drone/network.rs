@@ -126,7 +126,7 @@ impl DroneNetwork {
     }
 
     // =========================================================================
-    // NEW: Demand-based scheduling (replaces LogisticsRequest processing)
+    // Demand-based scheduling
     // =========================================================================
 
     /// Ingests demand requests from segments.

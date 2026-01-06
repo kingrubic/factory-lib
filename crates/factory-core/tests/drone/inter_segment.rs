@@ -240,8 +240,7 @@ fn build_producer_segment_with_supplier(
         .with_drones(2)
         .with_drone_speed(10.0)
         .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(1000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -283,8 +282,7 @@ fn build_demander_segment(
             .with_drones(2)
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
-            .with_energy_buffer_capacity(1000)
-            .with_max_trip_distance(200.0);
+            .with_energy_buffer_capacity(1000);
         segment.add_station(
             demander_config,
             *coords,
@@ -497,8 +495,7 @@ fn build_push_supplier_segment(
         .with_drones(num_drones)
         .with_drone_speed(10.0)
         .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(1000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -541,8 +538,7 @@ fn build_demander_segment_with_drones(
             .with_drones(num_drones)
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
-            .with_energy_buffer_capacity(1000)
-            .with_max_trip_distance(200.0);
+            .with_energy_buffer_capacity(1000);
         segment.add_station(demander_config, *coords, drone_network, Some(network_id));
     }
 
@@ -574,8 +570,7 @@ fn build_demander_segment_with_capacity(
             .with_drones(num_drones)
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
-            .with_energy_buffer_capacity(1000)
-            .with_max_trip_distance(200.0);
+            .with_energy_buffer_capacity(1000);
     segment.add_station(demander_config, coords, drone_network, Some(network_id));
 
     segment
@@ -769,8 +764,7 @@ fn bidirectional_transfers_between_segments() {
         .with_drones(2)
         .with_drone_speed(10.0)
         .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(1000);
     let supplier_a_id = segment_0.add_station(
         supplier_a_config,
         Coordinates::new(0.0, 0.0),
@@ -786,8 +780,7 @@ fn bidirectional_transfers_between_segments() {
         .with_drones(2)
         .with_drone_speed(10.0)
         .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(1000);
     segment_0.add_station(
         demander_b_config,
         Coordinates::new(0.0, 10.0),
@@ -811,8 +804,7 @@ fn bidirectional_transfers_between_segments() {
         .with_drones(2)
         .with_drone_speed(10.0)
         .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(1000);
     let supplier_b_id = segment_1.add_station(
         supplier_b_config,
         Coordinates::new(100.0, 0.0),
@@ -828,8 +820,7 @@ fn bidirectional_transfers_between_segments() {
         .with_drones(2)
         .with_drone_speed(10.0)
         .with_energy_per_distance(1)
-        .with_energy_buffer_capacity(1000)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_a_config,
         Coordinates::new(100.0, 10.0),
@@ -888,7 +879,6 @@ fn distance_based_routing_across_segments() {
     let seg_0_id = world.add_segment(segment_0);
 
     // Segment 1: Supplier FAR at (150, 0) - distance 150 from demander
-    // Still within max_trip_distance (200) but much farther
     let segment_1 = build_push_supplier_segment(
         SegmentId(1),
         ITEM_A,
@@ -1145,8 +1135,7 @@ fn energy_depletion_mid_operation() {
         .with_drones(5) // lots of drones
         .with_drone_speed(10.0)
         .with_energy_per_distance(10) // high energy cost per distance
-        .with_energy_buffer_capacity(200) // small buffer
-        .with_max_trip_distance(100.0);
+        .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -1293,8 +1282,7 @@ fn min_batch_size_threshold() {
     .with_drones(2)
     .with_drone_speed(10.0)
     .with_energy_per_distance(1)
-    .with_energy_buffer_capacity(1000)
-    .with_max_trip_distance(200.0);
+    .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_config,
         Coordinates::new(50.0, 0.0),
@@ -1370,8 +1358,7 @@ fn multi_slot_station_transfers() {
     .with_drones(4)
     .with_drone_speed(10.0)
     .with_energy_per_distance(1)
-    .with_energy_buffer_capacity(1000)
-    .with_max_trip_distance(200.0);
+    .with_energy_buffer_capacity(1000);
     let supplier_id = segment_0.add_station(
         multi_supply_config,
         Coordinates::new(0.0, 0.0),
@@ -1403,8 +1390,7 @@ fn multi_slot_station_transfers() {
     .with_drones(4)
     .with_drone_speed(10.0)
     .with_energy_per_distance(1)
-    .with_energy_buffer_capacity(1000)
-    .with_max_trip_distance(200.0);
+    .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         multi_demand_config,
         Coordinates::new(50.0, 0.0),
@@ -1560,8 +1546,7 @@ fn power_satisfaction_impact_on_drone_operations() {
         .with_drones(3)
         .with_drone_speed(10.0)
         .with_energy_per_distance(2) // moderate energy cost
-        .with_energy_buffer_capacity(500)
-        .with_max_trip_distance(100.0);
+        .with_energy_buffer_capacity(500);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -1641,8 +1626,7 @@ fn build_warp_supplier_segment(
         .with_warp_drones(DroneModeConfig::new(warp_drones, 0, 5.0))
         .with_warp_energy_cost(warp_energy_cost)
         .with_warp_travel_ticks(warp_travel_ticks)
-        .with_energy_buffer_capacity(2000)
-        .with_max_trip_distance(500.0);
+        .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -1689,8 +1673,7 @@ fn build_warp_demander_segment(
         .with_warp_drones(DroneModeConfig::new(warp_drones, 0, 5.0))
         .with_warp_energy_cost(warp_energy_cost)
         .with_warp_travel_ticks(warp_travel_ticks)
-        .with_energy_buffer_capacity(2000)
-        .with_max_trip_distance(500.0);
+        .with_energy_buffer_capacity(2000);
     segment.add_station(
         demander_config,
         station_coords,
@@ -1939,8 +1922,7 @@ fn warp_fallback_when_regular_energy_insufficient() {
         .with_warp_drones(DroneModeConfig::new(2, 0, 5.0))
         .with_warp_energy_cost(25) // low fixed cost (50 round trip)
         .with_warp_travel_ticks(10)
-        .with_energy_buffer_capacity(200) // small buffer
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::with_dimension(0.0, 0.0, 0),
@@ -1967,8 +1949,7 @@ fn warp_fallback_when_regular_energy_insufficient() {
         .with_warp_drones(DroneModeConfig::new(2, 0, 5.0))
         .with_warp_energy_cost(25)
         .with_warp_travel_ticks(10)
-        .with_energy_buffer_capacity(200)
-        .with_max_trip_distance(200.0);
+        .with_energy_buffer_capacity(200);
     segment_1.add_station(
         demander_config,
         Coordinates::with_dimension(100.0, 0.0, 0), // distance 100
@@ -2278,8 +2259,7 @@ fn build_warp_push_supplier_segment(
             .with_warp_drones(DroneModeConfig::new(warp_drones, 0, 5.0))
             .with_warp_energy_cost(warp_energy_cost)
             .with_warp_travel_ticks(warp_travel_ticks)
-            .with_energy_buffer_capacity(2000)
-            .with_max_trip_distance(500.0);
+            .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -2319,8 +2299,7 @@ fn build_no_drone_demander_segment(
     // Demander with NO drones - must rely on PUSH from supplier
     let demander_config = StationConfig::new(vec![StationSlotConfig::demand(item_type, 100)])
         .with_drones(0) // NO drones!
-        .with_energy_buffer_capacity(100)
-        .with_max_trip_distance(500.0);
+        .with_energy_buffer_capacity(100);
     segment.add_station(
         demander_config,
         station_coords,
