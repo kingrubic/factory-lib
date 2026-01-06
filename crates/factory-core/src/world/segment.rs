@@ -1,5 +1,5 @@
 use crate::drone::messages::{
-    CapacityUpdate, DemandRequest, DispatchFailure, DispatchFailureReason, LogisticsResponse,
+    CapacityUpdate, DemandRequest, DispatchFailure, DispatchFailureReason,
 };
 use crate::drone::station::StationConfig;
 use crate::drone::{DroneQueues, PendingRequest, SegmentStationArrays};
@@ -716,38 +716,6 @@ impl Segment {
 
             // Wake station - drone now available for new trips
             self.station_arrays.wake(local_id);
-        }
-    }
-
-    /// Processes logistics responses (fulfilled/rejected) from the drone network.
-    ///
-    /// For fulfilled requests: removes from pending tracking.
-    /// For rejected requests: refunds energy and returns drone.
-    pub fn drain_incoming_responses(&mut self) {
-        for response in self.drone_queues.drain_incoming_responses() {
-            match response {
-                LogisticsResponse::Fulfilled { request_id, .. } => {
-                    // Request succeeded, remove from pending tracking
-                    self.pending_requests.remove(&request_id);
-                }
-                LogisticsResponse::Rejected {
-                    request_id,
-                    energy_refund,
-                    ..
-                } => {
-                    // Look up the pending request for safe handling
-                    if let Some(pending) = self.pending_requests.remove(&request_id) {
-                        // Refund energy to station
-                        self.power_buffers
-                            .add_energy(pending.consumer_id, energy_refund);
-                        // Return drone
-                        self.station_arrays.return_drone(pending.station_id);
-                        // Wake station to retry
-                        self.station_arrays.wake(pending.station_id);
-                    }
-                    // If request not found, it was already handled or expired - ignore
-                }
-            }
         }
     }
 

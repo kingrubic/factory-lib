@@ -8,7 +8,7 @@
 use crate::drone::cache::SupplierCache;
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn, LogisticsRequest, LogisticsResponse,
+    DispatchNotification, DroneReturn,
 };
 use crate::power::PowerConsumerId;
 use factory_types::{RequestId, SegmentLocalStationId, Ticks};
@@ -39,31 +39,22 @@ pub struct PendingRequest {
 #[derive(Debug, PartialEq)]
 pub struct DroneQueues {
     // === OUTGOING (Segments write current tick) ===
-    /// Logistics requests to network (current tick) - LEGACY, replaced by demand_requests.
-    outgoing_requests: Vec<LogisticsRequest>,
     /// Capacity updates to network (current tick).
     outgoing_capacity: Vec<CapacityUpdate>,
-    /// Demand requests to network (current tick) - NEW.
+    /// Demand requests to network (current tick).
     outgoing_demand_requests: Vec<DemandRequest>,
-    /// Dispatch failures to network (current tick) - NEW.
+    /// Dispatch failures to network (current tick).
     outgoing_dispatch_failures: Vec<DispatchFailure>,
 
     // === PENDING (Networks read from previous tick) ===
-    /// Logistics requests for network to process - LEGACY, replaced by demand_requests.
-    pending_requests: Vec<LogisticsRequest>,
     /// Capacity updates for network to process.
     pending_capacity: Vec<CapacityUpdate>,
-    /// Demand requests for network to process - NEW.
+    /// Demand requests for network to process.
     pending_demand_requests: Vec<DemandRequest>,
-    /// Dispatch failures for network to process - NEW.
+    /// Dispatch failures for network to process.
     pending_dispatch_failures: Vec<DispatchFailure>,
 
     // === INCOMING: Double-buffered for lock-free parallel access ===
-    /// Responses from network (write buffer - networks write here).
-    incoming_responses_write: Vec<LogisticsResponse>,
-    /// Responses from network (read buffer - segments read here).
-    incoming_responses_read: Vec<LogisticsResponse>,
-
     /// Cargo pickups (write buffer - networks write here).
     incoming_pickups_write: Vec<CargoPickup>,
     /// Cargo pickups (read buffer - segments read here).
@@ -79,9 +70,9 @@ pub struct DroneQueues {
     /// Drone returns (read buffer - segments read here).
     incoming_drone_returns_read: Vec<DroneReturn>,
 
-    /// Dispatch notifications (write buffer - networks write here) - NEW.
+    /// Dispatch notifications (write buffer - networks write here).
     incoming_dispatches_write: Vec<DispatchNotification>,
-    /// Dispatch notifications (read buffer - segments read here) - NEW.
+    /// Dispatch notifications (read buffer - segments read here).
     incoming_dispatches_read: Vec<DispatchNotification>,
 
     /// Local supplier cache (updated from network broadcasts).
@@ -96,16 +87,12 @@ pub struct DroneQueues {
 impl Default for DroneQueues {
     fn default() -> Self {
         Self {
-            outgoing_requests: Vec::new(),
             outgoing_capacity: Vec::new(),
             outgoing_demand_requests: Vec::new(),
             outgoing_dispatch_failures: Vec::new(),
-            pending_requests: Vec::new(),
             pending_capacity: Vec::new(),
             pending_demand_requests: Vec::new(),
             pending_dispatch_failures: Vec::new(),
-            incoming_responses_write: Vec::new(),
-            incoming_responses_read: Vec::new(),
             incoming_pickups_write: Vec::new(),
             incoming_pickups_read: Vec::new(),
             incoming_cargo_write: Vec::new(),
@@ -129,44 +116,34 @@ impl DroneQueues {
 
     // === Outgoing queue methods (segments write) ===
 
-    /// Pushes a logistics request to the outgoing queue (LEGACY).
-    pub fn push_request(&mut self, request: LogisticsRequest) {
-        self.outgoing_requests.push(request);
-    }
-
     /// Pushes a capacity update to the outgoing queue.
     pub fn push_capacity_update(&mut self, update: CapacityUpdate) {
         self.outgoing_capacity.push(update);
     }
 
-    /// Pushes a demand request to the outgoing queue (NEW).
+    /// Pushes a demand request to the outgoing queue.
     pub fn push_demand_request(&mut self, request: DemandRequest) {
         self.outgoing_demand_requests.push(request);
     }
 
-    /// Pushes a dispatch failure to the outgoing queue (NEW).
+    /// Pushes a dispatch failure to the outgoing queue.
     pub fn push_dispatch_failure(&mut self, failure: DispatchFailure) {
         self.outgoing_dispatch_failures.push(failure);
     }
 
     // === Pending queue methods (networks read at barrier) ===
 
-    /// Drains pending requests (for network processing) - LEGACY.
-    pub fn drain_pending_requests(&mut self) -> impl Iterator<Item = LogisticsRequest> + '_ {
-        self.pending_requests.drain(..)
-    }
-
     /// Drains pending capacity updates (for network processing).
     pub fn drain_pending_capacity(&mut self) -> impl Iterator<Item = CapacityUpdate> + '_ {
         self.pending_capacity.drain(..)
     }
 
-    /// Drains pending demand requests (for network processing) - NEW.
+    /// Drains pending demand requests (for network processing).
     pub fn drain_pending_demand_requests(&mut self) -> impl Iterator<Item = DemandRequest> + '_ {
         self.pending_demand_requests.drain(..)
     }
 
-    /// Drains pending dispatch failures (for network processing) - NEW.
+    /// Drains pending dispatch failures (for network processing).
     pub fn drain_pending_dispatch_failures(
         &mut self,
     ) -> impl Iterator<Item = DispatchFailure> + '_ {
@@ -174,11 +151,6 @@ impl DroneQueues {
     }
 
     // === Incoming queue methods (networks write to _write, segments read from _read) ===
-
-    /// Pushes an incoming response to the write buffer (called at barrier).
-    pub fn push_response(&mut self, response: LogisticsResponse) {
-        self.incoming_responses_write.push(response);
-    }
 
     /// Pushes an incoming cargo pickup to the write buffer (called at barrier).
     pub fn push_pickup(&mut self, pickup: CargoPickup) {
@@ -210,17 +182,12 @@ impl DroneQueues {
         self.incoming_drone_returns_read.drain(..)
     }
 
-    /// Drains all incoming responses from the read buffer (called by segment).
-    pub fn drain_incoming_responses(&mut self) -> impl Iterator<Item = LogisticsResponse> + '_ {
-        self.incoming_responses_read.drain(..)
-    }
-
-    /// Pushes an incoming dispatch notification to the write buffer (called at barrier) - NEW.
+    /// Pushes an incoming dispatch notification to the write buffer (called at barrier).
     pub fn push_dispatch(&mut self, dispatch: DispatchNotification) {
         self.incoming_dispatches_write.push(dispatch);
     }
 
-    /// Drains all incoming dispatch notifications from the read buffer (called by segment) - NEW.
+    /// Drains all incoming dispatch notifications from the read buffer (called by segment).
     pub fn drain_incoming_dispatches(&mut self) -> impl Iterator<Item = DispatchNotification> + '_ {
         self.incoming_dispatches_read.drain(..)
     }
@@ -240,7 +207,6 @@ impl DroneQueues {
     /// - Previous `incoming_*_write` contents are in `incoming_*_read` for segment processing
     pub fn swap_buffers(&mut self) {
         // Swap outgoing → pending
-        std::mem::swap(&mut self.outgoing_requests, &mut self.pending_requests);
         std::mem::swap(&mut self.outgoing_capacity, &mut self.pending_capacity);
         std::mem::swap(
             &mut self.outgoing_demand_requests,
@@ -252,10 +218,6 @@ impl DroneQueues {
         );
 
         // Swap incoming write → read
-        std::mem::swap(
-            &mut self.incoming_responses_write,
-            &mut self.incoming_responses_read,
-        );
         std::mem::swap(
             &mut self.incoming_pickups_write,
             &mut self.incoming_pickups_read,

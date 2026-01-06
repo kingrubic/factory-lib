@@ -36,7 +36,7 @@ pub use cache::{CachedCapacity, SupplierCache};
 pub use flight::{DroneFlightState, FlightArrays};
 pub use messages::{
     CapacityUpdate, CargoDelivery, DemandRequest, DispatchFailure, DispatchFailureReason,
-    DispatchNotification, DroneReturn, LogisticsRequest, LogisticsResponse, RejectionReason,
+    DispatchNotification, DroneReturn,
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
