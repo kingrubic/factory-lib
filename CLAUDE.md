@@ -83,7 +83,7 @@ This models factory game logistics inspired by Satisfactory's splitter-based ite
 - **`logistics`**: Item transport primitives (belts, connections, routers, storage)
 - **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
-- **`execution`**: Lazy evaluation (sleep/wake), wave-based parallel execution, compiled segment execution
+- **`execution`**: Lazy evaluation (sleep/wake), wave-based parallel execution, batch scheduling
 - **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program)
 - **`world`**: Segment orchestration and high-level simulation scheduling
 - **`utils`**: Utility builders and test helpers
@@ -94,9 +94,9 @@ The logistics module models conveyor belt systems:
 
 - **`Stack`**: A batch of homogeneous items with a `multiplicity` field for representing repeated identical stacks efficiently
 - **`Belt`**: FIFO conveyor belt that tracks items with gaps between them. Items can merge when adjacent identical stacks collide. Uses `BeltItem` internally to track `next_item_dist` and `group_size` for efficient batch operations. Belts stall items at the front when there's no output endpoint.
-- **`BufferedInputConnection` / `BufferedOutputConnection`**: Buffered connection points between belts and other components. Output connections emit `Stack`s at a configured `output_stack_size`
+- **`ConnectionBufferArrays`**: Unified SoA storage for all connection buffers between belts and other components. Contains `InputItemBuffer`/`OutputItemBuffer` (for factories/stations) and `InputStackBuffer`/`OutputStackBuffer` (single-stack for routers).
 - **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
-- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Routers only wake on events (no timed wakes).
+- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state).
 - **`Storage`**: Item storage containers with configurable capacity and stack limits
 
 ### Production System
@@ -112,9 +112,9 @@ The logistics module models conveyor belt systems:
 
 Components skip execution when idle using a sleep/wake system:
 
-- **`SleepState`**: Tracks `is_awake` (event-woken), `wake_at_tick` (timed wake), `last_computed_tick` (for lazy observation)
-- **`WakeEvent`**: Events that wake sleeping components (`ItemsArrived`, `SpaceAvailable`, `ItemAtFront`, `SpaceAtBack`, `PowerAvailable`)
-- **`WakeQueue`**: Segment-local queue for pending and deferred wake events
+- **Sleep state fields**: Each SoA type (`FactoryArrays`, `BeltSleepArrays`, `RouterArrays`) tracks `wake_at_tick` (timed wake) and `last_computed_tick` (for lazy observation)
+- **Wake events**: Components wake on events like items arriving, space becoming available, or power availability
+- **Deferred wakes**: All wakes are deferred to the next tick for consistent item propagation
 
 Sleep conditions:
 - **Factories**: Sleep mid-cycle until completion tick; sleep when waiting for inputs/outputs/power
@@ -134,20 +134,22 @@ Sleep conditions:
 
 ### World and Segment Structure
 
-- **`World`**: Contains segments and power networks. Orchestrates three-phase execution.
+- **`World`**: Contains segments, power networks, and drone networks. Orchestrates three-phase execution.
 - **`Segment`**: Self-contained execution unit with:
   - `belts: Vec<Belt>`, `storages: Vec<Storage>`
   - `factory_arrays: FactoryArrays` (SoA factory state)
   - `router_arrays: RouterArrays` (SoA router state)
   - `belt_sleep_arrays: BeltSleepArrays` (SoA belt sleep/wake state)
-  - `edges: Vec<Edge>` (belt connections between nodes)
+  - `connection_buffers: ConnectionBufferArrays` (unified buffer pool)
+  - `graph_edges: Vec<GraphEdge>` (unified graph representation)
   - `power_buffers: StationPowerBuffers` (station energy buffers)
-  - `wake_queue: WakeQueue`, `current_tick: Ticks`
-  - `execution_order: Vec<ExecutionStep>`, `wake_bitmap: PackedBitmap` (batched execution scheduling)
+  - `station_arrays: SegmentStationArrays`, `drone_queues: DroneQueues`
+  - `current_tick: Ticks`, `execution_order: Vec<ExecutionStep>`
   - `batch_schedule: BatchSchedule` (pre-computed batch groups for layer-based execution)
+  - Factory-to-belt indices for O(1) lookup: `factory_to_upstream_belts`, `factory_to_downstream_belts`
 
-- **`NodeId`**: Either `Factory(FactoryId)` or `Storage(StorageId)`
-- **`Edge`**: Connects a belt between two node connections, with pre-computed wake targets
+- **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(GlobalStationId, StationSlotId)`, or `Router(RouterId)`
+- **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
 
 ## Key Type Aliases
 
@@ -185,7 +187,7 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Factory | `FactoryArrays` | `production/factory.rs` |
 | Router | `RouterArrays` | `logistics/router.rs` |
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
-| Generator | `GeneratorArrays` | `power/generator.rs` |
+| Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
 | Station (world) | `StationArrays` | `drone/station.rs` |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
@@ -193,26 +195,9 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Drone Queues | `DroneQueues` | `drone/queues.rs` |
 | Storage | `StorageId` | `logistics/storage.rs` |
 
-**`segment.rs` should only contain:** `Segment` struct, `NodeId`, `Edge`, `ConnectionHandle`, and interpreted execution methods.
+**`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
 
 When adding new SoA types, place them alongside their primary entity type (e.g., `FooArrays` goes in the same file as `Foo`).
-
-## Segment Compilation Module Layout
-
-Compilation-related code is split by purpose:
-
-| Module | Purpose |
-|--------|---------|
-| `execution/compiled.rs` | Pure state types (`CompiledSegmentState`, `InterruptionReason`, `CompilationMode`) |
-| `world/compiled_segment.rs` | Compilation orchestration (`impl Segment` methods: `validate`, `compile`, `decompile`, `run_compiled`) |
-| `world/segment.rs` | Core Segment struct, interpreted execution, general accessors |
-| `world/validation.rs` | Flow graph analysis, throughput validation |
-
-When adding compilation features:
-- **New interruption types or state**: Add to `execution/compiled.rs`
-- **New validation rules**: Add to `world/validation.rs`
-- **New `impl Segment` methods for compiled mode**: Add to `world/compiled_segment.rs`
-- **General segment methods (not compilation-specific)**: Add to `world/segment.rs`
 
 ## Rust Edition
 
@@ -282,8 +267,8 @@ Use for refactoring tasks that need to understand code structure across multiple
 
 ### Serialization (Serde)
 
-When adding serde support for segments, consider reintroducing a `SleepState` DTO struct for clean serialization of component wake state. The struct would contain:
+When adding serde support for segments, consider introducing a unified `SleepState` DTO struct for clean serialization of component wake state. The struct would contain:
 - `wake_at_tick: Option<Ticks>` - scheduled wake tick
 - `last_computed_tick: Ticks` - for lazy fast-forward
 
-Currently, Belt stores these as raw fields (`wake_at_tick`, `last_computed_tick`) and FactoryArrays/BeltSleepArrays store them in SoA arrays. For serialization, a unified DTO would simplify the serialize/deserialize paths.
+Currently wake state is stored in SoA arrays (`FactoryArrays`, `BeltSleepArrays`, `RouterArrays`). For serialization, a unified DTO would simplify the serialize/deserialize paths.
