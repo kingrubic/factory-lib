@@ -1,0 +1,293 @@
+//! Scalar execution methods for Segment.
+//!
+//! Contains scalar fallback execution for belts, factories, routers, and nodes
+//! when batch execution is not applicable.
+
+use crate::execution::ExecutionStep;
+use crate::logistics::{BeltEndpoints, BeltId, RouterId};
+use crate::power::PowerNetwork;
+use crate::production::FactoryId;
+use crate::world::graph::GraphNode;
+use factory_types::{NodeId, Ticks};
+use std::collections::HashSet;
+
+use super::Segment;
+use super::endpoints_for_graph_edge;
+
+impl Segment {
+    /// Scalar fallback for a single execution step.
+    pub(super) fn run_step_scalar(
+        &mut self,
+        step: ExecutionStep,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+        due_factory_set: &HashSet<FactoryId>,
+        due_belt_set: &HashSet<BeltId>,
+        due_router_set: &HashSet<RouterId>,
+    ) {
+        let _span = tracing::trace_span!("run_step_scalar").entered();
+
+        // Check if component is due to run (was collected by drain_due_* at tick start)
+        let is_due = match step {
+            ExecutionStep::Node(graph_node) => match graph_node {
+                GraphNode::Factory(fid) => due_factory_set.contains(&fid),
+                GraphNode::Router(rid) => due_router_set.contains(&rid),
+                GraphNode::Storage(_) => true, // Storages are passive, always run if in order
+                GraphNode::StationSlot(_, _) => false, // Handled at World level
+            },
+            ExecutionStep::Belt(bid) => due_belt_set.contains(&bid),
+        };
+
+        if !is_due {
+            return;
+        }
+
+        // Note: wake_at_tick was already cleared by drain_due_* for all component types
+
+        self.batch_metrics.components_executed += 1;
+        self.batch_metrics.scalar_fallbacks += 1;
+
+        match step {
+            ExecutionStep::Node(graph_node) => {
+                self.run_graph_node_scalar(graph_node, current_tick, 0, networks);
+            }
+            ExecutionStep::Belt(belt_id) => {
+                self.run_belt_scalar(belt_id, current_tick, 0);
+            }
+        }
+    }
+
+    /// Runs a single node (factory or storage) for scalar fallback.
+    pub(super) fn run_node_scalar(
+        &mut self,
+        node_id: NodeId,
+        current_tick: Ticks,
+        _order_idx: usize,
+        networks: &[&PowerNetwork],
+    ) {
+        let _span = tracing::trace_span!("run_node_scalar").entered();
+        match node_id {
+            NodeId::Factory(factory_id) => {
+                let _factory_span = tracing::trace_span!("run_factory_scalar").entered();
+                // Check power satisfaction
+                let satisfaction = self.factory_satisfaction(factory_id);
+                if satisfaction == 0 {
+                    // No power available - factory makes no progress
+                    // It will be woken via wake_factories_on_network when power is restored
+                    return;
+                }
+
+                // Collect downstream belt IDs for wake
+                let (_, downstream_belt_ids) = self.collect_factory_belt_neighbors(factory_id);
+
+                // Get power delivered for this factory's network
+                let power_delivered = self.factory_power_delivered(factory_id);
+
+                // Run the factory with satisfaction-based efficiency using buffer-based I/O
+                let produced = self.factory_arrays.run_lazy(
+                    factory_id,
+                    current_tick,
+                    satisfaction,
+                    power_delivered,
+                    networks,
+                    &mut self.connection_buffers,
+                );
+
+                // If produced items, wake downstream belts for next tick
+                if produced {
+                    let next_tick = current_tick + 1;
+                    for belt_id in downstream_belt_ids {
+                        self.belt_sleep_arrays.wake(belt_id, next_tick);
+                        self.batch_metrics.belts_event_wakes += 1;
+                    }
+                }
+            }
+            NodeId::Storage(storage_id) => {
+                let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
+                // Storages are passive containers, but when they receive items,
+                // we need to wake downstream belts that pull from this storage.
+                // This is triggered when the storage was woken (items arrived via a belt).
+                // Collect belt IDs first to avoid borrow issues
+                let graph_node = GraphNode::Storage(storage_id);
+                let downstream_belts: Vec<BeltId> = self
+                    .graph_edges
+                    .iter()
+                    .filter(|edge| edge.from.node == graph_node && edge.from.kind.is_output())
+                    .map(|edge| edge.belt)
+                    .collect();
+
+                // Wake all downstream belts for next tick
+                let next_tick = current_tick + 1;
+                for belt_id in downstream_belts {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
+            }
+            NodeId::StationSlot(_, _) => {
+                let _station_slot_span = tracing::trace_span!("run_station_slot_scalar").entered();
+                // Station slots are handled at World level, not in segment execution
+            }
+            NodeId::Router(_) => {
+                // Routers are executed separately via run_routers, not through run_node_scalar
+            }
+        }
+    }
+
+    /// Runs a single belt for scalar fallback.
+    pub(super) fn run_belt_scalar(
+        &mut self,
+        belt_id: BeltId,
+        current_tick: Ticks,
+        _order_idx: usize,
+    ) {
+        let _span = tracing::trace_span!("run_belt_scalar").entered();
+        // Find the graph edge for this belt to get endpoints (using unified graph model)
+        let graph_edge_idx = self.belt_to_graph_edge.get(&belt_id).copied();
+        let graph_edge = graph_edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
+
+        let endpoints = if let Some(ref edge) = graph_edge {
+            // All edges now use the unified buffer-based endpoint resolution.
+            // Factory, Router, and Station buffers are all stored in ConnectionBufferArrays.
+            // Storage nodes are special: they act as direct source/sink without a buffer wrapper.
+            endpoints_for_graph_edge(edge, &mut self.connection_buffers, &mut self.storages)
+        } else {
+            BeltEndpoints {
+                input: None,
+                output: None,
+            }
+        };
+
+        // Run the belt
+        let belt = match self.belts.get_mut(belt_id.idx()) {
+            Some(b) => b,
+            None => return,
+        };
+
+        let result = belt.run_lazy(1, endpoints, current_tick);
+
+        // Schedule the next wake if provided (drain_due_belts already cleared the one-shot wake)
+        if let Some(wake_tick) = result.wake_at_tick {
+            self.belt_sleep_arrays.wake(belt_id, wake_tick);
+        }
+
+        // Mark the belt as computed
+        self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+
+        // Wake downstream/upstream based on state changes
+        if let Some(edge) = graph_edge {
+            let next_tick = current_tick + 1;
+
+            // If transferred items, wake downstream consumer
+            // Note: We use `transferred` rather than `item_newly_at_front` because
+            // `transferred` indicates items were pushed to the sink (e.g., router buffer),
+            // which is when the consumer should be woken.
+            if result.transferred {
+                match edge.to.node {
+                    GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
+                        self.wake_graph_node(edge.to.node, next_tick);
+                    }
+                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
+            }
+
+            // If item newly at front, also wake downstream (redundant for most cases,
+            // but needed for belts that advance items without pulling from a sink)
+            if result.item_newly_at_front {
+                match edge.wake_on_front_item {
+                    GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
+                        self.wake_graph_node(edge.wake_on_front_item, next_tick);
+                    }
+                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
+            }
+
+            // If space newly at back, wake upstream producer
+            if result.space_newly_at_back {
+                match edge.wake_on_back_space {
+                    GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
+                        self.wake_graph_node(edge.wake_on_back_space, next_tick);
+                    }
+                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
+            }
+        }
+    }
+
+    /// Runs a single router for scalar fallback.
+    /// Note: wake_at_tick is already cleared by drain_due_routers at tick start.
+    pub(super) fn run_router_scalar(
+        &mut self,
+        router_id: RouterId,
+        _order_idx: usize,
+        current_tick: Ticks,
+    ) {
+        let _span = tracing::trace_span!("run_router_scalar").entered();
+        // Execute buffer-based routing
+        self.run_router_buffer_scalar(router_id, current_tick);
+    }
+
+    /// Runs a router using the buffer-based model (graph-unified).
+    pub(super) fn run_router_buffer_scalar(&mut self, router_id: RouterId, current_tick: Ticks) {
+        // Check if there's any work to do
+        if !self
+            .router_arrays
+            .any_input_buffer_has_item(router_id, &self.connection_buffers)
+            || !self
+                .router_arrays
+                .any_output_buffer_has_space(router_id, &self.connection_buffers)
+        {
+            return;
+        }
+
+        // Collect downstream belt IDs before executing (to avoid borrow issues)
+        let downstream_belts: Vec<BeltId> = self
+            .graph_edges
+            .iter()
+            .filter_map(|edge| {
+                if let GraphNode::Router(rid) = edge.from.node
+                    && rid == router_id
+                {
+                    return Some(edge.belt);
+                }
+                None
+            })
+            .collect();
+
+        // Execute buffer-based routing
+        let routed = self
+            .router_arrays
+            .execute_buffer_routing(router_id, &mut self.connection_buffers);
+
+        // If items were routed, wake downstream belts for next tick
+        if routed {
+            let next_tick = current_tick + 1;
+            for belt_id in downstream_belts {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
+            }
+        }
+    }
+
+    /// Runs a single graph node for scalar fallback.
+    /// Dispatches to the appropriate handler based on node type.
+    pub(super) fn run_graph_node_scalar(
+        &mut self,
+        node: GraphNode,
+        current_tick: Ticks,
+        order_idx: usize,
+        networks: &[&PowerNetwork],
+    ) {
+        match node {
+            GraphNode::Factory(fid) => {
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks)
+            }
+            GraphNode::Storage(sid) => {
+                self.run_node_scalar(NodeId::Storage(sid), current_tick, order_idx, networks)
+            }
+            GraphNode::StationSlot(g, s) => {
+                self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx, networks)
+            }
+            GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx, current_tick),
+        }
+    }
+}

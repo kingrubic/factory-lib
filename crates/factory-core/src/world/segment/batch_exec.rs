@@ -1,0 +1,816 @@
+//! Batch execution methods for Segment.
+//!
+//! Contains batched execution of belts, factories, routers, and SCCs
+//! for cache-efficient parallel processing.
+
+use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
+use crate::logistics::{BeltEndpoints, BeltId, RouterId, StorageId};
+use crate::power::PowerNetwork;
+use crate::production::FactoryId;
+use crate::world::graph::GraphNode;
+use factory_types::Ticks;
+use std::collections::HashSet;
+
+use super::Segment;
+use super::endpoints_for_graph_edge;
+
+impl Segment {
+    /// Layer-by-layer batched execution.
+    ///
+    /// Executes components in topological layers, grouping independent components
+    /// within each layer for cache-efficient batch processing.
+    ///
+    /// Takes pre-computed lists of components due to run this tick.
+    /// Work set is fixed at tick start - no mid-tick additions (deferred wakes only).
+    pub(super) fn run_batched(
+        &mut self,
+        networks: &[&PowerNetwork],
+        due_factories: &[FactoryId],
+        due_belts: &[BeltId],
+        due_routers: &[RouterId],
+    ) {
+        let _span = tracing::trace_span!("run_batched").entered();
+        let current_tick = self.current_tick;
+
+        // Store due lists for batch filtering
+        // Convert to HashSet for O(1) lookup during batch execution
+        let build_due_sets_span = tracing::trace_span!("build_due_sets").entered();
+        let due_factory_set: HashSet<FactoryId> = due_factories.iter().copied().collect();
+        let due_belt_set: HashSet<BeltId> = due_belts.iter().copied().collect();
+        let due_router_set: HashSet<RouterId> = due_routers.iter().copied().collect();
+        build_due_sets_span.exit();
+
+        // Increment tick counter for metrics
+        self.batch_metrics.ticks_executed += 1;
+
+        // Layer-by-Layer Execution
+        // No inter-layer flushing needed - work set is fixed at tick start
+        let num_layers = self.batch_schedule.layers.len();
+        for layer_idx in 0..num_layers {
+            self.execute_layer(
+                layer_idx,
+                current_tick,
+                networks,
+                &due_factory_set,
+                &due_belt_set,
+                &due_router_set,
+            );
+        }
+    }
+
+    /// Execute all components in a single layer using stable step order.
+    pub(super) fn execute_layer(
+        &mut self,
+        layer_idx: usize,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+        due_factory_set: &HashSet<FactoryId>,
+        due_belt_set: &HashSet<BeltId>,
+        due_router_set: &HashSet<RouterId>,
+    ) {
+        let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
+        // Clone the layer to avoid borrow issues
+        let layer = match self.batch_schedule.layers.get(layer_idx) {
+            Some(l) => l.clone(),
+            None => return,
+        };
+
+        for step in &layer.steps {
+            self.execute_batch_step(
+                step,
+                current_tick,
+                &layer,
+                networks,
+                due_factory_set,
+                due_belt_set,
+                due_router_set,
+            );
+        }
+    }
+
+    /// Execute a single batch step.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_batch_step(
+        &mut self,
+        step: &BatchStep,
+        current_tick: Ticks,
+        layer: &BatchLayer,
+        networks: &[&PowerNetwork],
+        due_factory_set: &HashSet<FactoryId>,
+        due_belt_set: &HashSet<BeltId>,
+        due_router_set: &HashSet<RouterId>,
+    ) {
+        let _span = tracing::trace_span!("execute_batch_step").entered();
+        match *step {
+            BatchStep::BeltBatch(idx) => {
+                if let Some(batch) = layer.belt_batches.get(idx) {
+                    self.execute_belt_batch(batch, current_tick, due_belt_set);
+                }
+            }
+            BatchStep::FactoryBatch(idx) => {
+                if let Some(batch) = layer.factory_batches.get(idx) {
+                    self.execute_factory_batch(batch, current_tick, networks, due_factory_set);
+                }
+            }
+            BatchStep::RouterBatch(idx) => {
+                if let Some(batch) = layer.router_batches.get(idx) {
+                    self.execute_router_batch(batch, current_tick, due_router_set);
+                }
+            }
+            BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
+            BatchStep::Scalar(step) => self.run_step_scalar(
+                step,
+                current_tick,
+                networks,
+                due_factory_set,
+                due_belt_set,
+                due_router_set,
+            ),
+            BatchStep::SccBlock(idx) => {
+                if let Some(block) = self.batch_schedule.scc_blocks.get(idx).cloned() {
+                    self.execute_scc_block(
+                        &block,
+                        current_tick,
+                        networks,
+                        due_factory_set,
+                        due_belt_set,
+                        due_router_set,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Execute an SCC block (cycle in dependency graph).
+    pub(super) fn execute_scc_block(
+        &mut self,
+        block: &SccBlock,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+        due_factory_set: &HashSet<FactoryId>,
+        due_belt_set: &HashSet<BeltId>,
+        due_router_set: &HashSet<RouterId>,
+    ) {
+        let _span = tracing::trace_span!("execute_scc_block").entered();
+        for step in &block.steps {
+            match *step {
+                BatchStep::BeltBatch(idx) => {
+                    if let Some(batch) = block.belt_batches.get(idx) {
+                        self.execute_belt_batch(batch, current_tick, due_belt_set);
+                    }
+                }
+                BatchStep::FactoryBatch(idx) => {
+                    if let Some(batch) = block.factory_batches.get(idx) {
+                        self.execute_factory_batch(batch, current_tick, networks, due_factory_set);
+                    }
+                }
+                BatchStep::RouterBatch(idx) => {
+                    if let Some(batch) = block.router_batches.get(idx) {
+                        self.execute_router_batch(batch, current_tick, due_router_set);
+                    }
+                }
+                BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
+                BatchStep::Scalar(step) => {
+                    self.batch_metrics.scc_components_total += 1;
+                    self.batch_metrics.scc_components_scalar += 1;
+                    self.run_step_scalar(
+                        step,
+                        current_tick,
+                        networks,
+                        due_factory_set,
+                        due_belt_set,
+                        due_router_set,
+                    );
+                }
+                BatchStep::SccBlock(_) => {} // Nested SCC blocks are not expected
+            }
+            // No inter-step flushing needed - work set is fixed at tick start
+        }
+    }
+
+    /// Execute a belt batch with runtime classification.
+    pub(super) fn execute_belt_batch(
+        &mut self,
+        batch: &BatchGroup<BeltId>,
+        current_tick: Ticks,
+        due_belt_set: &HashSet<BeltId>,
+    ) {
+        let _span = tracing::trace_span!("execute_belt_batch").entered();
+        // Filter to only due belts (from drain_due_belts at tick start)
+        let filter_due_span = tracing::trace_span!("filter_due_belts").entered();
+        let due_belts: Vec<BeltId> = batch
+            .ids
+            .iter()
+            .copied()
+            .filter(|bid| due_belt_set.contains(bid))
+            .collect();
+        filter_due_span.exit();
+
+        if due_belts.is_empty() {
+            return;
+        }
+
+        // === Phase 1: Classify using BeltSleepArrays::classify_batch() ===
+        let classify_belts_span = tracing::trace_span!("classify_belts").entered();
+        let classified = self.belt_sleep_arrays.classify_batch(
+            &due_belts,
+            &self.belts,
+            current_tick,
+            |bid| self.belt_has_input(bid),
+            |bid| self.belt_has_output(bid),
+            |_bid| true, // For now, all are batchable (conflict detection done at schedule build)
+        );
+        classify_belts_span.exit();
+
+        // Record metrics
+        self.batch_metrics.belts_empty +=
+            (classified.empty_no_input.len() + classified.empty_with_input.len()) as u64;
+        self.batch_metrics.belts_can_advance += classified.can_advance.len() as u64;
+        self.batch_metrics.belts_endpoint_run += classified.needs_endpoint_run.len() as u64;
+        self.batch_metrics.belts_needs_output += classified.needs_output.len() as u64;
+        self.batch_metrics.belts_stalled += classified.stalled.len() as u64;
+        self.batch_metrics.scalar_fallbacks += classified.scalar.len() as u64;
+
+        // Track belt can_advance batch size (for SIMD viability analysis)
+        let can_advance_len = classified.can_advance.len();
+        if can_advance_len > 0 {
+            self.batch_metrics.belts_can_advance_batch_size_sum += can_advance_len as u64;
+            self.batch_metrics.belts_can_advance_batch_invocations += 1;
+            self.batch_metrics.belts_can_advance_max_batch = self
+                .batch_metrics
+                .belts_can_advance_max_batch
+                .max(can_advance_len as u64);
+        }
+
+        let batch_size = classified.can_advance.len()
+            + classified.needs_endpoint_run.len()
+            + classified.needs_output.len()
+            + classified.empty_with_input.len();
+        if batch_size > 0 {
+            self.batch_metrics.batches_executed += 1;
+            self.batch_metrics.total_batch_size += batch_size as u64;
+            self.batch_metrics.max_batch_size = self.batch_metrics.max_batch_size.max(batch_size);
+            if batch_size == 1 {
+                self.batch_metrics.single_element_batches += 1;
+            }
+        }
+        self.batch_metrics.components_executed += due_belts.len() as u64;
+
+        // === Phase 2: Execute by classification ===
+
+        // 1. Empty belts with no input → batch set sleeping
+        self.belt_sleep_arrays
+            .set_sleeping_batch(&classified.empty_no_input, current_tick);
+
+        // 2. Stalled belts → batch set sleeping
+        self.belt_sleep_arrays
+            .set_sleeping_batch(&classified.stalled, current_tick);
+
+        // 3. Belts that can advance internally → batch advance
+        let advance_results = self.execute_can_advance_batch(&classified.can_advance, current_tick);
+        self.belt_sleep_arrays
+            .apply_advance_results(&advance_results, current_tick);
+
+        // Wake downstream components from advance results (for next tick)
+        // First collect wake targets to avoid borrowing issues
+        let next_tick = current_tick + 1;
+        let wake_targets: Vec<(Option<GraphNode>, Option<GraphNode>)> = advance_results
+            .iter()
+            .map(|(bid, result)| {
+                if let Some(&edge_idx) = self.belt_to_graph_edge.get(bid)
+                    && let Some(edge) = self.graph_edges.get(edge_idx)
+                {
+                    let front_target = if result.item_newly_at_front {
+                        Some(edge.wake_on_front_item)
+                    } else {
+                        None
+                    };
+                    let back_target = if result.space_newly_at_back {
+                        Some(edge.wake_on_back_space)
+                    } else {
+                        None
+                    };
+                    return (front_target, back_target);
+                }
+                (None, None)
+            })
+            .collect();
+
+        for (front_target, back_target) in wake_targets {
+            if let Some(node) = front_target {
+                self.wake_graph_node(node, next_tick);
+                self.batch_metrics.wake_events_emitted += 1;
+            }
+            if let Some(node) = back_target {
+                self.wake_graph_node(node, next_tick);
+                self.batch_metrics.wake_events_emitted += 1;
+            }
+        }
+
+        // 4-7. Execute belts needing I/O using batched approach
+        // Collect all belt IDs that need endpoint runs into a single batch
+        let mut io_belts: Vec<BeltId> = Vec::with_capacity(
+            classified.empty_with_input.len()
+                + classified.needs_endpoint_run.len()
+                + classified.needs_output.len()
+                + classified.scalar.len(),
+        );
+        io_belts.extend(&classified.empty_with_input);
+        io_belts.extend(&classified.needs_endpoint_run);
+        io_belts.extend(&classified.needs_output);
+        io_belts.extend(&classified.scalar);
+
+        if !io_belts.is_empty() {
+            self.execute_belt_io_batch(&io_belts, current_tick);
+        }
+    }
+
+    /// Execute a batch of belts that need I/O (endpoint interactions).
+    ///
+    /// This is optimized for batch execution by:
+    /// 1. Pre-gathering edge indices (avoids HashMap lookups in hot loop)
+    /// 2. Running I/O in a tight loop with single tracing span
+    /// 3. Batching post-I/O operations (wake scheduling, mark_computed)
+    /// 4. Batching wake propagation
+    pub(super) fn execute_belt_io_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
+        use crate::logistics::BeltRunResult;
+
+        let _span = tracing::trace_span!("execute_belt_io_batch", count = belt_ids.len()).entered();
+
+        // Phase 1: Pre-gather edge indices to avoid HashMap lookups in hot loop
+        let edge_indices: Vec<Option<usize>> = belt_ids
+            .iter()
+            .map(|bid| self.belt_to_graph_edge.get(bid).copied())
+            .collect();
+
+        // Phase 2: Run I/O for each belt, collecting results
+        // This is the unavoidably scalar part - each belt has different endpoints
+        let mut results: Vec<(BeltId, BeltRunResult, Option<usize>)> =
+            Vec::with_capacity(belt_ids.len());
+
+        for (i, &belt_id) in belt_ids.iter().enumerate() {
+            let edge_idx = edge_indices[i];
+            let graph_edge = edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
+
+            let endpoints = if let Some(ref edge) = graph_edge {
+                endpoints_for_graph_edge(edge, &mut self.connection_buffers, &mut self.storages)
+            } else {
+                BeltEndpoints {
+                    input: None,
+                    output: None,
+                }
+            };
+
+            let belt = match self.belts.get_mut(belt_id.idx()) {
+                Some(b) => b,
+                None => continue,
+            };
+
+            let result = belt.run_lazy(1, endpoints, current_tick);
+            results.push((belt_id, result, edge_idx));
+        }
+
+        // Phase 3: Batch update wake scheduling and mark_computed
+        // This avoids per-belt method call overhead
+        {
+            let _batch_span = tracing::trace_span!("batch_wake_update").entered();
+            for &(belt_id, ref result, _) in &results {
+                // Schedule the next wake if provided
+                if let Some(wake_tick) = result.wake_at_tick {
+                    self.belt_sleep_arrays.wake(belt_id, wake_tick);
+                }
+                // Mark as computed
+                self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+            }
+        }
+
+        // Phase 4: Batch wake propagation
+        // First collect all wake targets, then wake them (to avoid borrow conflicts)
+        {
+            let _wake_span = tracing::trace_span!("batch_wake_propagation").entered();
+            let next_tick = current_tick + 1;
+
+            // Collect wake targets
+            let mut wake_targets: Vec<GraphNode> = Vec::new();
+            for &(_, ref result, edge_idx) in &results {
+                if let Some(idx) = edge_idx
+                    && let Some(edge) = self.graph_edges.get(idx)
+                {
+                    // Wake downstream on transfer
+                    if result.transferred {
+                        match edge.to.node {
+                            GraphNode::Factory(_)
+                            | GraphNode::Storage(_)
+                            | GraphNode::Router(_) => {
+                                wake_targets.push(edge.to.node);
+                            }
+                            GraphNode::StationSlot(_, _) => {}
+                        }
+                    }
+
+                    // Wake downstream on item at front
+                    if result.item_newly_at_front {
+                        match edge.wake_on_front_item {
+                            GraphNode::Factory(_)
+                            | GraphNode::Storage(_)
+                            | GraphNode::Router(_) => {
+                                wake_targets.push(edge.wake_on_front_item);
+                            }
+                            GraphNode::StationSlot(_, _) => {}
+                        }
+                    }
+
+                    // Wake upstream on space at back
+                    if result.space_newly_at_back {
+                        match edge.wake_on_back_space {
+                            GraphNode::Factory(_)
+                            | GraphNode::Storage(_)
+                            | GraphNode::Router(_) => {
+                                wake_targets.push(edge.wake_on_back_space);
+                            }
+                            GraphNode::StationSlot(_, _) => {}
+                        }
+                    }
+                }
+            }
+
+            // Now wake all targets
+            for node in wake_targets {
+                self.wake_graph_node(node, next_tick);
+            }
+        }
+    }
+
+    /// Execute belts that can advance internally (no I/O needed).
+    pub(super) fn execute_can_advance_batch(
+        &mut self,
+        belt_ids: &[BeltId],
+        current_tick: Ticks,
+    ) -> Vec<(BeltId, crate::logistics::BeltAdvanceResult)> {
+        use crate::logistics::BeltAdvanceResult;
+
+        // Phase 1: Classify belts into freely_flowing vs group_colliding
+        let mut freely_flowing: Vec<BeltId> = Vec::new();
+        let mut group_colliding: Vec<BeltId> = Vec::new();
+
+        for &bid in belt_ids {
+            if let Some(belt) = self.belts.get(bid.idx()) {
+                if belt.is_freely_flowing(1) {
+                    freely_flowing.push(bid);
+                } else {
+                    group_colliding.push(bid);
+                }
+            }
+        }
+
+        // Track metrics for optimization viability analysis
+        self.batch_metrics.belts_freely_flowing += freely_flowing.len() as u64;
+        self.batch_metrics.belts_group_colliding += group_colliding.len() as u64;
+
+        let mut results = Vec::with_capacity(belt_ids.len());
+
+        // Phase 2a: Execute freely-flowing belts using fast-path
+        // Uses advance_freely_flowing() which skips group-collision checks
+        for &bid in &freely_flowing {
+            if let Some(belt) = self.belts.get_mut(bid.idx()) {
+                let result: BeltAdvanceResult = belt.advance_freely_flowing(1, current_tick);
+                results.push((bid, result));
+            }
+        }
+
+        // Phase 2b: Execute group-colliding belts (must remain scalar)
+        for &bid in &group_colliding {
+            if let Some(belt) = self.belts.get_mut(bid.idx()) {
+                let result: BeltAdvanceResult = belt.advance_internal(1, current_tick);
+                results.push((bid, result));
+            }
+        }
+
+        results
+    }
+
+    /// Execute a factory batch with runtime classification.
+    pub(super) fn execute_factory_batch(
+        &mut self,
+        batch: &BatchGroup<FactoryId>,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+        due_factory_set: &HashSet<FactoryId>,
+    ) {
+        let _span = tracing::trace_span!("execute_factory_batch").entered();
+        // Filter to only due factories (from drain_due_factories at tick start)
+        let filter_due_span = tracing::trace_span!("filter_due_factories").entered();
+        let due_factories: Vec<FactoryId> = batch
+            .ids
+            .iter()
+            .copied()
+            .filter(|fid| due_factory_set.contains(fid))
+            .collect();
+        filter_due_span.exit();
+
+        if due_factories.is_empty() {
+            return;
+        }
+
+        // === Phase 0: Fast-forward mid-cycle factories ===
+        // Catch up factories that have been sleeping by advancing their remaining ticks.
+        // This handles both powered (SIMD) and power-independent (simple decrement) cases.
+        let fast_forward_span = tracing::trace_span!("fast_forward_mid_cycle").entered();
+        let network_power_delivered: Vec<u64> = networks
+            .iter()
+            .map(|n| n.power_delivered(current_tick))
+            .collect();
+        let ff_result = self.factory_arrays.fast_forward_mid_cycle_batch(
+            &due_factories,
+            current_tick,
+            &network_power_delivered,
+        );
+        if ff_result.processed > 0 {
+            self.batch_metrics.simd_factories_processed += ff_result.processed as u64;
+        }
+        fast_forward_span.exit();
+
+        // === Phase 0b: Immediately emit outputs for completed factories (if possible) ===
+        // Only emit if output space is available. Factories that can't emit will go
+        // through classification as IO blocked.
+        // Track which factories actually emitted for timing adjustment later.
+        let emit_span = tracing::trace_span!("immediate_emit").entered();
+        let mut actually_emitted: Vec<FactoryId> = Vec::new();
+        for &fid in &ff_result.completed {
+            if let Some(config) = self.factory_arrays.config(fid).cloned() {
+                // Check if outputs are available (can_start_cycle with empty inputs)
+                if self.factory_arrays.can_start_cycle(
+                    fid,
+                    &[], // No input check needed
+                    &config.output_products,
+                    &self.connection_buffers,
+                ) {
+                    self.factory_arrays.emit_outputs(
+                        fid,
+                        &config.output_products,
+                        &mut self.connection_buffers,
+                    );
+                    actually_emitted.push(fid);
+                }
+                // If outputs not available, factory will be classified as IO blocked
+            }
+        }
+        // Wake downstream belts for factories that actually emitted
+        {
+            let factory_to_downstream = &self.factory_to_downstream_belts;
+            let belt_sleep = &mut self.belt_sleep_arrays;
+            let metrics = &mut self.batch_metrics;
+            let next_tick = current_tick + 1;
+            for &fid in &actually_emitted {
+                if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                    for &belt in belts {
+                        belt_sleep.wake(belt, next_tick);
+                        metrics.wake_events_emitted += 1;
+                        metrics.belts_event_wakes += 1;
+                    }
+                }
+            }
+        }
+        emit_span.exit();
+
+        // === Phase 1: Classify ALL due factories (no exclusion needed) ===
+        // Since we emitted immediately above, remaining = 0 now means "ready to start"
+        let classify_factories_span = tracing::trace_span!("classify_factories").entered();
+        let classified = self.factory_arrays.classify_batch(
+            &due_factories,
+            current_tick,
+            |fid| self.factory_satisfaction(fid),
+            &self.connection_buffers,
+        );
+        classify_factories_span.exit();
+
+        // Record metrics
+        self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
+        self.batch_metrics.factories_completing += classified.cycle_transition.len() as u64;
+        self.batch_metrics.factories_io_blocked += classified.io_blocked.len() as u64;
+        self.batch_metrics.factories_no_power += classified.no_power.len() as u64;
+        self.batch_metrics.scalar_fallbacks += classified.io_blocked.len() as u64;
+
+        let batch_size = classified.mid_cycle.len() + classified.cycle_transition.len();
+        if batch_size > 0 {
+            self.batch_metrics.batches_executed += 1;
+            self.batch_metrics.total_batch_size += batch_size as u64;
+            self.batch_metrics.max_batch_size = self.batch_metrics.max_batch_size.max(batch_size);
+            if batch_size == 1 {
+                self.batch_metrics.single_element_batches += 1;
+            }
+        }
+        self.batch_metrics.components_executed += due_factories.len() as u64;
+
+        // === Phase 2: Execute by classification ===
+
+        // 1. No power → these factories will wake when power is available
+        //    (handled by wake_factories_on_network when power is restored)
+
+        // 2. Mid-cycle → batch reschedule via FactoryArrays::reschedule_wakes_batch()
+        let mid_cycle_result = self
+            .factory_arrays
+            .reschedule_wakes_batch(&classified.mid_cycle, current_tick);
+
+        // Record SIMD path metrics
+        if mid_cycle_result.simd_uniform {
+            self.batch_metrics.simd_uniform_batches += 1;
+            self.batch_metrics.simd_factories_processed +=
+                mid_cycle_result.factories_processed as u64;
+        } else if mid_cycle_result.simd_variable {
+            self.batch_metrics.simd_variable_batches += 1;
+            self.batch_metrics.simd_factories_processed +=
+                mid_cycle_result.factories_processed as u64;
+        } else if mid_cycle_result.factories_processed > 0 {
+            self.batch_metrics.scalar_small_batches += 1;
+            self.batch_metrics.scalar_factories_processed +=
+                mid_cycle_result.factories_processed as u64;
+        }
+
+        // 3. Cycle transition → atomic emit + start
+        // Filter to factories that need to emit (remaining > 0, not already emitted in Phase 0b)
+        let need_emit: Vec<FactoryId> = classified
+            .cycle_transition
+            .iter()
+            .filter(|&&fid| self.factory_arrays.remaining_ticks_in_cycle(fid) > 0)
+            .copied()
+            .collect();
+
+        // Emit outputs for factories completing this tick (those with remaining > 0)
+        let emitted = self.factory_arrays.emit_outputs_batch(
+            &need_emit,
+            current_tick,
+            &mut self.connection_buffers,
+        );
+
+        // Start new cycle for all cycle_transition factories
+        let started = self.factory_arrays.consume_start_batch(
+            &classified.cycle_transition,
+            current_tick,
+            &mut self.connection_buffers,
+        );
+
+        // Combine all factories that emitted (Phase 0b + Phase 2)
+        let all_emitted: Vec<FactoryId> = actually_emitted
+            .iter()
+            .chain(emitted.iter())
+            .copied()
+            .collect();
+
+        // 4. Report power capacity online for fuel generators that started
+        for &fid in &started {
+            if let Some(config) = self.factory_arrays.config(fid)
+                && let Some(power_output) = config.power_output_per_tick
+                && let Some(network_id) = config.network_id
+                && !self.factory_arrays.is_online(fid)
+            {
+                self.factory_arrays.set_online(fid, true);
+                if let Some(network) = networks.get(network_id.0) {
+                    network.report_capacity_online(power_output);
+                }
+            }
+        }
+
+        // === Phase 3: Wake downstream belts for factories that produced ===
+        // Schedule wakes for next tick (deferred wakes only)
+        let next_tick = current_tick + 1;
+        let wake_downstream_span = tracing::trace_span!("wake_downstream_belts").entered();
+
+        // Split borrows to avoid .to_vec() allocation
+        let factory_to_downstream = &self.factory_to_downstream_belts;
+        let factory_to_upstream = &self.factory_to_upstream_belts;
+        let belt_sleep = &mut self.belt_sleep_arrays;
+        let metrics = &mut self.batch_metrics;
+
+        for fid in all_emitted {
+            if let Some(belts) = factory_to_downstream.get(fid.idx()) {
+                for &belt in belts {
+                    belt_sleep.wake(belt, next_tick);
+                    metrics.wake_events_emitted += 1;
+                    metrics.belts_event_wakes += 1;
+                }
+            }
+        }
+        wake_downstream_span.exit();
+
+        // Wake upstream belts for factories that started (may pull more items)
+        let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
+        for fid in &started {
+            if let Some(belts) = factory_to_upstream.get(fid.idx()) {
+                for &belt in belts {
+                    belt_sleep.wake(belt, next_tick);
+                    metrics.wake_events_emitted += 1;
+                    metrics.belts_event_wakes += 1;
+                }
+            }
+        }
+        wake_upstream_span.exit();
+    }
+
+    /// Execute a router batch with runtime classification.
+    ///
+    /// # Determinism Guarantees
+    ///
+    /// Router batching maintains determinism through:
+    ///
+    /// 1. **Sorted batch IDs**: `BatchGroup::new()` sorts router IDs, ensuring
+    ///    consistent iteration order across runs.
+    ///
+    /// 2. **Sorted wake targets**: Output belt wake events are sorted by belt ID
+    ///    before application, ensuring consistent wake ordering.
+    ///
+    /// 4. **Contiguous-only batching**: Only contiguous runs of batch members
+    ///    in `execution_order` are batched together (see `build_layer_steps`).
+    ///    Non-contiguous members emit as scalars to preserve stable order.
+    ///
+    /// 5. **Round-robin state isolation**: Each router's RR indices are stored
+    ///    in `RouterArrays` and only accessed by that router, so batch execution
+    ///    order doesn't affect RR fairness within a router.
+    pub(super) fn execute_router_batch(
+        &mut self,
+        batch: &BatchGroup<RouterId>,
+        current_tick: Ticks,
+        due_router_set: &HashSet<RouterId>,
+    ) {
+        let _span = tracing::trace_span!("execute_router_batch").entered();
+
+        // Filter to only due routers (from drain_due_routers at tick start)
+        // Note: drain_due_routers already cleared wake_at_tick, so we check set membership
+        let filter_due_span = tracing::trace_span!("filter_due_routers").entered();
+        let due_routers: Vec<RouterId> = batch
+            .ids
+            .iter()
+            .copied()
+            .filter(|rid| due_router_set.contains(rid))
+            .collect();
+        filter_due_span.exit();
+
+        if due_routers.is_empty() {
+            return;
+        }
+
+        // Note: wake_at_tick was already cleared by drain_due_routers
+
+        // === Phase 1: Classify using RouterArrays::classify_batch() ===
+        let classify_routers_span = tracing::trace_span!("classify_routers").entered();
+        let classified = self.router_arrays.classify_batch(
+            &due_routers,
+            |_rid| true, // All routers in a batch are batchable by definition
+            &self.connection_buffers,
+        );
+        classify_routers_span.exit();
+
+        // Record metrics
+        self.batch_metrics.routers_has_work += classified.has_work.len() as u64;
+        self.batch_metrics.routers_no_work += classified.no_work.len() as u64;
+        self.batch_metrics.routers_scalar += classified.needs_scalar.len() as u64;
+
+        let batch_size = classified.has_work.len();
+        if batch_size > 0 {
+            self.batch_metrics.batches_executed += 1;
+            self.batch_metrics.total_batch_size += batch_size as u64;
+            self.batch_metrics.max_batch_size = self.batch_metrics.max_batch_size.max(batch_size);
+            if batch_size == 1 {
+                self.batch_metrics.single_element_batches += 1;
+            }
+        }
+        self.batch_metrics.components_executed += due_routers.len() as u64;
+
+        // === Phase 2: Execute by classification ===
+        // (No special handling for no_work - wake already cleared above)
+
+        // 2. Has work → should be empty (all routers classify as NoWork or NeedsScalar)
+        debug_assert!(
+            classified.has_work.is_empty(),
+            "has_work should be empty (routers only classify as NoWork or NeedsScalar)"
+        );
+
+        // 3. Needs scalar → run buffer-based routing
+        for &rid in &classified.needs_scalar {
+            self.run_router_scalar(rid, 0, current_tick);
+        }
+    }
+
+    /// Execute a storage.
+    /// Storages are passive containers, but when they receive items,
+    /// we need to wake downstream belts that pull from this storage.
+    pub(super) fn execute_storage(&mut self, storage_id: StorageId, _current_tick: Ticks) {
+        self.batch_metrics.components_executed += 1;
+
+        // Collect belt IDs that pull FROM this storage
+        let graph_node = GraphNode::Storage(storage_id);
+        let downstream_belts: Vec<BeltId> = self
+            .graph_edges
+            .iter()
+            .filter(|edge| edge.from.node == graph_node && edge.from.kind.is_output())
+            .map(|edge| edge.belt)
+            .collect();
+
+        // Wake all downstream belts for next tick
+        let next_tick = self.current_tick + 1;
+        for belt_id in downstream_belts {
+            self.belt_sleep_arrays.wake(belt_id, next_tick);
+            self.batch_metrics.belts_event_wakes += 1;
+        }
+    }
+}

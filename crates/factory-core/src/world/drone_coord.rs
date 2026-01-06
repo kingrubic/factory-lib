@@ -1,0 +1,213 @@
+//! Drone logistics coordination for the World orchestrator.
+//!
+//! This module handles the coordination of drone networks across segments,
+//! including message collection, network processing, and queue synchronization.
+
+use crate::drone::DroneNetwork;
+use crate::drone::messages::{
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
+    DispatchNotification, DroneReturn,
+};
+use factory_types::{DroneNetworkId, SegmentId, Ticks};
+use std::sync::{Arc, Mutex};
+use tracing::info_span;
+
+use super::World;
+
+/// Pending messages collected from segments before parallel execution.
+///
+/// Pre-extracting these allows the segment phase and drone network phase
+/// to run concurrently without contending on segment access.
+pub(super) struct CollectedPending {
+    pub capacity: Vec<CapacityUpdate>,
+    pub demand_requests: Vec<DemandRequest>,
+    pub dispatch_failures: Vec<DispatchFailure>,
+}
+
+/// Collected outputs from drone network processing.
+///
+/// Used to defer pushing messages to segments until the sync barrier,
+/// enabling lock-free double-buffered queue design.
+#[derive(Default)]
+pub(super) struct NetworkOutputs {
+    /// Pending capacity updates collected from segments (for network processing).
+    pub pending_capacity: Vec<CapacityUpdate>,
+    /// Pending demand requests collected from segments.
+    pub pending_demand_requests: Vec<DemandRequest>,
+    /// Pending dispatch failures from segments.
+    pub pending_dispatch_failures: Vec<DispatchFailure>,
+    /// Pickups from networks to route to supplier segments.
+    pub pickups: Vec<(SegmentId, CargoPickup)>,
+    /// Cargo deliveries from networks to route to destination segments.
+    pub cargo: Vec<(SegmentId, CargoDelivery)>,
+    /// Drone returns from networks to route to owner segments.
+    pub returns: Vec<(SegmentId, DroneReturn)>,
+    /// Dispatch notifications from networks to route to dispatcher segments.
+    pub dispatches: Vec<(SegmentId, DispatchNotification)>,
+}
+
+impl World {
+    /// Collects pending messages from all segments' drone queues.
+    ///
+    /// This pre-drains the pending buffers before the parallel phase,
+    /// eliminating contention between segment and network threads.
+    pub(super) fn collect_pending_from_segments(&self) -> CollectedPending {
+        let mut collected = CollectedPending {
+            capacity: Vec::new(),
+            demand_requests: Vec::new(),
+            dispatch_failures: Vec::new(),
+        };
+        for segment_arc in &self.segments {
+            let mut segment = segment_arc.lock().unwrap();
+            collected
+                .capacity
+                .extend(segment.drone_queues_mut().drain_pending_capacity());
+            collected
+                .demand_requests
+                .extend(segment.drone_queues_mut().drain_pending_demand_requests());
+            collected
+                .dispatch_failures
+                .extend(segment.drone_queues_mut().drain_pending_dispatch_failures());
+        }
+        collected
+    }
+
+    /// Processes drone networks using pre-collected pending data.
+    ///
+    /// This variant does not access segments, enabling parallel execution
+    /// with the segment phase.
+    pub(super) fn run_drone_networks_with_pending(
+        drone_networks: &[Arc<Mutex<DroneNetwork>>],
+        collected: CollectedPending,
+        current_tick: Ticks,
+    ) -> NetworkOutputs {
+        let mut outputs = NetworkOutputs {
+            pending_capacity: collected.capacity,
+            pending_demand_requests: collected.demand_requests,
+            pending_dispatch_failures: collected.dispatch_failures,
+            ..Default::default()
+        };
+
+        for (network_idx, network_arc) in drone_networks.iter().enumerate() {
+            let network_id = DroneNetworkId(network_idx);
+
+            // Filter messages for this network
+            let network_capacity: Vec<_> = outputs
+                .pending_capacity
+                .iter()
+                .filter(|u| u.network_id == network_id)
+                .cloned()
+                .collect();
+            let network_demand_requests: Vec<_> = outputs
+                .pending_demand_requests
+                .iter()
+                .filter(|r| r.network_id == network_id)
+                .cloned()
+                .collect();
+            let network_failures = outputs.pending_dispatch_failures.to_vec();
+
+            let mut network = network_arc.lock().unwrap();
+
+            // Handle dispatch failures from previous tick - re-schedule failed demands
+            network.handle_dispatch_failures(&network_failures);
+
+            // Ingest capacity updates
+            network.ingest_capacity_updates(&network_capacity);
+
+            // Ingest demand requests and run scheduling
+            network.ingest_demand_requests(&network_demand_requests);
+            let (dispatches, new_pickups) = network.schedule_trips();
+            outputs.dispatches.extend(dispatches);
+            outputs.pickups.extend(new_pickups);
+
+            // Advance flights and collect deliveries/returns
+            let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
+
+            outputs.cargo.extend(cargo_deliveries);
+            outputs.returns.extend(drone_returns);
+        }
+
+        outputs
+    }
+
+    /// Syncs drone queues at the barrier between phases.
+    ///
+    /// 1. Pushes network outputs to segment write buffers
+    /// 2. Collects all capacity broadcasts from segments
+    /// 3. Distributes capacity updates to all segment caches
+    /// 4. Swaps all buffers for next tick
+    pub(super) fn sync_drone_queues(&self, outputs: NetworkOutputs) {
+        let _span = info_span!("sync_phase").entered();
+
+        // Push network outputs to segment write buffers
+        for (segment_id, pickup) in outputs.pickups {
+            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .drone_queues_mut()
+                    .push_pickup(pickup);
+            }
+        }
+        for (segment_id, cargo) in outputs.cargo {
+            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .drone_queues_mut()
+                    .push_cargo(cargo);
+            }
+        }
+        for (segment_id, drone_return) in outputs.returns {
+            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .drone_queues_mut()
+                    .push_drone_return(drone_return);
+            }
+        }
+        // Route dispatch notifications to dispatcher segments
+        for (segment_id, dispatch) in outputs.dispatches {
+            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .drone_queues_mut()
+                    .push_dispatch(dispatch);
+            }
+        }
+
+        // Collect all capacity updates that were broadcast this tick
+        let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
+        for segment_arc in &self.segments {
+            all_capacity_updates.extend(
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .drone_queues_mut()
+                    .get_outgoing_capacity(),
+            );
+        }
+
+        // Broadcast capacity to all segment caches
+        let current_tick = self.current_tick;
+        for segment_arc in &self.segments {
+            segment_arc
+                .lock()
+                .unwrap()
+                .drone_queues_mut()
+                .supplier_cache_mut()
+                .apply_updates(&all_capacity_updates, current_tick);
+        }
+
+        // Swap all buffers for next tick's processing
+        for segment_arc in &self.segments {
+            segment_arc
+                .lock()
+                .unwrap()
+                .drone_queues_mut()
+                .swap_buffers();
+        }
+    }
+}

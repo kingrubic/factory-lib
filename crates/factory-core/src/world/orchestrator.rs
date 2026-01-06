@@ -4,52 +4,16 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::DroneNetwork;
-use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn,
-};
-use crate::execution::{
-    BufferedNodeId, CrossSegmentEdge, CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool,
-};
+use crate::execution::{CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool};
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
 
+use super::drone_coord::NetworkOutputs;
 use super::segment::Segment;
-use crate::world::graph::GraphNode;
 
-/// Pending messages collected from segments before parallel execution.
-///
-/// Pre-extracting these allows the segment phase and drone network phase
-/// to run concurrently without contending on segment access.
-struct CollectedPending {
-    capacity: Vec<CapacityUpdate>,
-    demand_requests: Vec<DemandRequest>,
-    dispatch_failures: Vec<DispatchFailure>,
-}
-
-/// Collected outputs from drone network processing.
-///
-/// Used to defer pushing messages to segments until the sync barrier,
-/// enabling lock-free double-buffered queue design.
-#[derive(Default)]
-struct NetworkOutputs {
-    /// Pending capacity updates collected from segments (for network processing).
-    pending_capacity: Vec<CapacityUpdate>,
-    /// Pending demand requests collected from segments.
-    pending_demand_requests: Vec<DemandRequest>,
-    /// Pending dispatch failures from segments.
-    pending_dispatch_failures: Vec<DispatchFailure>,
-    /// Pickups from networks to route to supplier segments.
-    pickups: Vec<(SegmentId, CargoPickup)>,
-    /// Cargo deliveries from networks to route to destination segments.
-    cargo: Vec<(SegmentId, CargoDelivery)>,
-    /// Drone returns from networks to route to owner segments.
-    returns: Vec<(SegmentId, DroneReturn)>,
-    /// Dispatch notifications from networks to route to dispatcher segments.
-    dispatches: Vec<(SegmentId, DispatchNotification)>,
-}
+// CollectedPending and NetworkOutputs structs are in drone_coord.rs
 
 /// The world contains all segments, power networks, and drone logistics.
 ///
@@ -62,17 +26,17 @@ struct NetworkOutputs {
 /// Connected segments must run in dependency order (waves), while unconnected
 /// segments can run fully in parallel.
 pub struct World {
-    segments: Vec<Arc<Mutex<Segment>>>,
-    power_networks: Vec<Arc<RwLock<PowerNetwork>>>,
+    pub(super) segments: Vec<Arc<Mutex<Segment>>>,
+    pub(super) power_networks: Vec<Arc<RwLock<PowerNetwork>>>,
 
     // Drone logistics
-    drone_networks: Vec<Arc<Mutex<DroneNetwork>>>,
-    current_tick: Ticks,
+    pub(super) drone_networks: Vec<Arc<Mutex<DroneNetwork>>>,
+    pub(super) current_tick: Ticks,
 
     // Parallel execution
-    dependency_graph: SegmentDependencyGraph,
+    pub(super) dependency_graph: SegmentDependencyGraph,
     /// Thread pool for parallel execution.
-    pool: ThreadPool,
+    pub(super) pool: ThreadPool,
 }
 
 impl World {
@@ -225,157 +189,7 @@ impl World {
         self.current_tick
     }
 
-    // -------------------------------------------------------------------------
-    // Cross-Segment Connections
-    // -------------------------------------------------------------------------
-
-    /// Connects a node output in one segment to a node input in another segment.
-    ///
-    /// This creates a belt-like dependency between segments: items produced at
-    /// the source node will be transferred to the destination node. The destination
-    /// segment must run after the source segment (wave ordering).
-    ///
-    /// Only [`BufferedNodeId`] endpoints (Factory, Storage) can participate in
-    /// cross-segment edges because they have buffered connections that can
-    /// accept/emit stacks. Routers and StationSlots are rejected at compile time.
-    ///
-    /// Returns the edge ID for later disconnection.
-    pub fn connect_segments(
-        &mut self,
-        from_segment: SegmentId,
-        from_node: BufferedNodeId,
-        from_output_idx: usize,
-        to_segment: SegmentId,
-        to_node: BufferedNodeId,
-        to_input_idx: usize,
-    ) -> CrossSegmentEdgeId {
-        // Skip validation for storage nodes - they can have multiple connections
-        let from_is_factory = matches!(from_node, BufferedNodeId::Factory(_));
-        let to_is_factory = matches!(to_node, BufferedNodeId::Factory(_));
-
-        // Convert to NodeId for GraphNode comparison
-        let from_node_id: factory_types::NodeId = from_node.into();
-        let to_node_id: factory_types::NodeId = to_node.into();
-
-        // Validate: the output is not already used by an internal edge in the source segment
-        // (only for factory outputs - storage can have multiple outputs)
-        if from_is_factory && let Some(segment_arc) = self.segments.get(from_segment.0) {
-            let segment = segment_arc.lock().unwrap();
-            let from_graph_node: GraphNode = from_node_id.into();
-            for edge in segment.graph_edges() {
-                if edge.from.kind.is_output()
-                    && edge.from.node == from_graph_node
-                    && edge.from.index == from_output_idx
-                {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} output index {} is already \
-                         connected to an internal belt in segment {:?}. Each factory output \
-                         can only be connected to one belt (internal or cross-segment).",
-                        from_node, from_output_idx, from_segment
-                    );
-                }
-            }
-        }
-
-        // Validate: the input is not already used by an internal edge in the destination segment
-        // (only for factory inputs - storage can have multiple inputs)
-        if to_is_factory && let Some(segment_arc) = self.segments.get(to_segment.0) {
-            let segment = segment_arc.lock().unwrap();
-            let to_graph_node: GraphNode = to_node_id.into();
-            for edge in segment.graph_edges() {
-                if edge.to.kind.is_input()
-                    && edge.to.node == to_graph_node
-                    && edge.to.index == to_input_idx
-                {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} input index {} is already \
-                         connected to an internal belt in segment {:?}. Each factory input \
-                         can only be connected to one belt (internal or cross-segment).",
-                        to_node, to_input_idx, to_segment
-                    );
-                }
-            }
-        }
-
-        // Validate: the output is not already used by another cross-segment edge
-        // (only for factory outputs - storage can have multiple outputs)
-        if from_is_factory {
-            for existing_edge in self.dependency_graph.edges() {
-                if existing_edge.from_segment == from_segment
-                    && existing_edge.from_node == from_node
-                    && existing_edge.from_output_idx == from_output_idx
-                {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} output index {} in segment {:?} \
-                         is already connected to another cross-segment edge. Each factory output \
-                         can only be connected to one belt (internal or cross-segment).",
-                        from_node, from_output_idx, from_segment
-                    );
-                }
-            }
-        }
-
-        // Validate: the input is not already used by another cross-segment edge
-        // (only for factory inputs - storage can have multiple inputs)
-        if to_is_factory {
-            for existing_edge in self.dependency_graph.edges() {
-                if existing_edge.to_segment == to_segment
-                    && existing_edge.to_node == to_node
-                    && existing_edge.to_input_idx == to_input_idx
-                {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} input index {} in segment {:?} \
-                         is already connected to another cross-segment edge. Each factory input \
-                         can only be connected to one belt (internal or cross-segment).",
-                        to_node, to_input_idx, to_segment
-                    );
-                }
-            }
-        }
-
-        // If destination is a factory, ensure it has an input buffer allocated
-        // for the specified input index
-        if to_is_factory
-            && let BufferedNodeId::Factory(fid) = to_node
-            && let Some(segment_arc) = self.segments.get(to_segment.0)
-        {
-            let mut segment = segment_arc.lock().unwrap();
-
-            // Get current input buffer count
-            let current_input_count = segment.factory_arrays().input_buffer_ids(fid).len();
-
-            // Allocate input buffers up to and including the required index
-            if to_input_idx >= current_input_count {
-                let buffers_needed = to_input_idx - current_input_count + 1;
-                for _ in 0..buffers_needed {
-                    // Allocate input buffer with default capacity (100 items, no filter)
-                    let buffer_id = segment
-                        .connection_buffers_mut()
-                        .allocate_input_item(100, None);
-                    segment
-                        .factory_arrays_mut()
-                        .add_input_buffer_id(fid, buffer_id);
-                }
-            }
-        }
-
-        let edge = CrossSegmentEdge::new(
-            from_segment,
-            to_segment,
-            from_node,
-            from_output_idx,
-            to_node,
-            to_input_idx,
-        );
-        self.dependency_graph.add_edge(edge)
-    }
-
-    /// Disconnects a cross-segment edge.
-    ///
-    /// Note: This invalidates edge IDs for edges added after the removed edge.
-    pub fn disconnect_segments(&mut self, edge_id: CrossSegmentEdgeId) {
-        self.dependency_graph.remove_edge(edge_id);
-    }
+    // Cross-segment connection methods are in cross_segment.rs
 
     // -------------------------------------------------------------------------
     // Segment Mutation
@@ -586,88 +400,7 @@ impl World {
         self.current_tick = self.current_tick.wrapping_add(1);
     }
 
-    /// Collects pending messages from all segments' drone queues.
-    ///
-    /// This pre-drains the pending buffers before the parallel phase,
-    /// eliminating contention between segment and network threads.
-    fn collect_pending_from_segments(&self) -> CollectedPending {
-        let mut collected = CollectedPending {
-            capacity: Vec::new(),
-            demand_requests: Vec::new(),
-            dispatch_failures: Vec::new(),
-        };
-        for segment_arc in &self.segments {
-            let mut segment = segment_arc.lock().unwrap();
-            collected
-                .capacity
-                .extend(segment.drone_queues_mut().drain_pending_capacity());
-            collected
-                .demand_requests
-                .extend(segment.drone_queues_mut().drain_pending_demand_requests());
-            collected
-                .dispatch_failures
-                .extend(segment.drone_queues_mut().drain_pending_dispatch_failures());
-        }
-        collected
-    }
-
-    /// Processes drone networks using pre-collected pending data.
-    ///
-    /// This variant does not access segments, enabling parallel execution
-    /// with the segment phase.
-    fn run_drone_networks_with_pending(
-        drone_networks: &[Arc<Mutex<DroneNetwork>>],
-        collected: CollectedPending,
-        current_tick: Ticks,
-    ) -> NetworkOutputs {
-        let mut outputs = NetworkOutputs {
-            pending_capacity: collected.capacity,
-            pending_demand_requests: collected.demand_requests,
-            pending_dispatch_failures: collected.dispatch_failures,
-            ..Default::default()
-        };
-
-        for (network_idx, network_arc) in drone_networks.iter().enumerate() {
-            let network_id = DroneNetworkId(network_idx);
-
-            // Filter messages for this network
-            let network_capacity: Vec<_> = outputs
-                .pending_capacity
-                .iter()
-                .filter(|u| u.network_id == network_id)
-                .cloned()
-                .collect();
-            let network_demand_requests: Vec<_> = outputs
-                .pending_demand_requests
-                .iter()
-                .filter(|r| r.network_id == network_id)
-                .cloned()
-                .collect();
-            let network_failures = outputs.pending_dispatch_failures.to_vec();
-
-            let mut network = network_arc.lock().unwrap();
-
-            // Handle dispatch failures from previous tick - re-schedule failed demands
-            network.handle_dispatch_failures(&network_failures);
-
-            // Ingest capacity updates
-            network.ingest_capacity_updates(&network_capacity);
-
-            // Ingest demand requests and run scheduling
-            network.ingest_demand_requests(&network_demand_requests);
-            let (dispatches, new_pickups) = network.schedule_trips();
-            outputs.dispatches.extend(dispatches);
-            outputs.pickups.extend(new_pickups);
-
-            // Advance flights and collect deliveries/returns
-            let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
-
-            outputs.cargo.extend(cargo_deliveries);
-            outputs.returns.extend(drone_returns);
-        }
-
-        outputs
-    }
+    // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
 
     /// Runs Phase 2 with drone networks first, then segments.
     ///
@@ -834,86 +567,8 @@ impl World {
         self.pool.execute_batch(jobs);
     }
 
-    /// Syncs drone queues at the barrier between phases.
-    ///
-    /// 1. Pushes network outputs to segment write buffers
-    /// 2. Collects all capacity broadcasts from segments
-    /// 3. Distributes capacity updates to all segment caches
-    /// 4. Swaps all buffers for next tick
-    fn sync_drone_queues(&self, outputs: NetworkOutputs) {
-        let _span = info_span!("sync_phase").entered();
+    // sync_drone_queues is in drone_coord.rs
 
-        // Push network outputs to segment write buffers
-        for (segment_id, pickup) in outputs.pickups {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_queues_mut()
-                    .push_pickup(pickup);
-            }
-        }
-        for (segment_id, cargo) in outputs.cargo {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_queues_mut()
-                    .push_cargo(cargo);
-            }
-        }
-        for (segment_id, drone_return) in outputs.returns {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_queues_mut()
-                    .push_drone_return(drone_return);
-            }
-        }
-        // NEW: Route dispatch notifications to dispatcher segments
-        for (segment_id, dispatch) in outputs.dispatches {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_queues_mut()
-                    .push_dispatch(dispatch);
-            }
-        }
-
-        // Collect all capacity updates that were broadcast this tick
-        let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
-        for segment_arc in &self.segments {
-            all_capacity_updates.extend(
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_queues_mut()
-                    .get_outgoing_capacity(),
-            );
-        }
-
-        // Broadcast capacity to all segment caches
-        let current_tick = self.current_tick;
-        for segment_arc in &self.segments {
-            segment_arc
-                .lock()
-                .unwrap()
-                .drone_queues_mut()
-                .supplier_cache_mut()
-                .apply_updates(&all_capacity_updates, current_tick);
-        }
-
-        // Swap all buffers for next tick's processing
-        for segment_arc in &self.segments {
-            segment_arc
-                .lock()
-                .unwrap()
-                .drone_queues_mut()
-                .swap_buffers();
-        }
-    }
     /// Prepares and runs a single segment.
     ///
     /// Sets network satisfactions, fills station power buffers, emits wake events,
@@ -941,69 +596,7 @@ impl World {
         segment.run(networks);
     }
 
-    /// Transfers items from cross-segment edge buffers to destination segments.
-    fn transfer_cross_segment_items(&mut self, wave_segments: &[SegmentId]) {
-        // Find edges where the destination is in the current wave
-        let edge_count = self.dependency_graph.edges().count();
-
-        for edge_idx in 0..edge_count {
-            let edge_id = CrossSegmentEdgeId(edge_idx);
-
-            // Check if this edge's destination is in the current wave
-            let (to_segment, to_node, to_input_idx) = {
-                let Some(edge) = self.dependency_graph.edge(edge_id) else {
-                    continue;
-                };
-                if !wave_segments.contains(&edge.to_segment) {
-                    continue;
-                }
-                (edge.to_segment, edge.to_node, edge.to_input_idx)
-            };
-
-            // Drain items from edge buffer and deliver to destination segment
-            if let Some(edge) = self.dependency_graph.edge_mut(edge_id) {
-                let items: Vec<_> = edge.drain_items().collect();
-
-                if let Some(segment_arc) = self.segments.get(to_segment.0) {
-                    let mut segment = segment_arc.lock().unwrap();
-                    for stack in items {
-                        segment.accept_cross_segment_input(to_node, to_input_idx, stack);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Collects outputs from source segments and buffers them in cross-segment edges.
-    fn collect_cross_segment_outputs(&mut self, wave_segments: &[SegmentId]) {
-        // Find edges where the source is in the current wave
-        let edge_count = self.dependency_graph.edges().count();
-
-        for edge_idx in 0..edge_count {
-            let edge_id = CrossSegmentEdgeId(edge_idx);
-
-            // Check if this edge's source is in the current wave
-            let (from_segment, from_node, from_output_idx) = {
-                let Some(edge) = self.dependency_graph.edge(edge_id) else {
-                    continue;
-                };
-                if !wave_segments.contains(&edge.from_segment) {
-                    continue;
-                }
-                (edge.from_segment, edge.from_node, edge.from_output_idx)
-            };
-
-            // Take output from source segment and buffer in edge
-            if let Some(segment_arc) = self.segments.get(from_segment.0) {
-                let mut segment = segment_arc.lock().unwrap();
-                if let Some(stack) = segment.take_cross_segment_output(from_node, from_output_idx)
-                    && let Some(edge) = self.dependency_graph.edge_mut(edge_id)
-                {
-                    edge.push_items(stack);
-                }
-            }
-        }
-    }
+    // transfer_cross_segment_items and collect_cross_segment_outputs are in cross_segment.rs
 
     // -------------------------------------------------------------------------
     // Power Network Updates
@@ -1057,6 +650,7 @@ impl Default for World {
 mod tests {
     use super::*;
     use crate::drone::station::StationConfig;
+    use crate::execution::BufferedNodeId;
     use crate::logistics::{ConnectionBufferArrays, RouterArrays};
     use crate::power::PowerNetwork;
     use crate::production::factory::FactoryConfig;
