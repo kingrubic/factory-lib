@@ -3,12 +3,16 @@
 //! Contains the World orchestrator and Segment struct, which both
 //! client and server execute identically for deterministic simulation.
 
+pub mod compiled_state;
 pub mod graph;
 pub mod mutation;
 mod orchestrator;
 pub mod segment;
 pub mod validation;
 
+pub use compiled_state::{
+    CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput, RouterStateSnapshot,
+};
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 pub use mutation::{
     CommitResult, CompactionResult, FactorySpec, ItemLossReport, MutationError, NodeRef,
@@ -17,4 +21,7 @@ pub use mutation::{
 };
 pub use orchestrator::World;
 pub use segment::Segment;
-pub use validation::{FlowGraph, ValidationError, ValidationResult, ValidationWarning};
+pub use validation::{
+    CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
+    snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,
+};

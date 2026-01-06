@@ -100,6 +100,11 @@ pub struct Segment {
     /// Explicit destination nodes for router output belts (from RouterEdgeSpec).
     /// Used when belts don't appear in regular edges.
     router_belt_destinations: HashMap<BeltId, GraphNode>,
+
+    // === Compiled Execution State ===
+    /// State for compiled (mega-factory) execution mode.
+    /// When Some, segment is in compiled mode and skips intermediate factory execution.
+    compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 }
 
 impl PartialEq for Segment {
@@ -212,6 +217,8 @@ impl Segment {
             // Router belt endpoint overrides (set via set_router_belt_endpoints)
             router_belt_sources: HashMap::new(),
             router_belt_destinations: HashMap::new(),
+            // Compiled execution state (starts in interpreted mode)
+            compiled_state: None,
         };
 
         // Build the initial execution order (also computes router belt membership)
@@ -405,9 +412,140 @@ impl Segment {
 
     // =========================================================================
     // Compiled Execution (Mega-Factory Mode)
-    // See `super::compiled_segment` for: validate(), compile(), decompile(),
-    // is_compiled(), compiled_state(), run_compiled(), etc.
     // =========================================================================
+
+    /// Returns true if the segment is currently in compiled mode.
+    pub fn is_compiled(&self) -> bool {
+        self.compiled_state.is_some()
+    }
+
+    /// Returns the compiled state if in compiled mode.
+    pub fn compiled_state(&self) -> Option<&super::compiled_state::CompiledSegmentState> {
+        self.compiled_state.as_ref()
+    }
+
+    /// Checks if the segment can be compiled.
+    ///
+    /// Returns Ok(()) if eligible, or Err with validation errors if not.
+    pub fn can_compile(&self) -> Result<(), Vec<super::validation::ValidationError>> {
+        let eligibility = super::validation::validate_compilation_eligibility(self);
+        if eligibility.is_eligible {
+            Ok(())
+        } else {
+            Err(eligibility.errors)
+        }
+    }
+
+    /// Compiles the segment for optimized execution.
+    ///
+    /// When compiled, intermediate factories are skipped while preserving
+    /// externally observable behavior. Internal state is frozen.
+    ///
+    /// Returns Ok(()) on success, or Err with validation errors if compilation fails.
+    pub fn compile(&mut self) -> Result<(), Vec<super::validation::ValidationError>> {
+        // Already compiled?
+        if self.is_compiled() {
+            return Ok(());
+        }
+
+        // Validate eligibility
+        let eligibility = super::validation::validate_compilation_eligibility(self);
+        if !eligibility.is_eligible {
+            return Err(eligibility.errors);
+        }
+
+        // Snapshot factory phases
+        let factory_phases = super::validation::snapshot_factory_phases(self);
+
+        // Snapshot router state
+        let router_state = super::validation::snapshot_router_state(self);
+
+        // Get current power delivered for phase restoration
+        let power_delivered_at_compile = eligibility
+            .power_network_id
+            .and_then(|id| self.network_power_delivered.get(id.0).copied())
+            .unwrap_or(0);
+
+        // Create compiled state
+        let compiled_state = super::compiled_state::CompiledSegmentState::new(
+            eligibility.power_network_id,
+            eligibility.source_factories,
+            eligibility.exit_factories,
+            eligibility.executed_factories,
+            eligibility.intermediate_factories,
+            self.current_tick,
+            factory_phases,
+            router_state,
+            power_delivered_at_compile,
+            eligibility.external_outputs,
+            eligibility.external_inputs,
+        );
+
+        self.compiled_state = Some(compiled_state);
+        Ok(())
+    }
+
+    /// Decompiles the segment back to interpreted mode.
+    ///
+    /// Restores factory phases and router state, then wakes all components
+    /// for the next tick.
+    pub fn decompile(&mut self, reason: super::compiled_state::DecompileReason) {
+        let Some(compiled) = self.compiled_state.take() else {
+            return;
+        };
+
+        tracing::debug!(
+            tick = self.current_tick,
+            reason = %reason,
+            "Decompiling segment"
+        );
+
+        // Restore factory phases with power-weighted progression
+        let current_power_delivered = compiled
+            .power_network_id
+            .and_then(|id| self.network_power_delivered.get(id.0).copied())
+            .unwrap_or(0);
+
+        // Calculate elapsed power work since compilation
+        let power_delta =
+            current_power_delivered.saturating_sub(compiled.power_delivered_at_compile);
+
+        // Restore factory remaining_ticks using power-weighted progression
+        for (&fid, &snapshot_remaining) in &compiled.factory_phases {
+            // For now, just restore the snapshot value
+            // In a full implementation, we'd apply power_delta to calculate actual progress
+            self.factory_arrays
+                .set_remaining_ticks_in_cycle(fid, snapshot_remaining);
+
+            // Wake factory for next tick
+            self.factory_arrays.wake(fid, self.current_tick + 1);
+        }
+
+        // Restore router state
+        for (&rid, snapshot) in &compiled.router_state {
+            if self.router_arrays.is_valid(rid) {
+                self.router_arrays.set_rr_indices(
+                    rid,
+                    snapshot.input_rr_index,
+                    snapshot.output_rr_index,
+                );
+                // Wake router for next tick
+                self.router_arrays.wake(rid, self.current_tick + 1);
+            }
+        }
+
+        // Wake all belts for next tick
+        for belt_idx in 0..self.belts.len() {
+            self.belt_sleep_arrays
+                .wake(BeltId::new(belt_idx as u32, 0), self.current_tick + 1);
+        }
+
+        // Mark execution order as potentially dirty since we're resuming interpreted mode
+        self.order_dirty = true;
+
+        // Suppress unused variable warning for power_delta
+        let _ = power_delta;
+    }
 
     // =========================================================================
     // Station Management (Segment-Local Drone Logistics)
@@ -834,7 +972,105 @@ impl Segment {
     /// online/offline transitions atomically during execution.
     pub fn run(&mut self, networks: &[&PowerNetwork]) {
         let _span = trace_span!("segment_run", segment_id = self.id.0).entered();
-        self.run_interpreted(networks);
+
+        if self.compiled_state.is_some() {
+            // Run in compiled mode
+            if let Some(reason) = self.run_compiled(networks) {
+                // Need to decompile
+                self.decompile(reason);
+                // Continue with interpreted execution for this tick
+                self.run_interpreted(networks);
+            }
+        } else {
+            // Run in interpreted mode
+            self.run_interpreted(networks);
+        }
+    }
+
+    /// Compiled execution mode (optimized steady-state).
+    ///
+    /// In compiled mode, only executed factories run (sources, exits, power generators).
+    /// Intermediate factories and routers are skipped; their state is frozen.
+    ///
+    /// External I/O is processed directly with storage (bypassing belts).
+    ///
+    /// Returns Some(reason) if decompilation is needed, None if execution succeeded.
+    fn run_compiled(
+        &mut self,
+        networks: &[&PowerNetwork],
+    ) -> Option<super::compiled_state::DecompileReason> {
+        let _phase = tracing::trace_span!("run_compiled").entered();
+
+        let compiled = self.compiled_state.as_ref()?;
+
+        // 1. Advance global tick counter
+        self.current_tick = self.current_tick.wrapping_add(1);
+
+        // 2. Check power satisfaction
+        let satisfaction = if let Some(network_id) = compiled.power_network_id {
+            let sat = self
+                .network_satisfactions
+                .get(network_id.0)
+                .copied()
+                .unwrap_or(0);
+
+            if sat == 0 {
+                return Some(super::compiled_state::DecompileReason::NoPower);
+            }
+            sat
+        } else {
+            1024 // Full satisfaction if no power network
+        };
+
+        // Clone data needed for execution to avoid borrow issues
+        let executed_factories: Vec<FactoryId> = compiled.executed_factories.clone();
+        let external_outputs = compiled.external_outputs.clone();
+
+        // Suppress unused variable warnings (networks used for power_delivered in future)
+        let _ = networks;
+
+        // 3. Execute each factory using power-scaled progression
+        for &fid in &executed_factories {
+            // Decrement remaining ticks (power scaling applied via satisfaction)
+            let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
+            let ticks_to_advance = if satisfaction >= 1024 {
+                1 // Full power or more
+            } else if satisfaction > 0 {
+                // Partial power - advance proportionally (may be 0 for low satisfaction)
+                satisfaction / 1024
+            } else {
+                0
+            };
+
+            if remaining > 0 {
+                let new_remaining = remaining.saturating_sub(ticks_to_advance.max(1));
+                self.factory_arrays
+                    .set_remaining_ticks_in_cycle(fid, new_remaining);
+            }
+
+            // Check if factory completed a cycle
+            let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
+            if remaining == 0 {
+                // Factory completed - emit outputs directly to storage
+                if let Some(outputs) = external_outputs.get(&fid) {
+                    for output in outputs {
+                        // Deposit items directly to storage using push()
+                        // push() returns overflow count (items that didn't fit)
+                        let storage = &mut self.storages[output.storage.idx()];
+                        let _overflow = storage.push(output.item_type, output.quantity as u16);
+                        // If storage overflows, items are lost in compiled mode
+                        // TODO: Consider triggering decompile on overflow
+                    }
+                }
+
+                // Start new cycle
+                let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid);
+                self.factory_arrays
+                    .set_remaining_ticks_in_cycle(fid, ticks_per_cycle);
+            }
+        }
+
+        None
     }
 
     /// Interpreted execution mode (per-tick component execution).

@@ -835,3 +835,333 @@ pub fn validate_throughput(graph: &FlowGraph) -> Vec<ValidationError> {
     errors.extend(graph.validate_production_balance());
     errors
 }
+
+// =============================================================================
+// Compilation Eligibility Validation
+// =============================================================================
+
+use super::compiled_state::{ExternalInput, ExternalOutput, RouterStateSnapshot};
+use crate::power::PowerNetworkId;
+
+/// Result of compilation eligibility validation.
+#[derive(Debug, Clone)]
+pub struct CompilationEligibility {
+    /// Whether the segment is eligible for compilation.
+    pub is_eligible: bool,
+    /// Errors that prevent compilation.
+    pub errors: Vec<ValidationError>,
+    /// Source factories (no intra-segment inputs).
+    pub source_factories: Vec<FactoryId>,
+    /// Exit factories (no intra-segment outputs).
+    pub exit_factories: Vec<FactoryId>,
+    /// All factories that would execute during compiled mode.
+    pub executed_factories: Vec<FactoryId>,
+    /// Intermediate factories that would be skipped.
+    pub intermediate_factories: Vec<FactoryId>,
+    /// Power network ID (if all factories are on the same network).
+    pub power_network_id: Option<PowerNetworkId>,
+    /// External outputs: factory outputs that connect to storage.
+    pub external_outputs: HashMap<FactoryId, Vec<ExternalOutput>>,
+    /// External inputs: factory inputs that connect from storage.
+    pub external_inputs: HashMap<FactoryId, Vec<ExternalInput>>,
+}
+
+impl CompilationEligibility {
+    /// Creates a new eligibility result indicating failure.
+    pub fn ineligible(errors: Vec<ValidationError>) -> Self {
+        Self {
+            is_eligible: false,
+            errors,
+            source_factories: Vec::new(),
+            exit_factories: Vec::new(),
+            executed_factories: Vec::new(),
+            intermediate_factories: Vec::new(),
+            power_network_id: None,
+            external_outputs: HashMap::new(),
+            external_inputs: HashMap::new(),
+        }
+    }
+
+    /// Creates a new eligibility result indicating success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eligible(
+        source_factories: Vec<FactoryId>,
+        exit_factories: Vec<FactoryId>,
+        executed_factories: Vec<FactoryId>,
+        intermediate_factories: Vec<FactoryId>,
+        power_network_id: Option<PowerNetworkId>,
+        external_outputs: HashMap<FactoryId, Vec<ExternalOutput>>,
+        external_inputs: HashMap<FactoryId, Vec<ExternalInput>>,
+    ) -> Self {
+        Self {
+            is_eligible: true,
+            errors: Vec::new(),
+            source_factories,
+            exit_factories,
+            executed_factories,
+            intermediate_factories,
+            power_network_id,
+            external_outputs,
+            external_inputs,
+        }
+    }
+}
+
+/// Validates whether a segment is eligible for compilation.
+///
+/// Compilation requirements:
+/// 1. Single power network - all powered factories must be on the same network
+/// 2. Balanced throughput - production/consumption rates must balance
+/// 3. Factory readiness - executed factories must be able to start/continue cycles
+///
+/// Returns eligibility result with source/exit/executed factory classifications.
+pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibility {
+    let mut errors = Vec::new();
+
+    // Build flow graph for analysis
+    let flow_graph = FlowGraph::build(segment);
+
+    // 1. Check single power network
+    let power_network_id = validate_single_power_network(segment);
+    if let Err(ref network_ids) = power_network_id {
+        errors.push(ValidationError::MultipleNetworksInCompiledSegment {
+            network_ids: network_ids.clone(),
+        });
+    }
+
+    // 2. Check throughput balance
+    errors.extend(validate_throughput(&flow_graph));
+
+    // 3. Identify factory classifications
+    let source_nodes = flow_graph.source_nodes();
+    let dest_nodes = flow_graph.dest_nodes();
+
+    // Extract factory IDs from NodeIds
+    let source_factories: Vec<FactoryId> = source_nodes
+        .iter()
+        .filter_map(|node| match node {
+            NodeId::Factory(fid) => Some(*fid),
+            _ => None,
+        })
+        .collect();
+
+    let exit_factories: Vec<FactoryId> = dest_nodes
+        .iter()
+        .filter_map(|node| match node {
+            NodeId::Factory(fid) => Some(*fid),
+            _ => None,
+        })
+        .collect();
+
+    // Executed factories = sources + exits + power generators
+    let mut executed_set: HashSet<FactoryId> = HashSet::new();
+    executed_set.extend(source_factories.iter().copied());
+    executed_set.extend(exit_factories.iter().copied());
+
+    // Add power generators to executed set
+    for fid_idx in 0..segment.factory_arrays().len() {
+        let fid = FactoryId::new(fid_idx as u32, 0);
+        if let Some(config) = segment.factory_arrays().config(fid)
+            && config.power_output_per_tick.is_some()
+        {
+            executed_set.insert(fid);
+        }
+    }
+
+    let executed_factories: Vec<FactoryId> = executed_set.iter().copied().collect();
+
+    // Intermediate factories = all factories - executed factories
+    let intermediate_factories: Vec<FactoryId> = (0..segment.factory_arrays().len())
+        .map(|i| FactoryId::new(i as u32, 0))
+        .filter(|fid| !executed_set.contains(fid))
+        .collect();
+
+    // 4. Check factory readiness (executed factories must be able to run)
+    errors.extend(validate_factory_readiness(segment, &executed_factories));
+
+    if !errors.is_empty() {
+        return CompilationEligibility::ineligible(errors);
+    }
+
+    // 5. Build external I/O maps for executed factories
+    let (external_outputs, external_inputs) = build_external_io_maps(segment, &executed_factories);
+
+    // Extract the power network ID from the result (already reported error above if Err)
+    let network_id = power_network_id.unwrap_or_default();
+
+    CompilationEligibility::eligible(
+        source_factories,
+        exit_factories,
+        executed_factories,
+        intermediate_factories,
+        network_id,
+        external_outputs,
+        external_inputs,
+    )
+}
+
+/// Builds external I/O maps for compiled mode execution.
+///
+/// Scans the segment's graph edges to find:
+/// - Factory outputs that connect to storage (external outputs)
+/// - Factory inputs that connect from storage (external inputs)
+///
+/// Returns (external_outputs, external_inputs) HashMaps keyed by FactoryId.
+fn build_external_io_maps(
+    segment: &Segment,
+    executed_factories: &[FactoryId],
+) -> (
+    HashMap<FactoryId, Vec<ExternalOutput>>,
+    HashMap<FactoryId, Vec<ExternalInput>>,
+) {
+    let mut external_outputs: HashMap<FactoryId, Vec<ExternalOutput>> = HashMap::new();
+    let mut external_inputs: HashMap<FactoryId, Vec<ExternalInput>> = HashMap::new();
+
+    let executed_set: HashSet<FactoryId> = executed_factories.iter().copied().collect();
+
+    // Scan graph edges for factory-storage connections
+    for edge in segment.graph_edges() {
+        // Check for factory -> storage (external output)
+        if let (GraphNode::Factory(fid), GraphNode::Storage(sid)) = (edge.from.node, edge.to.node)
+            && executed_set.contains(&fid)
+            && let Some(config) = segment.factory_arrays().config(fid)
+        {
+            for product in &config.output_products {
+                external_outputs
+                    .entry(fid)
+                    .or_default()
+                    .push(ExternalOutput {
+                        storage: sid,
+                        item_type: product.item_type,
+                        quantity: product.quantity,
+                    });
+            }
+        }
+
+        // Check for storage -> factory (external input)
+        if let (GraphNode::Storage(sid), GraphNode::Factory(fid)) = (edge.from.node, edge.to.node)
+            && executed_set.contains(&fid)
+            && let Some(config) = segment.factory_arrays().config(fid)
+        {
+            for input in &config.input_requirements {
+                external_inputs.entry(fid).or_default().push(ExternalInput {
+                    storage: sid,
+                    item_type: input.item_type,
+                    quantity: input.quantity,
+                });
+            }
+        }
+    }
+
+    (external_outputs, external_inputs)
+}
+
+/// Validates that all powered factories are on the same power network.
+///
+/// Returns Ok(Some(network_id)) if all on same network,
+/// Ok(None) if no powered factories,
+/// Err(network_ids) if multiple networks found.
+fn validate_single_power_network(
+    segment: &Segment,
+) -> Result<Option<PowerNetworkId>, Vec<PowerNetworkId>> {
+    let mut network_ids: HashSet<PowerNetworkId> = HashSet::new();
+
+    for fid_idx in 0..segment.factory_arrays().len() {
+        let fid = FactoryId::new(fid_idx as u32, 0);
+        if let Some(config) = segment.factory_arrays().config(fid)
+            && let Some(network_id) = config.network_id
+        {
+            network_ids.insert(network_id);
+        }
+    }
+
+    match network_ids.len() {
+        0 => Ok(None),
+        1 => Ok(network_ids.into_iter().next()),
+        _ => Err(network_ids.into_iter().collect()),
+    }
+}
+
+/// Validates that executed factories are ready for compiled execution.
+///
+/// Each executed factory must either:
+/// - Be mid-cycle (remaining_ticks > 0), OR
+/// - Be able to start a new cycle (using can_start_cycle check)
+fn validate_factory_readiness(
+    segment: &Segment,
+    executed_factories: &[FactoryId],
+) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+
+    for &fid in executed_factories {
+        let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
+
+        // If mid-cycle, factory is ready
+        if remaining > 0 {
+            continue;
+        }
+
+        // Otherwise, check if factory can start a cycle
+        if let Some(config) = segment.factory_arrays().config(fid) {
+            // can_start_cycle returns true if all inputs are satisfied
+            let can_start = segment.factory_arrays().can_start_cycle(
+                fid,
+                &config.input_requirements,
+                &config.output_products,
+                segment.connection_buffers(),
+            );
+
+            if !can_start {
+                // Factory cannot start - report requirements as missing
+                let missing_inputs: Vec<(ItemType, u32, u32)> = config
+                    .input_requirements
+                    .iter()
+                    .map(|req| (req.item_type, req.quantity, 0))
+                    .collect();
+
+                if !missing_inputs.is_empty() {
+                    errors.push(ValidationError::ExitFactoryNotReady {
+                        factory: fid,
+                        missing_inputs,
+                    });
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+/// Creates a snapshot of router state for compilation.
+pub fn snapshot_router_state(segment: &Segment) -> HashMap<RouterId, RouterStateSnapshot> {
+    let mut snapshots = HashMap::new();
+
+    for rid_idx in 0..segment.router_arrays().len() {
+        let rid = RouterId::new(rid_idx as u32, 0);
+        if segment.router_arrays().is_valid(rid) {
+            let (input_rr_index, output_rr_index) = segment.router_arrays().rr_indices(rid);
+            snapshots.insert(
+                rid,
+                RouterStateSnapshot {
+                    input_rr_index,
+                    output_rr_index,
+                },
+            );
+        }
+    }
+
+    snapshots
+}
+
+/// Snapshots all factory remaining_ticks for restoration on decompile.
+pub fn snapshot_factory_phases(segment: &Segment) -> HashMap<FactoryId, Ticks> {
+    let mut phases = HashMap::new();
+
+    for fid_idx in 0..segment.factory_arrays().len() {
+        let fid = FactoryId::new(fid_idx as u32, 0);
+        let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
+        phases.insert(fid, remaining);
+    }
+
+    phases
+}
