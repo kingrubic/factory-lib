@@ -655,7 +655,7 @@ mod tests {
     use crate::power::PowerNetwork;
     use crate::production::factory::FactoryConfig;
     use crate::production::{FactoryArrays, FactoryId};
-    use crate::utils::test::{factories_only_segment, powered_source_factory, source_factory};
+    use crate::utils::{factories_only_segment, powered_source_factory, source_factory};
     use factory_types::{Coordinates, ItemBatch};
 
     #[test]

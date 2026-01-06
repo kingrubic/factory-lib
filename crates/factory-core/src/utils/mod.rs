@@ -1,12 +1,11 @@
 //! Utility builders and helpers for factory/segment construction.
 //!
 //! This module provides:
-//! - `builders`: Production-ready builders for constructing segments from compact descriptions
+//! - `builders`: Builders for tests and examples (production code should use World APIs)
 //! - `metrics`: Batch execution metrics printing for benchmarks
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
 //! - `simd`: Portable SIMD wrappers for batch operations (AVX2 on x86_64)
 //! - `wake_wheel`: Timing wheel for O(k) wake scheduling (preserved for future use)
-//! - `test`: Test-only helpers for common test patterns (behind `#[cfg(test)]`)
 
 pub mod builders;
 pub mod metrics;
@@ -14,12 +13,38 @@ pub mod packed_bitmap;
 pub mod simd;
 pub mod wake_wheel;
 
-#[cfg(test)]
-pub mod test;
-
+// Re-export builder types
 pub use builders::{
     EdgeSpec, FactoryBuilder, NodeSpec, RouterBuilder, RouterConnectionKind, RouterEdgeSpec,
     RouterPort, SegmentBuilder,
+};
+
+// Re-export standalone test helpers
+pub use builders::{
+    // Factory creation shortcuts
+    chain_segment,
+    create_power_network,
+    dual_input_processor_factory,
+    edge_factory_to_factory,
+    edge_factory_to_storage,
+    edge_storage_to_factory,
+    empty_segment,
+    factories_only_segment,
+    fast_belt,
+    fuel_generator,
+    long_belt,
+    powered_dual_input_processor_factory,
+    powered_processor_factory,
+    powered_sink_factory,
+    powered_source_factory,
+    processor_factory,
+    processor_factory_dual_input,
+    sink_factory,
+    source_factory,
+    source_factory_dual_output,
+    source_to_storage_segment,
+    standard_belt,
+    storage_to_sink_segment,
 };
 
 /// Deprecated alias for `FactoryBuilder`. Use `FactoryBuilder` instead.

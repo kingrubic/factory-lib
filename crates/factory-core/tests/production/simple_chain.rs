@@ -7,10 +7,9 @@
 //!
 //! All factories are powered by a constant generator.
 
-use crate::common::create_power_network;
-
 use factory_core::power::{POWER_SCALE, PowerNetworkId};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::utils::create_power_network;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_types::{ItemType, Ticks};
