@@ -9,6 +9,80 @@ use factory_types::SegmentId;
 
 use super::World;
 
+/// Errors that can occur when creating a cross-segment edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossSegmentError {
+    /// The specified output is already connected to an internal belt in the source segment.
+    OutputConnectedToInternalBelt {
+        node: BufferedNodeId,
+        output_idx: usize,
+        segment: SegmentId,
+    },
+    /// The specified input is already connected to an internal belt in the destination segment.
+    InputConnectedToInternalBelt {
+        node: BufferedNodeId,
+        input_idx: usize,
+        segment: SegmentId,
+    },
+    /// The specified output is already connected to another cross-segment edge.
+    OutputConnectedToCrossSegmentEdge {
+        node: BufferedNodeId,
+        output_idx: usize,
+        segment: SegmentId,
+    },
+    /// The specified input is already connected to another cross-segment edge.
+    InputConnectedToCrossSegmentEdge {
+        node: BufferedNodeId,
+        input_idx: usize,
+        segment: SegmentId,
+    },
+}
+
+impl std::fmt::Display for CrossSegmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutputConnectedToInternalBelt {
+                node,
+                output_idx,
+                segment,
+            } => write!(
+                f,
+                "{node:?} output index {output_idx} is already connected to an internal belt \
+                 in segment {segment:?}. Each factory output can only be connected to one belt."
+            ),
+            Self::InputConnectedToInternalBelt {
+                node,
+                input_idx,
+                segment,
+            } => write!(
+                f,
+                "{node:?} input index {input_idx} is already connected to an internal belt \
+                 in segment {segment:?}. Each factory input can only be connected to one belt."
+            ),
+            Self::OutputConnectedToCrossSegmentEdge {
+                node,
+                output_idx,
+                segment,
+            } => write!(
+                f,
+                "{node:?} output index {output_idx} in segment {segment:?} is already connected \
+                 to another cross-segment edge. Each factory output can only be connected to one belt."
+            ),
+            Self::InputConnectedToCrossSegmentEdge {
+                node,
+                input_idx,
+                segment,
+            } => write!(
+                f,
+                "{node:?} input index {input_idx} in segment {segment:?} is already connected \
+                 to another cross-segment edge. Each factory input can only be connected to one belt."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CrossSegmentError {}
+
 impl World {
     /// Connects a node output in one segment to a node input in another segment.
     ///
@@ -20,7 +94,10 @@ impl World {
     /// cross-segment edges because they have buffered connections that can
     /// accept/emit stacks. Routers and StationSlots are rejected at compile time.
     ///
-    /// Returns the edge ID for later disconnection.
+    /// # Errors
+    ///
+    /// Returns [`CrossSegmentError`] if the specified input or output is already
+    /// connected to an internal belt or another cross-segment edge.
     pub fn connect_segments(
         &mut self,
         from_segment: SegmentId,
@@ -29,7 +106,7 @@ impl World {
         to_segment: SegmentId,
         to_node: BufferedNodeId,
         to_input_idx: usize,
-    ) -> CrossSegmentEdgeId {
+    ) -> Result<CrossSegmentEdgeId, CrossSegmentError> {
         // Skip validation for storage nodes - they can have multiple connections
         let from_is_factory = matches!(from_node, BufferedNodeId::Factory(_));
         let to_is_factory = matches!(to_node, BufferedNodeId::Factory(_));
@@ -48,12 +125,11 @@ impl World {
                     && edge.from.node == from_graph_node
                     && edge.from.index == from_output_idx
                 {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} output index {} is already \
-                         connected to an internal belt in segment {:?}. Each factory output \
-                         can only be connected to one belt (internal or cross-segment).",
-                        from_node, from_output_idx, from_segment
-                    );
+                    return Err(CrossSegmentError::OutputConnectedToInternalBelt {
+                        node: from_node,
+                        output_idx: from_output_idx,
+                        segment: from_segment,
+                    });
                 }
             }
         }
@@ -68,12 +144,11 @@ impl World {
                     && edge.to.node == to_graph_node
                     && edge.to.index == to_input_idx
                 {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} input index {} is already \
-                         connected to an internal belt in segment {:?}. Each factory input \
-                         can only be connected to one belt (internal or cross-segment).",
-                        to_node, to_input_idx, to_segment
-                    );
+                    return Err(CrossSegmentError::InputConnectedToInternalBelt {
+                        node: to_node,
+                        input_idx: to_input_idx,
+                        segment: to_segment,
+                    });
                 }
             }
         }
@@ -86,12 +161,11 @@ impl World {
                     && existing_edge.from_node == from_node
                     && existing_edge.from_output_idx == from_output_idx
                 {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} output index {} in segment {:?} \
-                         is already connected to another cross-segment edge. Each factory output \
-                         can only be connected to one belt (internal or cross-segment).",
-                        from_node, from_output_idx, from_segment
-                    );
+                    return Err(CrossSegmentError::OutputConnectedToCrossSegmentEdge {
+                        node: from_node,
+                        output_idx: from_output_idx,
+                        segment: from_segment,
+                    });
                 }
             }
         }
@@ -104,12 +178,11 @@ impl World {
                     && existing_edge.to_node == to_node
                     && existing_edge.to_input_idx == to_input_idx
                 {
-                    panic!(
-                        "Cannot create cross-segment edge: {:?} input index {} in segment {:?} \
-                         is already connected to another cross-segment edge. Each factory input \
-                         can only be connected to one belt (internal or cross-segment).",
-                        to_node, to_input_idx, to_segment
-                    );
+                    return Err(CrossSegmentError::InputConnectedToCrossSegmentEdge {
+                        node: to_node,
+                        input_idx: to_input_idx,
+                        segment: to_segment,
+                    });
                 }
             }
         }
@@ -148,7 +221,7 @@ impl World {
             to_node,
             to_input_idx,
         );
-        self.dependency_graph.add_edge(edge)
+        Ok(self.dependency_graph.add_edge(edge))
     }
 
     /// Disconnects a cross-segment edge.

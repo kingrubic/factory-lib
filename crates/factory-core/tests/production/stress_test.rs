@@ -515,24 +515,28 @@ fn stress_test_dense_world() {
         let merger_id = FactoryId::new(pipeline_idx as u32, 0);
 
         // Segment 1 storage → Segment 3 merger input 0
-        world.connect_segments(
-            seg_1_id,
-            BufferedNodeId::Storage(storage_id),
-            0, // output index
-            seg_3_id,
-            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
-            0, // input index
-        );
+        world
+            .connect_segments(
+                seg_1_id,
+                BufferedNodeId::Storage(storage_id),
+                0, // output index
+                seg_3_id,
+                BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+                0, // input index
+            )
+            .unwrap();
 
         // Segment 2 storage → Segment 3 merger input 1
-        world.connect_segments(
-            seg_2_id,
-            BufferedNodeId::Storage(storage_id),
-            0, // output index
-            seg_3_id,
-            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
-            1, // input index
-        );
+        world
+            .connect_segments(
+                seg_2_id,
+                BufferedNodeId::Storage(storage_id),
+                0, // output index
+                seg_3_id,
+                BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+                1, // input index
+            )
+            .unwrap();
     }
 
     // Run simulation for 1000 ticks

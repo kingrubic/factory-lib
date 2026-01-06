@@ -508,24 +508,28 @@ fn main() {
         let merger_id = FactoryId::new(pipeline_idx as u32, 0);
 
         // Segment 1 storage -> Segment 3 merger input 0
-        world.connect_segments(
-            seg_1_id,
-            BufferedNodeId::Storage(storage_id),
-            0,
-            seg_3_id,
-            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                seg_1_id,
+                BufferedNodeId::Storage(storage_id),
+                0,
+                seg_3_id,
+                BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+                0,
+            )
+            .unwrap();
 
         // Segment 2 storage -> Segment 3 merger input 1
-        world.connect_segments(
-            seg_2_id,
-            BufferedNodeId::Storage(storage_id),
-            0,
-            seg_3_id,
-            BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
-            1,
-        );
+        world
+            .connect_segments(
+                seg_2_id,
+                BufferedNodeId::Storage(storage_id),
+                0,
+                seg_3_id,
+                BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
+                1,
+            )
+            .unwrap();
     }
 
     let total_factories = seg1_factories + seg2_factories + seg3_factories;

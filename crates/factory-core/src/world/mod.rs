@@ -7,6 +7,8 @@ pub mod compiled_state;
 mod cross_segment;
 mod drone_coord;
 pub mod graph;
+
+pub use cross_segment::CrossSegmentError;
 pub mod mutation;
 mod orchestrator;
 pub mod segment;

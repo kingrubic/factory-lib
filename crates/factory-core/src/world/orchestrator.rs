@@ -1166,14 +1166,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect factory output (segment 0) to storage input (segment 1)
-        let _edge_id = world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0, // output index 0
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0, // input index 0
-        );
+        let _edge_id = world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0, // output index 0
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0, // input index 0
+            )
+            .unwrap();
 
         // Verify wave computation: segment 1 depends on segment 0
         assert_eq!(world.wave_count(), 2, "Should have 2 waves");
@@ -1463,14 +1465,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect factory output (segment 0) to storage input (segment 1)
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Verify edge exists
         assert_eq!(world.cross_segment_edge_count(), 1);
@@ -1603,14 +1607,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect source factory output to processor factory input
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Verify wave computation
         assert_eq!(world.wave_count(), 2, "Should have 2 waves");
@@ -1698,14 +1704,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect storage output to sink factory input
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Verify wave computation
         assert_eq!(world.wave_count(), 2, "Should have 2 waves");
@@ -1776,14 +1784,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect storage to storage
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Verify wave computation
         assert_eq!(world.wave_count(), 2, "Should have 2 waves");
@@ -1923,14 +1933,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect cross-segment: source (seg 0) output -> processor (seg 1) input 0
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(1, 0)), // Processor is factory 1 in segment 1
-            0,                                             // input index 0 (for type 1)
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(1, 0)), // Processor is factory 1 in segment 1
+                0,                                             // input index 0 (for type 1)
+            )
+            .unwrap();
 
         // Note: Local source to processor would need internal belt connection,
         // but for simplicity we'll manually put items in input buffer 1
@@ -2044,44 +2056,52 @@ mod tests {
         let segment_3_id = world.add_segment(segment_3);
 
         // Connect: seg 0 output 0 -> seg 1 storage
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Connect: seg 0 output 1 -> seg 2 storage
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            1,
-            segment_2_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                1,
+                segment_2_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Connect: seg 1 storage -> seg 3 storage
-        world.connect_segments(
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-            segment_3_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+                segment_3_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Connect: seg 2 storage -> seg 3 storage
-        world.connect_segments(
-            segment_2_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-            segment_3_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            1,
-        );
+        world
+            .connect_segments(
+                segment_2_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+                segment_3_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                1,
+            )
+            .unwrap();
 
         // Verify wave computation: 3 waves (0 -> 1,2 -> 3)
         assert_eq!(world.wave_count(), 3, "Diamond should have 3 waves");
@@ -2188,24 +2208,28 @@ mod tests {
         let segment_2_id = world.add_segment(segment_2);
 
         // Connect: seg 0 -> seg 1
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Connect: seg 1 -> seg 2
-        world.connect_segments(
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_2_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_2_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Verify: 3 waves for linear chain
         assert_eq!(world.wave_count(), 3, "Linear chain should have 3 waves");
@@ -2296,24 +2320,28 @@ mod tests {
         let segment_2_id = world.add_segment(segment_2);
 
         // Connect: seg 0 output 0 -> seg 1 storage
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Connect: seg 0 output 1 -> seg 2 storage
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            1,
-            segment_2_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                1,
+                segment_2_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Both seg 1 and seg 2 depend on seg 0, should be 2 waves
         assert_eq!(world.wave_count(), 2, "Fanout should have 2 waves");
@@ -2400,14 +2428,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect factory output to storage
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         assert_eq!(world.wave_count(), 2, "Should have 2 waves");
 
@@ -2502,14 +2532,16 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect source to processor
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Initially processor has no input
         {
@@ -2640,24 +2672,28 @@ mod tests {
         let segment_1_id = world.add_segment(segment_1);
 
         // Connect: Storage A (seg 0) -> Sink factory (seg 1)
-        world.connect_segments(
-            segment_0_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_0_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+                segment_1_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Connect: Storage B (seg 1) -> Sink factory (seg 0)
-        world.connect_segments(
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-        );
+        world
+            .connect_segments(
+                segment_1_id,
+                BufferedNodeId::Storage(StorageId::new(0, 0)),
+                0,
+                segment_0_id,
+                BufferedNodeId::Factory(FactoryId::new(0, 0)),
+                0,
+            )
+            .unwrap();
 
         // Bidirectional creates a cycle in the dependency graph
         // With a cycle, wave computation may group both segments together or order them
