@@ -679,6 +679,10 @@ impl Segment {
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = self.power_buffers.buffer_level(consumer_id);
 
+        let available_warp_drones = self
+            .station_arrays
+            .available_drones_for_mode(station_id, factory_types::TransportMode::Warp);
+
         let update = CapacityUpdate {
             supplier: GlobalStationId {
                 segment_id: self.id,
@@ -692,9 +696,13 @@ impl Segment {
             tick,
             push_enabled,
             available_drones,
+            available_warp_drones,
             available_energy,
-            drone_speed: config.drone_speed,
-            energy_per_distance: config.energy_per_distance,
+            drone_speed: config.regular_drones.drone_speed,
+            warp_drone_speed: config.warp_drones.drone_speed,
+            energy_per_distance: config.regular_drones.energy_per_distance,
+            warp_energy_cost: config.warp_energy_cost,
+            warp_travel_ticks: config.warp_travel_ticks,
         };
 
         self.drone_queues.push_capacity_update(update);
@@ -703,6 +711,7 @@ impl Segment {
     /// Processes drone return notifications.
     ///
     /// Called at the start of each tick to return drones to their owner stations.
+    /// Returns the correct drone type (Regular or Warp) based on transport_mode.
     /// Wakes the station when a drone becomes available.
     pub fn drain_drone_returns(&mut self) {
         for ret in self.drone_queues.drain_incoming_drone_returns() {
@@ -712,7 +721,8 @@ impl Segment {
             }
 
             let local_id = ret.owner_station.local_id;
-            self.station_arrays.return_drone(local_id);
+            self.station_arrays
+                .return_drone_for_mode(local_id, ret.transport_mode);
 
             // Wake station - drone now available for new trips
             self.station_arrays.wake(local_id);
@@ -751,15 +761,24 @@ impl Segment {
         let Some(config) = self.station_arrays.config(station_id) else {
             return;
         };
-        let energy_per_distance = config.energy_per_distance;
-        let drone_speed = config.drone_speed;
+        // Regular drone config
+        let energy_per_distance = config.regular_drones.energy_per_distance;
+        let drone_speed = config.regular_drones.drone_speed;
+        // Warp drone config
+        let warp_drone_speed = config.warp_drones.drone_speed;
+        let warp_energy_cost = config.warp_energy_cost;
+        let warp_travel_ticks = config.warp_travel_ticks;
 
         let network_id = self.station_arrays.network_id(station_id);
         let demander_coords = self.station_arrays.coordinates(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
 
-        // Check drone and energy availability (for PULL vs PUSH decision)
+        // Check drone availability for both modes
         let has_available_drone = self.station_arrays.available_drones(station_id) > 0;
+        let has_available_warp_drone = self
+            .station_arrays
+            .available_drones_for_mode(station_id, factory_types::TransportMode::Warp)
+            > 0;
         let available_energy = self.power_buffers.buffer_level(consumer_id);
 
         // Get demand slots needing items (with min_batch from slot config)
@@ -794,8 +813,12 @@ impl Segment {
                 min_batch,
                 tick,
                 has_available_drone,
+                has_available_warp_drone,
                 drone_speed,
+                warp_drone_speed,
                 energy_per_distance,
+                warp_energy_cost,
+                warp_travel_ticks,
                 available_energy,
             };
 
@@ -864,7 +887,11 @@ impl Segment {
             let consumer_id = self.station_arrays.power_consumer_id(station_id);
 
             // Try to dispatch drone - fail immediately if can't
-            if self.station_arrays.available_drones(station_id) == 0 {
+            // Check availability for the specific transport mode requested
+            let available = self
+                .station_arrays
+                .available_drones_for_mode(station_id, dispatch.transport_mode);
+            if available == 0 {
                 self.drone_queues.push_dispatch_failure(DispatchFailure {
                     request_id: dispatch.request_id,
                     reason: DispatchFailureReason::NoDroneAvailable,
@@ -892,7 +919,11 @@ impl Segment {
                 continue;
             }
 
-            if !self.station_arrays.dispatch_drone(station_id) {
+            // Dispatch the correct drone type based on transport mode
+            if !self
+                .station_arrays
+                .dispatch_drone_for_mode(station_id, dispatch.transport_mode)
+            {
                 // Failed to dispatch drone, refund energy
                 self.power_buffers
                     .add_energy(consumer_id, dispatch.energy_cost);
@@ -945,10 +976,17 @@ impl Segment {
 
         // Station-level info (shared across all slots)
         let available_drones = self.station_arrays.available_drones(station_id);
+        let available_warp_drones = self
+            .station_arrays
+            .available_drones_for_mode(station_id, factory_types::TransportMode::Warp);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = self.power_buffers.buffer_level(consumer_id);
-        let drone_speed = config.drone_speed;
-        let energy_per_distance = config.energy_per_distance;
+        // Drone configs
+        let drone_speed = config.regular_drones.drone_speed;
+        let warp_drone_speed = config.warp_drones.drone_speed;
+        let energy_per_distance = config.regular_drones.energy_per_distance;
+        let warp_energy_cost = config.warp_energy_cost;
+        let warp_travel_ticks = config.warp_travel_ticks;
 
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
             // Skip unconfigured or non-supply slots
@@ -979,9 +1017,13 @@ impl Segment {
                 tick,
                 push_enabled: slot_config.is_push_enabled(),
                 available_drones,
+                available_warp_drones,
                 available_energy,
                 drone_speed,
+                warp_drone_speed,
                 energy_per_distance,
+                warp_energy_cost,
+                warp_travel_ticks,
             };
 
             self.drone_queues.push_capacity_update(update);

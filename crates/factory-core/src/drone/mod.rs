@@ -27,6 +27,7 @@ pub mod messages;
 pub mod network;
 pub mod queues;
 pub mod station;
+pub mod transport;
 
 // Scheduling module - contains test helpers for the scheduling algorithm.
 // Production code uses network-controlled scheduling via DroneNetwork::schedule_trips.
@@ -40,4 +41,7 @@ pub use messages::{
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
-pub use station::{SegmentStationArrays, SlotMode, StationSlotConfig, StationSlotState};
+pub use station::{
+    DroneModeConfig, SegmentStationArrays, SlotMode, StationSlotConfig, StationSlotState,
+};
+pub use transport::{TripCost, TripParams};

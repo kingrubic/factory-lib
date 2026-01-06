@@ -23,14 +23,22 @@ pub struct CachedCapacity {
     pub cached_at: Ticks,
     /// Whether this slot has push mode enabled.
     pub push_enabled: bool,
-    /// Number of drones available at this station.
+    /// Number of regular drones available at this station.
     pub available_drones: u16,
-    /// Energy available at this station.
+    /// Number of warp drones available at this station.
+    pub available_warp_drones: u16,
+    /// Energy available at this station (shared between modes).
     pub available_energy: Energy,
-    /// Drone speed for this station.
+    /// Regular drone speed.
     pub drone_speed: f32,
-    /// Energy cost per unit distance for this station.
+    /// Warp drone speed.
+    pub warp_drone_speed: f32,
+    /// Energy cost per unit distance for regular drones.
     pub energy_per_distance: Energy,
+    /// Fixed energy cost for warp trips.
+    pub warp_energy_cost: Energy,
+    /// Fixed travel time for warp trips.
+    pub warp_travel_ticks: Ticks,
 }
 
 /// Per-network cache of supplier capacities.
@@ -58,6 +66,9 @@ impl SupplierCache {
     /// Returns the closest supplier that has at least `min_qty` items available.
     /// The demander's coordinates are used to calculate distances.
     ///
+    /// Only finds suppliers in the same dimension as the demander (for Regular transport).
+    /// For cross-dimension transport, use `find_warp_supplier`.
+    ///
     /// Returns `None` if no suitable supplier is found.
     pub fn find_supplier(
         &self,
@@ -76,7 +87,10 @@ impl SupplierCache {
                 continue;
             }
 
-            let distance = demander_coords.distance_to(&capacity.coordinates);
+            // distance_to returns None for different dimensions (Regular transport)
+            let Some(distance) = demander_coords.distance_to(&capacity.coordinates) else {
+                continue;
+            };
 
             match &best {
                 None => {
@@ -96,6 +110,8 @@ impl SupplierCache {
     ///
     /// Returns all suppliers that have at least `min_qty` items available,
     /// sorted by distance (closest first).
+    ///
+    /// Only returns suppliers in the same dimension as the demander.
     pub fn find_suppliers_sorted(
         &self,
         item_type: ItemType,
@@ -108,9 +124,10 @@ impl SupplierCache {
             .filter(|((cached_item_type, _, _), capacity)| {
                 *cached_item_type == item_type && capacity.available >= min_qty
             })
-            .map(|((_, station_id, slot_id), capacity)| {
-                let distance = demander_coords.distance_to(&capacity.coordinates);
-                (*station_id, *slot_id, *capacity, distance)
+            .filter_map(|((_, station_id, slot_id), capacity)| {
+                // Only include suppliers in the same dimension
+                let distance = demander_coords.distance_to(&capacity.coordinates)?;
+                Some((*station_id, *slot_id, *capacity, distance))
             })
             .collect();
 
@@ -125,6 +142,7 @@ impl SupplierCache {
     /// - Have at least `min_qty` items available
     /// - Have at least one drone available
     /// - Have sufficient energy for the trip (based on distance)
+    /// - Are in the same dimension as the demander
     ///
     /// Results are sorted by distance (closest first).
     pub fn find_push_suppliers(
@@ -137,27 +155,27 @@ impl SupplierCache {
         let mut results: Vec<_> = self
             .entries
             .iter()
-            .filter(|((cached_item_type, _, _), capacity)| {
+            .filter_map(|((cached_item_type, station_id, slot_id), capacity)| {
                 if *cached_item_type != item_type {
-                    return false;
+                    return None;
                 }
                 if capacity.available < min_qty {
-                    return false;
+                    return None;
                 }
                 if !capacity.push_enabled {
-                    return false;
+                    return None;
                 }
                 if capacity.available_drones == 0 {
-                    return false;
+                    return None;
                 }
+                // distance_to returns None for different dimensions
+                let distance = demander_coords.distance_to(&capacity.coordinates)?;
                 // Check energy - supplier needs enough for round-trip
-                let distance = demander_coords.distance_to(&capacity.coordinates);
                 let energy_needed = min_energy_needed(distance, capacity.energy_per_distance);
-                capacity.available_energy >= energy_needed
-            })
-            .map(|((_, station_id, slot_id), capacity)| {
-                let distance = demander_coords.distance_to(&capacity.coordinates);
-                (*station_id, *slot_id, *capacity, distance)
+                if capacity.available_energy < energy_needed {
+                    return None;
+                }
+                Some((*station_id, *slot_id, *capacity, distance))
             })
             .collect();
 
@@ -178,9 +196,13 @@ impl SupplierCache {
                 cached_at: current_tick,
                 push_enabled: update.push_enabled,
                 available_drones: update.available_drones,
+                available_warp_drones: update.available_warp_drones,
                 available_energy: update.available_energy,
                 drone_speed: update.drone_speed,
+                warp_drone_speed: update.warp_drone_speed,
                 energy_per_distance: update.energy_per_distance,
+                warp_energy_cost: update.warp_energy_cost,
+                warp_travel_ticks: update.warp_travel_ticks,
             };
 
             if update.available > 0 {
@@ -268,9 +290,13 @@ mod tests {
             tick,
             push_enabled: false,
             available_drones: 2,
+            available_warp_drones: 0,
             available_energy: 1000,
             drone_speed: 10.0,
+            warp_drone_speed: 5.0,
             energy_per_distance: 1,
+            warp_energy_cost: 100,
+            warp_travel_ticks: 10,
         }
     }
 

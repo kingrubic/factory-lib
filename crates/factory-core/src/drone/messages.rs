@@ -5,7 +5,7 @@
 
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, FlightId, GlobalStationId, ItemType, RequestId,
-    StationSlotId, Ticks,
+    StationSlotId, Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -36,14 +36,22 @@ pub struct CapacityUpdate {
     pub tick: Ticks,
     /// Whether this slot has push mode enabled.
     pub push_enabled: bool,
-    /// Number of drones available at this station (shared across all slots).
+    /// Number of regular drones available at this station.
     pub available_drones: u16,
-    /// Energy available in this station's buffer (shared across all slots).
+    /// Number of warp drones available at this station.
+    pub available_warp_drones: u16,
+    /// Energy available in this station's buffer (shared across all modes).
     pub available_energy: Energy,
-    /// Drone speed for this station.
+    /// Regular drone speed.
     pub drone_speed: f32,
-    /// Energy cost per unit distance for this station.
+    /// Warp drone speed.
+    pub warp_drone_speed: f32,
+    /// Energy cost per unit distance for regular drones.
     pub energy_per_distance: Energy,
+    /// Fixed energy cost for warp trips.
+    pub warp_energy_cost: Energy,
+    /// Fixed travel time for warp trips.
+    pub warp_travel_ticks: Ticks,
 }
 
 // =============================================================================
@@ -118,12 +126,20 @@ pub struct DemandRequest {
     pub min_batch: u32,
     /// Tick when this request was submitted.
     pub tick: Ticks,
-    /// Whether demander has available drones (for PULL vs PUSH decision).
+    /// Whether demander has available regular drones.
     pub has_available_drone: bool,
-    /// Drone speed if demander has drones.
+    /// Whether demander has available warp drones.
+    pub has_available_warp_drone: bool,
+    /// Regular drone speed.
     pub drone_speed: f32,
-    /// Energy cost per unit distance if demander has drones.
+    /// Warp drone speed.
+    pub warp_drone_speed: f32,
+    /// Energy cost per unit distance for regular drones.
     pub energy_per_distance: Energy,
+    /// Fixed energy cost for warp trips.
+    pub warp_energy_cost: Energy,
+    /// Fixed travel time for warp trips.
+    pub warp_travel_ticks: Ticks,
     /// Available energy in demander's power buffer.
     pub available_energy: Energy,
 }
@@ -164,6 +180,8 @@ pub struct DispatchNotification {
     pub drone_speed: f32,
     /// Where the drone returns after delivery.
     pub drone_owner: GlobalStationId,
+    /// Transport mode for this trip (Regular or Warp).
+    pub transport_mode: TransportMode,
 }
 
 // =============================================================================
@@ -295,6 +313,8 @@ pub struct CargoDelivery {
 pub struct DroneReturn {
     /// The station that owns this drone.
     pub owner_station: GlobalStationId,
+    /// Transport mode of the returning drone (Regular or Warp).
+    pub transport_mode: TransportMode,
 }
 
 #[cfg(test)]
@@ -317,15 +337,20 @@ mod tests {
             tick: 1000,
             push_enabled: true,
             available_drones: 5,
+            available_warp_drones: 2,
             available_energy: 1000,
             drone_speed: 10.0,
+            warp_drone_speed: 5.0,
             energy_per_distance: 2,
+            warp_energy_cost: 100,
+            warp_travel_ticks: 10,
         };
 
         assert_eq!(update.item_type, 42);
         assert_eq!(update.available, 100);
         assert!(update.push_enabled);
         assert_eq!(update.available_drones, 5);
+        assert_eq!(update.available_warp_drones, 2);
     }
 
     #[test]

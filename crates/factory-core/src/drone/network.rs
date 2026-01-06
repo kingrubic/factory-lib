@@ -17,9 +17,10 @@ use crate::drone::messages::{
     DispatchNotification, DroneReturn,
 };
 use crate::drone::station::StationArrays;
+use crate::drone::transport::{TripParams, determine_transport_mode, trip_cost_for_mode};
 use factory_types::{
     DroneNetworkId, Energy, GlobalStationId, ItemType, RequestId, SegmentId, StationId,
-    StationSlotId, Ticks,
+    StationSlotId, Ticks, TransportMode,
 };
 
 /// Batch of cargo pickups to route to supplier segments.
@@ -174,18 +175,24 @@ impl DroneNetwork {
     }
 
     /// Phase 1: Schedule PULL trips for demanders that have available drones.
+    ///
+    /// Considers both Regular and Warp transport modes. Regular is preferred for
+    /// same-dimension trips (lower energy cost). Warp is required for cross-dimension
+    /// trips or when no regular drone is available.
     fn schedule_pull_trips(&mut self) -> (DispatchNotificationBatch, CargoPickupBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Collect demands where demander has available drones
+        // Collect demands where demander has available drones (regular or warp)
         for (key, request) in &self.pending_demands {
-            if !request.has_available_drone {
+            // Skip if demander has no drones at all
+            if !request.has_available_drone && !request.has_available_warp_drone {
                 continue;
             }
 
-            // Find closest supplier with sufficient capacity
+            // Find closest supplier with sufficient capacity (same dimension only for now)
+            // TODO: Add cross-dimension supplier search when warp is available
             let supplier_match = self.supplier_cache.find_supplier(
                 request.item_type,
                 request.quantity.min(request.min_batch),
@@ -196,23 +203,31 @@ impl DroneNetwork {
                 continue; // No supplier found, try again next tick
             };
 
-            // Calculate actual trip energy cost
-            let distance = request.demander_coords.distance_to(&capacity.coordinates);
-            let round_trip_distance = distance * 2.0;
-            let energy_cost =
-                (round_trip_distance * request.energy_per_distance as f32).ceil() as Energy;
+            // Build trip parameters for mode selection
+            let trip_params = TripParams::new(
+                request.demander_coords,
+                capacity.coordinates,
+                request.drone_speed,
+                request.energy_per_distance,
+                request.warp_drone_speed,
+                request.warp_energy_cost,
+                request.warp_travel_ticks,
+            );
 
-            // Check if demander has enough energy
-            if energy_cost > request.available_energy {
-                continue; // Insufficient energy, try again next tick
-            }
-
-            // Calculate travel time and arrival tick
-            let travel_ticks = if request.drone_speed > 0.0 {
-                (distance / request.drone_speed).ceil() as Ticks
-            } else {
-                1 // Minimum 1 tick travel time
+            // Determine transport mode using the transport module
+            let Some(transport_mode) = determine_transport_mode(
+                &trip_params,
+                request.has_available_drone,
+                request.has_available_warp_drone,
+                request.available_energy,
+            ) else {
+                continue; // No viable mode (insufficient energy or no appropriate drone)
             };
+
+            // Calculate actual trip cost for the selected mode
+            let trip_cost = trip_cost_for_mode(&trip_params, transport_mode).round_trip();
+            let energy_cost = trip_cost.energy_cost;
+            let travel_ticks = trip_cost.travel_ticks / 2; // One-way travel time
             let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
 
             // Determine quantity (min of requested, available, and min_batch threshold)
@@ -221,8 +236,14 @@ impl DroneNetwork {
                 continue; // Not enough to meet min_batch threshold
             }
 
+            // Determine drone speed for this trip based on mode
+            let drone_speed = match transport_mode {
+                TransportMode::Regular => request.drone_speed,
+                TransportMode::Warp => request.warp_drone_speed,
+            };
+
             // Create flight record (drone owner = demander)
-            let flight_id = self.flight_arrays.start_flight(
+            let flight_id = self.flight_arrays.start_flight_with_mode(
                 request.demander, // owner (drone returns here)
                 supplier_id,      // from (pickup location)
                 request.demander, // to (delivery destination)
@@ -233,6 +254,7 @@ impl DroneNetwork {
                 arrival_tick,
                 travel_ticks,
                 self.id,
+                transport_mode,
             );
 
             // Create dispatch notification for demander
@@ -250,8 +272,9 @@ impl DroneNetwork {
                     quantity,
                     arrival_tick,
                     flight_id,
-                    drone_speed: request.drone_speed,
+                    drone_speed,
                     drone_owner: request.demander, // Drone returns to demander
+                    transport_mode,
                 },
             ));
 
@@ -291,28 +314,29 @@ impl DroneNetwork {
     ///
     /// Find push-enabled suppliers that have:
     /// - The requested item type
-    /// - Available drones
+    /// - Available drones (regular or warp)
     /// - Sufficient energy for the round trip
+    ///
+    /// Considers both Regular and Warp transport modes for push deliveries.
     fn schedule_push_trips(&mut self) -> (DispatchNotificationBatch, CargoPickupBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Helper to calculate round-trip energy
+        // Helper to calculate round-trip energy for regular transport
         let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
             (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
         };
 
         // Collect demands without demander drones
         for (key, request) in &self.pending_demands {
-            // Skip demands that already have drones (should be handled in PULL phase)
-            // but include those that failed PULL due to no supplier
-            // Actually, we want demands where demander has NO drones
-            if request.has_available_drone {
+            // Skip demands that have regular drones (handled in PULL phase)
+            // Also skip if they have warp drones (PULL phase handles warp too now)
+            if request.has_available_drone || request.has_available_warp_drone {
                 continue; // Already tried in PULL phase
             }
 
-            // Find push-capable suppliers
+            // Find push-capable suppliers (currently only considers same-dimension/Regular)
             let push_suppliers = self.supplier_cache.find_push_suppliers(
                 request.item_type,
                 request.quantity.min(request.min_batch),
@@ -321,16 +345,32 @@ impl DroneNetwork {
             );
 
             // Try each supplier in order of distance
-            for (supplier_id, supplier_slot, capacity, distance) in push_suppliers {
-                // Calculate energy cost
-                let energy_cost = round_trip_energy(distance, capacity.energy_per_distance);
+            for (supplier_id, supplier_slot, capacity, _distance) in push_suppliers {
+                // Build trip parameters for mode selection
+                let trip_params = TripParams::new(
+                    capacity.coordinates,
+                    request.demander_coords,
+                    capacity.drone_speed,
+                    capacity.energy_per_distance,
+                    capacity.warp_drone_speed,
+                    capacity.warp_energy_cost,
+                    capacity.warp_travel_ticks,
+                );
 
-                // Calculate travel time and arrival tick
-                let travel_ticks = if capacity.drone_speed > 0.0 {
-                    (distance / capacity.drone_speed).ceil() as Ticks
-                } else {
-                    1
+                // Determine transport mode using supplier's drone availability
+                let Some(transport_mode) = determine_transport_mode(
+                    &trip_params,
+                    capacity.available_drones > 0,
+                    capacity.available_warp_drones > 0,
+                    capacity.available_energy,
+                ) else {
+                    continue; // No viable mode for this supplier
                 };
+
+                // Calculate actual trip cost for the selected mode
+                let trip_cost = trip_cost_for_mode(&trip_params, transport_mode).round_trip();
+                let energy_cost = trip_cost.energy_cost;
+                let travel_ticks = trip_cost.travel_ticks / 2; // One-way travel time
                 let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
 
                 // Determine quantity
@@ -339,8 +379,14 @@ impl DroneNetwork {
                     continue; // Not enough to meet min_batch threshold
                 }
 
+                // Determine drone speed for this trip based on mode
+                let drone_speed = match transport_mode {
+                    TransportMode::Regular => capacity.drone_speed,
+                    TransportMode::Warp => capacity.warp_drone_speed,
+                };
+
                 // Create flight record (drone owner = supplier in PUSH mode)
-                let flight_id = self.flight_arrays.start_flight(
+                let flight_id = self.flight_arrays.start_flight_with_mode(
                     supplier_id,      // owner (drone returns here)
                     supplier_id,      // from (pickup location)
                     request.demander, // to (delivery destination)
@@ -351,6 +397,7 @@ impl DroneNetwork {
                     arrival_tick,
                     travel_ticks,
                     self.id,
+                    transport_mode,
                 );
 
                 // Create dispatch notification for supplier (PUSH mode)
@@ -368,8 +415,9 @@ impl DroneNetwork {
                         quantity,
                         arrival_tick,
                         flight_id,
-                        drone_speed: capacity.drone_speed,
+                        drone_speed,
                         drone_owner: supplier_id, // Drone returns to supplier
+                        transport_mode,
                     },
                 ));
 
@@ -480,6 +528,7 @@ impl DroneNetwork {
                 flight.owner_station.segment_id,
                 DroneReturn {
                     owner_station: flight.owner_station,
+                    transport_mode: flight.transport_mode,
                 },
             ));
 
@@ -524,6 +573,7 @@ pub struct DemanderMatch {
 /// Finds the closest supplier for a given item type and minimum quantity.
 ///
 /// Returns the best match based on distance (closest first).
+/// Only finds suppliers in the same dimension as the demander.
 pub fn find_closest_supplier(
     demander_id: StationId,
     item_type: ItemType,
@@ -545,7 +595,10 @@ pub fn find_closest_supplier(
             stations.find_supply_slot_for_item(station_id, item_type, min_quantity)
         {
             let supplier_coords = stations.coordinates(station_id);
-            let distance = demander_coords.distance_to(&supplier_coords);
+            // distance_to returns None for different dimensions
+            let Some(distance) = demander_coords.distance_to(&supplier_coords) else {
+                continue; // Skip suppliers in different dimensions
+            };
 
             // Check if this is closer than current best
             let is_better = match &best_match {
@@ -570,6 +623,7 @@ pub fn find_closest_supplier(
 /// Finds the closest demander for a given item type.
 ///
 /// Returns the best match based on distance (closest first).
+/// Only finds demanders in the same dimension as the supplier.
 pub fn find_closest_demander(
     supplier_id: StationId,
     item_type: ItemType,
@@ -594,7 +648,10 @@ pub fn find_closest_demander(
             stations.find_demand_slot_for_item(station_id, item_type)
         {
             let demander_coords = stations.coordinates(station_id);
-            let distance = supplier_coords.distance_to(&demander_coords);
+            // distance_to returns None for different dimensions
+            let Some(distance) = supplier_coords.distance_to(&demander_coords) else {
+                continue; // Skip demanders in different dimensions
+            };
 
             // Check if this is closer than current best
             let is_better = match &best_match {
@@ -642,9 +699,13 @@ mod tests {
             tick,
             push_enabled: false,
             available_drones: 2,
+            available_warp_drones: 0,
             available_energy: 1000,
             drone_speed: 10.0,
+            warp_drone_speed: 5.0,
             energy_per_distance: 1,
+            warp_energy_cost: 100,
+            warp_travel_ticks: 10,
         }
     }
 
@@ -772,8 +833,12 @@ mod tests {
             min_batch: 1,
             tick: 0,
             has_available_drone,
+            has_available_warp_drone: false,
             drone_speed: 10.0,
+            warp_drone_speed: 5.0,
             energy_per_distance: 1,
+            warp_energy_cost: 100,
+            warp_travel_ticks: 10,
             available_energy,
         }
     }

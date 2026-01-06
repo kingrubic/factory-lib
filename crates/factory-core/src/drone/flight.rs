@@ -2,7 +2,9 @@
 //!
 //! Tracks drones currently in transit between stations, including their cargo.
 
-use factory_types::{DroneNetworkId, FlightId, GlobalStationId, ItemType, StationSlotId, Ticks};
+use factory_types::{
+    DroneNetworkId, FlightId, GlobalStationId, ItemType, StationSlotId, Ticks, TransportMode,
+};
 
 // =============================================================================
 // Flight State
@@ -53,6 +55,8 @@ pub struct CompletedFlight {
     pub dest_slot: StationSlotId,
     /// Network this flight belongs to.
     pub network_id: DroneNetworkId,
+    /// Transport mode used for this flight.
+    pub transport_mode: TransportMode,
 }
 
 // =============================================================================
@@ -90,6 +94,8 @@ pub struct FlightArrays {
     dest_slots: Vec<StationSlotId>,
     /// Network this flight belongs to.
     network_ids: Vec<DroneNetworkId>,
+    /// Transport mode used for this flight (Regular or Warp).
+    transport_modes: Vec<TransportMode>,
 
     // === FREE LIST ===
     /// Reusable flight slot indices.
@@ -113,6 +119,9 @@ impl FlightArrays {
     }
 
     /// Starts a new flight and returns its ID.
+    ///
+    /// Uses Regular transport mode by default. For mode-aware flights, use
+    /// `start_flight_with_mode` instead.
     #[allow(clippy::too_many_arguments)]
     pub fn start_flight(
         &mut self,
@@ -126,6 +135,37 @@ impl FlightArrays {
         arrival_tick: Ticks,
         travel_ticks: Ticks,
         network_id: DroneNetworkId,
+    ) -> FlightId {
+        self.start_flight_with_mode(
+            owner_station,
+            from_station,
+            to_station,
+            item_type,
+            quantity,
+            source_slot,
+            dest_slot,
+            arrival_tick,
+            travel_ticks,
+            network_id,
+            TransportMode::Regular,
+        )
+    }
+
+    /// Starts a new flight with a specific transport mode and returns its ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_flight_with_mode(
+        &mut self,
+        owner_station: GlobalStationId,
+        from_station: GlobalStationId,
+        to_station: GlobalStationId,
+        item_type: ItemType,
+        quantity: u32,
+        source_slot: StationSlotId,
+        dest_slot: StationSlotId,
+        arrival_tick: Ticks,
+        travel_ticks: Ticks,
+        network_id: DroneNetworkId,
+        transport_mode: TransportMode,
     ) -> FlightId {
         // Reuse a free slot if available
         if let Some(id) = self.free_slots.pop() {
@@ -142,6 +182,7 @@ impl FlightArrays {
             self.source_slots[idx] = source_slot;
             self.dest_slots[idx] = dest_slot;
             self.network_ids[idx] = network_id;
+            self.transport_modes[idx] = transport_mode;
             return id;
         }
 
@@ -159,6 +200,7 @@ impl FlightArrays {
         self.source_slots.push(source_slot);
         self.dest_slots.push(dest_slot);
         self.network_ids.push(network_id);
+        self.transport_modes.push(transport_mode);
         id
     }
 
@@ -245,6 +287,14 @@ impl FlightArrays {
         self.quantities.get(id.0).copied()
     }
 
+    /// Returns the transport mode for this flight.
+    pub fn transport_mode(&self, id: FlightId) -> Option<TransportMode> {
+        if !self.is_active(id) {
+            return None;
+        }
+        self.transport_modes.get(id.0).copied()
+    }
+
     /// Processes arrivals for the current tick.
     /// Returns a list of flights that have arrived at their destination (outbound).
     pub fn process_outbound_arrivals(&mut self, current_tick: Ticks) -> Vec<FlightId> {
@@ -286,6 +336,7 @@ impl FlightArrays {
                     quantity: self.quantities[i],
                     dest_slot: self.dest_slots[i],
                     network_id: self.network_ids[i],
+                    transport_mode: self.transport_modes[i],
                 });
             }
         }

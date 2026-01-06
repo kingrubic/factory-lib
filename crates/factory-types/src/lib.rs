@@ -531,7 +531,11 @@ pub struct CrossSegmentEdgeId(pub usize);
 // Spatial Types
 // =============================================================================
 
-/// 2D coordinates for station positioning and distance calculation.
+/// 2D coordinates with dimension identifier for station positioning and distance calculation.
+///
+/// Coordinates represent a position in a 2D plane within a specific dimension.
+/// Regular drones can only travel within the same dimension, while Warp drones
+/// can cross dimensions.
 #[derive(
     Debug,
     Clone,
@@ -547,18 +551,66 @@ pub struct CrossSegmentEdgeId(pub usize);
 pub struct Coordinates {
     pub x: f32,
     pub y: f32,
+    /// Dimension identifier. 0 = default/home dimension.
+    pub dimension: u16,
 }
 
 impl Coordinates {
-    /// Creates new coordinates at the given position.
+    /// Creates new coordinates at the given position in the default dimension.
     pub fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
+        Self { x, y, dimension: 0 }
+    }
+
+    /// Creates new coordinates at the given position in a specific dimension.
+    pub fn with_dimension(x: f32, y: f32, dimension: u16) -> Self {
+        Self { x, y, dimension }
+    }
+
+    /// Returns true if both coordinates are in the same dimension.
+    pub fn same_dimension(&self, other: &Coordinates) -> bool {
+        self.dimension == other.dimension
     }
 
     /// Calculates Euclidean distance to another point.
-    pub fn distance_to(&self, other: &Coordinates) -> f32 {
+    ///
+    /// Returns `None` if the coordinates are in different dimensions,
+    /// since regular distance is undefined across dimensions.
+    pub fn distance_to(&self, other: &Coordinates) -> Option<f32> {
+        if !self.same_dimension(other) {
+            return None;
+        }
         let dx = self.x - other.x;
         let dy = self.y - other.y;
-        (dx * dx + dy * dy).sqrt()
+        Some((dx * dx + dy * dy).sqrt())
     }
+}
+
+// =============================================================================
+// Transport Mode
+// =============================================================================
+
+/// Transport mode for drone trips.
+///
+/// - **Regular**: Same-dimension only, linear energy cost based on distance.
+/// - **Warp**: Can cross dimensions (or expensive same-dimension shortcut), fixed energy cost.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub enum TransportMode {
+    /// Regular transport: same-dimension only, linear energy cost.
+    #[default]
+    Regular,
+    /// Warp transport: any dimension, fixed energy cost.
+    Warp,
 }
