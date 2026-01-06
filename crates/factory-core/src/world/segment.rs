@@ -1269,10 +1269,7 @@ impl Segment {
         let _span = trace_span!("process_router_timed_wakes").entered();
         let current_tick = self.current_tick;
 
-        // drain_due_routers returns routers due to wake
-        // Uses hybrid dispatch:
-        // - n < ROUTER_WAKE_LIST_THRESHOLD: O(n) SoA scan
-        // - n >= ROUTER_WAKE_LIST_THRESHOLD: O(k) wake wheel
+        // drain_due_routers returns routers due to wake using bitmap scan
         self.router_arrays.drain_due_routers(current_tick)
     }
 
