@@ -1,8 +1,15 @@
-//! Drone trip scheduling logic.
+//! Legacy drone trip scheduling logic for testing.
 //!
-//! Implements the hybrid pull/push scheduling algorithm:
+//! This module implements the hybrid pull/push scheduling algorithm using
+//! world-level StationArrays. Production code uses segment-local scheduling
+//! via `Segment::generate_logistics_requests`.
+//!
+//! These functions are preserved for unit testing the scheduling algorithm:
 //! 1. PULL phase: Demanders with available drones find closest suppliers
 //! 2. PUSH phase: Suppliers with push-enabled slots and available drones find closest demanders
+
+// Allow dead code since these functions are only used in tests
+#![allow(dead_code)]
 
 use crate::drone::flight::{DroneFlightState, FlightArrays};
 use crate::drone::network::{find_closest_demander, find_closest_supplier};
