@@ -106,6 +106,51 @@ impl SupplierCache {
         best.map(|(station_id, slot_id, capacity, _)| (station_id, slot_id, capacity))
     }
 
+    /// Find best supplier for item type, including cross-dimension suppliers for warp.
+    ///
+    /// Unlike `find_supplier`, this considers suppliers in ANY dimension.
+    /// - Same-dimension suppliers are preferred and sorted by distance.
+    /// - Cross-dimension suppliers are returned if no same-dimension supplier is found.
+    ///
+    /// This enables warp transport to work across dimensions.
+    ///
+    /// Note: This function does NOT check drone availability. The network's scheduling
+    /// logic determines whether PULL (demander dispatches) or PUSH (supplier dispatches)
+    /// is feasible based on who has drones available.
+    pub fn find_supplier_any_dimension(
+        &self,
+        item_type: ItemType,
+        min_qty: u32,
+        demander_coords: Coordinates,
+    ) -> Option<(GlobalStationId, StationSlotId, &CachedCapacity)> {
+        // First, try same-dimension suppliers (prefer regular transport)
+        if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords) {
+            return Some(result);
+        }
+
+        // No same-dimension supplier found, look for cross-dimension suppliers
+        let mut best: Option<(GlobalStationId, StationSlotId, &CachedCapacity)> = None;
+
+        for ((cached_item_type, station_id, slot_id), capacity) in &self.entries {
+            if *cached_item_type != item_type {
+                continue;
+            }
+            if capacity.available < min_qty {
+                continue;
+            }
+            // Must be cross-dimension (same-dimension already handled above)
+            if demander_coords.same_dimension(&capacity.coordinates) {
+                continue;
+            }
+            // Take first match (no meaningful distance ordering for cross-dimension)
+            if best.is_none() {
+                best = Some((*station_id, *slot_id, capacity));
+            }
+        }
+
+        best
+    }
+
     /// Find all suppliers for item type, sorted by distance to demander.
     ///
     /// Returns all suppliers that have at least `min_qty` items available,
@@ -558,5 +603,160 @@ mod tests {
 
         // Entry should be removed (saturated to 0)
         assert_eq!(cache.len(), 0);
+    }
+
+    /// Creates a CapacityUpdate with custom warp drone settings.
+    fn make_capacity_update_with_warp(
+        supplier: GlobalStationId,
+        slot_id: StationSlotId,
+        item_type: ItemType,
+        available: u32,
+        coordinates: Coordinates,
+        tick: Ticks,
+        available_warp_drones: u16,
+    ) -> CapacityUpdate {
+        CapacityUpdate {
+            supplier,
+            slot_id,
+            item_type,
+            available,
+            coordinates,
+            network_id: DroneNetworkId(0),
+            tick,
+            push_enabled: false,
+            available_drones: 0,
+            available_warp_drones,
+            available_energy: 1000,
+            drone_speed: 10.0,
+            warp_drone_speed: 5.0,
+            energy_per_distance: 1,
+            warp_energy_cost: 100,
+            warp_travel_ticks: 10,
+        }
+    }
+
+    #[test]
+    fn find_supplier_any_dimension_same_dimension_first() {
+        let mut cache = SupplierCache::new();
+
+        // Same dimension supplier (preferred)
+        let updates = vec![make_capacity_update_with_warp(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            0,
+            2, // warp drones
+        )];
+
+        cache.apply_updates(&updates, 0);
+
+        // Demander in same dimension should find it
+        let result =
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 0));
+        assert!(result.is_some());
+        let (station_id, _, _) = result.unwrap();
+        assert_eq!(station_id, make_station(0, 0));
+    }
+
+    #[test]
+    fn find_supplier_any_dimension_cross_dimension() {
+        let mut cache = SupplierCache::new();
+
+        // Supplier in dimension 0
+        let updates = vec![make_capacity_update_with_warp(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            0,
+            2, // warp drones
+        )];
+
+        cache.apply_updates(&updates, 0);
+
+        // Demander in dimension 1 should find cross-dimension supplier
+        let result =
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 1));
+        assert!(
+            result.is_some(),
+            "Should find cross-dimension supplier for warp"
+        );
+        let (station_id, _, _) = result.unwrap();
+        assert_eq!(station_id, make_station(0, 0));
+    }
+
+    #[test]
+    fn find_supplier_any_dimension_cross_dim_no_supplier_drones() {
+        let mut cache = SupplierCache::new();
+
+        // Supplier in dimension 0 with NO drones at all
+        // The cache should still return this - it's the network's job to decide
+        // whether PULL (demander dispatches) or PUSH (supplier dispatches) is viable.
+        let updates = vec![make_capacity_update_with_warp(
+            make_station(0, 0),
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            0,
+            0, // NO warp drones (but demander might have warp drones for PULL)
+        )];
+
+        cache.apply_updates(&updates, 0);
+
+        // Demander in dimension 1 SHOULD find supplier - drone check is not the cache's job
+        // The network determines if PULL/PUSH is feasible based on who has drones.
+        let result =
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 1));
+        assert!(
+            result.is_some(),
+            "Should find cross-dimension supplier (demander might have warp drones for PULL)"
+        );
+        let (station_id, _, _) = result.unwrap();
+        assert_eq!(station_id, make_station(0, 0));
+    }
+
+    #[test]
+    fn find_supplier_prefers_same_dimension() {
+        let mut cache = SupplierCache::new();
+
+        // Supplier in dimension 0 (same as demander)
+        // Supplier in dimension 1 (different from demander)
+        let updates = vec![
+            make_capacity_update_with_warp(
+                make_station(0, 0),
+                StationSlotId(0),
+                42,
+                100,
+                Coordinates::with_dimension(100.0, 0.0, 0), // dimension 0, far
+                0,
+                2,
+            ),
+            make_capacity_update_with_warp(
+                make_station(1, 0),
+                StationSlotId(0),
+                42,
+                100,
+                Coordinates::with_dimension(10.0, 0.0, 1), // dimension 1, close but different dim
+                0,
+                2,
+            ),
+        ];
+
+        cache.apply_updates(&updates, 0);
+
+        // Demander in dimension 0 should prefer same-dimension supplier even if farther
+        let result =
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 0));
+        assert!(result.is_some());
+        let (station_id, _, _) = result.unwrap();
+        assert_eq!(
+            station_id,
+            make_station(0, 0),
+            "Should prefer same-dimension supplier"
+        );
     }
 }

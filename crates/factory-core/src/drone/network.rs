@@ -191,9 +191,10 @@ impl DroneNetwork {
                 continue;
             }
 
-            // Find closest supplier with sufficient capacity (same dimension only for now)
-            // TODO: Add cross-dimension supplier search when warp is available
-            let supplier_match = self.supplier_cache.find_supplier(
+            // Find closest supplier with sufficient capacity.
+            // Uses find_supplier_any_dimension to include cross-dimension suppliers
+            // for warp transport when no same-dimension supplier is available.
+            let supplier_match = self.supplier_cache.find_supplier_any_dimension(
                 request.item_type,
                 request.quantity.min(request.min_batch),
                 request.demander_coords,

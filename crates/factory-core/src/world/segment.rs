@@ -785,11 +785,13 @@ impl Segment {
         let demand_info = self.collect_demand_slots_with_min_batch(station_id);
 
         for (slot_id, item_type, needed, min_batch) in demand_info {
-            // Use local cache as optimization to skip obviously-doomed requests
+            // Use local cache as optimization to skip obviously-doomed requests.
+            // Use find_supplier_any_dimension to include cross-dimension suppliers
+            // for warp transport when no same-dimension supplier is available.
             let has_potential_supplier = self
                 .drone_queues
                 .supplier_cache()
-                .find_supplier(item_type, 1, demander_coords)
+                .find_supplier_any_dimension(item_type, 1, demander_coords)
                 .is_some();
 
             if !has_potential_supplier {
