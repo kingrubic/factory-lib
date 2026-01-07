@@ -233,6 +233,47 @@ pub struct FastForwardResult {
     pub completed: Vec<FactoryId>,
 }
 
+// ============================================================================
+// Factory State (for rendering)
+// ============================================================================
+
+/// Combined factory state for rendering and UI display.
+///
+/// This struct provides a snapshot of factory execution state, useful for
+/// game engines to display progress bars, status indicators, etc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FactoryState {
+    /// Ticks remaining until current production cycle completes.
+    pub remaining_ticks: Ticks,
+    /// Total ticks for one complete production cycle.
+    pub ticks_per_cycle: Ticks,
+    /// Whether this factory is currently producing power (only meaningful for generators).
+    pub is_online: bool,
+}
+
+impl FactoryState {
+    /// Returns the production progress as a ratio in [0.0, 1.0].
+    ///
+    /// - `0.0` = cycle just started (or idle)
+    /// - `1.0` = cycle complete (ready to emit output)
+    #[inline]
+    pub fn progress(&self) -> f32 {
+        if self.ticks_per_cycle == 0 {
+            return 0.0;
+        }
+        if self.remaining_ticks == 0 {
+            return 1.0;
+        }
+        1.0 - (self.remaining_ticks as f32 / self.ticks_per_cycle as f32)
+    }
+
+    /// Returns true if the factory is mid-cycle (actively producing).
+    #[inline]
+    pub fn is_producing(&self) -> bool {
+        self.remaining_ticks > 0 && self.remaining_ticks < self.ticks_per_cycle
+    }
+}
+
 /// Sentinel value indicating no wake is scheduled.
 /// Using u64::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
 /// since no real tick will ever equal u64::MAX.
@@ -568,6 +609,44 @@ impl FactoryArrays {
     /// Returns the configuration for a factory.
     pub fn config(&self, id: FactoryId) -> Option<&FactoryConfig> {
         self.configs.get(id.idx())
+    }
+
+    // === State Accessors (for rendering) ===
+
+    /// Returns a combined view of factory state for rendering.
+    ///
+    /// Returns `None` if the factory ID is invalid (tombstoned or out of bounds).
+    pub fn state(&self, id: FactoryId) -> Option<FactoryState> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        Some(FactoryState {
+            remaining_ticks: self.remaining_ticks_in_cycle(id),
+            ticks_per_cycle: self.ticks_per_cycle(id),
+            is_online: self.is_online(id),
+        })
+    }
+
+    /// Returns the production progress for a factory as a ratio in [0.0, 1.0].
+    ///
+    /// - `0.0` = cycle just started (or idle)
+    /// - `1.0` = cycle complete (ready to emit output)
+    /// - `None` = factory ID is invalid
+    ///
+    /// Useful for rendering progress bars or animations.
+    pub fn progress(&self, id: FactoryId) -> Option<f32> {
+        self.state(id).map(|s| s.progress())
+    }
+
+    /// Returns an iterator over all alive (non-tombstoned) factory IDs.
+    ///
+    /// Use this for rendering or querying all active factories in a segment.
+    pub fn alive_factories(&self) -> impl Iterator<Item = FactoryId> + '_ {
+        (0..self.generations.len()).filter_map(|i| {
+            let generation = self.generations[i];
+            let id = FactoryId::new(i as u32, generation);
+            if self.is_alive.get(i) { Some(id) } else { None }
+        })
     }
 
     // === Buffer ID Accessors (for ConnectionBufferArrays) ===
@@ -2753,5 +2832,118 @@ mod tests {
         arrays.clear_scheduled_wake(fid1);
         arrays.wake(fid1, 100);
         assert_eq!(arrays.wake_at_tick(fid1), Some(100));
+    }
+
+    // =========================================================================
+    // state() and progress() tests
+    // =========================================================================
+
+    #[test]
+    fn state_returns_none_for_invalid_id() {
+        let arrays = FactoryArrays::new();
+        let invalid_id = FactoryId::new(999, 0);
+        assert!(arrays.state(invalid_id).is_none());
+        assert!(arrays.progress(invalid_id).is_none());
+    }
+
+    #[test]
+    fn state_returns_correct_values() {
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory_legacy(&mut arrays, 100);
+
+        // Set remaining ticks to simulate mid-cycle
+        arrays.set_remaining_ticks_in_cycle(fid, 25);
+
+        let state = arrays.state(fid).expect("state should exist");
+        assert_eq!(state.remaining_ticks, 25);
+        assert_eq!(state.ticks_per_cycle, 100);
+        assert!(!state.is_online); // Default is not online
+    }
+
+    #[test]
+    fn progress_returns_correct_ratio() {
+        let mut arrays = FactoryArrays::new();
+        let fid = sample_factory_legacy(&mut arrays, 100);
+
+        // At start (remaining = ticks_per_cycle), progress should be 0
+        arrays.set_remaining_ticks_in_cycle(fid, 100);
+        let progress = arrays.progress(fid).expect("progress should exist");
+        assert!((progress - 0.0).abs() < 0.001);
+
+        // At halfway (remaining = 50), progress should be 0.5
+        arrays.set_remaining_ticks_in_cycle(fid, 50);
+        let progress = arrays.progress(fid).expect("progress should exist");
+        assert!((progress - 0.5).abs() < 0.001);
+
+        // At complete (remaining = 0), progress should be 1.0
+        arrays.set_remaining_ticks_in_cycle(fid, 0);
+        let progress = arrays.progress(fid).expect("progress should exist");
+        assert!((progress - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn factory_state_is_producing() {
+        let state_idle = FactoryState {
+            remaining_ticks: 0,
+            ticks_per_cycle: 100,
+            is_online: false,
+        };
+        assert!(!state_idle.is_producing());
+
+        let state_mid_cycle = FactoryState {
+            remaining_ticks: 50,
+            ticks_per_cycle: 100,
+            is_online: false,
+        };
+        assert!(state_mid_cycle.is_producing());
+
+        let state_at_start = FactoryState {
+            remaining_ticks: 100,
+            ticks_per_cycle: 100,
+            is_online: false,
+        };
+        // At cycle start (remaining == total), not considered "producing" yet
+        assert!(!state_at_start.is_producing());
+    }
+
+    // =========================================================================
+    // alive_factories() tests
+    // =========================================================================
+
+    #[test]
+    fn alive_factories_empty() {
+        let arrays = FactoryArrays::new();
+        assert_eq!(arrays.alive_factories().count(), 0);
+    }
+
+    #[test]
+    fn alive_factories_returns_all_alive() {
+        let mut arrays = FactoryArrays::new();
+        let fid0 = sample_factory_legacy(&mut arrays, 10);
+        let fid1 = sample_factory_legacy(&mut arrays, 20);
+        let fid2 = sample_factory_legacy(&mut arrays, 30);
+
+        let alive: Vec<_> = arrays.alive_factories().collect();
+        assert_eq!(alive.len(), 3);
+        assert!(alive.contains(&fid0));
+        assert!(alive.contains(&fid1));
+        assert!(alive.contains(&fid2));
+    }
+
+    #[test]
+    fn alive_factories_excludes_removed() {
+        let mut arrays = FactoryArrays::new();
+        let fid0 = sample_factory_legacy(&mut arrays, 10);
+        let fid1 = sample_factory_legacy(&mut arrays, 20);
+        let fid2 = sample_factory_legacy(&mut arrays, 30);
+
+        // Remove the middle factory
+        arrays.remove(fid1);
+
+        let alive: Vec<_> = arrays.alive_factories().collect();
+        assert_eq!(alive.len(), 2);
+        assert!(alive.contains(&fid0));
+        assert!(!alive.contains(&fid1)); // Should be excluded
+        assert!(alive.contains(&fid2));
     }
 }

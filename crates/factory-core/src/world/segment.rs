@@ -377,6 +377,40 @@ impl Segment {
         &mut self.belts
     }
 
+    // =========================================================================
+    // Entity Counts and Iterators (for rendering)
+    // =========================================================================
+
+    /// Returns the number of alive (non-tombstoned) belts.
+    pub fn belt_count(&self) -> usize {
+        self.belt_sleep_arrays.alive_count()
+    }
+
+    /// Returns the number of storages in this segment.
+    pub fn storage_count(&self) -> usize {
+        self.storages.len()
+    }
+
+    /// Returns the number of alive (non-tombstoned) routers.
+    pub fn router_count(&self) -> usize {
+        self.router_arrays.alive_count()
+    }
+
+    /// Returns an iterator over alive (non-tombstoned) belt IDs and references.
+    ///
+    /// Use this for rendering or querying all active belts in a segment.
+    pub fn alive_belts(&self) -> impl Iterator<Item = (BeltId, &Belt)> + '_ {
+        self.belts.iter().enumerate().filter_map(|(i, belt)| {
+            let generation = self.belt_sleep_arrays.generation(i);
+            let id = BeltId::new(i as u32, generation);
+            if self.belt_sleep_arrays.is_valid(id) {
+                Some((id, belt))
+            } else {
+                None
+            }
+        })
+    }
+
     /// Returns this segment's ID.
     pub fn id(&self) -> SegmentId {
         self.id

@@ -162,7 +162,7 @@
 use crate::logistics::MultiStack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::utils::PackedBitmap;
-use factory_types::{BeltId, ITEM_SIZE, Ticks};
+use factory_types::{BeltId, ITEM_SIZE, ItemType, Ticks};
 use std::collections::VecDeque;
 
 // ============================================================================
@@ -334,6 +334,26 @@ impl PartialEq for BeltItem {
             && self.next_item_dist == other.next_item_dist
             && self.group_size == other.group_size
     }
+}
+
+// ============================================================================
+// Belt Item Position (for rendering)
+// ============================================================================
+
+/// Position information for a belt item, suitable for rendering.
+///
+/// Contains the item type, count, and absolute distance from the belt front,
+/// allowing game engines to interpolate world positions based on belt geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeltItemPosition {
+    /// Item type identifier.
+    pub item_type: ItemType,
+    /// Number of items in this stack.
+    pub item_count: u16,
+    /// Distance from the front of the belt (0 = at front, ready for output).
+    pub distance_from_front: u32,
+    /// Number of identical stacks that follow contiguously (for batch rendering).
+    pub multiplicity: u32,
 }
 
 /// Models a Satisfactory-style conveyor belt that primarily supports pushing items on the back
@@ -1107,6 +1127,40 @@ impl Belt {
         self.items
             .iter()
             .map(|item| (&item.stack, item.next_item_dist, item.group_size))
+    }
+
+    /// Returns an iterator over item positions for rendering.
+    ///
+    /// Each `BeltItemPosition` contains the absolute distance from the belt front,
+    /// allowing game engines to interpolate world positions based on belt geometry.
+    ///
+    /// Items are yielded from front to back (in output order).
+    ///
+    /// # Example
+    /// ```ignore
+    /// for pos in belt.item_positions() {
+    ///     // Convert distance to normalized position [0.0, 1.0]
+    ///     let t = 1.0 - (pos.distance_from_front as f32 / belt.length() as f32);
+    ///     let world_pos = belt_path.interpolate(t);
+    ///     render_item(pos.item_type, world_pos);
+    /// }
+    /// ```
+    pub fn item_positions(&self) -> impl Iterator<Item = BeltItemPosition> + '_ {
+        let mut distance_from_front = self.empty_space_front;
+        self.items.iter().map(move |item| {
+            let pos = BeltItemPosition {
+                item_type: item.stack.item_type,
+                item_count: item.stack.item_count,
+                distance_from_front,
+                multiplicity: item.stack.multiplicity,
+            };
+            // Advance distance: item occupies (multiplicity * ITEM_SIZE), then gap to next
+            distance_from_front += item.stack.multiplicity * ITEM_SIZE;
+            if let Some(gap) = item.next_item_dist {
+                distance_from_front += gap;
+            }
+            pos
+        })
     }
 
     /// Creates a belt with pre-populated state. Used for deserialization.
@@ -2018,6 +2072,85 @@ mod tests {
         // Also verify no items were transferred
         assert_eq!(output.buffered_item_count(), 0);
     }
+
+    // =========================================================================
+    // item_positions() tests
+    // =========================================================================
+
+    #[test]
+    fn item_positions_empty_belt() {
+        let belt = belt_with_slots(10, ITEM_SIZE);
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert!(positions.is_empty());
+    }
+
+    #[test]
+    fn item_positions_single_item_at_front() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        belt.add_item(sample_stack(1));
+        // Run until item reaches front
+        for _ in 0..5 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].item_type, 1);
+        assert_eq!(positions[0].distance_from_front, 0); // At front
+        assert_eq!(positions[0].multiplicity, 1);
+    }
+
+    #[test]
+    fn item_positions_single_item_mid_belt() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        belt.add_item(sample_stack(42));
+        // Run for 2 ticks - item moves 2 slots from back
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected());
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].item_type, 42);
+        // After 2 ticks, item should be 2 slots from front (3 slots from back)
+        assert_eq!(positions[0].distance_from_front, slot_distance(2));
+    }
+
+    #[test]
+    fn item_positions_multiple_items() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        belt.add_item(sample_stack(1));
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected()); // Gap of 2 slots
+        belt.add_item(sample_stack(2));
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 2);
+
+        // First item (closer to front)
+        assert_eq!(positions[0].item_type, 1);
+
+        // Second item (closer to back)
+        assert_eq!(positions[1].item_type, 2);
+
+        // Second item should be further from front than first
+        assert!(positions[1].distance_from_front > positions[0].distance_from_front);
+    }
+
+    #[test]
+    fn item_positions_with_multiplicity() {
+        // Create a belt with a pre-existing item that has multiplicity > 1
+        let belt = Belt::with_state(
+            slot_distance(5), // 5 slots
+            ITEM_SIZE,
+            0,                // empty_space_front = 0 (item at front)
+            slot_distance(3), // empty_space_back
+            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 1)], // multiplicity = 2
+        );
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].item_type, 1);
+        assert_eq!(positions[0].multiplicity, 2);
+        assert_eq!(positions[0].distance_from_front, 0);
+    }
 }
 
 // =============================================================================
@@ -2124,6 +2257,14 @@ impl BeltSleepArrays {
     #[inline]
     pub fn alive_count(&self) -> usize {
         self.len().saturating_sub(self.dead_count)
+    }
+
+    /// Returns the generation for a belt slot by index.
+    ///
+    /// Used for constructing valid BeltIds when iterating.
+    #[inline]
+    pub fn generation(&self, idx: usize) -> u32 {
+        self.generations.get(idx).copied().unwrap_or(0)
     }
 
     /// Returns the wake_at_tick for a belt.
