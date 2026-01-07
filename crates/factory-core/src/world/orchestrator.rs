@@ -6,7 +6,7 @@
 use crate::drone::DroneNetwork;
 use crate::execution::{CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool};
 use crate::power::{PowerNetwork, PowerNetworkId};
-use factory_types::{DroneNetworkId, SegmentId, Ticks};
+use factory_types::{DroneNetworkId, ItemType, SegmentId, Ticks};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
 
@@ -138,6 +138,35 @@ impl World {
             .get(network_id.0)
             .map(|n| n.read().unwrap().satisfaction())
             .unwrap_or(crate::power::POWER_SCALE)
+    }
+
+    /// Returns the total item count in a storage.
+    ///
+    /// Convenience method to avoid verbose lock chains in tests.
+    pub fn storage_item_count(&self, segment_id: SegmentId, storage_idx: usize) -> Option<u32> {
+        self.segment(segment_id)?
+            .lock()
+            .ok()?
+            .storages()
+            .get(storage_idx)
+            .map(|s| s.total_item_count())
+    }
+
+    /// Returns the item count for a specific type in a storage.
+    ///
+    /// Convenience method to avoid verbose lock chains in tests.
+    pub fn storage_item_count_by_type(
+        &self,
+        segment_id: SegmentId,
+        storage_idx: usize,
+        item_type: ItemType,
+    ) -> Option<u32> {
+        self.segment(segment_id)?
+            .lock()
+            .ok()?
+            .storages()
+            .get(storage_idx)
+            .map(|s| s.item_count(item_type))
     }
 
     /// Returns the count of cross-segment edges with pending items.

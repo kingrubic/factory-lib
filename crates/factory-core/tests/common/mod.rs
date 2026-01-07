@@ -7,5 +7,7 @@
 #![allow(unused_imports)]
 
 mod assertions;
+mod segments;
 
 pub use assertions::*;
+pub use segments::*;

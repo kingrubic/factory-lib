@@ -1,0 +1,69 @@
+//! Shared segment builders for integration tests.
+//!
+//! Common segment configurations used across test files.
+
+use factory_core::power::PowerNetworkId;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::segment::Segment;
+use factory_types::{Energy, ItemType, Ticks};
+
+/// Builds a production chain segment with two sources feeding two processors.
+///
+/// Layout:
+/// - Factory 0 (Source A): 2 outputs -> C1 input 0, C2 input 0
+/// - Factory 1 (Source B): 2 outputs -> C1 input 1, C2 input 1
+/// - Factory 2 (Processor C1): 2 inputs -> 1 output -> Storage
+/// - Factory 3 (Processor C2): 2 inputs -> 1 output -> Storage
+/// - Storage 0: Collects output from both processors
+pub fn build_dual_source_dual_processor_segment(
+    item_a: ItemType,
+    item_b: ItemType,
+    item_c: ItemType,
+    cycle_ticks: Ticks,
+    energy_per_tick: Energy,
+    network_id: PowerNetworkId,
+) -> Segment {
+    SegmentBuilder::new()
+        // Factory 0: Source A (outputs to C1 and C2)
+        .factory(
+            FactoryBuilder::source(item_a, 2, cycle_ticks)
+                .with_output_connections(2)
+                .with_power(energy_per_tick, network_id),
+        )
+        // Factory 1: Source B (outputs to C1 and C2)
+        .factory(
+            FactoryBuilder::source(item_b, 2, cycle_ticks)
+                .with_output_connections(2)
+                .with_power(energy_per_tick, network_id),
+        )
+        // Factory 2: Processor C1 (A + B -> C)
+        .factory(
+            FactoryBuilder::processor(
+                vec![(item_a, 1), (item_b, 1)],
+                vec![(item_c, 1)],
+                cycle_ticks,
+            )
+            .with_power(energy_per_tick, network_id),
+        )
+        // Factory 3: Processor C2 (A + B -> C)
+        .factory(
+            FactoryBuilder::processor(
+                vec![(item_a, 1), (item_b, 1)],
+                vec![(item_c, 1)],
+                cycle_ticks,
+            )
+            .with_power(energy_per_tick, network_id),
+        )
+        // Storage for output
+        .storage(1000)
+        // Connections: Source A -> C1, C2
+        .connect_factories(0, 0, 2, 0) // A out 0 -> C1 in 0
+        .connect_factories(0, 1, 3, 0) // A out 1 -> C2 in 0
+        // Connections: Source B -> C1, C2
+        .connect_factories(1, 0, 2, 1) // B out 0 -> C1 in 1
+        .connect_factories(1, 1, 3, 1) // B out 1 -> C2 in 1
+        // Connections: Processors -> Storage
+        .connect_factory_to_storage(2, 0)
+        .connect_factory_to_storage(3, 0)
+        .build()
+}

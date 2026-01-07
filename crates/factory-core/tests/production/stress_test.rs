@@ -32,15 +32,15 @@ use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
     Belt, BeltId, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
-use factory_core::power::PowerNetwork;
-use factory_core::production::factory::FactoryConfig;
+use factory_core::power::{PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryId};
+use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
 use factory_core::world::segment::{Segment, StorageId};
-use factory_types::{ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
+use factory_types::{ITEM_SIZE, ItemType, SegmentId, Ticks};
 
 // Configuration constants
 const NUM_PRODUCERS: usize = 50;
@@ -52,84 +52,52 @@ const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: u32 = ITEM_SIZE * 30;
 
 /// Creates a producer factory that requires no inputs and produces one output type.
-fn create_producer(
+fn add_producer(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: 1,
-            }],
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id: Some(network_id),
-            power_output_per_tick: None,
-        },
-        PRODUCER_CYCLE_TICKS,
-    )
+    let config = FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
+        .with_power(ENERGY_PER_TICK, network_id)
+        .to_config();
+    arrays.add_from_config(config, PRODUCER_CYCLE_TICKS)
 }
 
 /// Creates a processor factory with one input and one output (linear pipeline).
-fn create_linear_processor(
+fn add_linear_processor(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
     output_type: ItemType,
     cycle_ticks: Ticks,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: input_type,
-                quantity: 1,
-            }],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: 1,
-            }],
-            energy_per_tick: ENERGY_PER_TICK,
-            network_id: Some(network_id),
-            power_output_per_tick: None,
-        },
-        cycle_ticks,
-    )
+    let config =
+        FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
+            .with_power(ENERGY_PER_TICK, network_id)
+            .to_config();
+    arrays.add_from_config(config, cycle_ticks)
 }
 
 /// Creates a multi-input processor factory.
-fn create_multi_input_processor(
+fn add_multi_input_processor(
     arrays: &mut FactoryArrays,
     input_types: &[ItemType],
     input_quantities: &[u32],
     output_type: ItemType,
     output_quantity: u32,
     cycle_ticks: Ticks,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryId {
-    let input_requirements: Vec<ItemBatch> = input_types
+    let inputs: Vec<(ItemType, u32)> = input_types
         .iter()
         .zip(input_quantities.iter())
-        .map(|(&item_type, &quantity)| ItemBatch {
-            item_type,
-            quantity,
-        })
+        .map(|(&t, &q)| (t, q))
         .collect();
-
-    arrays.add_from_config(
-        FactoryConfig {
-            input_requirements,
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: output_quantity,
-            }],
-            energy_per_tick: ENERGY_PER_TICK * 2,
-            network_id: Some(network_id),
-            power_output_per_tick: None,
-        },
-        cycle_ticks,
-    )
+    let config =
+        FactoryBuilder::processor(inputs, vec![(output_type, output_quantity)], cycle_ticks)
+            .with_power(ENERGY_PER_TICK * 2, network_id)
+            .to_config();
+    arrays.add_from_config(config, cycle_ticks)
 }
 
 /// Builds a segment with parallel linear pipelines (one per item type).
@@ -155,7 +123,7 @@ fn build_linear_pipeline_segment(
     for pipeline_idx in 0..NUM_PRODUCERS {
         // Layer 0: Producer (no input, one output)
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
-        let _producer_id = create_producer(&mut factory_arrays, layer0_item, network_id);
+        let _producer_id = add_producer(&mut factory_arrays, layer0_item, network_id);
         let producer_output = pool.allocate_output_item(50, 1, None);
         factory_output_buffers.push(producer_output);
         factory_input_buffers.push(None); // Producers have no inputs
@@ -164,7 +132,7 @@ fn build_linear_pipeline_segment(
         for layer in 1..=NUM_LAYERS {
             let input_item = layer0_item + (layer - 1) as ItemType;
             let output_item = layer0_item + layer as ItemType;
-            let _processor_id = create_linear_processor(
+            let _processor_id = add_linear_processor(
                 &mut factory_arrays,
                 input_item,
                 output_item,
@@ -292,7 +260,7 @@ fn build_merging_segment(
     for i in 0..NUM_PRODUCERS {
         let seg1_input_item = 10000 + (i * 100 + NUM_LAYERS) as ItemType;
         let seg2_input_item = 20000 + (i * 100 + NUM_LAYERS) as ItemType;
-        let _merger_id = create_multi_input_processor(
+        let _merger_id = add_multi_input_processor(
             &mut factory_arrays,
             &[seg1_input_item, seg2_input_item], // Different types from each segment
             &[1, 1],
@@ -316,7 +284,7 @@ fn build_merging_segment(
             .map(|j| merger_item_base + (i * 10 + j) as ItemType)
             .collect();
         let input_quantities = vec![1; 10]; // 1 of each input (fast throughput)
-        let _reduction_id = create_multi_input_processor(
+        let _reduction_id = add_multi_input_processor(
             &mut factory_arrays,
             &inputs,
             &input_quantities,
@@ -339,7 +307,7 @@ fn build_merging_segment(
         .map(|i| reduction_item_base + i as ItemType)
         .collect();
     let final_output = 50000 as ItemType;
-    let _final_id = create_multi_input_processor(
+    let _final_id = add_multi_input_processor(
         &mut factory_arrays,
         &final_inputs,
         &[1; 5],

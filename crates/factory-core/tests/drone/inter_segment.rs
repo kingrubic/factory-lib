@@ -11,9 +11,9 @@ use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
     Belt, BeltId, BufferRef, ConnectionBufferArrays, RouterArrays, Storage,
 };
-use factory_core::power::{POWER_SCALE, PowerNetwork};
-use factory_core::production::factory::FactoryConfig;
+use factory_core::power::{POWER_SCALE, PowerNetwork, PowerNetworkId};
 use factory_core::production::{FactoryArrays, FactoryId};
+use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
@@ -21,7 +21,7 @@ use factory_core::world::graph::{
 use factory_core::world::segment::Segment;
 use factory_types::StorageId;
 use factory_types::{
-    Coordinates, DroneNetworkId, ITEM_SIZE, ItemBatch, ItemType, SegmentId, SegmentLocalStationId,
+    Coordinates, DroneNetworkId, ITEM_SIZE, ItemType, SegmentId, SegmentLocalStationId,
     StationSlotId, Ticks,
 };
 
@@ -37,62 +37,39 @@ const ITEM_F: ItemType = 6;
 const CYCLE_TICKS: Ticks = 5;
 const ENERGY_PER_TICK: u64 = 100;
 
-/// Creates a source factory with one output.
-fn source_factory(
+/// Creates a source factory with one output using FactoryBuilder.
+fn add_source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u32,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity,
-            }],
-            energy_per_tick,
-            network_id: Some(network_id),
-            power_output_per_tick: None,
-        },
-        cycle_ticks,
-    )
+    let config = FactoryBuilder::source(output_type, quantity, cycle_ticks)
+        .with_power(energy_per_tick, network_id)
+        .to_config();
+    arrays.add_from_config(config, cycle_ticks)
 }
 
-/// Creates a dual-input processor factory.
-fn processor_factory(
+/// Creates a dual-input processor factory using FactoryBuilder.
+fn add_processor_factory(
     arrays: &mut FactoryArrays,
     input1_type: ItemType,
     input2_type: ItemType,
     output_type: ItemType,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            input_requirements: vec![
-                ItemBatch {
-                    item_type: input1_type,
-                    quantity: 1,
-                },
-                ItemBatch {
-                    item_type: input2_type,
-                    quantity: 1,
-                },
-            ],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: 1,
-            }],
-            energy_per_tick,
-            network_id: Some(network_id),
-            power_output_per_tick: None,
-        },
+    let config = FactoryBuilder::processor(
+        vec![(input1_type, 1), (input2_type, 1)],
+        vec![(output_type, 1)],
         cycle_ticks,
     )
+    .with_power(energy_per_tick, network_id)
+    .to_config();
+    arrays.add_from_config(config, cycle_ticks)
 }
 
 /// Creates a power network for a single segment's factories and drones.
@@ -115,7 +92,7 @@ fn build_producer_segment_with_supplier(
     let mut factory_arrays = FactoryArrays::new();
 
     // Factory 0: Source for input1
-    let factory_0 = source_factory(
+    let factory_0 = add_source_factory(
         &mut factory_arrays,
         input1,
         1,
@@ -125,7 +102,7 @@ fn build_producer_segment_with_supplier(
     );
 
     // Factory 1: Source for input2
-    let factory_1 = source_factory(
+    let factory_1 = add_source_factory(
         &mut factory_arrays,
         input2,
         1,
@@ -135,7 +112,7 @@ fn build_producer_segment_with_supplier(
     );
 
     // Factory 2: Processor
-    let factory_2 = processor_factory(
+    let factory_2 = add_processor_factory(
         &mut factory_arrays,
         input1,
         input2,

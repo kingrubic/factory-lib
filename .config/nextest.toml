@@ -14,6 +14,11 @@ retries = 0
 # Default timeout for tests (terminate after 2 seconds)
 slow-timeout = { period = "2s", terminate-after = 1 }
 
+# Stress tests need longer timeout
+[[profile.default.overrides]]
+filter = "test(stress_test)"
+slow-timeout = { period = "8s", terminate-after = 1 }
+
 [profile.ci]
 # CI profile: don't fail fast so we see all failures
 fail-fast = false
