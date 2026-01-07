@@ -149,18 +149,14 @@ mod tests {
             StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)]).with_drones(5);
         let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
         // Add some items to supply
-        if let Some(state) = stations.slot_state_mut(id1, StationSlotId(0)) {
-            state.item_count = 50;
-        }
+        stations.slot_states_mut().set_item_count(id1.0, 0, 50);
 
         // Station 2 at (10, 0) - supplier for item type 1 (distance 10 from origin, closer!)
         let config2 =
             StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)]).with_drones(5);
         let id2 = stations.add(config2, Coordinates::new(10.0, 0.0), DroneNetworkId(0));
         // Add some items to supply
-        if let Some(state) = stations.slot_state_mut(id2, StationSlotId(0)) {
-            state.item_count = 30;
-        }
+        stations.slot_states_mut().set_item_count(id2.0, 0, 30);
 
         stations
     }
@@ -189,9 +185,7 @@ mod tests {
         let mut stations = setup_test_stations();
 
         // Reduce station 2's supply to below min_quantity
-        if let Some(state) = stations.slot_state_mut(StationId(2), StationSlotId(0)) {
-            state.item_count = 5;
-        }
+        stations.slot_states_mut().set_item_count(2, 0, 5);
 
         // Now with min_quantity=10, should find station 1 instead
         let result = find_closest_supplier(
@@ -215,9 +209,7 @@ mod tests {
         let config0 =
             StationConfig::new(vec![StationSlotConfig::supply(1, 100, true)]).with_drones(5);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
-        if let Some(state) = stations.slot_state_mut(id0, StationSlotId(0)) {
-            state.item_count = 50;
-        }
+        stations.slot_states_mut().set_item_count(id0.0, 0, 50);
 
         // Station 1 - demander far away
         let config1 = StationConfig::new(vec![StationSlotConfig::demand(1, 100)]).with_drones(5);
