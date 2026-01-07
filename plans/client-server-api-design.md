@@ -11,11 +11,11 @@ The server should use this API for all updates and interactions to the state. Th
 |----------|--------|
 | Thread Pool | Keep internal pool, expose configuration |
 | Stable IDs | Already implemented via generation counters |
-| Power Poles | Client-side or 3rd party defined logic |
 | Mutation Authority | Server-only (clients send requests, server validates/applies) |
 | Change Sync | Delta/event messages (mutation operations replayed on clients) |
+| 3rd-Party State | **Unified Protocol** - opaque metadata fields in all messages |
 
-Power poles require extra state to be maintained on the server for sync. We should plan how to integrate into our own core sync. The design should be aware that we will need to handle syncronizing and broadcating updates to other shared state that we do not manage. (Or defer that to the caller, but then we need to have our syncrhronization integrate with the caller.)
+Power poles and other game-specific state (positions, visuals, decorations) are handled via opaque metadata fields that travel alongside core protocol messages. The core protocol is aware of these fields but treats them as `Vec<u8>` - the game layer encodes/decodes them.
 
 ## Current API Summary
 
@@ -120,12 +120,15 @@ pub enum MutationOp {
 Server → client after applying mutations:
 
 ```rust
-// Successful mutation result
+// Successful mutation result (sent to requesting client + broadcast to observers)
 pub struct MutationApplied {
     pub request_id: RequestId,
     pub tick: Ticks,                           // Tick when applied
     pub id_mappings: IdMappings,               // Pending → actual ID resolution
     pub item_loss: Option<ItemLossReport>,
+
+    // Passthrough from MutationRequest - game layer uses to associate metadata with IDs
+    pub operation_metadata: Vec<Option<Vec<u8>>>,
 }
 
 pub struct IdMappings {
@@ -144,14 +147,24 @@ pub struct MutationRejected {
 
 ### Broadcast Delta Messages
 
-For non-requesting clients who observe changes:
+For non-requesting clients who observe changes, we reuse `MutationApplied`:
 
 ```rust
-// Broadcast to all clients observing this segment
-pub struct SegmentDelta {
+// MutationApplied is broadcast to ALL clients observing the segment, not just the requester.
+// This ensures all clients receive the same message with the same metadata.
+// Observers use id_mappings to understand what was created + operation_metadata
+// to decode game-layer data (positions, visuals, etc.)
+```
+
+For cases where the server needs to push changes not triggered by a client mutation (e.g., admin commands, scripted events):
+
+```rust
+// Server-initiated changes (no request_id)
+pub struct ServerMutation {
     pub segment_id: SegmentId,
     pub tick: Ticks,
     pub operations: Vec<AppliedOp>,
+    pub operation_metadata: Vec<Option<Vec<u8>>>,
 }
 
 pub enum AppliedOp {
@@ -324,8 +337,12 @@ pub struct ServerTick {
     pub shared_power_satisfactions: Vec<(PowerNetworkId, u64)>,
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
 
-    // NEW: Cross-segment edge item arrivals
+    // Cross-segment edge item arrivals
     pub edge_arrivals: Vec<EdgeArrival>,
+
+    // Game-layer state delta (opaque to core)
+    // Contains: power pole updates, decoration changes, player state, etc.
+    pub game_state_delta: Vec<u8>,
 }
 
 pub struct EdgeArrival {
@@ -472,71 +489,23 @@ pub struct PowerPoleAdded {
 3. Game broadcasts `PowerPoleAdded` alongside core's network change
 4. All clients update both core state and game state atomically
 
-### Sync Architecture Options
+### Unified Protocol Architecture
 
-**Option A: Unified Protocol (Recommended)**
+All protocol messages include opaque metadata fields for game-layer data:
 
-Single message combines core + game data:
+| Message | Direction | Metadata Field |
+|---------|-----------|----------------|
+| `MutationRequest` | Client → Server | `operation_metadata: Vec<Option<Vec<u8>>>` |
+| `MutationApplied` | Server → All Clients | `operation_metadata: Vec<Option<Vec<u8>>>` (passthrough) |
+| `ServerMutation` | Server → All Clients | `operation_metadata: Vec<Option<Vec<u8>>>` |
+| `ServerTick` | Server → All Clients | `game_state_delta: Vec<u8>` |
 
-```rust
-pub struct ServerTick {
-    // Core data (factory-protocol)
-    pub tick: Ticks,
-    pub shared_power_satisfactions: Vec<(PowerNetworkId, u64)>,
-    pub incoming_drone_flights: Vec<DroneFlightSchedule>,
-    pub edge_arrivals: Vec<EdgeArrival>,
+**Why unified protocol?**
+- **Atomic sync**: Core and game state changes arrive in single message, no ordering bugs
+- **Simple client code**: One message handler, one deserialization path
+- **Passthrough semantics**: Server doesn't need to understand game metadata, just forward it
 
-    // Game data (opaque to core, defined by game layer)
-    pub game_state_delta: Vec<u8>,
-}
-```
-
-- Pro: Atomic sync, no coordination bugs
-- Con: Core protocol aware of extension field (even if opaque)
-
-**Option B: Parallel Channels**
-
-Separate QUIC streams for core vs game state:
-
-```
-Client ──► Stream 0: CoreMutationRequest ──► Server
-       ──► Stream 1: GameStateRequest   ──►
-
-Server ──► Stream 0: ServerTick         ──► Client
-       ──► Stream 1: GameStateUpdate    ──►
-```
-
-- Pro: Clean separation, core stays pure
-- Con: Must coordinate ordering, potential desync
-
-**Option C: Wrapper Server**
-
-Game server embeds factory-server, intercepts all messages:
-
-```rust
-struct GameServer {
-    core: FactoryServer,
-    game_state: GameWorld,
-}
-
-impl GameServer {
-    fn handle_request(&mut self, req: GameRequest) {
-        match req {
-            GameRequest::Mutation(m) => {
-                let result = self.core.apply_mutation(&m.core);
-                self.game_state.apply_metadata(&m.metadata, &result);
-                self.broadcast_combined(result, m.metadata);
-            }
-            GameRequest::PlacePowerPole(p) => {
-                // Game-only logic
-            }
-        }
-    }
-}
-```
-
-- Pro: Full control, can add game logic freely
-- Con: More integration code
+**Trade-off accepted**: Core protocol "knows about" extension fields, but treats them as opaque bytes. This is intentional coupling for the benefit of atomic delivery.
 
 ### Example: Factory Placement Flow
 
@@ -678,5 +647,109 @@ pub struct FactoryId {
 1. **Optimistic mutations**: Should client apply mutations locally before server ack?
 2. **Observer segments**: Can clients observe (read-only) segments they don't own?
 3. **Reconnection**: How to resync state after disconnect (full snapshot vs delta replay)?
-4. **Extension system**: Should we support caller-defined state, or keep sync minimal?
-5. **Minimum edge latency**: What's the right threshold for cross-segment belt speed?
+4. **Minimum edge latency**: What's the right threshold for cross-segment belt speed?
+5. **Game metadata schema**: Should we define a common schema for positions/visuals, or leave fully opaque?
+
+---
+
+## Protocol Message Summary
+
+Quick reference for all protocol messages with their complete structure:
+
+### Client → Server
+
+```rust
+// Initial connection
+pub struct ClientHello {
+    pub requested_home_segment: SegmentId,
+    pub protocol_version: u32,
+}
+
+// Topology change request
+pub struct MutationRequest {
+    pub request_id: RequestId,
+    pub segment_id: SegmentId,
+    pub operations: Vec<MutationOp>,
+    pub operation_metadata: Vec<Option<Vec<u8>>>,  // Game-layer data (positions, etc.)
+}
+
+// Tick acknowledgment (lockstep)
+pub struct ClientTickAck {
+    pub tick: Ticks,
+}
+```
+
+### Server → Client
+
+```rust
+// Connection response
+pub struct ServerWelcome {
+    pub assigned_segments: Vec<SegmentId>,
+    pub initial_tick: Ticks,
+    pub initial_snapshots: Vec<SegmentSnapshot>,        // Full state for assigned segments
+    pub game_state_snapshot: Vec<u8>,                   // Game-layer initial state
+}
+
+// Per-tick sync (sent before clients run their tick)
+pub struct ServerTick {
+    pub tick: Ticks,
+    pub shared_power_satisfactions: Vec<(PowerNetworkId, u64)>,
+    pub incoming_drone_flights: Vec<DroneFlightSchedule>,
+    pub edge_arrivals: Vec<EdgeArrival>,
+    pub game_state_delta: Vec<u8>,                      // Game-layer per-tick updates
+}
+
+// Mutation success (broadcast to all observers)
+pub struct MutationApplied {
+    pub request_id: RequestId,
+    pub tick: Ticks,
+    pub id_mappings: IdMappings,
+    pub item_loss: Option<ItemLossReport>,
+    pub operation_metadata: Vec<Option<Vec<u8>>>,       // Passthrough from request
+}
+
+// Mutation failure (sent only to requester)
+pub struct MutationRejected {
+    pub request_id: RequestId,
+    pub error: MutationErrorKind,
+}
+
+// Server-initiated changes (admin commands, scripts)
+pub struct ServerMutation {
+    pub segment_id: SegmentId,
+    pub tick: Ticks,
+    pub operations: Vec<AppliedOp>,
+    pub operation_metadata: Vec<Option<Vec<u8>>>,
+}
+```
+
+### Message Flow Diagram
+
+```
+Client A                        Server                        Client B
+   │                              │                              │
+   │─── ClientHello ─────────────►│                              │
+   │◄── ServerWelcome ────────────│                              │
+   │                              │                              │
+   │                              │◄── ClientHello ──────────────│
+   │                              │─── ServerWelcome ───────────►│
+   │                              │                              │
+   ├──────────────── TICK LOOP ───┼──────────────────────────────┤
+   │                              │                              │
+   │◄── ServerTick ───────────────│─── ServerTick ──────────────►│
+   │    (power, drones, edges,    │    (power, drones, edges,    │
+   │     game_state_delta)        │     game_state_delta)        │
+   │                              │                              │
+   │    [run local simulation]    │                              │    [run local simulation]
+   │                              │                              │
+   │─── ClientTickAck ───────────►│◄── ClientTickAck ────────────│
+   │                              │                              │
+   │─── MutationRequest ─────────►│                              │
+   │    (ops + metadata)          │                              │
+   │                              │    [apply mutation]          │
+   │                              │                              │
+   │◄── MutationApplied ──────────│─── MutationApplied ─────────►│
+   │    (ids + metadata)          │    (ids + metadata)          │
+   │                              │                              │
+   └──────────────────────────────┴──────────────────────────────┘
+```
