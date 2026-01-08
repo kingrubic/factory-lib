@@ -57,7 +57,7 @@ impl World {
             demand_requests: Vec::new(),
             dispatch_failures: Vec::new(),
         };
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
             collected.capacity.extend(
                 segment
@@ -150,7 +150,7 @@ impl World {
 
         // Push network outputs to segment write buffers
         for (segment_id, pickup) in outputs.pickups {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+            if let Some(segment_arc) = self.segments.get(&segment_id) {
                 segment_arc
                     .lock()
                     .unwrap()
@@ -160,7 +160,7 @@ impl World {
             }
         }
         for (segment_id, cargo) in outputs.cargo {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+            if let Some(segment_arc) = self.segments.get(&segment_id) {
                 segment_arc
                     .lock()
                     .unwrap()
@@ -170,7 +170,7 @@ impl World {
             }
         }
         for (segment_id, drone_return) in outputs.returns {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+            if let Some(segment_arc) = self.segments.get(&segment_id) {
                 segment_arc
                     .lock()
                     .unwrap()
@@ -181,7 +181,7 @@ impl World {
         }
         // Route dispatch notifications to dispatcher segments
         for (segment_id, dispatch) in outputs.dispatches {
-            if let Some(segment_arc) = self.segments.get(segment_id.0) {
+            if let Some(segment_arc) = self.segments.get(&segment_id) {
                 segment_arc
                     .lock()
                     .unwrap()
@@ -193,7 +193,7 @@ impl World {
 
         // Collect all capacity updates that were broadcast this tick
         let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             all_capacity_updates.extend(
                 segment_arc
                     .lock()
@@ -206,7 +206,7 @@ impl World {
 
         // Broadcast capacity to all segment caches
         let current_tick = self.current_tick;
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             segment_arc
                 .lock()
                 .unwrap()
@@ -217,7 +217,7 @@ impl World {
         }
 
         // Swap all buffers for next tick's processing
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             segment_arc
                 .lock()
                 .unwrap()

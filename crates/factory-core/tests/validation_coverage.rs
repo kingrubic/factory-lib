@@ -7,12 +7,12 @@
 //! - Compilation eligibility checks
 //! - Factory readiness validation
 
-use factory_core::world::validation::{
-    gcd, lcm, validate_compilation_eligibility, validate_throughput, FlowEdge, FlowGraph,
-    ThroughputRate, ValidationError, ValidationResult,
-};
 use factory_core::world::Segment;
 use factory_core::world::graph::GraphNode;
+use factory_core::world::validation::{
+    FlowEdge, FlowGraph, ThroughputRate, ValidationError, ValidationResult, gcd, lcm,
+    validate_compilation_eligibility, validate_throughput,
+};
 use factory_types::{BeltId, FactoryId, RouterId, StorageId};
 
 // =============================================================================
@@ -535,9 +535,9 @@ fn test_validate_router_throughput_bottleneck() {
 
     if let ValidationError::RouterBottleneck {
         router: router_id,
-        input_capacity,
+        input_capacity: _,
         output_capacity,
-        required_throughput,
+        required_throughput: _,
     } = &errors[0]
     {
         assert_eq!(router_id.index, 0);
@@ -574,7 +574,7 @@ fn test_validate_production_balance_deficit() {
     assert_eq!(errors.len(), 1);
 
     if let ValidationError::ProductionDeficit {
-        consumer,
+        consumer: _,
         item_type,
         required,
         available,
@@ -673,8 +673,7 @@ fn test_compute_lcm_cycle_multiple_values() {
 
 #[test]
 fn test_compute_lcm_cycle_empty() {
-    let lcm_result =
-        factory_core::world::validation::compute_lcm_cycle(std::iter::empty::<u64>());
+    let lcm_result = factory_core::world::validation::compute_lcm_cycle(std::iter::empty::<u64>());
     assert_eq!(lcm_result, 1);
 }
 

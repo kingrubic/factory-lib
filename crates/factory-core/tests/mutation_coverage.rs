@@ -7,11 +7,11 @@
 //! - Error paths (InvalidEdgeEndpoint, StorageNotFound, etc.)
 
 use factory_core::logistics::Stack;
+use factory_core::world::Segment;
 use factory_core::world::mutation::{
     FactorySpec, MutationError, NodeRef, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_core::world::Segment;
-use factory_types::{FactoryId, ItemBatch, ItemType, RouterId, StorageId};
+use factory_types::{FactoryId, RouterId, StorageId};
 
 /// Helper to create an empty segment for testing.
 fn empty_segment() -> Segment {
@@ -199,7 +199,7 @@ fn test_remove_router_cascade() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router(router_id);
-        let result = mutation.commit().unwrap();
+        let _result = mutation.commit().unwrap();
 
         // Router should be marked as invalid
         assert!(!segment.router_arrays().is_valid(router_id));
@@ -243,7 +243,7 @@ fn test_remove_router_only() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router_only(router_id);
-        let result = mutation.commit().unwrap();
+        let _result = mutation.commit().unwrap();
 
         // Router should be invalid
         assert!(!segment.router_arrays().is_valid(router_id));
@@ -458,7 +458,7 @@ fn test_commit_result_belt_lookup() {
 fn test_remove_storage_only() {
     let mut segment = empty_segment();
 
-    let (storage_id, factory_id) = {
+    let (storage_id, _factory_id) = {
         let mut mutation = segment.begin_mutation();
         let storage = mutation.add_storage(StorageSpec::new(100, 10));
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0));
@@ -473,14 +473,17 @@ fn test_remove_storage_only() {
         });
 
         let result = mutation.commit().unwrap();
-        (result.storage(storage).unwrap(), result.factory(factory).unwrap())
+        (
+            result.storage(storage).unwrap(),
+            result.factory(factory).unwrap(),
+        )
     };
 
     // Remove storage without cascade (should leave belt dangling)
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_storage_only(storage_id);
-        let result = mutation.commit().unwrap();
+        let _result = mutation.commit().unwrap();
 
         // Belt should still exist (no cascade)
         assert_eq!(segment.belts().len(), 1);
@@ -517,7 +520,7 @@ fn test_remove_factory_only() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_factory_only(factory_id);
-        let result = mutation.commit().unwrap();
+        let _result = mutation.commit().unwrap();
 
         // Factory should be invalid
         assert!(!segment.factory_arrays().is_valid(factory_id));
@@ -557,7 +560,7 @@ fn test_remove_belt() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_belt(belt_id);
-        let result = mutation.commit().unwrap();
+        let _result = mutation.commit().unwrap();
 
         // Belt should be marked as invalid
         assert!(!segment.belt_sleep_arrays().is_valid(belt_id));

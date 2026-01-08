@@ -7,6 +7,7 @@ use crate::drone::DroneNetwork;
 use crate::execution::{CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool};
 use crate::power::{PowerNetwork, PowerNetworkId};
 use factory_types::{DroneNetworkId, ItemType, SegmentId, Ticks};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
 
@@ -14,6 +15,20 @@ use super::drone_coord::NetworkOutputs;
 use super::segment::Segment;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
+
+/// Error when inserting an entity with an ID that already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsertError<T> {
+    pub id: T,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Display for InsertError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "entity with ID {:?} already exists", self.id)
+    }
+}
+
+impl<T: std::fmt::Debug> std::error::Error for InsertError<T> {}
 
 /// The world contains all segments, power networks, and drone logistics.
 ///
@@ -25,13 +40,21 @@ use super::segment::Segment;
 /// Segments can be connected via cross-segment edges (belt connections).
 /// Connected segments must run in dependency order (waves), while unconnected
 /// segments can run fully in parallel.
+///
+/// Uses HashMap storage for sparse/non-contiguous IDs (supports client-side
+/// sync with server-assigned IDs).
 pub struct World {
-    pub(super) segments: Vec<Arc<Mutex<Segment>>>,
-    pub(super) power_networks: Vec<Arc<RwLock<PowerNetwork>>>,
+    pub(super) segments: HashMap<SegmentId, Arc<Mutex<Segment>>>,
+    pub(super) power_networks: HashMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
 
     // Drone logistics
-    pub(super) drone_networks: Vec<Arc<Mutex<DroneNetwork>>>,
+    pub(super) drone_networks: HashMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
     pub(super) current_tick: Ticks,
+
+    // ID generation for auto-assignment (server use)
+    next_segment_id: usize,
+    next_power_network_id: usize,
+    next_drone_network_id: usize,
 
     // Parallel execution
     pub(super) dependency_graph: SegmentDependencyGraph,
@@ -54,10 +77,13 @@ impl World {
         };
 
         Self {
-            segments: Vec::new(),
-            power_networks: Vec::new(),
-            drone_networks: Vec::new(),
+            segments: HashMap::new(),
+            power_networks: HashMap::new(),
+            drone_networks: HashMap::new(),
             current_tick: 0,
+            next_segment_id: 0,
+            next_power_network_id: 0,
+            next_drone_network_id: 0,
             dependency_graph: SegmentDependencyGraph::new(),
             pool: ThreadPool::new(effective_count),
         }
@@ -83,15 +109,45 @@ impl World {
         self.pool.thread_count()
     }
 
-    /// Adds a segment to the world and returns its ID.
+    /// Adds a segment to the world with an auto-generated ID and returns it.
+    ///
+    /// For server use where IDs are generated sequentially.
     pub fn add_segment(&mut self, segment: Segment) -> SegmentId {
+        let id = SegmentId(self.next_segment_id);
+        self.next_segment_id += 1;
+        self.insert_segment_internal(id, segment);
+        id
+    }
+
+    /// Inserts a segment with a specific ID (for client sync with server-assigned IDs).
+    ///
+    /// Returns `Err` if a segment with that ID already exists.
+    pub fn insert_segment(
+        &mut self,
+        id: SegmentId,
+        segment: Segment,
+    ) -> Result<(), InsertError<SegmentId>> {
+        if self.segments.contains_key(&id) {
+            return Err(InsertError { id });
+        }
+        // Update next_segment_id to avoid future collisions
+        self.next_segment_id = self.next_segment_id.max(id.0 + 1);
+        self.insert_segment_internal(id, segment);
+        Ok(())
+    }
+
+    /// Internal helper to insert a segment (shared by add_segment and insert_segment).
+    fn insert_segment_internal(&mut self, id: SegmentId, mut segment: Segment) {
+        // Ensure the segment's internal ID matches the HashMap key
+        segment.set_id(id);
+
         // Register factory power consumption with networks
         for i in 0..segment.factory_arrays().len() {
             let factory_id = crate::production::FactoryId::new(i as u32, 0);
             if let Some(config) = segment.factory_arrays().config(factory_id)
                 && config.energy_per_tick > 0
                 && let Some(network_id) = config.network_id
-                && let Some(network_arc) = self.power_networks.get(network_id.0)
+                && let Some(network_arc) = self.power_networks.get(&network_id)
             {
                 network_arc
                     .write()
@@ -100,26 +156,42 @@ impl World {
             }
         }
 
-        let id = SegmentId(self.segments.len());
-        self.segments.push(Arc::new(Mutex::new(segment)));
+        self.segments.insert(id, Arc::new(Mutex::new(segment)));
+        self.dependency_graph.invalidate();
+    }
+
+    /// Adds a power network to the world with an auto-generated ID and returns it.
+    pub fn add_power_network(&mut self, network: PowerNetwork) -> PowerNetworkId {
+        let id = PowerNetworkId(self.next_power_network_id);
+        self.next_power_network_id += 1;
+        self.power_networks
+            .insert(id, Arc::new(RwLock::new(network)));
         id
     }
 
-    /// Adds a power network to the world and returns its ID.
-    pub fn add_power_network(&mut self, network: PowerNetwork) -> PowerNetworkId {
-        let id = PowerNetworkId(self.power_networks.len());
-        self.power_networks.push(Arc::new(RwLock::new(network)));
-        id
+    /// Inserts a power network with a specific ID (for client sync).
+    pub fn insert_power_network(
+        &mut self,
+        id: PowerNetworkId,
+        network: PowerNetwork,
+    ) -> Result<(), InsertError<PowerNetworkId>> {
+        if self.power_networks.contains_key(&id) {
+            return Err(InsertError { id });
+        }
+        self.next_power_network_id = self.next_power_network_id.max(id.0 + 1);
+        self.power_networks
+            .insert(id, Arc::new(RwLock::new(network)));
+        Ok(())
     }
 
     /// Returns an Arc to a segment for locking.
     pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
-        self.segments.get(id.0).cloned()
+        self.segments.get(&id).cloned()
     }
 
     /// Returns an Arc to a power network for locking.
     pub fn power_network(&self, id: PowerNetworkId) -> Option<Arc<RwLock<PowerNetwork>>> {
-        self.power_networks.get(id.0).cloned()
+        self.power_networks.get(&id).cloned()
     }
 
     /// Returns the number of segments in the world.
@@ -132,10 +204,20 @@ impl World {
         self.power_networks.len()
     }
 
+    /// Returns an iterator over all segment IDs.
+    pub fn segment_ids(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.segments.keys().copied()
+    }
+
+    /// Returns true if a segment with this ID exists.
+    pub fn has_segment(&self, id: SegmentId) -> bool {
+        self.segments.contains_key(&id)
+    }
+
     /// Returns the satisfaction ratio for a power network (0-1024, where 1024 = 100%).
     pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
         self.power_networks
-            .get(network_id.0)
+            .get(&network_id)
             .map(|n| n.read().unwrap().satisfaction())
             .unwrap_or(crate::power::POWER_SCALE)
     }
@@ -188,7 +270,7 @@ impl World {
     /// satisfaction transitions from 0 to >0.
     fn broadcast_power_wake(&self, network_id: PowerNetworkId) {
         // Wake all factories on this network in each segment.
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             segment_arc
                 .lock()
                 .unwrap()
@@ -202,9 +284,10 @@ impl World {
 
     /// Adds a drone network to the world and returns its ID.
     pub fn add_drone_network(&mut self) -> DroneNetworkId {
-        let id = DroneNetworkId(self.drone_networks.len());
+        let id = DroneNetworkId(self.next_drone_network_id);
+        self.next_drone_network_id += 1;
         self.drone_networks
-            .push(Arc::new(Mutex::new(DroneNetwork::new(id))));
+            .insert(id, Arc::new(Mutex::new(DroneNetwork::new(id))));
         id
     }
 
@@ -251,7 +334,7 @@ impl World {
     where
         F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
     {
-        let segment_arc = self.segments.get(segment_id.0)?.clone();
+        let segment_arc = self.segments.get(&segment_id)?.clone();
         let mut segment = segment_arc.lock().unwrap();
         let mut mutation = segment.begin_mutation();
         f(&mut mutation);
@@ -260,7 +343,7 @@ impl World {
         // Process power generator removals
         if let Ok(ref commit_result) = result {
             for &(network_id, power_output) in &commit_result.power_generators_offline {
-                if let Some(network_arc) = self.power_networks.get(network_id.0) {
+                if let Some(network_arc) = self.power_networks.get(&network_id) {
                     network_arc
                         .read()
                         .unwrap()
@@ -278,11 +361,6 @@ impl World {
     /// - Removes all cross-segment edges connected to this segment
     /// - Unregisters factory power consumers from power networks
     /// - Reports online power generators as going offline
-    /// - Invalidates the segment ID (future lookups will return None)
-    ///
-    /// # Warning
-    /// After removal, the segment slot is replaced with an empty segment.
-    /// This preserves segment ID stability for other segments.
     ///
     /// # Returns
     /// - `Some(items_lost)` containing any items that were in transit on removed edges
@@ -291,7 +369,7 @@ impl World {
         &mut self,
         segment_id: SegmentId,
     ) -> Option<Vec<crate::logistics::Stack>> {
-        if segment_id.0 >= self.segments.len() {
+        if !self.segments.contains_key(&segment_id) {
             return None;
         }
 
@@ -315,14 +393,15 @@ impl World {
 
         // Unregister power consumers and report generators offline
         {
-            let segment = self.segments[segment_id.0].lock().unwrap();
+            let segment_arc = self.segments.get(&segment_id).unwrap();
+            let segment = segment_arc.lock().unwrap();
             for i in 0..segment.factory_arrays().len() {
                 let factory_id = crate::production::FactoryId::new(i as u32, 0);
                 if let Some(config) = segment.factory_arrays().config(factory_id) {
                     // Unregister power consumer
                     if config.energy_per_tick > 0
                         && let Some(network_id) = config.network_id
-                        && let Some(network_arc) = self.power_networks.get(network_id.0)
+                        && let Some(network_arc) = self.power_networks.get(&network_id)
                     {
                         network_arc
                             .write()
@@ -333,7 +412,7 @@ impl World {
                     if let Some(power_output) = config.power_output_per_tick
                         && let Some(network_id) = config.network_id
                         && segment.factory_arrays().is_online(factory_id)
-                        && let Some(network_arc) = self.power_networks.get(network_id.0)
+                        && let Some(network_arc) = self.power_networks.get(&network_id)
                     {
                         network_arc
                             .read()
@@ -344,17 +423,8 @@ impl World {
             }
         }
 
-        // Replace with empty segment (preserves ID stability)
-        let empty_segment = Segment::with_id(
-            segment_id,
-            vec![],
-            crate::production::FactoryArrays::new(),
-            crate::logistics::RouterArrays::new(),
-            vec![],
-            crate::logistics::ConnectionBufferArrays::new(),
-            vec![],
-        );
-        self.segments[segment_id.0] = Arc::new(Mutex::new(empty_segment));
+        // Remove the segment from HashMap
+        self.segments.remove(&segment_id);
 
         // Invalidate dependency graph (will be recomputed on next access)
         self.dependency_graph.invalidate();
@@ -367,7 +437,8 @@ impl World {
     /// Segments in the same wave can run in parallel. Call after adding all
     /// segments and connections to get the final wave count.
     pub fn wave_count(&mut self) -> usize {
-        self.dependency_graph.ensure_computed(self.segments.len());
+        let segment_ids: HashSet<SegmentId> = self.segments.keys().copied().collect();
+        self.dependency_graph.ensure_computed(&segment_ids);
         self.dependency_graph.wave_count()
     }
 
@@ -400,9 +471,8 @@ impl World {
             let networks_to_wake: Vec<_> = self
                 .power_networks
                 .iter()
-                .enumerate()
                 .filter(|(_, n)| n.read().unwrap().satisfaction_just_became_available())
-                .map(|(idx, _)| PowerNetworkId(idx))
+                .map(|(&id, _)| id)
                 .collect();
 
             for network_id in networks_to_wake {
@@ -451,22 +521,27 @@ impl World {
         let collected = self.collect_pending_from_segments();
 
         // Collect data needed for segment execution
-        let satisfactions: Vec<u64> = self
-            .power_networks
-            .iter()
-            .map(|n| n.read().unwrap().satisfaction())
-            .collect();
+        // Build a Vec indexed by network ID (sparse IDs filled with defaults)
+        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        let mut satisfactions: Vec<u64> = vec![crate::power::POWER_SCALE; max_network_id + 1];
+        for (&id, network) in &self.power_networks {
+            satisfactions[id.0] = network.read().unwrap().satisfaction();
+        }
 
         // Collect cumulative power delivered for exact power accounting
         let current_tick = self.current_tick;
-        let power_delivered: Vec<u64> = self
-            .power_networks
-            .iter()
-            .map(|n| n.write().unwrap().power_delivered(current_tick))
-            .collect();
+        let mut power_delivered: Vec<u64> = vec![0; max_network_id + 1];
+        for (&id, network) in &self.power_networks {
+            power_delivered[id.0] = network.write().unwrap().power_delivered(current_tick);
+        }
 
-        // Clone Arcs for parallel access
-        let drone_networks: Vec<_> = self.drone_networks.to_vec();
+        // Clone Arcs for parallel access - collect in ID order for deterministic iteration
+        let mut drone_network_entries: Vec<_> = self.drone_networks.iter().collect();
+        drone_network_entries.sort_by_key(|(id, _)| id.0);
+        let drone_networks: Vec<_> = drone_network_entries
+            .into_iter()
+            .map(|(_, arc)| arc.clone())
+            .collect();
 
         // Run drone networks in parallel with segments using thread pool
         // We submit drone network work as a single batch job
@@ -499,7 +574,7 @@ impl World {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
         // 1. Drain incoming messages from drone networks
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
             segment.drain_incoming_dispatches();
             segment.drain_incoming_pickups();
@@ -508,7 +583,8 @@ impl World {
         }
 
         // 2. Run segments in wave order
-        self.dependency_graph.ensure_computed(self.segments.len());
+        let segment_ids: HashSet<SegmentId> = self.segments.keys().copied().collect();
+        self.dependency_graph.ensure_computed(&segment_ids);
         let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
 
         for wave in waves {
@@ -522,14 +598,14 @@ impl World {
                 // Lock all networks for read access during segment execution
                 let network_guards: Vec<_> = self
                     .power_networks
-                    .iter()
+                    .values()
                     .map(|n| n.read().unwrap())
                     .collect();
                 let network_refs: Vec<&PowerNetwork> =
                     network_guards.iter().map(|g| &**g).collect();
 
                 for seg_id in &wave {
-                    if let Some(segment_arc) = self.segments.get(seg_id.0) {
+                    if let Some(segment_arc) = self.segments.get(seg_id) {
                         let mut segment = segment_arc.lock().unwrap();
                         Self::prepare_and_run_segment(
                             &mut segment,
@@ -546,7 +622,7 @@ impl World {
         }
 
         // 3. Generate outgoing messages
-        for segment_arc in &self.segments {
+        for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
             segment.generate_demand_requests();
             segment.maybe_broadcast_capacity_updates();
@@ -566,11 +642,12 @@ impl World {
     ) {
         let satisfactions = satisfactions.to_vec();
         let power_delivered = power_delivered.to_vec();
-        let networks = self.power_networks.clone();
+        // Collect network Arcs for parallel access
+        let networks: Vec<_> = self.power_networks.values().cloned().collect();
 
         let jobs: Vec<_> = wave
             .iter()
-            .filter_map(|seg_id| self.segments.get(seg_id.0).cloned())
+            .filter_map(|seg_id| self.segments.get(seg_id).cloned())
             .map(|segment_arc| {
                 let satisfactions = satisfactions.clone();
                 let power_delivered = power_delivered.clone();
@@ -644,7 +721,7 @@ impl World {
         if self.is_parallel() && self.power_networks.len() >= 2 {
             self.update_power_networks_parallel(current_tick);
         } else {
-            for network_arc in &self.power_networks {
+            for network_arc in self.power_networks.values() {
                 network_arc.write().unwrap().update(current_tick);
             }
         }
@@ -656,7 +733,7 @@ impl World {
     fn update_power_networks_parallel(&self, current_tick: Ticks) {
         let jobs: Vec<_> = self
             .power_networks
-            .iter()
+            .values()
             .map(|network_arc| {
                 let network_arc = Arc::clone(network_arc);
                 move || {
@@ -951,15 +1028,24 @@ mod tests {
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
             .with_energy_buffer_capacity(1000);
-        let supplier_global_id = world.segments[segment_id.0].lock().unwrap().add_station(
-            supplier_config,
-            Coordinates::new(0.0, 0.0),
-            DroneNetworkId(0),
-            Some(power_network_id),
-        );
+        let supplier_global_id = world
+            .segments
+            .get(&segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .add_station(
+                supplier_config,
+                Coordinates::new(0.0, 0.0),
+                DroneNetworkId(0),
+                Some(power_network_id),
+            );
 
         // Add items to supplier
-        world.segments[segment_id.0]
+        world
+            .segments
+            .get(&segment_id)
+            .unwrap()
             .lock()
             .unwrap()
             .drone_state_mut()
@@ -972,16 +1058,25 @@ mod tests {
             .with_drone_speed(10.0)
             .with_energy_per_distance(1)
             .with_energy_buffer_capacity(1000);
-        let demander_global_id = world.segments[segment_id.0].lock().unwrap().add_station(
-            demander_config,
-            Coordinates::new(30.0, 40.0),
-            DroneNetworkId(0),
-            Some(power_network_id),
-        );
+        let demander_global_id = world
+            .segments
+            .get(&segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .add_station(
+                demander_config,
+                Coordinates::new(30.0, 40.0),
+                DroneNetworkId(0),
+                Some(power_network_id),
+            );
 
         // Initial state: demander has no items
         assert_eq!(
-            world.segments[segment_id.0]
+            world
+                .segments
+                .get(&segment_id)
+                .unwrap()
                 .lock()
                 .unwrap()
                 .drone_state()
@@ -1002,7 +1097,10 @@ mod tests {
         }
 
         // Demander should have received items
-        let demander_items = world.segments[segment_id.0]
+        let demander_items = world
+            .segments
+            .get(&segment_id)
+            .unwrap()
             .lock()
             .unwrap()
             .drone_state()
@@ -1017,7 +1115,10 @@ mod tests {
         );
 
         // Supplier should have fewer items
-        let supplier_items = world.segments[segment_id.0]
+        let supplier_items = world
+            .segments
+            .get(&segment_id)
+            .unwrap()
             .lock()
             .unwrap()
             .drone_state()
@@ -1082,15 +1183,22 @@ mod tests {
 
         // Get mutable segment and add station
         let segments = &mut world.segments;
-        let supplier_global_id = segments[segment_0_id.0].lock().unwrap().add_station(
-            supplier_config,
-            Coordinates::new(10.0, 20.0),
-            DroneNetworkId(0),
-            Some(power_network_id),
-        );
+        let supplier_global_id = segments
+            .get(&segment_0_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .add_station(
+                supplier_config,
+                Coordinates::new(10.0, 20.0),
+                DroneNetworkId(0),
+                Some(power_network_id),
+            );
 
         // Add some items to the supplier slot
-        segments[segment_0_id.0]
+        segments
+            .get(&segment_0_id)
+            .unwrap()
             .lock()
             .unwrap()
             .drone_state_mut()
@@ -1103,7 +1211,9 @@ mod tests {
 
         // Verify initial state: segment 1's cache should be empty
         assert!(
-            segments[segment_1_id.0]
+            segments
+                .get(&segment_1_id)
+                .unwrap()
                 .lock()
                 .unwrap()
                 .drone_state()
@@ -1120,7 +1230,7 @@ mod tests {
         }
 
         // Now segment 1's cache should have the supplier's capacity
-        let segment_1_guard = world.segments[segment_1_id.0].lock().unwrap();
+        let segment_1_guard = world.segments.get(&segment_1_id).unwrap().lock().unwrap();
         let cache = segment_1_guard
             .drone_state()
             .drone_queues()
@@ -1408,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_segment_clears_segment() {
+    fn remove_segment_removes_from_world() {
         let mut world = World::new();
 
         let mut factory_arrays = FactoryArrays::new();
@@ -1433,17 +1543,9 @@ mod tests {
         let lost_items = world.remove_segment(segment_id);
         assert!(lost_items.is_some());
 
-        // Segment should now be empty (replaced with empty segment)
-        assert_eq!(
-            world
-                .segment(segment_id)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .factory_arrays()
-                .len(),
-            0
-        );
+        // Segment should no longer exist
+        assert!(world.segment(segment_id).is_none());
+        assert!(!world.has_segment(segment_id));
     }
 
     #[test]

@@ -430,6 +430,13 @@ impl Segment {
         self.id
     }
 
+    /// Sets this segment's ID.
+    ///
+    /// Used internally by World when inserting a segment with an auto-generated ID.
+    pub(crate) fn set_id(&mut self, id: SegmentId) {
+        self.id = id;
+    }
+
     /// Returns a reference to the segment-local drone state.
     pub fn drone_state(&self) -> &SegmentDroneState {
         &self.drone_state

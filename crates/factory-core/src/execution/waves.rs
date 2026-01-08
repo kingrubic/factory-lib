@@ -27,7 +27,7 @@
 //! Most segments will be in Wave 0 (fully parallel) because smart players use drone
 //! logistics for cross-segment communication.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::logistics::Stack;
 use crate::production::FactoryId;
@@ -178,8 +178,10 @@ pub struct SegmentDependencyGraph {
     edges: Vec<CrossSegmentEdge>,
     /// waves[i] = segments that can run in parallel at wave i.
     waves: Vec<Vec<SegmentId>>,
-    /// segment_id.0 -> wave index.
-    wave_assignments: Vec<usize>,
+    /// segment_id -> wave index (supports sparse/non-contiguous IDs).
+    wave_assignments: HashMap<SegmentId, usize>,
+    /// The set of segment IDs used in the last computation.
+    last_segment_ids: HashSet<SegmentId>,
     /// True if waves need recomputation.
     dirty: bool,
 }
@@ -244,7 +246,7 @@ impl SegmentDependencyGraph {
 
     /// Returns the wave assignment for a segment.
     pub fn wave_of(&self, segment_id: SegmentId) -> Option<usize> {
-        self.wave_assignments.get(segment_id.0).copied()
+        self.wave_assignments.get(&segment_id).copied()
     }
 
     /// Returns all waves (each wave is a list of segments that can run in parallel).
@@ -269,44 +271,54 @@ impl SegmentDependencyGraph {
         self.dirty = true;
     }
 
-    /// Ensures waves are computed for the given segment count.
+    /// Ensures waves are computed for the given set of segment IDs.
     ///
-    /// If the graph is dirty or segment count changed, recomputes waves.
-    pub fn ensure_computed(&mut self, segment_count: usize) {
-        if self.dirty || self.wave_assignments.len() != segment_count {
-            self.compute_waves(segment_count);
+    /// If the graph is dirty or the segment set changed, recomputes waves.
+    /// Supports sparse/non-contiguous segment IDs.
+    pub fn ensure_computed(&mut self, segment_ids: &HashSet<SegmentId>) {
+        if self.dirty || &self.last_segment_ids != segment_ids {
+            self.compute_waves(segment_ids);
         }
     }
 
     /// Computes wave assignments using Kahn's algorithm (BFS topological sort).
     ///
-    /// Returns `Err` if the graph contains a cycle.
-    fn compute_waves(&mut self, segment_count: usize) {
-        // Build in-degree for each segment
-        let mut in_degree = vec![0usize; segment_count];
+    /// Supports sparse/non-contiguous segment IDs via HashMap-based computation.
+    fn compute_waves(&mut self, segment_ids: &HashSet<SegmentId>) {
+        // Build in-degree for each segment using HashMap
+        let mut in_degree: HashMap<SegmentId, usize> =
+            segment_ids.iter().map(|&id| (id, 0)).collect();
+
         for edge in &self.edges {
-            if edge.to_segment.0 < segment_count {
-                in_degree[edge.to_segment.0] += 1;
+            if in_degree.contains_key(&edge.to_segment) {
+                *in_degree.get_mut(&edge.to_segment).unwrap() += 1;
             }
         }
 
-        // Build adjacency list (from -> [to])
-        let mut adj: Vec<Vec<SegmentId>> = vec![Vec::new(); segment_count];
+        // Build adjacency list (from -> [to]) using HashMap
+        let mut adj: HashMap<SegmentId, Vec<SegmentId>> =
+            segment_ids.iter().map(|&id| (id, Vec::new())).collect();
+
         for edge in &self.edges {
-            if edge.from_segment.0 < segment_count && edge.to_segment.0 < segment_count {
-                adj[edge.from_segment.0].push(edge.to_segment);
+            if let Some(neighbors) = adj.get_mut(&edge.from_segment)
+                && in_degree.contains_key(&edge.to_segment)
+            {
+                neighbors.push(edge.to_segment);
             }
         }
 
         // Initialize waves and assignments
         self.waves.clear();
-        self.wave_assignments = vec![0; segment_count];
+        self.wave_assignments.clear();
 
         // Wave 0: all segments with no incoming edges
-        let mut current_wave: Vec<SegmentId> = (0..segment_count)
-            .filter(|&i| in_degree[i] == 0)
-            .map(SegmentId)
+        let mut current_wave: Vec<SegmentId> = in_degree
+            .iter()
+            .filter(|(_, deg)| **deg == 0)
+            .map(|(&id, _)| id)
             .collect();
+        // Sort for deterministic ordering
+        current_wave.sort_by_key(|id| id.0);
 
         let mut wave_idx = 0;
         let mut processed = 0;
@@ -314,7 +326,7 @@ impl SegmentDependencyGraph {
         while !current_wave.is_empty() {
             // Assign wave to all segments in current wave
             for &seg_id in &current_wave {
-                self.wave_assignments[seg_id.0] = wave_idx;
+                self.wave_assignments.insert(seg_id, wave_idx);
             }
 
             processed += current_wave.len();
@@ -323,13 +335,18 @@ impl SegmentDependencyGraph {
             // Compute next wave: segments whose dependencies are all in previous waves
             let mut next_wave = Vec::new();
             for seg_id in &current_wave {
-                for &to_seg in &adj[seg_id.0] {
-                    in_degree[to_seg.0] -= 1;
-                    if in_degree[to_seg.0] == 0 {
-                        next_wave.push(to_seg);
+                if let Some(neighbors) = adj.get(seg_id) {
+                    for &to_seg in neighbors {
+                        let deg = in_degree.get_mut(&to_seg).unwrap();
+                        *deg -= 1;
+                        if *deg == 0 {
+                            next_wave.push(to_seg);
+                        }
                     }
                 }
             }
+            // Sort for deterministic ordering
+            next_wave.sort_by_key(|id| id.0);
 
             current_wave = next_wave;
             wave_idx += 1;
@@ -338,19 +355,22 @@ impl SegmentDependencyGraph {
         // If we didn't process all segments, there's a cycle
         // For now, just add remaining segments to the last wave
         // (cycles in segment dependencies shouldn't happen in practice)
-        if processed < segment_count {
-            let remaining: Vec<SegmentId> = (0..segment_count)
-                .filter(|&i| !self.waves.iter().any(|wave| wave.contains(&SegmentId(i))))
-                .map(SegmentId)
+        if processed < segment_ids.len() {
+            let mut remaining: Vec<SegmentId> = segment_ids
+                .iter()
+                .filter(|id| !self.wave_assignments.contains_key(id))
+                .copied()
                 .collect();
+            remaining.sort_by_key(|id| id.0);
             if !remaining.is_empty() {
                 for &seg_id in &remaining {
-                    self.wave_assignments[seg_id.0] = wave_idx;
+                    self.wave_assignments.insert(seg_id, wave_idx);
                 }
                 self.waves.push(remaining);
             }
         }
 
+        self.last_segment_ids = segment_ids.clone();
         self.dirty = false;
     }
 }
@@ -373,10 +393,15 @@ mod tests {
         )
     }
 
+    /// Helper to create a HashSet of segment IDs from 0..n.
+    fn segment_ids(n: usize) -> HashSet<SegmentId> {
+        (0..n).map(SegmentId).collect()
+    }
+
     #[test]
     fn empty_graph_single_wave() {
         let mut graph = SegmentDependencyGraph::new();
-        graph.ensure_computed(3);
+        graph.ensure_computed(&segment_ids(3));
 
         assert_eq!(graph.wave_count(), 1);
         assert_eq!(graph.waves()[0].len(), 3);
@@ -391,7 +416,7 @@ mod tests {
         let mut graph = SegmentDependencyGraph::new();
         graph.add_edge(make_edge(0, 1));
         graph.add_edge(make_edge(1, 2));
-        graph.ensure_computed(3);
+        graph.ensure_computed(&segment_ids(3));
 
         assert_eq!(graph.wave_count(), 3);
         assert_eq!(graph.wave_of(SegmentId(0)), Some(0));
@@ -411,7 +436,7 @@ mod tests {
         graph.add_edge(make_edge(0, 2));
         graph.add_edge(make_edge(1, 3));
         graph.add_edge(make_edge(2, 3));
-        graph.ensure_computed(4);
+        graph.ensure_computed(&segment_ids(4));
 
         assert_eq!(graph.wave_of(SegmentId(0)), Some(0));
         // 1 and 2 are in the same wave (both depend only on 0)
@@ -425,7 +450,7 @@ mod tests {
     fn independent_segments_single_wave() {
         // No edges between segments 0, 1, 2, 3
         let mut graph = SegmentDependencyGraph::new();
-        graph.ensure_computed(4);
+        graph.ensure_computed(&segment_ids(4));
 
         assert_eq!(graph.wave_count(), 1);
         assert_eq!(graph.waves()[0].len(), 4);
@@ -436,7 +461,7 @@ mod tests {
         // 0 -> 2, 1 is independent
         let mut graph = SegmentDependencyGraph::new();
         graph.add_edge(make_edge(0, 2));
-        graph.ensure_computed(3);
+        graph.ensure_computed(&segment_ids(3));
 
         // Wave 0: segments 0 and 1 (no incoming edges)
         // Wave 1: segment 2 (depends on 0)
@@ -450,7 +475,7 @@ mod tests {
     fn remove_edge_recomputes() {
         let mut graph = SegmentDependencyGraph::new();
         let edge_id = graph.add_edge(make_edge(0, 1));
-        graph.ensure_computed(2);
+        graph.ensure_computed(&segment_ids(2));
 
         assert_eq!(graph.wave_count(), 2);
 
@@ -458,8 +483,33 @@ mod tests {
         graph.remove_edge(edge_id);
         assert!(graph.is_dirty());
 
-        graph.ensure_computed(2);
+        graph.ensure_computed(&segment_ids(2));
         assert_eq!(graph.wave_count(), 1); // Now both in wave 0
+    }
+
+    #[test]
+    fn sparse_segment_ids() {
+        // Test with non-contiguous segment IDs (e.g., from server assignment)
+        let mut graph = SegmentDependencyGraph::new();
+        // Edge from segment 10 to segment 50
+        graph.add_edge(CrossSegmentEdge::new(
+            SegmentId(10),
+            SegmentId(50),
+            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            0,
+            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            0,
+        ));
+
+        let ids: HashSet<SegmentId> = [10, 20, 50].iter().map(|&i| SegmentId(i)).collect();
+        graph.ensure_computed(&ids);
+
+        // Wave 0: segments 10 and 20 (no incoming edges)
+        // Wave 1: segment 50 (depends on 10)
+        assert_eq!(graph.wave_count(), 2);
+        assert_eq!(graph.wave_of(SegmentId(10)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId(20)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId(50)), Some(1));
     }
 
     #[test]

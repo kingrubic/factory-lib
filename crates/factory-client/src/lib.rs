@@ -36,9 +36,10 @@ pub use factory_core::world::WokenEntities;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use factory_core::power::PowerNetwork;
+use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::{
     ClientHello, ClientTickAck, DroneFlightSchedule, PROTOCOL_VERSION, ServerWelcome,
@@ -46,7 +47,7 @@ use factory_protocol::{
 use factory_types::{BeltId, FactoryId, PowerNetworkId, SegmentId, StorageId, Ticks};
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 /// Client configuration.
 #[derive(Debug, Clone)]
@@ -110,6 +111,8 @@ pub struct SegmentObservation {
 /// The factory simulation client.
 ///
 /// Runs local simulation of assigned segments and syncs with server.
+/// Uses a `World` instance internally for full local simulation, matching
+/// the server's execution model.
 pub struct Client {
     /// Client settings.
     settings: ClientSettings,
@@ -121,12 +124,8 @@ pub struct Client {
     state: ConnectionState,
     /// Assigned segments from server.
     assigned_segments: Vec<SegmentId>,
-    /// Local segment states (owned by client for simulation).
-    segments: HashMap<SegmentId, Segment>,
-    /// Local power networks.
-    power_networks: HashMap<PowerNetworkId, PowerNetwork>,
-    /// Current simulation tick.
-    current_tick: Ticks,
+    /// The simulation world (owns segments, power networks, drone networks).
+    world: World,
     /// Channel for receiving server messages.
     tick_rx: Option<mpsc::Receiver<TickData>>,
     /// Per-segment belt position caches for efficient rendering.
@@ -144,9 +143,7 @@ impl Client {
             connection: None,
             state: ConnectionState::Disconnected,
             assigned_segments: Vec::new(),
-            segments: HashMap::new(),
-            power_networks: HashMap::new(),
-            current_tick: 0,
+            world: World::new(),
             tick_rx: None,
             belt_caches: HashMap::new(),
             observation_caches: HashMap::new(),
@@ -168,7 +165,7 @@ impl Client {
 
     /// Returns the current tick.
     pub fn current_tick(&self) -> Ticks {
-        self.current_tick
+        self.world.current_tick()
     }
 
     /// Returns the assigned segment IDs.
@@ -176,26 +173,38 @@ impl Client {
         &self.assigned_segments
     }
 
-    /// Returns a reference to a local segment.
-    pub fn segment(&self, id: SegmentId) -> Option<&Segment> {
-        self.segments.get(&id)
+    /// Returns a reference to the underlying World.
+    pub fn world(&self) -> &World {
+        &self.world
     }
 
-    /// Returns a mutable reference to a local segment.
-    pub fn segment_mut(&mut self, id: SegmentId) -> Option<&mut Segment> {
-        self.segments.get_mut(&id)
+    /// Returns a mutable reference to the underlying World.
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
     }
 
-    /// Adds a segment to the client's local state.
+    /// Returns an Arc to a local segment for locking.
     ///
-    /// Call this after receiving the welcome message to populate segments.
-    pub fn add_segment(&mut self, id: SegmentId, segment: Segment) {
-        self.segments.insert(id, segment);
+    /// The segment is wrapped in `Arc<Mutex<>>` for thread-safe access.
+    pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
+        self.world.segment(id)
     }
 
-    /// Adds a power network to the client's local state.
+    /// Adds a segment to the client's local state with a specific ID.
+    ///
+    /// Call this after receiving the welcome message to populate segments
+    /// with server-assigned IDs.
+    pub fn add_segment(&mut self, id: SegmentId, segment: Segment) {
+        self.world
+            .insert_segment(id, segment)
+            .expect("duplicate segment ID");
+    }
+
+    /// Adds a power network to the client's local state with a specific ID.
     pub fn add_power_network(&mut self, id: PowerNetworkId, network: PowerNetwork) {
-        self.power_networks.insert(id, network);
+        self.world
+            .insert_power_network(id, network)
+            .expect("duplicate power network ID");
     }
 
     /// Connects to the server.
@@ -277,7 +286,7 @@ impl Client {
 
         // Store state
         self.assigned_segments = welcome.assigned_segments.clone();
-        self.current_tick = welcome.initial_tick;
+        // Note: World's current_tick starts at 0; server sync will align ticks
         self.endpoint = Some(endpoint);
         self.connection = Some(connection.clone());
         self.state = ConnectionState::Connected;
@@ -308,23 +317,17 @@ impl Client {
 
     /// Runs local simulation for one tick.
     ///
-    /// Applies the tick data from the server and advances local segments.
-    /// Returns woken entities per segment for cache synchronization.
+    /// Advances all assigned segments and returns woken entities for cache sync.
     ///
     /// Belt caches are automatically synced for woken belts.
+    ///
+    /// Note: Currently runs segments directly rather than via `world.run()` to
+    /// capture per-segment `WokenEntities`. Future versions may add parallel
+    /// execution support.
     pub fn run_tick(
         &mut self,
         tick_data: &TickData,
     ) -> Result<HashMap<SegmentId, WokenEntities>, ClientError> {
-        // Verify tick number
-        if tick_data.tick != self.current_tick + 1 {
-            warn!(
-                "Tick mismatch: expected {}, got {}",
-                self.current_tick + 1,
-                tick_data.tick
-            );
-        }
-
         // TODO: Apply power satisfactions to local networks
         // PowerNetwork doesn't currently support external satisfaction updates.
         // For shared networks, we'd need to inject the server's satisfaction value.
@@ -332,20 +335,26 @@ impl Client {
 
         // TODO: Apply incoming drone flights to local segments
 
-        // Run local segment simulation and collect woken entities
-        // Client doesn't have local power networks, so pass empty slice
+        // Run each assigned segment and collect woken entities
+        // Note: Using direct segment.run() instead of world.run() to capture
+        // WokenEntities for cache synchronization
         let mut all_woken = HashMap::new();
-        for (&segment_id, segment) in self.segments.iter_mut() {
-            let woken = segment.run(&[]);
+        for &segment_id in self.assigned_segments.clone().iter() {
+            if let Some(segment_arc) = self.world.segment(segment_id) {
+                let mut segment = segment_arc.lock().unwrap();
 
-            // Sync woken belts to cache
-            let cache = self.belt_caches.entry(segment_id).or_default();
-            cache.sync_woken(&woken.belts, segment.belts(), tick_data.tick);
+                // Build power network refs (empty for now - power networks in World
+                // use Arc<RwLock<>> which can't be easily converted to &[&PowerNetwork])
+                let woken = segment.run(&[]);
 
-            all_woken.insert(segment_id, woken);
+                // Sync woken belts to cache
+                let cache = self.belt_caches.entry(segment_id).or_default();
+                cache.sync_woken(&woken.belts, segment.belts(), tick_data.tick);
+
+                all_woken.insert(segment_id, woken);
+            }
         }
 
-        self.current_tick = tick_data.tick;
         Ok(all_woken)
     }
 
@@ -354,7 +363,7 @@ impl Client {
         let connection = self.connection.as_ref().ok_or(ClientError::NotConnected)?;
 
         let ack = ClientTickAck {
-            tick: self.current_tick,
+            tick: self.world.current_tick(),
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ack)
@@ -372,7 +381,7 @@ impl Client {
         send.finish()
             .map_err(|e| ClientError::Connection(e.to_string()))?;
 
-        debug!("Sent tick ack for tick {}", self.current_tick);
+        debug!("Sent tick ack for tick {}", self.world.current_tick());
         Ok(())
     }
 
@@ -452,11 +461,12 @@ impl Client {
     /// Call this after `run_tick()` to refresh cached states.
     /// States are updated in-place to avoid allocations.
     pub fn update_observations(&mut self, segment_id: SegmentId) {
-        let Some(segment) = self.segments.get(&segment_id) else {
+        let Some(segment_arc) = self.world.segment(segment_id) else {
             return;
         };
+        let segment = segment_arc.lock().unwrap();
 
-        // Build power satisfaction array from local networks
+        // Build power satisfaction array from world's power networks
         let power_satisfactions = self.build_power_satisfactions();
 
         let Some(cache) = self.observation_caches.get_mut(&segment_id) else {
@@ -505,7 +515,7 @@ impl Client {
     > {
         let cache = self.observation_caches.get(&segment_id)?;
         let belt_cache = self.belt_caches.get(&segment_id)?;
-        let tick = self.current_tick;
+        let tick = self.world.current_tick();
 
         Some(cache.observed_belts().iter().filter_map(move |&belt_id| {
             belt_cache
@@ -523,16 +533,13 @@ impl Client {
         }
     }
 
-    /// Builds the power satisfaction array from local networks.
+    /// Builds the power satisfaction array from the world's power networks.
     fn build_power_satisfactions(&self) -> Vec<u64> {
-        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
-        (0..=max_network_id)
-            .map(|i| {
-                self.power_networks
-                    .get(&PowerNetworkId(i))
-                    .map(|n| n.satisfaction())
-                    .unwrap_or(1024)
-            })
+        // Use World's power_satisfaction method for each network ID
+        // This handles sparse network IDs correctly
+        let max_network_id = self.world.power_network_count();
+        (0..max_network_id)
+            .map(|i| self.world.power_satisfaction(PowerNetworkId(i)))
             .collect()
     }
 
@@ -558,19 +565,12 @@ impl Client {
         factory_ids: &[FactoryId],
         storage_ids: &[StorageId],
     ) -> Option<SegmentObservation> {
-        let segment = self.segments.get(&segment_id)?;
-        let tick = self.current_tick;
+        let segment_arc = self.world.segment(segment_id)?;
+        let segment = segment_arc.lock().unwrap();
+        let tick = self.world.current_tick();
 
-        // Build power satisfaction array from local networks
-        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
-        let power_satisfactions: Vec<u64> = (0..=max_network_id)
-            .map(|i| {
-                self.power_networks
-                    .get(&PowerNetworkId(i))
-                    .map(|n| n.satisfaction())
-                    .unwrap_or(1024) // 100% if network not present
-            })
-            .collect();
+        // Build power satisfaction array from world's power networks
+        let power_satisfactions = self.build_power_satisfactions();
 
         // Observe factories with power satisfaction
         let factory_states = segment

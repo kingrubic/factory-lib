@@ -117,7 +117,7 @@ impl World {
 
         // Validate: the output is not already used by an internal edge in the source segment
         // (only for factory outputs - storage can have multiple outputs)
-        if from_is_factory && let Some(segment_arc) = self.segments.get(from_segment.0) {
+        if from_is_factory && let Some(segment_arc) = self.segments.get(&from_segment) {
             let segment = segment_arc.lock().unwrap();
             let from_graph_node: GraphNode = from_node_id.into();
             for edge in segment.graph_edges() {
@@ -136,7 +136,7 @@ impl World {
 
         // Validate: the input is not already used by an internal edge in the destination segment
         // (only for factory inputs - storage can have multiple inputs)
-        if to_is_factory && let Some(segment_arc) = self.segments.get(to_segment.0) {
+        if to_is_factory && let Some(segment_arc) = self.segments.get(&to_segment) {
             let segment = segment_arc.lock().unwrap();
             let to_graph_node: GraphNode = to_node_id.into();
             for edge in segment.graph_edges() {
@@ -191,7 +191,7 @@ impl World {
         // for the specified input index
         if to_is_factory
             && let BufferedNodeId::Factory(fid) = to_node
-            && let Some(segment_arc) = self.segments.get(to_segment.0)
+            && let Some(segment_arc) = self.segments.get(&to_segment)
         {
             let mut segment = segment_arc.lock().unwrap();
 
@@ -254,7 +254,7 @@ impl World {
             if let Some(edge) = self.dependency_graph.edge_mut(edge_id) {
                 let items: Vec<_> = edge.drain_items().collect();
 
-                if let Some(segment_arc) = self.segments.get(to_segment.0) {
+                if let Some(segment_arc) = self.segments.get(&to_segment) {
                     let mut segment = segment_arc.lock().unwrap();
                     for stack in items {
                         segment.accept_cross_segment_input(to_node, to_input_idx, stack);
@@ -284,7 +284,7 @@ impl World {
             };
 
             // Take output from source segment and buffer in edge
-            if let Some(segment_arc) = self.segments.get(from_segment.0) {
+            if let Some(segment_arc) = self.segments.get(&from_segment) {
                 let mut segment = segment_arc.lock().unwrap();
                 if let Some(stack) = segment.take_cross_segment_output(from_node, from_output_idx)
                     && let Some(edge) = self.dependency_graph.edge_mut(edge_id)

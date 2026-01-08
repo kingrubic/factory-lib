@@ -41,9 +41,9 @@
 //! compilation error. However, increasing belt capacity should be allowed, as it
 //! does not starve anything.
 
-use factory_core::world::mutation::{FactorySpec, NodeRef, PendingEdgeSpec, StorageSpec};
-use factory_core::world::validation::{validate_compilation_eligibility, FlowGraph};
 use factory_core::world::Segment;
+use factory_core::world::mutation::{FactorySpec, NodeRef, PendingEdgeSpec, StorageSpec};
+use factory_core::world::validation::{FlowGraph, validate_compilation_eligibility};
 use factory_types::ItemBatch;
 
 const ITEM_TYPE_RAW: u16 = 1;
@@ -114,7 +114,7 @@ fn test_simple_factory_chain_exact_saturation() {
         belt_speed: 128,
     });
 
-    let result = mutation.commit().unwrap();
+    let _result = mutation.commit().unwrap();
 
     // Build flow graph and validate
     let flow_graph = FlowGraph::build(&segment);
@@ -387,7 +387,10 @@ fn test_multi_stage_processing_chain() {
     println!("✓ Multi-stage processing chain validates successfully");
     println!("  Source factories: {}", eligibility.source_factories.len());
     println!("  Exit factories: {}", eligibility.exit_factories.len());
-    println!("  Intermediate factories: {}", eligibility.intermediate_factories.len());
+    println!(
+        "  Intermediate factories: {}",
+        eligibility.intermediate_factories.len()
+    );
 }
 
 /// Helper to create an empty segment for testing.
