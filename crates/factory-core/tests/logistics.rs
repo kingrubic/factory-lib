@@ -5,6 +5,7 @@ mod common;
 
 mod logistics {
     mod belt_group_size;
+    mod belt_travel_times;
     mod router_topologies;
     mod storage_buffering;
 }
