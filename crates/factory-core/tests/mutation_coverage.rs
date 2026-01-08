@@ -1,0 +1,580 @@
+//! Tests for improving coverage of the mutation API.
+//!
+//! This test file targets uncovered paths in world/mutation.rs including:
+//! - Router operations (add, remove, cascade)
+//! - Storage removal with items
+//! - FactorySpec builder methods
+//! - Error paths (InvalidEdgeEndpoint, StorageNotFound, etc.)
+
+use factory_core::logistics::Stack;
+use factory_core::world::mutation::{
+    FactorySpec, MutationError, NodeRef, PendingEdgeSpec, RouterSpec, StorageSpec,
+};
+use factory_core::world::Segment;
+use factory_types::{FactoryId, ItemBatch, ItemType, RouterId, StorageId};
+
+/// Helper to create an empty segment for testing.
+fn empty_segment() -> Segment {
+    Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    )
+}
+
+// =============================================================================
+// FactorySpec Builder Methods
+// =============================================================================
+
+#[test]
+fn test_factory_spec_with_input_buffer_capacity() {
+    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_input_buffer_capacity(500);
+    assert_eq!(spec.input_buffer_capacity, 500);
+}
+
+#[test]
+fn test_factory_spec_with_output_buffer_capacity() {
+    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_output_buffer_capacity(250);
+    assert_eq!(spec.output_buffer_capacity, 250);
+}
+
+#[test]
+fn test_factory_spec_with_output_stack_size() {
+    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_output_stack_size(5);
+    assert_eq!(spec.output_stack_size, 5);
+}
+
+#[test]
+fn test_factory_spec_with_input_filters() {
+    let filters = vec![Some(vec![1, 2, 3]), None];
+    let spec = FactorySpec::simple(vec![], vec![], 10, 2, 1).with_input_filters(filters.clone());
+    assert_eq!(spec.input_filters, Some(filters));
+}
+
+#[test]
+fn test_factory_spec_with_power_output() {
+    let spec = FactorySpec::simple(vec![], vec![], 10, 0, 1).with_power_output(1000);
+    assert_eq!(spec.power_output_per_tick, Some(1000));
+}
+
+// =============================================================================
+// StorageSpec
+// =============================================================================
+
+#[test]
+fn test_storage_spec_with_contents() {
+    let contents = vec![Stack {
+        item_type: 1,
+        item_count: 50,
+    }];
+    let spec = StorageSpec::with_contents(100, 10, contents.clone());
+    assert_eq!(spec.capacity, 100);
+    assert_eq!(spec.stack_size, 10);
+    assert_eq!(spec.initial_contents.len(), 1);
+    assert_eq!(spec.initial_contents[0].item_type, 1);
+    assert_eq!(spec.initial_contents[0].item_count, 50);
+}
+
+// =============================================================================
+// Storage Removal with Items
+// =============================================================================
+
+#[test]
+fn test_remove_storage_reports_item_loss() {
+    let mut segment = empty_segment();
+
+    // Create a storage with items
+    let storage_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_storage(StorageSpec::with_contents(
+            100,
+            10,
+            vec![Stack {
+                item_type: 1,
+                item_count: 25,
+            }],
+        ));
+        let result = mutation.commit().unwrap();
+        result.storage(pending).unwrap()
+    };
+
+    // Remove the storage
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_storage(storage_id);
+        let result = mutation.commit().unwrap();
+
+        // Check item loss report
+        assert!(result.item_loss.has_losses());
+        assert_eq!(result.item_loss.storage_items.len(), 1);
+        assert_eq!(result.item_loss.storage_items[0].0, storage_id);
+        // Storage may split items into multiple slots, so check total count instead
+        assert_eq!(result.item_loss.total_item_count(), 25);
+    }
+}
+
+// =============================================================================
+// Router Operations
+// =============================================================================
+
+#[test]
+fn test_add_router_via_mutation() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+
+    // Create a simple chain: Storage -> Belt -> Router -> Belt -> Storage
+    let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
+    let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
+
+    // Create two belts
+    let belt1 = mutation.add_edge(PendingEdgeSpec {
+        from: NodeRef::PendingStorage(storage1),
+        from_index: 0,
+        to: NodeRef::PendingStorage(storage2),
+        to_index: 0,
+        belt_length: 1000,
+        belt_speed: 100,
+    });
+
+    let belt2 = mutation.add_edge(PendingEdgeSpec {
+        from: NodeRef::PendingStorage(storage1),
+        from_index: 0,
+        to: NodeRef::PendingStorage(storage2),
+        to_index: 0,
+        belt_length: 1000,
+        belt_speed: 100,
+    });
+
+    // Create a router with these belts
+    let router = mutation.add_router(RouterSpec {
+        priority_inputs: vec![belt1],
+        rr_inputs: vec![],
+        priority_outputs: vec![belt2],
+        rr_outputs: vec![],
+    });
+
+    let result = mutation.commit().unwrap();
+
+    assert!(result.router(router).is_some());
+    assert_eq!(segment.router_arrays().len(), 1);
+}
+
+#[test]
+fn test_remove_router_cascade() {
+    let mut segment = empty_segment();
+
+    // Create a router (note: in practice routers need belts, but we can test removal)
+    let router_id = {
+        let mut mutation = segment.begin_mutation();
+
+        // Create storages and belts first
+        let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
+
+        let belt1 = mutation.add_edge(PendingEdgeSpec {
+            from: NodeRef::PendingStorage(storage1),
+            from_index: 0,
+            to: NodeRef::PendingStorage(storage2),
+            to_index: 0,
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let router = mutation.add_router(RouterSpec {
+            priority_inputs: vec![belt1],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![],
+        });
+
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    // Remove the router with cascade
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_router(router_id);
+        let result = mutation.commit().unwrap();
+
+        // Router should be marked as invalid
+        assert!(!segment.router_arrays().is_valid(router_id));
+
+        // Note: Router belts may or may not be removed depending on graph structure
+        // The test verifies router removal works; belt cascade depends on graph edges
+    }
+}
+
+#[test]
+fn test_remove_router_only() {
+    let mut segment = empty_segment();
+
+    let router_id = {
+        let mut mutation = segment.begin_mutation();
+
+        let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
+
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: NodeRef::PendingStorage(storage1),
+            from_index: 0,
+            to: NodeRef::PendingStorage(storage2),
+            to_index: 0,
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let router = mutation.add_router(RouterSpec {
+            priority_inputs: vec![belt],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![],
+        });
+
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    // Remove router without cascade (leaves belts dangling)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_router_only(router_id);
+        let result = mutation.commit().unwrap();
+
+        // Router should be invalid
+        assert!(!segment.router_arrays().is_valid(router_id));
+
+        // Belts should still exist (no cascade)
+        assert_eq!(segment.belts().len(), 1);
+    }
+}
+
+// =============================================================================
+// Error Paths
+// =============================================================================
+
+#[test]
+fn test_invalid_edge_endpoint_pending_factory() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+
+    // Try to create an edge with an invalid pending factory ID
+    let invalid_factory = factory_core::world::mutation::PendingFactoryId(999);
+    let storage = mutation.add_storage(StorageSpec::new(100, 10));
+
+    mutation.add_edge(PendingEdgeSpec {
+        from: NodeRef::PendingFactory(invalid_factory),
+        from_index: 0,
+        to: NodeRef::PendingStorage(storage),
+        to_index: 0,
+        belt_length: 1000,
+        belt_speed: 100,
+    });
+
+    let result = mutation.commit();
+    assert!(result.is_err());
+
+    if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
+        assert_eq!(endpoint, NodeRef::PendingFactory(invalid_factory));
+    } else {
+        panic!("Expected InvalidEdgeEndpoint error");
+    }
+}
+
+#[test]
+fn test_invalid_edge_endpoint_pending_storage() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+
+    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+    let invalid_storage = factory_core::world::mutation::PendingStorageId(999);
+
+    mutation.add_edge(PendingEdgeSpec {
+        from: NodeRef::PendingFactory(factory),
+        from_index: 0,
+        to: NodeRef::PendingStorage(invalid_storage),
+        to_index: 0,
+        belt_length: 1000,
+        belt_speed: 100,
+    });
+
+    let result = mutation.commit();
+    assert!(result.is_err());
+
+    if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
+        assert_eq!(endpoint, NodeRef::PendingStorage(invalid_storage));
+    } else {
+        panic!("Expected InvalidEdgeEndpoint error");
+    }
+}
+
+#[test]
+fn test_storage_not_found_error() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+
+    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+    let nonexistent_storage = StorageId::new(999, 0);
+
+    mutation.add_edge(PendingEdgeSpec {
+        from: NodeRef::PendingFactory(factory),
+        from_index: 0,
+        to: NodeRef::ExistingStorage(nonexistent_storage),
+        to_index: 0,
+        belt_length: 1000,
+        belt_speed: 100,
+    });
+
+    let result = mutation.commit();
+    assert!(result.is_err());
+
+    if let Err(MutationError::StorageNotFound(id)) = result {
+        assert_eq!(id, nonexistent_storage);
+    } else {
+        panic!("Expected StorageNotFound error");
+    }
+}
+
+#[test]
+fn test_factory_not_found_error() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+
+    let storage = mutation.add_storage(StorageSpec::new(100, 10));
+    let nonexistent_factory = FactoryId::new(999, 0);
+
+    mutation.add_edge(PendingEdgeSpec {
+        from: NodeRef::ExistingFactory(nonexistent_factory),
+        from_index: 0,
+        to: NodeRef::PendingStorage(storage),
+        to_index: 0,
+        belt_length: 1000,
+        belt_speed: 100,
+    });
+
+    let result = mutation.commit();
+    assert!(result.is_err());
+
+    if let Err(MutationError::FactoryNotFound(id)) = result {
+        assert_eq!(id, nonexistent_factory);
+    } else {
+        panic!("Expected FactoryNotFound error");
+    }
+}
+
+// =============================================================================
+// Error Display Tests
+// =============================================================================
+
+#[test]
+fn test_error_display_storage_not_found() {
+    let error = MutationError::StorageNotFound(StorageId::new(5, 0));
+    let display = format!("{}", error);
+    assert!(display.contains("Storage not found"));
+}
+
+#[test]
+fn test_error_display_router_not_found() {
+    let error = MutationError::RouterNotFound(RouterId::new(3, 0));
+    let display = format!("{}", error);
+    assert!(display.contains("Router not found"));
+}
+
+#[test]
+fn test_error_display_invalid_edge_endpoint() {
+    let error = MutationError::InvalidEdgeEndpoint {
+        edge_index: 0,
+        endpoint: NodeRef::PendingFactory(factory_core::world::mutation::PendingFactoryId(5)),
+    };
+    let display = format!("{}", error);
+    assert!(display.contains("Invalid endpoint"));
+}
+
+#[test]
+fn test_error_display_dangling_edge() {
+    let error = MutationError::DanglingEdge {
+        belt: factory_types::BeltId::new(2, 0),
+    };
+    let display = format!("{}", error);
+    assert!(display.contains("both endpoints dead"));
+}
+
+#[test]
+fn test_error_display_node_has_connections() {
+    let error = MutationError::NodeHasConnections {
+        node: NodeRef::ExistingFactory(FactoryId::new(1, 0)),
+    };
+    let display = format!("{}", error);
+    assert!(display.contains("has active connections"));
+}
+
+// =============================================================================
+// CommitResult Lookups
+// =============================================================================
+
+#[test]
+fn test_commit_result_router_lookup() {
+    let mut result = factory_core::world::mutation::CommitResult::default();
+
+    let pending = factory_core::world::mutation::PendingRouterId(0);
+    let actual = RouterId::new(10, 0);
+    result.router_id_map.insert(pending, actual);
+
+    assert_eq!(result.router(pending), Some(actual));
+    assert_eq!(
+        result.router(factory_core::world::mutation::PendingRouterId(1)),
+        None
+    );
+}
+
+#[test]
+fn test_commit_result_belt_lookup() {
+    let mut result = factory_core::world::mutation::CommitResult::default();
+
+    let pending = factory_core::world::mutation::PendingBeltId(0);
+    let actual = factory_types::BeltId::new(7, 0);
+    result.belt_id_map.insert(pending, actual);
+
+    assert_eq!(result.belt(pending), Some(actual));
+    assert_eq!(
+        result.belt(factory_core::world::mutation::PendingBeltId(1)),
+        None
+    );
+}
+
+// =============================================================================
+// Remove Storage Only (without cascade)
+// =============================================================================
+
+#[test]
+fn test_remove_storage_only() {
+    let mut segment = empty_segment();
+
+    let (storage_id, factory_id) = {
+        let mut mutation = segment.begin_mutation();
+        let storage = mutation.add_storage(StorageSpec::new(100, 10));
+        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0));
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: NodeRef::PendingStorage(storage),
+            from_index: 0,
+            to: NodeRef::PendingFactory(factory),
+            to_index: 0,
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit().unwrap();
+        (result.storage(storage).unwrap(), result.factory(factory).unwrap())
+    };
+
+    // Remove storage without cascade (should leave belt dangling)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_storage_only(storage_id);
+        let result = mutation.commit().unwrap();
+
+        // Belt should still exist (no cascade)
+        assert_eq!(segment.belts().len(), 1);
+    }
+}
+
+// =============================================================================
+// Remove Factory Only (without cascade)
+// =============================================================================
+
+#[test]
+fn test_remove_factory_only() {
+    let mut segment = empty_segment();
+
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+        let storage = mutation.add_storage(StorageSpec::new(100, 10));
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: NodeRef::PendingFactory(factory),
+            from_index: 0,
+            to: NodeRef::PendingStorage(storage),
+            to_index: 0,
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit().unwrap();
+        result.factory(factory).unwrap()
+    };
+
+    // Remove factory without cascade
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_factory_only(factory_id);
+        let result = mutation.commit().unwrap();
+
+        // Factory should be invalid
+        assert!(!segment.factory_arrays().is_valid(factory_id));
+
+        // Belt should still exist (no cascade)
+        assert_eq!(segment.belts().len(), 1);
+    }
+}
+
+// =============================================================================
+// Belt Removal
+// =============================================================================
+
+#[test]
+fn test_remove_belt() {
+    let mut segment = empty_segment();
+
+    let belt_id = {
+        let mut mutation = segment.begin_mutation();
+        let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
+
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: NodeRef::PendingStorage(storage1),
+            from_index: 0,
+            to: NodeRef::PendingStorage(storage2),
+            to_index: 0,
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit().unwrap();
+        result.belt(belt).unwrap()
+    };
+
+    // Remove the belt
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_belt(belt_id);
+        let result = mutation.commit().unwrap();
+
+        // Belt should be marked as invalid
+        assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
+    }
+}
+
+// =============================================================================
+// CompactionResult
+// =============================================================================
+
+#[test]
+fn test_compaction_result_has_remaps() {
+    let mut result = factory_core::world::mutation::CompactionResult::default();
+    assert!(!result.has_remaps());
+
+    result
+        .factory_remap
+        .insert(FactoryId::new(0, 0), FactoryId::new(1, 0));
+    assert!(result.has_remaps());
+}
