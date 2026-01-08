@@ -313,4 +313,29 @@ mod tests {
                 .contains(&factory_id)
         );
     }
+
+    #[test]
+    fn observe_unobserve_belt() {
+        let mut services = ClientServices::new();
+        let segment_id = SegmentId(0);
+        let belt_id = BeltId::new(1, 0);
+
+        services.observe_belt(segment_id, belt_id);
+        assert!(
+            services
+                .observation_cache(segment_id)
+                .unwrap()
+                .observed_belts()
+                .contains(&belt_id)
+        );
+
+        services.unobserve_belt(segment_id, belt_id);
+        assert!(
+            !services
+                .observation_cache(segment_id)
+                .unwrap()
+                .observed_belts()
+                .contains(&belt_id)
+        );
+    }
 }

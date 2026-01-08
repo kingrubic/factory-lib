@@ -246,6 +246,24 @@ mod tests {
     }
 
     #[test]
+    fn observe_unobserve_belt() {
+        let mut cache = SegmentObservationCache::new();
+
+        cache.observe_belt(make_belt_id(2));
+        cache.observe_belt(make_belt_id(1));
+        cache.observe_belt(make_belt_id(2)); // duplicate, should be no-op
+
+        assert_eq!(cache.belt_count(), 2);
+        assert!(cache.is_belt_observed(make_belt_id(1)));
+        assert!(cache.is_belt_observed(make_belt_id(2)));
+
+        cache.unobserve_belt(make_belt_id(1));
+        assert_eq!(cache.belt_count(), 1);
+        assert!(!cache.is_belt_observed(make_belt_id(1)));
+        assert!(cache.is_belt_observed(make_belt_id(2)));
+    }
+
+    #[test]
     fn cleanup_removes_stale_factory_states() {
         let mut cache = SegmentObservationCache::new();
 
