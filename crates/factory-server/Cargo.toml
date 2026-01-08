@@ -5,10 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["listen-server"]
+listen-server = ["dep:factory-client"]
+
 [dependencies]
 factory-types = { workspace = true }
 factory-core = { workspace = true }
 factory-protocol = { workspace = true }
+factory-client = { path = "../factory-client", optional = true }
 rkyv = { workspace = true }
 quinn = { workspace = true }
 tokio = { workspace = true }
