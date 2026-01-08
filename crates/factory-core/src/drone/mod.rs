@@ -110,7 +110,7 @@ use factory_types::{
 use station::StationConfig;
 
 pub use cache::{CachedCapacity, SupplierCache};
-pub use flight::{DroneFlightState, FlightArrays};
+pub use flight::{DroneFlightState, FlightArrays, ObservedFlightState};
 pub use matching::{DemanderMatch, SupplierMatch, find_closest_demander, find_closest_supplier};
 pub use messages::{
     CapacityUpdate, CargoDelivery, DemandRequest, DispatchFailure, DispatchFailureReason,

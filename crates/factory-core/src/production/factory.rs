@@ -274,6 +274,27 @@ impl FactoryState {
     }
 }
 
+/// Observed factory state at a specific tick, suitable for rendering.
+///
+/// Unlike [`FactoryState`], this struct includes the factory ID for correlation
+/// and represents state at the current tick after execution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObservedFactoryState {
+    /// Factory ID for correlation with rendering entities.
+    pub factory_id: FactoryId,
+    /// Remaining ticks until current production cycle completes.
+    pub remaining_ticks: Ticks,
+    /// Total ticks for one complete production cycle.
+    pub ticks_per_cycle: Ticks,
+    /// Production progress as a ratio in [0.0, 1.0].
+    pub progress: f32,
+    /// Whether this factory is currently producing power (only meaningful for generators).
+    pub is_online: bool,
+    /// Power satisfaction ratio (0-1024 scale, where 1024 = 100%).
+    /// For unpowered factories, this is always 1024.
+    pub power_satisfaction: u64,
+}
+
 /// Sentinel value indicating no wake is scheduled.
 /// Using u64::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
 /// since no real tick will ever equal u64::MAX.
@@ -647,6 +668,82 @@ impl FactoryArrays {
             let id = FactoryId::new(i as u32, generation);
             if self.is_alive.get(i) { Some(id) } else { None }
         })
+    }
+
+    // === Observation API (for rendering) ===
+
+    /// Observe factory state for rendering.
+    ///
+    /// Returns the factory's current state (remaining_ticks, progress, power satisfaction).
+    /// Since factories are woken by power updates, the state is already current after
+    /// `segment.run()` - no additional fast-forward is needed.
+    ///
+    /// # Arguments
+    /// * `id` - Factory to observe
+    /// * `network_satisfactions` - Power satisfaction ratios indexed by network ID (0-1024 scale)
+    ///
+    /// # Returns
+    /// `None` if the factory ID is invalid, otherwise the observed state.
+    ///
+    /// # Use Case
+    /// Call this for factories visible to the camera to get progress for rendering.
+    pub fn observe_at(
+        &self,
+        id: FactoryId,
+        network_satisfactions: &[u64],
+    ) -> Option<ObservedFactoryState> {
+        if !self.is_valid(id) {
+            return None;
+        }
+
+        let remaining = self.remaining_ticks_in_cycle(id);
+        let ticks_per_cycle = self.ticks_per_cycle(id);
+
+        // Compute progress
+        let progress = if ticks_per_cycle == 0 {
+            0.0
+        } else if remaining == 0 {
+            1.0
+        } else {
+            1.0 - (remaining as f32 / ticks_per_cycle as f32)
+        };
+
+        // Get power satisfaction (1024 = 100% for unpowered factories)
+        let power_satisfaction = self
+            .config(id)
+            .and_then(|c| c.network_id)
+            .and_then(|net_id| network_satisfactions.get(net_id.0).copied())
+            .unwrap_or(1024);
+
+        Some(ObservedFactoryState {
+            factory_id: id,
+            remaining_ticks: remaining,
+            ticks_per_cycle,
+            progress,
+            is_online: self.is_online(id),
+            power_satisfaction,
+        })
+    }
+
+    /// Batch observe multiple factories.
+    ///
+    /// More efficient than calling `observe_at` in a loop due to reduced function
+    /// call overhead. Invalid factory IDs are silently skipped.
+    ///
+    /// # Arguments
+    /// * `ids` - Factory IDs to observe
+    /// * `network_satisfactions` - Power satisfaction ratios indexed by network ID (0-1024 scale)
+    ///
+    /// # Returns
+    /// Vector of observed states for valid factories (may be shorter than input).
+    pub fn observe_batch(
+        &self,
+        ids: &[FactoryId],
+        network_satisfactions: &[u64],
+    ) -> Vec<ObservedFactoryState> {
+        ids.iter()
+            .filter_map(|&id| self.observe_at(id, network_satisfactions))
+            .collect()
     }
 
     // === Buffer ID Accessors (for ConnectionBufferArrays) ===

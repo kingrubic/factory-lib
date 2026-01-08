@@ -232,8 +232,26 @@
 
 use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::logistics::{MultiStack, Stack};
-use factory_types::ItemType;
+use factory_types::{ItemType, StorageId};
 use std::collections::{HashMap, VecDeque};
+
+/// Observed storage state at a specific tick, suitable for rendering.
+///
+/// Storage state is discrete (changes only on push/pull events), so there's no
+/// time-dependent interpolation. This provides a snapshot for UI rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObservedStorageState {
+    /// Storage ID for correlation with rendering entities.
+    pub storage_id: StorageId,
+    /// Current total item count across all slots.
+    pub current_count: u32,
+    /// Maximum slot capacity.
+    pub capacity: u32,
+    /// Fill ratio as [0.0, 1.0] based on slot usage.
+    pub fill_ratio: f32,
+    /// Number of slots currently in use.
+    pub used_slots: u32,
+}
 
 /// Controls whether items are pulled from the front (FIFO) or back (LIFO) of storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -372,6 +390,36 @@ impl Storage {
     /// Returns a reference to the slots.
     pub fn slots(&self) -> &VecDeque<Stack> {
         &self.slots
+    }
+
+    // === Observation API (for rendering) ===
+
+    /// Observe storage state for rendering.
+    ///
+    /// Storage state is discrete (changes only on push/pull events), so there's
+    /// no time interpolation. This returns a snapshot suitable for UI rendering.
+    ///
+    /// # Arguments
+    /// * `storage_id` - ID for correlation with rendering entities
+    ///
+    /// # Use Case
+    /// Call this for visible storage containers to render fill indicators.
+    pub fn observe(&self, storage_id: StorageId) -> ObservedStorageState {
+        let capacity = self.capacity;
+        let used_slots = self.used_slots();
+        let fill_ratio = if capacity == 0 {
+            0.0
+        } else {
+            used_slots as f32 / capacity as f32
+        };
+
+        ObservedStorageState {
+            storage_id,
+            current_count: self.total_item_count(),
+            capacity,
+            fill_ratio,
+            used_slots,
+        }
     }
 
     /// Pushes items into storage, merging with existing stacks when possible.

@@ -21,6 +21,20 @@ use factory_types::{
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
 
+/// Entities that were woken (executed) during a tick.
+///
+/// Used by clients to sync rendering state only for entities that changed.
+/// For belt observation, the client should sync its `LocalBeltCache` for woken belts.
+#[derive(Debug, Clone, Default)]
+pub struct WokenEntities {
+    /// Belt IDs that were executed this tick.
+    pub belts: Vec<BeltId>,
+    /// Factory IDs that were executed this tick.
+    pub factories: Vec<FactoryId>,
+    /// Router IDs that were executed this tick.
+    pub routers: Vec<RouterId>,
+}
+
 mod batch_exec;
 mod graph_algorithms;
 mod scalar_exec;
@@ -653,20 +667,28 @@ impl Segment {
     ///
     /// The `networks` parameter allows power-generating factories to report
     /// online/offline transitions atomically during execution.
-    pub fn run(&mut self, networks: &[&PowerNetwork]) {
+    /// Executes one tick of simulation, returning which entities were executed.
+    ///
+    /// The returned [`WokenEntities`] can be used by clients to sync rendering state
+    /// only for entities that changed. This is particularly useful for belt position
+    /// caching - sync `LocalBeltCache` for the returned belt IDs.
+    pub fn run(&mut self, networks: &[&PowerNetwork]) -> WokenEntities {
         let _span = trace_span!("segment_run", segment_id = self.id.0).entered();
 
         if self.compiled_state.is_some() {
             // Run in compiled mode
-            if let Some(reason) = self.run_compiled(networks) {
-                // Need to decompile
-                self.decompile(reason);
-                // Continue with interpreted execution for this tick
-                self.run_interpreted(networks);
+            match self.run_compiled(networks) {
+                Ok(woken) => woken,
+                Err(reason) => {
+                    // Need to decompile
+                    self.decompile(reason);
+                    // Continue with interpreted execution for this tick
+                    self.run_interpreted(networks)
+                }
             }
         } else {
             // Run in interpreted mode
-            self.run_interpreted(networks);
+            self.run_interpreted(networks)
         }
     }
 
@@ -677,14 +699,17 @@ impl Segment {
     ///
     /// External I/O is processed directly with storage (bypassing belts).
     ///
-    /// Returns Some(reason) if decompilation is needed, None if execution succeeded.
+    /// Returns Ok(WokenEntities) on success, Err(reason) if decompilation is needed.
     fn run_compiled(
         &mut self,
         networks: &[&PowerNetwork],
-    ) -> Option<super::compiled_state::DecompileReason> {
+    ) -> Result<WokenEntities, super::compiled_state::DecompileReason> {
         let _phase = tracing::trace_span!("run_compiled").entered();
 
-        let compiled = self.compiled_state.as_ref()?;
+        let compiled = match self.compiled_state.as_ref() {
+            Some(c) => c,
+            None => return Ok(WokenEntities::default()),
+        };
 
         // 1. Advance global tick counter
         self.current_tick = self.current_tick.wrapping_add(1);
@@ -698,7 +723,7 @@ impl Segment {
                 .unwrap_or(0);
 
             if sat == 0 {
-                return Some(super::compiled_state::DecompileReason::NoPower);
+                return Err(super::compiled_state::DecompileReason::NoPower);
             }
             sat
         } else {
@@ -753,14 +778,21 @@ impl Segment {
             }
         }
 
-        None
+        // In compiled mode, only factories are executed (no belts/routers)
+        Ok(WokenEntities {
+            factories: executed_factories,
+            belts: Vec::new(),
+            routers: Vec::new(),
+        })
     }
 
     /// Interpreted execution mode (per-tick component execution).
     ///
     /// This is the original run() implementation, used when the segment
     /// is not compiled or has been decompiled.
-    fn run_interpreted(&mut self, networks: &[&PowerNetwork]) {
+    ///
+    /// Returns the entities that were executed this tick.
+    fn run_interpreted(&mut self, networks: &[&PowerNetwork]) -> WokenEntities {
         let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
@@ -784,6 +816,13 @@ impl Segment {
 
         // 5. Execute components using batched execution
         self.run_batched(networks, &due_factories, &due_belts, &due_routers);
+
+        // Return woken entities for client sync
+        WokenEntities {
+            factories: due_factories,
+            belts: due_belts,
+            routers: due_routers,
+        }
     }
 
     fn collect_factory_belt_neighbors(&self, factory_id: FactoryId) -> (Vec<BeltId>, Vec<BeltId>) {

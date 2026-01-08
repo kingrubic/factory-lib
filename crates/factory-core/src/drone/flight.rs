@@ -36,6 +36,31 @@ pub struct DroneCargo {
     pub dest_slot: StationSlotId,
 }
 
+/// Observed flight state at a specific tick, suitable for rendering.
+///
+/// Provides position/progress information for visualizing drones in transit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObservedFlightState {
+    /// Flight ID for correlation with rendering entities.
+    pub flight_id: FlightId,
+    /// Progress along flight path as [0.0, 1.0].
+    /// For Outbound: 0.0 = at origin, 1.0 = at destination.
+    /// For Returning: 0.0 = at destination, 1.0 = at owner.
+    pub progress: f32,
+    /// Remaining ticks until arrival (0 if already arrived).
+    pub remaining_ticks: Ticks,
+    /// Current flight state.
+    pub state: DroneFlightState,
+    /// Origin station (from_station for Outbound, to_station for Returning).
+    pub origin: GlobalStationId,
+    /// Destination station (to_station for Outbound, owner_station for Returning).
+    pub destination: GlobalStationId,
+    /// Item type being carried.
+    pub item_type: ItemType,
+    /// Quantity being carried.
+    pub quantity: u32,
+}
+
 /// Information about a completed flight.
 #[derive(Debug, Clone)]
 pub struct CompletedFlight {
@@ -373,6 +398,95 @@ impl FlightArrays {
             .enumerate()
             .filter(|(i, active)| **active && self.states[*i] == DroneFlightState::WaitingToDeliver)
             .map(|(i, _)| FlightId(i))
+            .collect()
+    }
+
+    // === Observation API (for rendering) ===
+
+    /// Observe a single flight's state at the current tick.
+    ///
+    /// Computes progress based on elapsed time vs travel time. Does not modify
+    /// any flight state - this is a pure observation.
+    ///
+    /// # Arguments
+    /// * `id` - Flight to observe
+    /// * `current_tick` - Current simulation tick
+    ///
+    /// # Returns
+    /// `None` if flight is not active, otherwise the observed state.
+    pub fn observe_at(&self, id: FlightId, current_tick: Ticks) -> Option<ObservedFlightState> {
+        let idx = id.0;
+        if !self.is_active.get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+
+        let arrival_tick = self.arrival_ticks[idx];
+        let travel_ticks = self.travel_ticks[idx];
+        let state = self.states[idx];
+
+        // Calculate remaining ticks and progress
+        let remaining_ticks = arrival_tick.saturating_sub(current_tick);
+        let progress = if travel_ticks == 0 {
+            1.0
+        } else {
+            let elapsed = travel_ticks.saturating_sub(remaining_ticks);
+            (elapsed as f32 / travel_ticks as f32).clamp(0.0, 1.0)
+        };
+
+        // Determine origin and destination based on flight state
+        let (origin, destination) = match state {
+            DroneFlightState::Outbound | DroneFlightState::WaitingToDeliver => {
+                (self.from_stations[idx], self.to_stations[idx])
+            }
+            DroneFlightState::Returning => (self.to_stations[idx], self.owner_stations[idx]),
+        };
+
+        Some(ObservedFlightState {
+            flight_id: id,
+            progress,
+            remaining_ticks,
+            state,
+            origin,
+            destination,
+            item_type: self.item_types[idx],
+            quantity: self.quantities[idx],
+        })
+    }
+
+    /// Observe all active flights at the current tick.
+    ///
+    /// Efficiently iterates over all active flights and returns their observed states.
+    ///
+    /// # Arguments
+    /// * `current_tick` - Current simulation tick
+    ///
+    /// # Returns
+    /// Vector of observed states for all active flights.
+    pub fn observe_all(&self, current_tick: Ticks) -> Vec<ObservedFlightState> {
+        self.is_active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &active)| {
+                if active {
+                    self.observe_at(FlightId(i), current_tick)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Observe flights by their IDs at the current tick.
+    ///
+    /// # Arguments
+    /// * `ids` - Flight IDs to observe
+    /// * `current_tick` - Current simulation tick
+    ///
+    /// # Returns
+    /// Vector of observed states (inactive flights are skipped).
+    pub fn observe_batch(&self, ids: &[FlightId], current_tick: Ticks) -> Vec<ObservedFlightState> {
+        ids.iter()
+            .filter_map(|&id| self.observe_at(id, current_tick))
             .collect()
     }
 }

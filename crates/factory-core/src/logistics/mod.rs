@@ -20,7 +20,7 @@ pub use router::{
     Router, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterPortKind,
 };
 pub use stack::{MultiStack, Stack};
-pub use storage::{Storage, StorageMode};
+pub use storage::{ObservedStorageState, Storage, StorageMode};
 
 // Re-export ID types from factory-types for convenience
 pub use factory_types::{BeltId, RouterId, StorageId};

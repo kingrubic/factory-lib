@@ -12,6 +12,27 @@
 //!    - Call `wait_for_tick()` to receive server sync data
 //!    - Call `run_tick()` to advance local simulation
 //!    - Call `send_tick_ack()` to acknowledge tick completion
+//!
+//! ## Observation API
+//!
+//! For rendering, use the observation APIs to get current state:
+//!
+//! - Factory/Storage/Flight: `observe_segment()` returns scalar entity states
+//! - Belts: `belt_cache().positions_at()` returns interpolated item positions
+//!
+//! Belt positions are cached client-locally and synced on wake events for
+//! efficient per-frame rendering without re-iterating item queues.
+
+mod belt_cache;
+mod observation_cache;
+
+pub use belt_cache::{CachedBeltItem, LocalBeltCache, LocalBeltState};
+pub use observation_cache::SegmentObservationCache;
+
+// Re-export observation types from factory-core for convenience
+pub use factory_core::logistics::ObservedStorageState;
+pub use factory_core::production::ObservedFactoryState;
+pub use factory_core::world::WokenEntities;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,7 +43,7 @@ use factory_core::world::segment::Segment;
 use factory_protocol::{
     ClientHello, ClientTickAck, DroneFlightSchedule, PROTOCOL_VERSION, ServerWelcome,
 };
-use factory_types::{PowerNetworkId, SegmentId, Ticks};
+use factory_types::{BeltId, FactoryId, PowerNetworkId, SegmentId, StorageId, Ticks};
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -72,6 +93,20 @@ pub struct TickData {
     pub incoming_flights: Vec<DroneFlightSchedule>,
 }
 
+/// Combined observation result for rendering scalar entities.
+///
+/// Belt observation is handled separately via `LocalBeltCache` for efficient
+/// per-frame position interpolation.
+#[derive(Debug, Clone)]
+pub struct SegmentObservation {
+    /// Tick at which observation was taken.
+    pub tick: Ticks,
+    /// Observed factory states (includes power satisfaction).
+    pub factory_states: Vec<ObservedFactoryState>,
+    /// Observed storage states.
+    pub storage_states: Vec<ObservedStorageState>,
+}
+
 /// The factory simulation client.
 ///
 /// Runs local simulation of assigned segments and syncs with server.
@@ -94,6 +129,10 @@ pub struct Client {
     current_tick: Ticks,
     /// Channel for receiving server messages.
     tick_rx: Option<mpsc::Receiver<TickData>>,
+    /// Per-segment belt position caches for efficient rendering.
+    belt_caches: HashMap<SegmentId, LocalBeltCache>,
+    /// Per-segment observation caches for factories/belts.
+    observation_caches: HashMap<SegmentId, SegmentObservationCache>,
 }
 
 impl Client {
@@ -109,6 +148,8 @@ impl Client {
             power_networks: HashMap::new(),
             current_tick: 0,
             tick_rx: None,
+            belt_caches: HashMap::new(),
+            observation_caches: HashMap::new(),
         }
     }
 
@@ -268,7 +309,13 @@ impl Client {
     /// Runs local simulation for one tick.
     ///
     /// Applies the tick data from the server and advances local segments.
-    pub fn run_tick(&mut self, tick_data: &TickData) -> Result<(), ClientError> {
+    /// Returns woken entities per segment for cache synchronization.
+    ///
+    /// Belt caches are automatically synced for woken belts.
+    pub fn run_tick(
+        &mut self,
+        tick_data: &TickData,
+    ) -> Result<HashMap<SegmentId, WokenEntities>, ClientError> {
         // Verify tick number
         if tick_data.tick != self.current_tick + 1 {
             warn!(
@@ -285,14 +332,21 @@ impl Client {
 
         // TODO: Apply incoming drone flights to local segments
 
-        // Run local segment simulation
+        // Run local segment simulation and collect woken entities
         // Client doesn't have local power networks, so pass empty slice
-        for segment in self.segments.values_mut() {
-            segment.run(&[]);
+        let mut all_woken = HashMap::new();
+        for (&segment_id, segment) in self.segments.iter_mut() {
+            let woken = segment.run(&[]);
+
+            // Sync woken belts to cache
+            let cache = self.belt_caches.entry(segment_id).or_default();
+            cache.sync_woken(&woken.belts, segment.belts(), tick_data.tick);
+
+            all_woken.insert(segment_id, woken);
         }
 
         self.current_tick = tick_data.tick;
-        Ok(())
+        Ok(all_woken)
     }
 
     /// Sends tick acknowledgment to the server.
@@ -320,6 +374,221 @@ impl Client {
 
         debug!("Sent tick ack for tick {}", self.current_tick);
         Ok(())
+    }
+
+    /// Returns a reference to the belt cache for a segment.
+    ///
+    /// Use this for per-frame position queries with cheap interpolation.
+    pub fn belt_cache(&self, segment_id: SegmentId) -> Option<&LocalBeltCache> {
+        self.belt_caches.get(&segment_id)
+    }
+
+    /// Returns a mutable reference to the belt cache for a segment.
+    pub fn belt_cache_mut(&mut self, segment_id: SegmentId) -> Option<&mut LocalBeltCache> {
+        self.belt_caches.get_mut(&segment_id)
+    }
+
+    // === Observation Cache APIs ===
+
+    /// Returns a reference to the observation cache for a segment.
+    pub fn observation_cache(&self, segment_id: SegmentId) -> Option<&SegmentObservationCache> {
+        self.observation_caches.get(&segment_id)
+    }
+
+    /// Sets the factories to observe for a segment (replaces current set).
+    ///
+    /// Use this after camera frustum culling to set which factories are visible.
+    /// Call `update_observations()` after to populate the state cache.
+    pub fn set_observed_factories(&mut self, segment_id: SegmentId, ids: &[FactoryId]) {
+        self.observation_caches
+            .entry(segment_id)
+            .or_default()
+            .set_observed_factories(ids);
+    }
+
+    /// Sets the belts to observe for a segment (replaces current set).
+    ///
+    /// Use this after camera frustum culling to set which belts are visible.
+    /// Belt positions are read via `belt_cache().positions_at()`.
+    pub fn set_observed_belts(&mut self, segment_id: SegmentId, ids: &[BeltId]) {
+        self.observation_caches
+            .entry(segment_id)
+            .or_default()
+            .set_observed_belts(ids);
+    }
+
+    /// Adds a factory to the observation set.
+    pub fn observe_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
+        self.observation_caches
+            .entry(segment_id)
+            .or_default()
+            .observe_factory(id);
+    }
+
+    /// Removes a factory from the observation set.
+    pub fn unobserve_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
+        if let Some(cache) = self.observation_caches.get_mut(&segment_id) {
+            cache.unobserve_factory(id);
+        }
+    }
+
+    /// Adds a belt to the observation set.
+    pub fn observe_belt(&mut self, segment_id: SegmentId, id: BeltId) {
+        self.observation_caches
+            .entry(segment_id)
+            .or_default()
+            .observe_belt(id);
+    }
+
+    /// Removes a belt from the observation set.
+    pub fn unobserve_belt(&mut self, segment_id: SegmentId, id: BeltId) {
+        if let Some(cache) = self.observation_caches.get_mut(&segment_id) {
+            cache.unobserve_belt(id);
+        }
+    }
+
+    /// Updates all observed factory states for a segment.
+    ///
+    /// Call this after `run_tick()` to refresh cached states.
+    /// States are updated in-place to avoid allocations.
+    pub fn update_observations(&mut self, segment_id: SegmentId) {
+        let Some(segment) = self.segments.get(&segment_id) else {
+            return;
+        };
+
+        // Build power satisfaction array from local networks
+        let power_satisfactions = self.build_power_satisfactions();
+
+        let Some(cache) = self.observation_caches.get_mut(&segment_id) else {
+            return;
+        };
+
+        // Update factory states in-place
+        // Note: We need to access factory_arrays and power_satisfactions while updating cache,
+        // so we collect observed IDs first to avoid holding an immutable borrow on cache.
+        let factory_arrays = segment.factory_arrays();
+        let observed_ids: Vec<_> = cache.observed_factories().to_vec();
+        let states = cache.factory_states_mut();
+        for id in observed_ids {
+            if let Some(state) = factory_arrays.observe_at(id, &power_satisfactions) {
+                states.insert(id, state);
+            }
+        }
+    }
+
+    /// Returns the cached factory states for a segment (no allocation).
+    ///
+    /// Returns `None` if the segment has no observation cache.
+    pub fn factory_states(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&HashMap<FactoryId, ObservedFactoryState>> {
+        self.observation_caches
+            .get(&segment_id)
+            .map(|c| c.factory_states())
+    }
+
+    /// Iterates over observed belt positions for a segment.
+    ///
+    /// Yields `(BeltId, Iterator<BeltItemPosition>)` for each observed belt.
+    /// Belt positions are interpolated from the belt cache.
+    pub fn observed_belt_positions(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<
+        impl Iterator<
+            Item = (
+                BeltId,
+                impl Iterator<Item = factory_core::logistics::BeltItemPosition> + '_,
+            ),
+        > + '_,
+    > {
+        let cache = self.observation_caches.get(&segment_id)?;
+        let belt_cache = self.belt_caches.get(&segment_id)?;
+        let tick = self.current_tick;
+
+        Some(cache.observed_belts().iter().filter_map(move |&belt_id| {
+            belt_cache
+                .positions_at(belt_id, tick)
+                .map(|positions| (belt_id, positions))
+        }))
+    }
+
+    /// Cleans up stale entries from the observation cache.
+    ///
+    /// Call periodically (not every frame) to free memory.
+    pub fn cleanup_observations(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.observation_caches.get_mut(&segment_id) {
+            cache.cleanup_stale_entries();
+        }
+    }
+
+    /// Builds the power satisfaction array from local networks.
+    fn build_power_satisfactions(&self) -> Vec<u64> {
+        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        (0..=max_network_id)
+            .map(|i| {
+                self.power_networks
+                    .get(&PowerNetworkId(i))
+                    .map(|n| n.satisfaction())
+                    .unwrap_or(1024)
+            })
+            .collect()
+    }
+
+    // === Legacy Observation API ===
+
+    /// Observes scalar entity states for rendering (one-shot, allocates).
+    ///
+    /// This observes factories and storages. Factory states include power satisfaction
+    /// from the client's local power networks.
+    /// Belt observation should use `belt_cache().positions_at()` instead
+    /// for efficient per-frame interpolation.
+    ///
+    /// # Arguments
+    /// * `segment_id` - Segment to observe
+    /// * `factory_ids` - Factory IDs to observe (e.g., visible to camera)
+    /// * `storage_ids` - Storage IDs to observe (e.g., visible to camera)
+    ///
+    /// # Returns
+    /// `None` if the segment doesn't exist, otherwise observed states.
+    pub fn observe_segment(
+        &self,
+        segment_id: SegmentId,
+        factory_ids: &[FactoryId],
+        storage_ids: &[StorageId],
+    ) -> Option<SegmentObservation> {
+        let segment = self.segments.get(&segment_id)?;
+        let tick = self.current_tick;
+
+        // Build power satisfaction array from local networks
+        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        let power_satisfactions: Vec<u64> = (0..=max_network_id)
+            .map(|i| {
+                self.power_networks
+                    .get(&PowerNetworkId(i))
+                    .map(|n| n.satisfaction())
+                    .unwrap_or(1024) // 100% if network not present
+            })
+            .collect();
+
+        // Observe factories with power satisfaction
+        let factory_states = segment
+            .factory_arrays()
+            .observe_batch(factory_ids, &power_satisfactions);
+
+        // Observe storages
+        let storages = segment.storages();
+        let storage_states: Vec<_> = storage_ids
+            .iter()
+            .filter_map(|&id| storages.get(id.idx()).map(|s| s.observe(id)))
+            .collect();
+
+        Some(SegmentObservation {
+            tick,
+            factory_states,
+            storage_states,
+        })
     }
 
     /// Disconnects from the server.

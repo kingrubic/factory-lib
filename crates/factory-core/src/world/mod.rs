@@ -24,7 +24,7 @@ pub use mutation::{
     RouterSpec, SegmentMutation, StorageSpec,
 };
 pub use orchestrator::World;
-pub use segment::Segment;
+pub use segment::{Segment, WokenEntities};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,
