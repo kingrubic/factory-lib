@@ -173,24 +173,22 @@ fn belt_observation_sees_items_moving() {
         storage_count
     );
 
-    // Check belt cache for observed positions
+    // Check belt cache for observed positions using new SoA API
     let belt_cache = game
-        .services()
-        .belt_cache(segment_id)
+        .services_mut()
+        .belt_cache_mut(segment_id)
         .expect("belt cache exists");
-    let positions: Vec<_> = belt_cache
-        .positions_at(belt_id, ticks_to_run)
-        .expect("belt cached")
-        .collect();
+    let state = belt_cache.get_mut(belt_id).expect("belt cached");
+    let distances = state.distances(ticks_to_run).to_vec();
+    let item_types = state.item_types().to_vec();
 
     // Verify all items are the correct type
-    for pos in &positions {
-        assert_eq!(pos.item_type, 1, "all items should be type 1");
+    for &item_type in &item_types {
+        assert_eq!(item_type, 1, "all items should be type 1");
     }
 
     // Items should be ordered by distance from front (closest first)
-    if positions.len() >= 2 {
-        let distances: Vec<_> = positions.iter().map(|p| p.distance_from_front).collect();
+    if distances.len() >= 2 {
         for window in distances.windows(2) {
             assert!(
                 window[0] <= window[1],
@@ -200,8 +198,8 @@ fn belt_observation_sees_items_moving() {
     }
 
     // Test position interpolation: record position, run more ticks, verify movement
-    if !positions.is_empty() {
-        let initial_distance = positions[0].distance_from_front;
+    if !distances.is_empty() {
+        let initial_distance = distances[0];
 
         // Run a few more ticks to see the item move
         let additional_ticks = 3u64;
@@ -212,24 +210,22 @@ fn belt_observation_sees_items_moving() {
         // Get updated positions - items should have moved toward the front
         let current_tick = ticks_to_run + additional_ticks;
         let belt_cache = game
-            .services()
-            .belt_cache(segment_id)
+            .services_mut()
+            .belt_cache_mut(segment_id)
             .expect("belt cache exists");
-        let updated_positions: Vec<_> = belt_cache
-            .positions_at(belt_id, current_tick)
-            .expect("belt cached")
-            .collect();
+        let state = belt_cache.get_mut(belt_id).expect("belt cached");
+        let updated_distances = state.distances(current_tick);
 
-        if !updated_positions.is_empty() {
+        if !updated_distances.is_empty() {
             // Item should have moved closer to front (smaller distance)
             // Movement = additional_ticks * belt_speed (ITEM_SIZE per tick for default belts)
             let expected_movement = additional_ticks as u32 * ITEM_SIZE;
             let expected_distance = initial_distance.saturating_sub(expected_movement);
 
             assert_eq!(
-                updated_positions[0].distance_from_front, expected_distance,
+                updated_distances[0], expected_distance,
                 "item should have moved {} units (was {}, expected {})",
-                expected_movement, updated_positions[0].distance_from_front, expected_distance
+                expected_movement, updated_distances[0], expected_distance
             );
         }
     }
@@ -310,19 +306,19 @@ fn belt_observation_shows_backup_when_full() {
         "belt should have item at front (stalled)"
     );
 
-    // Check belt cache reflects the backup
+    // Check belt cache reflects the backup using new SoA API
     let belt_cache = game
-        .services()
-        .belt_cache(segment_id)
+        .services_mut()
+        .belt_cache_mut(segment_id)
         .expect("belt cache exists");
-    let positions: Vec<_> = belt_cache
-        .positions_at(belt_id, ticks_to_run)
-        .expect("belt cached")
-        .collect();
+    let state = belt_cache.get_mut(belt_id).expect("belt cached");
+    let distances = state.distances(ticks_to_run).to_vec();
+    let item_types = state.item_types().to_vec();
+    let multiplicities = state.multiplicities().to_vec();
 
     // Should have at least one position entry
     assert!(
-        !positions.is_empty(),
+        !distances.is_empty(),
         "belt cache should show items on backed-up belt"
     );
 
@@ -330,49 +326,49 @@ fn belt_observation_shows_backup_when_full() {
 
     // Front item must be at distance 0 (stalled at front, not wrapped around)
     assert_eq!(
-        positions[0].distance_from_front, 0,
+        distances[0], 0,
         "backed-up items must start at the FRONT of the belt (distance 0), got {}",
-        positions[0].distance_from_front
+        distances[0]
     );
 
     // All items should be type 1
-    for pos in &positions {
-        assert_eq!(pos.item_type, 1, "all items should be type 1");
+    for &item_type in &item_types {
+        assert_eq!(item_type, 1, "all items should be type 1");
     }
 
     // Verify items are ordered from front to back (increasing distance)
     // This ensures no wrap-around or position corruption
-    for (i, window) in positions.windows(2).enumerate() {
+    for (i, window) in distances.windows(2).enumerate() {
         assert!(
-            window[0].distance_from_front <= window[1].distance_from_front,
+            window[0] <= window[1],
             "items must be ordered front-to-back: item {} at {} should be <= item {} at {}",
             i,
-            window[0].distance_from_front,
+            window[0],
             i + 1,
-            window[1].distance_from_front
+            window[1]
         );
     }
 
     // Verify items are contiguous (backed up against each other, no gaps)
     // Each item's position should be exactly after the previous item's space
-    for (i, window) in positions.windows(2).enumerate() {
-        let prev_end = window[0].distance_from_front + window[0].multiplicity * ITEM_SIZE;
+    for i in 0..distances.len().saturating_sub(1) {
+        let prev_end = distances[i] + multiplicities[i] * ITEM_SIZE;
         assert_eq!(
-            window[1].distance_from_front,
+            distances[i + 1],
             prev_end,
             "backed-up items must be contiguous: item {} ends at {}, but item {} starts at {} (expected {})",
             i,
             prev_end,
             i + 1,
-            window[1].distance_from_front,
+            distances[i + 1],
             prev_end
         );
     }
 
     // Verify all items fit within belt length (no wrap-around)
     let belt_length = ITEM_SIZE * belt_slots as u32;
-    for (i, pos) in positions.iter().enumerate() {
-        let item_end = pos.distance_from_front + pos.multiplicity * ITEM_SIZE;
+    for i in 0..distances.len() {
+        let item_end = distances[i] + multiplicities[i] * ITEM_SIZE;
         assert!(
             item_end <= belt_length,
             "item {} extends past belt end: ends at {} but belt length is {} (wrap-around bug)",
@@ -383,7 +379,7 @@ fn belt_observation_shows_backup_when_full() {
     }
 
     // Total items (including multiplicity) should reflect backup
-    let total_observed: u32 = positions.iter().map(|p| p.multiplicity).sum();
+    let total_observed: u32 = multiplicities.iter().sum();
     assert!(
         total_observed >= 2,
         "observation should show multiple items backed up, got {}",
@@ -444,32 +440,32 @@ fn factory_stalls_when_belt_backed_up() {
     assert!(belt_backed_up, "belt should be backed up (item at front)");
 
     // Belt should be full (3 slots = 3 items with multiplicity)
-    // Items are type 1 and will merge, so we check total item count
+    // Items are type 1 and will merge, so we check total item count using new SoA API
     let belt_cache = game
-        .services()
-        .belt_cache(segment_id)
+        .services_mut()
+        .belt_cache_mut(segment_id)
         .expect("cache exists");
-    let positions: Vec<_> = belt_cache
-        .positions_at(belt_id, ticks_to_run)
-        .expect("belt cached")
-        .collect();
+    let state = belt_cache.get_mut(belt_id).expect("belt cached");
+    let distances = state.distances(ticks_to_run).to_vec();
+    let multiplicities = state.multiplicities().to_vec();
 
     // === CRITICAL: Verify backup starts at the FRONT ===
 
     // First item must be at distance 0 (front of belt)
-    assert!(!positions.is_empty(), "belt cache should have items");
+    assert!(!distances.is_empty(), "belt cache should have items");
     assert_eq!(
-        positions[0].distance_from_front, 0,
+        distances[0], 0,
         "backed-up items must start at FRONT of belt (distance 0), got {}",
-        positions[0].distance_from_front
+        distances[0]
     );
 
     // Items must be contiguous (piled up against each other)
     let belt_length = ITEM_SIZE * belt_slots as u32;
-    for (i, window) in positions.windows(2).enumerate() {
-        let prev_end = window[0].distance_from_front + window[0].multiplicity * ITEM_SIZE;
+    for i in 0..distances.len().saturating_sub(1) {
+        let prev_end = distances[i] + multiplicities[i] * ITEM_SIZE;
         assert_eq!(
-            window[1].distance_from_front, prev_end,
+            distances[i + 1],
+            prev_end,
             "items must be contiguous at belt front"
         );
         // No wrap-around
@@ -481,12 +477,12 @@ fn factory_stalls_when_belt_backed_up() {
         );
     }
 
-    let total_on_belt: u32 = positions.iter().map(|p| p.multiplicity).sum();
+    let total_on_belt: u32 = multiplicities.iter().sum();
     assert!(
         total_on_belt >= 3,
         "belt should have at least 3 items backed up, got {} (entries: {}, item_count: {})",
         total_on_belt,
-        positions.len(),
+        distances.len(),
         belt_item_count
     );
 
@@ -507,14 +503,12 @@ fn factory_stalls_when_belt_backed_up() {
     };
 
     let belt_cache = game
-        .services()
-        .belt_cache(segment_id)
+        .services_mut()
+        .belt_cache_mut(segment_id)
         .expect("cache exists");
-    let final_positions: Vec<_> = belt_cache
-        .positions_at(belt_id, ticks_to_run + 10)
-        .expect("belt cached")
-        .collect();
-    let final_belt_items: u32 = final_positions.iter().map(|p| p.multiplicity).sum();
+    let state = belt_cache.get_mut(belt_id).expect("belt cached");
+    let final_multiplicities = state.multiplicities();
+    let final_belt_items: u32 = final_multiplicities.iter().sum();
     let final_total = final_storage_count + final_belt_items;
 
     // Total should not have increased much (at most 1 from output buffer draining)

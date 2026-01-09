@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use factory_core::logistics::{Belt, BeltItemPosition};
+use factory_core::logistics::Belt;
 use factory_core::production::{FactoryArrays, ObservedFactoryState};
 use factory_core::world::WokenEntities;
 use factory_types::{BeltId, FactoryId, SegmentId, Ticks};
@@ -179,26 +179,6 @@ impl ClientServices {
         self.observation_caches
             .get(&segment_id)
             .map(|c| c.factory_states())
-    }
-
-    /// Iterates over observed belt positions for a segment.
-    ///
-    /// Yields `(BeltId, Iterator<BeltItemPosition>)` for each observed belt.
-    /// Belt positions are interpolated from the belt cache.
-    pub fn observed_belt_positions(
-        &self,
-        segment_id: SegmentId,
-        tick: Ticks,
-    ) -> Option<impl Iterator<Item = (BeltId, impl Iterator<Item = BeltItemPosition> + '_)> + '_>
-    {
-        let cache = self.observation_caches.get(&segment_id)?;
-        let belt_cache = self.belt_caches.get(&segment_id)?;
-
-        Some(cache.observed_belts().iter().filter_map(move |&belt_id| {
-            belt_cache
-                .positions_at(belt_id, tick)
-                .map(|positions| (belt_id, positions))
-        }))
     }
 
     /// Cleans up stale entries from the observation cache.

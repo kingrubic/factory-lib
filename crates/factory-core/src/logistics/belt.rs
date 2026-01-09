@@ -1143,22 +1143,14 @@ impl Belt {
             .map(|item| (&item.stack, item.next_item_dist, item.group_size))
     }
 
-    /// Returns an iterator over item positions for rendering.
+    /// Returns an iterator over item positions (internal API).
     ///
-    /// Each `BeltItemPosition` contains the absolute distance from the belt front,
-    /// allowing game engines to interpolate world positions based on belt geometry.
-    ///
+    /// Each `BeltItemPosition` contains the absolute distance from the belt front.
     /// Items are yielded from front to back (in output order).
     ///
-    /// # Example
-    /// ```ignore
-    /// for pos in belt.item_positions() {
-    ///     // Convert distance to normalized position [0.0, 1.0]
-    ///     let t = 1.0 - (pos.distance_from_front as f32 / belt.length() as f32);
-    ///     let world_pos = belt_path.interpolate(t);
-    ///     render_item(pos.item_type, world_pos);
-    /// }
-    /// ```
+    /// Note: For rendering, use `LocalBeltState` from `factory-client` which
+    /// provides SIMD-friendly caching and interpolation.
+    #[doc(hidden)]
     pub fn item_positions(&self) -> impl Iterator<Item = BeltItemPosition> + '_ {
         let mut distance_from_front = self.empty_space_front;
         self.items.iter().map(move |item| {

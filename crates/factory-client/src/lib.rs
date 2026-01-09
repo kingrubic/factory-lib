@@ -18,10 +18,10 @@
 //! For rendering, use the observation APIs to get current state:
 //!
 //! - Factory/Storage/Flight: `observe_segment()` returns scalar entity states
-//! - Belts: `belt_cache().positions_at()` returns interpolated item positions
+//! - Belts: `belt_cache_mut().get_mut(belt_id).distances(tick)` returns cached distances
 //!
-//! Belt positions are cached client-locally and synced on wake events for
-//! efficient per-frame rendering without re-iterating item queues.
+//! Belt positions use SoA (Structure-of-Arrays) layout for SIMD-friendly batch processing.
+//! Distances are cached and only recomputed when the observation tick changes.
 
 mod belt_cache;
 mod modes;
@@ -29,7 +29,7 @@ mod network;
 mod observation_cache;
 mod services;
 
-pub use belt_cache::{CachedBeltItem, LocalBeltCache, LocalBeltState};
+pub use belt_cache::{LocalBeltCache, LocalBeltState};
 pub use modes::SinglePlayerGame;
 pub use network::NetworkConnection;
 pub use observation_cache::SegmentObservationCache;
@@ -326,7 +326,7 @@ impl Client {
     /// Sets the belts to observe for a segment (replaces current set).
     ///
     /// Use this after camera frustum culling to set which belts are visible.
-    /// Belt positions are read via `belt_cache().positions_at()`.
+    /// Belt positions are read via `belt_cache_mut().get_mut(belt_id).distances(tick)`.
     pub fn set_observed_belts(&mut self, segment_id: SegmentId, ids: &[BeltId]) {
         self.services.set_observed_belts(segment_id, ids);
     }
@@ -379,25 +379,6 @@ impl Client {
         segment_id: SegmentId,
     ) -> Option<&HashMap<FactoryId, ObservedFactoryState>> {
         self.services.factory_states(segment_id)
-    }
-
-    /// Iterates over observed belt positions for a segment.
-    ///
-    /// Yields `(BeltId, Iterator<BeltItemPosition>)` for each observed belt.
-    /// Belt positions are interpolated from the belt cache.
-    pub fn observed_belt_positions(
-        &self,
-        segment_id: SegmentId,
-    ) -> Option<
-        impl Iterator<
-            Item = (
-                BeltId,
-                impl Iterator<Item = factory_core::logistics::BeltItemPosition> + '_,
-            ),
-        > + '_,
-    > {
-        self.services
-            .observed_belt_positions(segment_id, self.world.current_tick())
     }
 
     /// Cleans up stale entries from the observation cache.
