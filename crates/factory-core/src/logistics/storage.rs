@@ -159,7 +159,8 @@
 //! // Pull items from storage to belt
 //! let stacks = storage.pull_for_belt(5);
 //! for stack in stacks {
-//!     belt.add_item(stack);
+//!     // Convert MultiStack to Stack for add_item
+//!     belt.add_item(Stack::new(stack.item_type, stack.item_count));
 //! }
 //! ```
 //!

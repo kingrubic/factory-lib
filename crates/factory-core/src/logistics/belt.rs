@@ -60,24 +60,24 @@
 //! ## Adding Items
 //!
 //! ```
-//! use factory_core::logistics::{Belt, MultiStack};
+//! use factory_core::logistics::{Belt, Stack};
 //! use factory_types::ITEM_SIZE;
 //!
 //! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
 //!
 //! // Add items to the back of the belt
-//! let success = belt.add_item(MultiStack::new(1, 1)); // item_type=1, count=1
+//! let success = belt.add_item(Stack::new(1, 1)); // item_type=1, count=1
 //! assert!(success);
 //! ```
 //!
 //! ## Removing Items
 //!
 //! ```ignore
-//! use factory_core::logistics::{Belt, MultiStack};
+//! use factory_core::logistics::{Belt, Stack};
 //! use factory_types::ITEM_SIZE;
 //!
 //! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
-//! belt.add_item(MultiStack::new(1, 1));
+//! belt.add_item(Stack::new(1, 1));
 //!
 //! // Run the belt until item reaches front
 //! for _ in 0..5 {
@@ -85,9 +85,8 @@
 //! }
 //!
 //! // Check if item is at front
-//! if let Some((stack, dist)) = belt.peek_front_stack() {
+//! if let Some(stack) = belt.peek_front_stack() {
 //!     assert_eq!(stack.item_type, 1);
-//!     assert_eq!(dist, 0); // Item is at the front
 //! }
 //!
 //! // Remove the item from front
@@ -98,14 +97,14 @@
 //! ## Stack Merging
 //!
 //! ```ignore
-//! use factory_core::logistics::{Belt, MultiStack};
+//! use factory_core::logistics::{Belt, Stack};
 //! use factory_types::ITEM_SIZE;
 //!
 //! let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 //!
 //! // Add two items of the same type
-//! belt.add_item(MultiStack::new(1, 5));
-//! belt.add_item(MultiStack::new(1, 3));
+//! belt.add_item(Stack::new(1, 5));
+//! belt.add_item(Stack::new(1, 3));
 //!
 //! // Run until they collide
 //! for _ in 0..10 {
@@ -114,7 +113,7 @@
 //!
 //! // Stacks merge automatically
 //! assert_eq!(belt.item_count(), 1); // Only 1 stack now
-//! let (stack, _) = belt.peek_front_stack().unwrap();
+//! let stack = belt.peek_front_stack().unwrap();
 //! assert_eq!(stack.item_count, 8); // 5 + 3 = 8
 //! ```
 //!
@@ -159,8 +158,8 @@
 //! - `BeltSleepArrays`: SoA storage for belt sleep/wake state
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
-use crate::logistics::MultiStack;
 use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::{MultiStack, Stack};
 use crate::utils::PackedBitmap;
 use factory_types::{BeltId, ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
 use std::collections::VecDeque;
@@ -450,11 +449,7 @@ impl Belt {
 
     /// Adds an item to the back of the belt without advancing the belt.
     /// Returns `false` if there is no trailing space left for another stack.
-    pub fn add_item(&mut self, stack: MultiStack) -> bool {
-        if stack.multiplicity != 1 {
-            return false;
-        }
-
+    pub fn add_item(&mut self, stack: Stack) -> bool {
         if self.empty_space_back < ITEM_SIZE {
             return false;
         }
@@ -465,8 +460,11 @@ impl Belt {
             Some(item) => {
                 debug_assert_eq!(item.next_item_dist, None);
                 let spacing = self.empty_space_back - ITEM_SIZE;
-                if spacing == 0 && item.stack == stack {
-                    item.stack.multiplicity += stack.multiplicity;
+                if spacing == 0
+                    && item.stack.item_type == stack.item_type
+                    && item.stack.item_count == stack.item_count
+                {
+                    item.stack.multiplicity += 1;
                     self.empty_space_back = 0;
                     return true;
                 }
@@ -486,7 +484,7 @@ impl Belt {
         }
 
         self.items.push_back(BeltItem {
-            stack,
+            stack: stack.into(),
             next_item_dist: None,
             group_size,
         });
@@ -508,15 +506,14 @@ impl Belt {
 
     /// Removes and returns the next item that reached the front without simulating belt movement.
     /// The call fails with `None` if the belt currently has leading empty space and no stack at the head.
-    pub fn remove_item(&mut self) -> Option<MultiStack> {
+    pub fn remove_item(&mut self) -> Option<Stack> {
         if self.empty_space_front > 0 {
             return None;
         }
 
         let front_item = self.items.front_mut()?;
         debug_assert!(front_item.stack.multiplicity > 0);
-        let mut stack = front_item.stack.clone();
-        stack.multiplicity = 1;
+        let stack = Stack::new(front_item.stack.item_type, front_item.stack.item_count);
         front_item.stack.multiplicity -= 1;
         self.empty_space_front = ITEM_SIZE;
         if front_item.stack.multiplicity == 0 {
@@ -529,19 +526,17 @@ impl Belt {
     }
 
     /// Returns a snapshot of the stack currently accessible at the belt's front, if any.
-    /// The returned stack always has `multiplicity == 1` to represent a single stack that
-    /// could be removed on the next tick, alongside the number of identical stacks that
-    /// follow contiguously.
-    pub fn peek_front_stack(&self) -> Option<(MultiStack, u32)> {
+    /// The returned stack represents a single stack that could be removed on the next tick.
+    pub fn peek_front_stack(&self) -> Option<Stack> {
         if self.empty_space_front > 0 {
             return None;
         }
 
         let front_item = self.items.front()?;
-        let mut stack = front_item.stack.clone();
-        let multiplicity = stack.multiplicity;
-        stack.multiplicity = 1;
-        Some((stack, multiplicity))
+        Some(Stack::new(
+            front_item.stack.item_type,
+            front_item.stack.item_count,
+        ))
     }
 
     fn pop_front_entry(&mut self, update_back_space: bool) -> Option<BeltItem> {
@@ -1387,8 +1382,8 @@ mod tests {
     use crate::logistics::buffer::BeltSink;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
-    fn sample_stack(id: u16) -> MultiStack {
-        MultiStack::new(id, 1)
+    fn sample_stack(id: u16) -> Stack {
+        Stack::new(id, 1)
     }
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -1439,7 +1434,8 @@ mod tests {
         assert_eq!(belt.empty_space_back, 0);
 
         let head = belt.items.front().expect("item present");
-        assert_eq!(head.stack, sample_stack(42));
+        assert_eq!(head.stack.item_type, 42);
+        assert_eq!(head.stack.item_count, 1);
         assert_eq!(head.group_size, 1);
         assert_eq!(head.next_item_dist, None);
 
@@ -1448,22 +1444,11 @@ mod tests {
         belt.sanity_check();
         assert_eq!(belt.empty_space_front, 0);
 
-        let removed = belt.remove_item();
-        assert_eq!(removed, Some(sample_stack(42)));
+        let removed = belt.remove_item().expect("item was at front");
+        assert_eq!(removed.item_type, 42);
+        assert_eq!(removed.item_count, 1);
         assert!(belt.is_empty());
         assert_eq!(belt.item_count(), 0);
-        assert_eq!(belt.empty_space_front, belt.length);
-        assert_eq!(belt.empty_space_back, belt.length);
-    }
-
-    #[test]
-    fn add_item_rejects_multiplicity_stacks() {
-        let mut belt = belt_with_slots(3, 1);
-        let mut stack = sample_stack(7);
-        stack.multiplicity = 2;
-
-        assert!(!belt.add_item(stack));
-        assert!(belt.is_empty());
         assert_eq!(belt.empty_space_front, belt.length);
         assert_eq!(belt.empty_space_back, belt.length);
     }
@@ -1491,7 +1476,7 @@ mod tests {
     #[test]
     fn output_connection_respects_item_limit() {
         let mut belt = belt_with_slots(5, ITEM_SIZE);
-        let stack = MultiStack::new(7, 2);
+        let stack = Stack::new(7, 2);
 
         assert!(belt.add_item(stack.clone()));
         run_distance(&mut belt, slot_distance(1));
@@ -1540,17 +1525,20 @@ mod tests {
         belt.sanity_check();
 
         let first = belt.remove_item().expect("first item available");
-        assert_eq!(first, sample_stack(1));
+        assert_eq!(first.item_type, 1);
+        assert_eq!(first.item_count, 1);
 
         assert_eq!(belt.item_count(), 1);
         let head = belt.items.front().unwrap();
-        assert_eq!(head.stack, sample_stack(2));
+        assert_eq!(head.stack.item_type, 2);
+        assert_eq!(head.stack.item_count, 1);
         assert_eq!(head.group_size, 1);
 
         let to_front = belt.empty_space_front;
         run_distance(&mut belt, to_front);
         let second = belt.remove_item().expect("second item available");
-        assert_eq!(second, sample_stack(2));
+        assert_eq!(second.item_type, 2);
+        assert_eq!(second.item_count, 1);
         assert!(belt.is_empty());
     }
 
@@ -1583,11 +1571,13 @@ mod tests {
         assert_eq!(belt.items[1].next_item_dist, None);
 
         let first = belt.remove_item().expect("first item available");
-        assert_eq!(first, sample_stack(1));
+        assert_eq!(first.item_type, 1);
+        assert_eq!(first.item_count, 1);
 
         assert_eq!(belt.item_count(), 1);
         let head = belt.items.front().unwrap();
-        assert_eq!(head.stack, sample_stack(2));
+        assert_eq!(head.stack.item_type, 2);
+        assert_eq!(head.stack.item_count, 1);
         assert_eq!(head.group_size, 1);
 
         // no item to remove, should fail
@@ -1596,7 +1586,8 @@ mod tests {
         let to_front = belt.empty_space_front;
         run_distance(&mut belt, to_front);
         let second = belt.remove_item().expect("second item available");
-        assert_eq!(second, sample_stack(2));
+        assert_eq!(second.item_type, 2);
+        assert_eq!(second.item_count, 1);
         assert!(belt.is_empty());
     }
 
@@ -1621,16 +1612,18 @@ mod tests {
         #[cfg(debug_assertions)]
         belt.sanity_check();
 
-        let first = belt.remove_item();
-        assert_eq!(first, Some(sample_stack(11)));
+        let first = belt.remove_item().expect("first item available");
+        assert_eq!(first.item_type, 11);
+        assert_eq!(first.item_count, 1);
 
         let gap_to_front = belt.empty_space_front;
         run_distance(&mut belt, gap_to_front);
         #[cfg(debug_assertions)]
         belt.sanity_check();
 
-        let second = belt.remove_item();
-        assert_eq!(second, Some(sample_stack(13)));
+        let second = belt.remove_item().expect("second item available");
+        assert_eq!(second.item_type, 13);
+        assert_eq!(second.item_count, 1);
         assert!(belt.is_empty());
     }
 
@@ -1660,7 +1653,8 @@ mod tests {
         assert_eq!(belt.empty_space_back, slot_distance(1));
 
         let removed = belt.remove_item().expect("front item to remove");
-        assert_eq!(removed, sample_stack(1));
+        assert_eq!(removed.item_type, 1);
+        assert_eq!(removed.item_count, 1);
         assert_eq!(belt.item_count(), 3);
 
         // Create additional trailing space so the next insertion does not extend the existing group.
@@ -1708,37 +1702,37 @@ mod tests {
 
         // Validate the initial pattern has mixed groups and gaps.
         // as before, group of two
-        assert_eq!(belt.items[0].stack, sample_stack(1));
+        assert_eq!(belt.items[0].stack.item_type, 1);
         assert_eq!(belt.items[0].group_size, 2);
         assert_eq!(belt.items[0].next_item_dist, Some(slot_distance(0)));
-        assert_eq!(belt.items[1].stack, sample_stack(2));
+        assert_eq!(belt.items[1].stack.item_type, 2);
         assert_eq!(belt.items[1].next_item_dist, Some(slot_distance(2)));
 
         // then a lone item, two spaces away
-        assert_eq!(belt.items[2].stack, sample_stack(3));
+        assert_eq!(belt.items[2].stack.item_type, 3);
         assert_eq!(belt.items[2].group_size, 1);
         assert_eq!(belt.items[2].next_item_dist, Some(slot_distance(1)));
 
         // then a group of two, one space away
-        assert_eq!(belt.items[3].stack, sample_stack(4));
+        assert_eq!(belt.items[3].stack.item_type, 4);
         assert_eq!(belt.items[3].group_size, 2);
         assert_eq!(belt.items[3].next_item_dist, Some(slot_distance(0)));
-        assert_eq!(belt.items[4].stack, sample_stack(5));
+        assert_eq!(belt.items[4].stack.item_type, 5);
         assert_eq!(belt.items[4].next_item_dist, Some(slot_distance(3)));
 
         // final item, three spaces away
-        assert_eq!(belt.items[5].stack, sample_stack(6));
+        assert_eq!(belt.items[5].stack.item_type, 6);
         assert_eq!(belt.items[5].group_size, 1);
 
         // drain the first two items by running to front and removing
         run_distance(&mut belt, slot_distance(2));
         assert_eq!(belt.empty_space_front, 0);
         let drained1 = belt.remove_item().expect("expected first item");
-        assert_eq!(drained1, sample_stack(1));
+        assert_eq!(drained1.item_type, 1);
         run_distance(&mut belt, slot_distance(1));
         let drained2 = belt.remove_item().expect("expected second item");
-        assert_eq!(drained2, sample_stack(2));
-        assert_eq!(belt.items[0].stack, sample_stack(3));
+        assert_eq!(drained2.item_type, 2);
+        assert_eq!(belt.items[0].stack.item_type, 3);
         assert_eq!(belt.items[0].group_size, 1);
         assert_eq!(belt.item_count(), 4);
 
@@ -1773,7 +1767,8 @@ mod tests {
 
         // Removing the first stack should leave a gap at the front and reduce multiplicity.
         let removed_first = belt.remove_item().expect("expected first identical stack");
-        assert_eq!(removed_first, stack);
+        assert_eq!(removed_first.item_type, stack.item_type);
+        assert_eq!(removed_first.item_count, stack.item_count);
         assert_eq!(belt.items.front().unwrap().stack.multiplicity, 1);
         assert_eq!(belt.empty_space_front, slot_distance(1));
 
@@ -1783,7 +1778,8 @@ mod tests {
         #[cfg(debug_assertions)]
         belt.sanity_check();
         let removed_second = belt.remove_item().expect("expected second identical stack");
-        assert_eq!(removed_second, stack);
+        assert_eq!(removed_second.item_type, stack.item_type);
+        assert_eq!(removed_second.item_count, stack.item_count);
         assert!(belt.is_empty());
         assert_eq!(belt.item_count(), 0);
     }
@@ -1839,12 +1835,19 @@ mod tests {
 
         // Ensure the identical stacks were inserted as distinct entries and the trailing stack remains separate.
         assert_eq!(belt.items.len(), 4);
-        assert_eq!(belt.items.front().unwrap().stack, stack_identical);
+        assert_eq!(
+            belt.items.front().unwrap().stack.item_type,
+            stack_identical.item_type
+        );
+        assert_eq!(
+            belt.items.front().unwrap().stack.item_count,
+            stack_identical.item_count
+        );
         assert_eq!(belt.items.front().unwrap().stack.multiplicity, 1);
-        assert_eq!(belt.items[1].stack, stack_identical);
+        assert_eq!(belt.items[1].stack.item_type, stack_identical.item_type);
         assert_eq!(belt.items[1].stack.multiplicity, 1);
-        assert_eq!(belt.items[2].stack, stack_identical);
-        assert_eq!(belt.items[3].stack, stack_other);
+        assert_eq!(belt.items[2].stack.item_type, stack_identical.item_type);
+        assert_eq!(belt.items[3].stack.item_type, stack_other.item_type);
 
         // Compact and merge the separated identical stacks at the front while keeping the trailing stack intact.
         belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
@@ -1858,9 +1861,10 @@ mod tests {
 
         assert_eq!(belt.items.len(), 2);
         let head = belt.items.front().expect("expected merged head");
-        assert_eq!(head.stack, stack_identical);
+        assert_eq!(head.stack.item_type, stack_identical.item_type);
+        assert_eq!(head.stack.item_count, stack_identical.item_count);
         assert_eq!(head.stack.multiplicity, 3);
-        assert_eq!(belt.items[1].stack, stack_other);
+        assert_eq!(belt.items[1].stack.item_type, stack_other.item_type);
         assert_eq!(belt.items[1].stack.multiplicity, 1);
         assert_eq!(belt.item_count(), 4);
     }
@@ -1869,8 +1873,8 @@ mod tests {
     fn gapped_identical_groups_merge_into_three_entries() {
         let mut belt = belt_with_slots(24, 1);
         // Start: empty length-24 belt (speed 1); stage six separated stacks that should collapse into three entries.
-        let large_stack = MultiStack::new(123, 4);
-        let small_stack = MultiStack::new(123, 1);
+        let large_stack = Stack::new(123, 4);
+        let small_stack = Stack::new(123, 1);
         // All stacks share item type 123; only their item_count differs.
 
         // Front block: three size-4 stacks, each separated by one empty slot.
@@ -1915,19 +1919,22 @@ mod tests {
 
         // The first three stacks collapse into a single entry with multiplicity three.
         let front = &belt.items[0];
-        assert_eq!(front.stack, large_stack);
+        assert_eq!(front.stack.item_type, large_stack.item_type);
+        assert_eq!(front.stack.item_count, large_stack.item_count);
         assert_eq!(front.stack.multiplicity, 3);
         assert_eq!(front.next_item_dist, Some(0));
 
         // The middle singleton remains its own entry but becomes part of the contiguous group.
         let middle = &belt.items[1];
-        assert_eq!(middle.stack, small_stack);
+        assert_eq!(middle.stack.item_type, small_stack.item_type);
+        assert_eq!(middle.stack.item_count, small_stack.item_count);
         assert_eq!(middle.stack.multiplicity, 1);
         assert_eq!(middle.next_item_dist, Some(0));
 
         // The final two stacks merge into a multiplicity-two tail that shares the same group.
         let tail = &belt.items[2];
-        assert_eq!(tail.stack, large_stack);
+        assert_eq!(tail.stack.item_type, large_stack.item_type);
+        assert_eq!(tail.stack.item_count, large_stack.item_count);
         assert_eq!(tail.stack.multiplicity, 2);
         assert_eq!(tail.next_item_dist, None);
 
@@ -1964,7 +1971,9 @@ mod tests {
         // Item should still be there
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.item_count(), 1);
-        assert_eq!(belt.peek_front_stack(), Some((sample_stack(42), 1)));
+        let front_stack = belt.peek_front_stack().expect("expected item at front");
+        assert_eq!(front_stack.item_type, 42);
+        assert_eq!(front_stack.item_count, 1);
 
         #[cfg(debug_assertions)]
         belt.sanity_check();
@@ -2501,7 +2510,7 @@ mod tests {
         // Run 1 more tick - NOW item should be at front
         belt.run_with_endpoints(1, BeltEndpoints::disconnected());
         assert_eq!(belt.empty_space_front, 0);
-        assert_eq!(belt.peek_front_stack(), Some((MultiStack::new(42, 1), 1)));
+        assert_eq!(belt.peek_front_stack(), Some(Stack::new(42, 1)));
 
         #[cfg(debug_assertions)]
         belt.sanity_check();
@@ -2595,9 +2604,8 @@ mod tests {
 
         // Verify initial state
         let back_before = belt.empty_space_back();
-        // peek_front_stack returns (stack_with_mult_1, original_multiplicity)
-        let mult_before = belt.peek_front_stack().map(|(_, mult)| mult).unwrap_or(0);
-        assert_eq!(mult_before, 2, "should have multiplicity=2 at front");
+        let item_count_before = belt.item_count();
+        assert_eq!(item_count_before, 2, "should have 2 items at front");
         assert_eq!(back_before, ITEM_SIZE, "should have 1 slot of back space");
 
         // Create an output that accepts only 1 item
@@ -2612,9 +2620,9 @@ mod tests {
         // Output should have received 1 item
         assert_eq!(output.buffered_item_count(), 1, "output should have 1 item");
 
-        // Multiplicity should have decreased
-        let mult_after = belt.peek_front_stack().map(|(_, mult)| mult).unwrap_or(0);
-        assert_eq!(mult_after, 1, "multiplicity should decrease to 1");
+        // Item count should have decreased
+        let item_count_after = belt.item_count();
+        assert_eq!(item_count_after, 1, "item count should decrease to 1");
 
         // Back space should have increased by ITEM_SIZE (the freed space)
         let back_after = belt.empty_space_back();
@@ -2625,7 +2633,7 @@ mod tests {
         );
 
         // Verify invariant holds: front + items + back = length
-        let items_space = mult_after * ITEM_SIZE;
+        let items_space = item_count_after as u32 * ITEM_SIZE;
         let total = belt.empty_space_front() + items_space + back_after;
         assert_eq!(
             total,
@@ -3197,7 +3205,6 @@ impl BeltSleepArrays {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
-    use crate::logistics::MultiStack;
 
     /// Helper to create a belt with a certain number of slots.
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -3213,7 +3220,7 @@ mod classification_tests {
     #[test]
     fn basic_state_has_items_not_at_front() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
+        assert!(belt.add_item(Stack::new(1, 1)));
         // Item is at back, not at front yet
         assert_eq!(belt.basic_state(), BeltBasicState::HasItems);
     }
@@ -3221,7 +3228,7 @@ mod classification_tests {
     #[test]
     fn basic_state_item_at_front() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
+        assert!(belt.add_item(Stack::new(1, 1)));
         // Advance until item reaches front
         while belt.empty_space_front() > 0 {
             belt.advance_without_connections(ITEM_SIZE);
@@ -3232,7 +3239,7 @@ mod classification_tests {
     #[test]
     fn advance_internal_moves_items() {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
+        assert!(belt.add_item(Stack::new(1, 1)));
         let initial_front = belt.empty_space_front();
         let current_tick = 100;
 
@@ -3247,7 +3254,7 @@ mod classification_tests {
     #[test]
     fn advance_internal_item_reaches_front() {
         let mut belt = belt_with_slots(3, ITEM_SIZE); // Short belt
-        assert!(belt.add_item(MultiStack::new(1, 1)));
+        assert!(belt.add_item(Stack::new(1, 1)));
         let current_tick = 100;
 
         // Advance enough ticks for item to reach front
@@ -3338,12 +3345,12 @@ mod classification_tests {
                 BeltState::Empty => belt_with_slots(10, ITEM_SIZE),
                 BeltState::ItemNotAtFront => {
                     let mut b = belt_with_slots(10, ITEM_SIZE);
-                    assert!(b.add_item(MultiStack::new(1, 1)));
+                    assert!(b.add_item(Stack::new(1, 1)));
                     b
                 }
                 BeltState::ItemAtFront => {
                     let mut b = belt_with_slots(3, ITEM_SIZE);
-                    assert!(b.add_item(MultiStack::new(1, 1)));
+                    assert!(b.add_item(Stack::new(1, 1)));
                     while b.empty_space_front() > 0 {
                         b.advance_without_connections(ITEM_SIZE);
                     }
@@ -3375,7 +3382,7 @@ mod classification_tests {
             belt_with_slots(10, ITEM_SIZE), // Empty, has input -> empty_with_input
             belt_with_slots(10, ITEM_SIZE), // Has items, no endpoints -> can_advance
         ];
-        assert!(belts[2].add_item(MultiStack::new(1, 1)));
+        assert!(belts[2].add_item(Stack::new(1, 1)));
 
         let mut arrays = BeltSleepArrays::new();
         arrays.add(); // Belt 0 - wake_at_tick = 1

@@ -20,7 +20,7 @@
 //! - Records endpoint mappings for proper GraphEdge construction
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
-use factory_core::logistics::{Belt, MultiStack, Storage};
+use factory_core::logistics::{Belt, Stack, Storage};
 use factory_core::utils::builders::{RouterConnectionKind, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
 
@@ -325,7 +325,7 @@ fn test_router_rr_direct() {
     let mut added_count = 0;
     let mut tick = 1;
     for _ in 0..10 {
-        if input_belt.add_item(MultiStack::new(ITEM_A, 1)) {
+        if input_belt.add_item(Stack::new(ITEM_A, 1)) {
             added_count += 1;
         }
         input_belt.advance_internal(1, tick);

@@ -3,7 +3,7 @@
 //! When adding items to extend a group, intermediate items don't get their
 //! group_size updated, leading to stale values that can cause underflows.
 
-use factory_core::logistics::{Belt, MultiStack, OutputItemBuffer};
+use factory_core::logistics::{Belt, OutputItemBuffer, Stack};
 use factory_types::ITEM_SIZE;
 
 #[test]
@@ -11,21 +11,21 @@ fn test_group_size_intermediate_items() {
     let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 
     // Add first item (different type!)
-    let stack1 = MultiStack::new(1, 1);
+    let stack1 = Stack::new(1, 1);
     assert!(belt.add_item(stack1));
 
     // Move belt one slot - now empty_space_back = ITEM_SIZE (spacing = 0)
     belt.run_with_endpoints(1, factory_core::logistics::BeltEndpoints::disconnected());
 
     // Add second item (different type) - should create a group of 2
-    let stack2 = MultiStack::new(2, 1);
+    let stack2 = Stack::new(2, 1);
     assert!(belt.add_item(stack2));
 
     // Move belt again
     belt.run_with_endpoints(1, factory_core::logistics::BeltEndpoints::disconnected());
 
     // Add third item (different type) - should create a group of 3
-    let stack3 = MultiStack::new(3, 1);
+    let stack3 = Stack::new(3, 1);
     assert!(belt.add_item(stack3));
 
     // Check the invariant: HEAD and TAIL must have group_size=3 (intermediate can be stale)
@@ -42,7 +42,7 @@ fn test_group_size_after_many_additions() {
 
     // Add 10 DIFFERENT items with spacing = 0 to create a large group
     for i in 0..10 {
-        let stack = MultiStack::new((i + 1) as u16, 1);
+        let stack = Stack::new((i + 1) as u16, 1);
         assert!(belt.add_item(stack));
 
         // Move belt one slot to make empty_space_back = ITEM_SIZE (spacing = 0 for next item)
@@ -76,7 +76,7 @@ fn test_potential_underflow_with_stale_group_size() {
 
     // Build up a large group with different item types
     for i in 0..30 {
-        let stack = MultiStack::new((i + 1) as u16, 1);
+        let stack = Stack::new((i + 1) as u16, 1);
         assert!(belt.add_item(stack));
         belt.run_with_endpoints(1, BeltEndpoints::disconnected());
     }

@@ -128,7 +128,7 @@
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, MultiStack};
+use crate::logistics::{Belt, MultiStack, Stack};
 use crate::utils::PackedBitmap;
 use factory_types::{RouterId, TICK_NEVER, Ticks};
 
@@ -715,7 +715,7 @@ impl RouterArrays {
         // Phase 1: Drain priority inputs to priority outputs, then RR outputs
         for input in priority_inputs.iter_mut() {
             loop {
-                let Some((stack, _)) = input.peek_front_stack() else {
+                let Some(stack) = input.peek_front_stack() else {
                     break;
                 };
                 if !Self::try_assign_to_outputs(
@@ -737,7 +737,7 @@ impl RouterArrays {
                 progress = false;
                 for input in rr_inputs.iter_mut() {
                     loop {
-                        let Some((stack, _)) = input.peek_front_stack() else {
+                        let Some(stack) = input.peek_front_stack() else {
                             break;
                         };
                         if !Self::try_assign_to_priority(&stack, priority_outputs) {
@@ -762,7 +762,7 @@ impl RouterArrays {
                 progress = false;
                 for _ in 0..input_len {
                     let idx = input_rr_idx;
-                    let assigned = if let Some((stack, _)) = rr_inputs[idx].peek_front_stack() {
+                    let assigned = if let Some(stack) = rr_inputs[idx].peek_front_stack() {
                         Self::try_assign_rr(&stack, rr_outputs, &mut output_rr_idx)
                     } else {
                         false
@@ -781,7 +781,7 @@ impl RouterArrays {
 
     /// Try to assign a stack to priority outputs first, then RR outputs.
     fn try_assign_to_outputs(
-        stack: &MultiStack,
+        stack: &Stack,
         priority_outputs: &mut [&mut Belt],
         rr_outputs: &mut [&mut Belt],
         output_rr_idx: &mut usize,
@@ -793,9 +793,9 @@ impl RouterArrays {
     }
 
     /// Try to assign a stack to priority outputs (in order).
-    fn try_assign_to_priority(stack: &MultiStack, priority_outputs: &mut [&mut Belt]) -> bool {
+    fn try_assign_to_priority(stack: &Stack, priority_outputs: &mut [&mut Belt]) -> bool {
         for output in priority_outputs.iter_mut() {
-            if output.add_item(MultiStack::new(stack.item_type, stack.item_count)) {
+            if output.add_item(stack.clone()) {
                 return true;
             }
         }
@@ -804,7 +804,7 @@ impl RouterArrays {
 
     /// Try to assign a stack to RR outputs using round-robin.
     fn try_assign_rr(
-        stack: &MultiStack,
+        stack: &Stack,
         rr_outputs: &mut [&mut Belt],
         output_rr_idx: &mut usize,
     ) -> bool {
@@ -817,7 +817,7 @@ impl RouterArrays {
         }
         for offset in 0..len {
             let idx = (*output_rr_idx + offset) % len;
-            if rr_outputs[idx].add_item(MultiStack::new(stack.item_type, stack.item_count)) {
+            if rr_outputs[idx].add_item(stack.clone()) {
                 *output_rr_idx = (idx + 1) % len;
                 return true;
             }
@@ -1119,7 +1119,7 @@ impl<'a> Router<'a> {
         // Process priority inputs one at a time to work around borrow checker
         for input_idx in 0..self.priority_inputs.len() {
             loop {
-                let Some((stack, _)) = self.priority_inputs[input_idx].peek_front_stack() else {
+                let Some(stack) = self.priority_inputs[input_idx].peek_front_stack() else {
                     break;
                 };
 
@@ -1143,7 +1143,7 @@ impl<'a> Router<'a> {
             progress = false;
             for input_idx in 0..self.rr_inputs.len() {
                 loop {
-                    let Some((stack, _)) = self.rr_inputs[input_idx].peek_front_stack() else {
+                    let Some(stack) = self.rr_inputs[input_idx].peek_front_stack() else {
                         break;
                     };
 
@@ -1176,7 +1176,7 @@ impl<'a> Router<'a> {
             for _ in 0..input_len {
                 let idx = self.input_rr_index;
 
-                let assigned = if let Some((stack, _)) = self.rr_inputs[idx].peek_front_stack() {
+                let assigned = if let Some(stack) = self.rr_inputs[idx].peek_front_stack() {
                     self.try_assign_rr(&stack)
                 } else {
                     false
@@ -1193,7 +1193,7 @@ impl<'a> Router<'a> {
         }
     }
 
-    fn try_assign_full(&mut self, stack: &MultiStack) -> bool {
+    fn try_assign_full(&mut self, stack: &Stack) -> bool {
         if self.try_assign_priority(stack) {
             return true;
         }
@@ -1201,12 +1201,9 @@ impl<'a> Router<'a> {
         self.try_assign_rr(stack)
     }
 
-    fn try_assign_priority(&mut self, stack: &MultiStack) -> bool {
-        let item_type = stack.item_type;
-        let item_count = stack.item_count;
-
+    fn try_assign_priority(&mut self, stack: &Stack) -> bool {
         for output in self.priority_outputs.iter_mut() {
-            if output.add_item(MultiStack::new(item_type, item_count)) {
+            if output.add_item(stack.clone()) {
                 return true;
             }
         }
@@ -1214,7 +1211,7 @@ impl<'a> Router<'a> {
         false
     }
 
-    fn try_assign_rr(&mut self, stack: &MultiStack) -> bool {
+    fn try_assign_rr(&mut self, stack: &Stack) -> bool {
         let len = self.rr_outputs.len();
         if len == 0 {
             return false;
@@ -1224,12 +1221,9 @@ impl<'a> Router<'a> {
             self.output_rr_index %= len;
         }
 
-        let item_type = stack.item_type;
-        let item_count = stack.item_count;
-
         for offset in 0..len {
             let idx = (self.output_rr_index + offset) % len;
-            if self.rr_outputs[idx].add_item(MultiStack::new(item_type, item_count)) {
+            if self.rr_outputs[idx].add_item(stack.clone()) {
                 self.output_rr_index = (idx + 1) % len;
                 return true;
             }
@@ -1244,8 +1238,8 @@ mod tests {
     use super::*;
     use factory_types::ITEM_SIZE;
 
-    fn stack(item_type: u16, item_count: u16) -> MultiStack {
-        MultiStack::new(item_type, item_count)
+    fn stack(item_type: u16, item_count: u16) -> Stack {
+        Stack::new(item_type, item_count)
     }
 
     #[test]

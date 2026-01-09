@@ -325,11 +325,7 @@ mod tests {
 
     fn make_test_belt() -> Belt {
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE); // length=1280, speed=128
-        belt.add_item(factory_core::logistics::MultiStack {
-            item_type: 1,
-            item_count: 5,
-            multiplicity: 1,
-        });
+        belt.add_item(factory_core::logistics::Stack::new(1, 5));
         belt
     }
 

@@ -4,12 +4,12 @@
 //! across belts of varying lengths and speeds. Belt speed represents how many
 //! distance units items move per tick (up to ITEM_SIZE = 128).
 
-use factory_core::logistics::{Belt, MultiStack};
+use factory_core::logistics::{Belt, Stack};
 use factory_types::ITEM_SIZE;
 
 /// Helper to create a test stack with a given item type
-fn test_stack(item_type: u16) -> MultiStack {
-    MultiStack::new(item_type, 1)
+fn test_stack(item_type: u16) -> Stack {
+    Stack::new(item_type, 1)
 }
 
 /// Helper to calculate expected travel time for an item to reach the front
@@ -47,8 +47,9 @@ fn travel_time_multiple_items_speed_64() {
     assert_eq!(belt.empty_space_front(), 0, "First item should be at front");
 
     // Remove first item
-    let removed = belt.remove_item();
-    assert_eq!(removed, Some(test_stack(10)));
+    let removed = belt.remove_item().expect("first item available");
+    assert_eq!(removed.item_type, 10);
+    assert_eq!(removed.item_count, 1);
 
     // Second item should now take its expected time to reach front
     // It started 5 ticks after the first, plus the spacing
@@ -231,8 +232,9 @@ fn travel_time_with_item_removal() {
     assert_eq!(belt.empty_space_front(), 0);
 
     // Remove first item
-    let removed = belt.remove_item();
-    assert_eq!(removed, Some(test_stack(1)));
+    let removed = belt.remove_item().expect("first item available");
+    assert_eq!(removed.item_type, 1);
+    assert_eq!(removed.item_count, 1);
 
     // Second item should continue at same speed
     // It was added 3 ticks after first item, so needs 3 more ticks
@@ -243,8 +245,9 @@ fn travel_time_with_item_removal() {
         "Second item should reach front"
     );
 
-    let removed2 = belt.remove_item();
-    assert_eq!(removed2, Some(test_stack(2)));
+    let removed2 = belt.remove_item().expect("second item available");
+    assert_eq!(removed2.item_type, 2);
+    assert_eq!(removed2.item_count, 1);
 
     // Third item continues as expected
     belt.run_with_endpoints(3, factory_core::logistics::BeltEndpoints::disconnected());
