@@ -1250,6 +1250,7 @@ impl Belt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logistics::buffer::BeltSink;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
     fn sample_stack(id: u16) -> MultiStack {
@@ -2242,6 +2243,231 @@ mod tests {
         );
         assert_eq!(belt_add.empty_space_back, belt_conn.empty_space_back);
         assert_eq!(belt_add.item_count(), belt_conn.item_count());
+    }
+
+    // =========================================================================
+    // Belt backup/stall tests
+    // =========================================================================
+
+    /// Test that a belt with no output connection accumulates items correctly.
+    /// Items should back up and fill the belt from front to back.
+    #[test]
+    fn belt_backs_up_with_no_output() {
+        // Create a 5-slot belt with speed = ITEM_SIZE (1 slot per tick)
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+
+        // Add first item
+        assert!(belt.add_item(sample_stack(1)));
+
+        // Run until item reaches front
+        for _ in 0..5 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        // Item should be at front (stalled, no output to drain to)
+        assert_eq!(belt.empty_space_front, 0, "item should be at front");
+        assert!(
+            belt.peek_front_stack().is_some(),
+            "should have item at front"
+        );
+
+        // Add more items - they should accumulate behind the first
+        for i in 2..=4 {
+            assert!(belt.add_item(sample_stack(i as u16)));
+            // Run to advance the new item and compress gaps
+            for _ in 0..5 {
+                belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+            }
+        }
+
+        // Belt should have items backed up
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert!(
+            positions.len() >= 3,
+            "belt should have multiple items backed up"
+        );
+
+        // Front item should remain at distance 0 (stalled)
+        assert_eq!(
+            positions[0].distance_from_front, 0,
+            "front item should be at front"
+        );
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    /// Test that adding an item fails when the belt is completely full.
+    #[test]
+    fn belt_rejects_items_when_full() {
+        // Create a 3-slot belt
+        let mut belt = belt_with_slots(3, ITEM_SIZE);
+
+        // Fill the belt
+        assert!(belt.add_item(sample_stack(1)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(2)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(3)));
+
+        // Belt should now be full (empty_space_back < ITEM_SIZE)
+        assert!(
+            belt.empty_space_back < ITEM_SIZE,
+            "belt should have no space at back"
+        );
+
+        // Try to add another item - should fail
+        assert!(
+            !belt.add_item(sample_stack(4)),
+            "adding to full belt should fail"
+        );
+
+        // Item count should remain at 3
+        assert_eq!(belt.item_count(), 3);
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    /// Test that belt positions correctly reflect backed up items.
+    /// When a belt has no output and items accumulate, positions should show:
+    /// - Front item at distance 0
+    /// - Subsequent items at increasing distances
+    #[test]
+    fn backed_up_belt_item_positions_are_correct() {
+        // Create a belt that can hold 10 items
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+
+        // Add multiple items with spaces between them (different types so they don't merge)
+        // Each add_item needs space at back, so we run to create space between items
+        for i in 1..=5 {
+            assert!(
+                belt.add_item(sample_stack(i as u16)),
+                "failed to add item {}",
+                i
+            );
+            // Run one tick to create space at back for next item
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        // Run the belt until items reach the front (but can't exit)
+        for _ in 0..15 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        let positions: Vec<_> = belt.item_positions().collect();
+
+        // Should have multiple items (different types don't merge)
+        assert_eq!(positions.len(), 5, "should have 5 distinct items");
+
+        // First item should be at front
+        assert_eq!(positions[0].distance_from_front, 0);
+        assert_eq!(positions[0].item_type, 1);
+
+        // Items should be in order by distance from front
+        for window in positions.windows(2) {
+            assert!(
+                window[0].distance_from_front <= window[1].distance_from_front,
+                "items should be ordered by distance from front"
+            );
+        }
+
+        // Items should be adjacent (distance = 0 because they've backed up against each other)
+        for (i, pos) in positions.iter().enumerate().skip(1) {
+            // Distance between items should be exactly ITEM_SIZE (adjacent, no gaps)
+            let prev_end =
+                positions[i - 1].distance_from_front + positions[i - 1].multiplicity * ITEM_SIZE;
+            assert_eq!(
+                pos.distance_from_front, prev_end,
+                "backed up items should be adjacent"
+            );
+        }
+    }
+
+    /// Test that a belt with an output connection that rejects items stalls correctly.
+    #[test]
+    fn belt_stalls_when_output_full() {
+        // Create a belt with 5 slots
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+
+        // Add an item and run it to the front
+        assert!(belt.add_item(sample_stack(1)));
+        for _ in 0..5 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+        assert_eq!(belt.empty_space_front, 0, "item should be at front");
+
+        // Create a full output buffer (capacity 0 remaining)
+        let mut output = InputItemBuffer::new(1, None);
+        // Fill the buffer by accepting a stack directly
+        assert!(BeltSink::accept_stack(&mut output, &MultiStack::new(99, 1)));
+        assert_eq!(output.buffered_item_count(), 1);
+
+        // Run belt with full output - item should not transfer
+        let transferred = belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+
+        // Belt should be stalled (item still at front)
+        assert_eq!(belt.empty_space_front, 0, "item should still be at front");
+        assert_eq!(belt.item_count(), 1, "item should still be on belt");
+        assert!(!transferred, "no items should have been transferred");
+
+        // Output buffer should not have received the belt's item
+        assert_eq!(output.buffered_item_count(), 1);
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    /// Test that multiple items back up correctly when output is blocked.
+    #[test]
+    fn multiple_items_back_up_behind_stalled_front() {
+        // Create a 10-slot belt
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        // OutputItemBuffer can only hold one item type, so use same type for all items
+        // Pre-fill with 10 items of type 42
+        let mut input = OutputItemBuffer::new(100, 1, None);
+        assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+
+        // Run belt with input but NO output - items will back up at front
+        for _ in 0..50 {
+            belt.run_with_endpoints(
+                1,
+                BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+            );
+        }
+
+        // Should have items backed up on the belt
+        let item_count = belt.item_count();
+        assert!(
+            item_count >= 1,
+            "should have items backed up, got {}",
+            item_count
+        );
+
+        // Front should have an item at distance 0
+        assert_eq!(belt.empty_space_front, 0, "should have item at front");
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(
+            positions[0].distance_from_front, 0,
+            "front item should be at distance 0"
+        );
+        assert_eq!(positions[0].item_type, 42, "should be item type 42");
+
+        // The items will have merged into one entry with high multiplicity
+        // Check that the total item count reflects backup
+        let total_items: u32 = positions.iter().map(|p| p.multiplicity).sum();
+        assert!(
+            total_items >= 5,
+            "should have at least 5 items backed up, got {}",
+            total_items
+        );
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
     }
 }
 

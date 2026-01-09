@@ -234,3 +234,295 @@ fn belt_observation_sees_items_moving() {
         }
     }
 }
+
+/// Tests that belts back up correctly when production outpaces consumption,
+/// and that the observation API correctly reflects the backup.
+///
+/// Scenario:
+/// - Fast-producing factory (2-tick cycle)
+/// - Short belt (3 slots)
+/// - Tiny storage (capacity 1 item)
+///
+/// Expected behavior:
+/// - Storage fills after first item
+/// - Subsequent items back up on the belt
+/// - Belt cache shows items stacked at the front
+/// - Factory eventually stalls when output buffer is full
+#[test]
+fn belt_observation_shows_backup_when_full() {
+    use factory_core::utils::builders::EdgeSpec;
+
+    let cycle_ticks: u64 = 2;
+    let belt_slots = 5;
+
+    // Create segment with a fast factory, short belt, and tiny storage
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, cycle_ticks))
+        // Storage with capacity of only 2 items - will fill quickly
+        .storage_with_limit(2, 1)
+        // Short belt: 5 slots
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
+        )
+        .build();
+
+    let mut game = SinglePlayerGame::empty();
+    let segment_id = SegmentId(0);
+    game.add_segment(segment_id, segment);
+
+    let belt_id = BeltId::new(0, 0);
+    game.services_mut().observe_belt(segment_id, belt_id);
+
+    // Run for enough ticks to produce many items (storage fills, belt backs up)
+    // Factory produces 1 item every 2 ticks, so in 30 ticks we produce ~15 items
+    // Storage holds 2, so 13 items should be on the belt or backed up
+    let ticks_to_run = 40;
+    for _ in 0..ticks_to_run {
+        game.tick();
+    }
+
+    // Verify storage filled up
+    let storage_count = {
+        let segment_arc = game.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        segment.storages()[0].total_item_count()
+    };
+    assert_eq!(storage_count, 2, "storage should be full with 2 items");
+
+    // Check belt directly for backup
+    let (belt_item_count, empty_space_front) = {
+        let segment_arc = game.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        let belt = &segment.belts()[0];
+        (belt.item_count(), belt.empty_space_front())
+    };
+
+    // Belt should have items backed up
+    assert!(
+        belt_item_count >= 1,
+        "belt should have items backed up, got {} items",
+        belt_item_count
+    );
+
+    // Front of belt should have an item (empty_space_front = 0)
+    assert_eq!(
+        empty_space_front, 0,
+        "belt should have item at front (stalled)"
+    );
+
+    // Check belt cache reflects the backup
+    let belt_cache = game
+        .services()
+        .belt_cache(segment_id)
+        .expect("belt cache exists");
+    let positions: Vec<_> = belt_cache
+        .positions_at(belt_id, ticks_to_run)
+        .expect("belt cached")
+        .collect();
+
+    // Should have at least one position entry
+    assert!(
+        !positions.is_empty(),
+        "belt cache should show items on backed-up belt"
+    );
+
+    // === CRITICAL: Verify items pile up at the FRONT of the belt ===
+
+    // Front item must be at distance 0 (stalled at front, not wrapped around)
+    assert_eq!(
+        positions[0].distance_from_front, 0,
+        "backed-up items must start at the FRONT of the belt (distance 0), got {}",
+        positions[0].distance_from_front
+    );
+
+    // All items should be type 1
+    for pos in &positions {
+        assert_eq!(pos.item_type, 1, "all items should be type 1");
+    }
+
+    // Verify items are ordered from front to back (increasing distance)
+    // This ensures no wrap-around or position corruption
+    for (i, window) in positions.windows(2).enumerate() {
+        assert!(
+            window[0].distance_from_front <= window[1].distance_from_front,
+            "items must be ordered front-to-back: item {} at {} should be <= item {} at {}",
+            i,
+            window[0].distance_from_front,
+            i + 1,
+            window[1].distance_from_front
+        );
+    }
+
+    // Verify items are contiguous (backed up against each other, no gaps)
+    // Each item's position should be exactly after the previous item's space
+    for (i, window) in positions.windows(2).enumerate() {
+        let prev_end = window[0].distance_from_front + window[0].multiplicity * ITEM_SIZE;
+        assert_eq!(
+            window[1].distance_from_front,
+            prev_end,
+            "backed-up items must be contiguous: item {} ends at {}, but item {} starts at {} (expected {})",
+            i,
+            prev_end,
+            i + 1,
+            window[1].distance_from_front,
+            prev_end
+        );
+    }
+
+    // Verify all items fit within belt length (no wrap-around)
+    let belt_length = ITEM_SIZE * belt_slots as u32;
+    for (i, pos) in positions.iter().enumerate() {
+        let item_end = pos.distance_from_front + pos.multiplicity * ITEM_SIZE;
+        assert!(
+            item_end <= belt_length,
+            "item {} extends past belt end: ends at {} but belt length is {} (wrap-around bug)",
+            i,
+            item_end,
+            belt_length
+        );
+    }
+
+    // Total items (including multiplicity) should reflect backup
+    let total_observed: u32 = positions.iter().map(|p| p.multiplicity).sum();
+    assert!(
+        total_observed >= 2,
+        "observation should show multiple items backed up, got {}",
+        total_observed
+    );
+}
+
+/// Tests that factory production stalls when its output belt is backed up.
+///
+/// Verifies that after the belt fills up, production effectively stops because
+/// the factory cannot emit items to a full output buffer / belt.
+#[test]
+fn factory_stalls_when_belt_backed_up() {
+    use factory_core::utils::builders::EdgeSpec;
+
+    // Very fast production (1 tick cycle) with very short belt
+    let cycle_ticks: u64 = 1;
+    let belt_slots = 3;
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, cycle_ticks))
+        // Tiny storage - fills immediately
+        .storage_with_limit(1, 1)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
+        )
+        .build();
+
+    let mut game = SinglePlayerGame::empty();
+    let segment_id = SegmentId(0);
+    game.add_segment(segment_id, segment);
+
+    let belt_id = BeltId::new(0, 0);
+    game.services_mut().observe_belt(segment_id, belt_id);
+
+    // Run enough ticks to fill storage and belt
+    // Storage: 1 item, Belt: 3 items, so after 4+ items produced, should back up
+    let ticks_to_run = 20;
+    for _ in 0..ticks_to_run {
+        game.tick();
+    }
+
+    // Verify storage is full
+    let storage_count = {
+        let segment_arc = game.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        segment.storages()[0].total_item_count()
+    };
+    assert_eq!(storage_count, 1, "storage should be full");
+
+    // Verify belt is backed up (has item at front)
+    let (belt_item_count, belt_backed_up) = {
+        let segment_arc = game.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        let belt = &segment.belts()[0];
+        (belt.item_count(), belt.empty_space_front() == 0)
+    };
+    assert!(belt_backed_up, "belt should be backed up (item at front)");
+
+    // Belt should be full (3 slots = 3 items with multiplicity)
+    // Items are type 1 and will merge, so we check total item count
+    let belt_cache = game
+        .services()
+        .belt_cache(segment_id)
+        .expect("cache exists");
+    let positions: Vec<_> = belt_cache
+        .positions_at(belt_id, ticks_to_run)
+        .expect("belt cached")
+        .collect();
+
+    // === CRITICAL: Verify backup starts at the FRONT ===
+
+    // First item must be at distance 0 (front of belt)
+    assert!(!positions.is_empty(), "belt cache should have items");
+    assert_eq!(
+        positions[0].distance_from_front, 0,
+        "backed-up items must start at FRONT of belt (distance 0), got {}",
+        positions[0].distance_from_front
+    );
+
+    // Items must be contiguous (piled up against each other)
+    let belt_length = ITEM_SIZE * belt_slots as u32;
+    for (i, window) in positions.windows(2).enumerate() {
+        let prev_end = window[0].distance_from_front + window[0].multiplicity * ITEM_SIZE;
+        assert_eq!(
+            window[1].distance_from_front, prev_end,
+            "items must be contiguous at belt front"
+        );
+        // No wrap-around
+        assert!(
+            prev_end <= belt_length,
+            "item {} wraps around belt end at position {}",
+            i,
+            prev_end
+        );
+    }
+
+    let total_on_belt: u32 = positions.iter().map(|p| p.multiplicity).sum();
+    assert!(
+        total_on_belt >= 3,
+        "belt should have at least 3 items backed up, got {} (entries: {}, item_count: {})",
+        total_on_belt,
+        positions.len(),
+        belt_item_count
+    );
+
+    // Record total items, run more ticks, verify no more items appear
+    // (factory has stalled because it can't emit to full belt)
+    let initial_total = storage_count + total_on_belt;
+
+    // Run 10 more ticks
+    for _ in 0..10 {
+        game.tick();
+    }
+
+    // Re-check counts
+    let final_storage_count = {
+        let segment_arc = game.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        segment.storages()[0].total_item_count()
+    };
+
+    let belt_cache = game
+        .services()
+        .belt_cache(segment_id)
+        .expect("cache exists");
+    let final_positions: Vec<_> = belt_cache
+        .positions_at(belt_id, ticks_to_run + 10)
+        .expect("belt cached")
+        .collect();
+    let final_belt_items: u32 = final_positions.iter().map(|p| p.multiplicity).sum();
+    let final_total = final_storage_count + final_belt_items;
+
+    // Total should not have increased much (at most 1 from output buffer draining)
+    // because the factory is stalled
+    assert!(
+        final_total <= initial_total + 2,
+        "factory should have stalled (initial: {}, final: {})",
+        initial_total,
+        final_total
+    );
+}
