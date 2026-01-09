@@ -882,6 +882,9 @@ impl Belt {
             return false;
         }
 
+        // Track if belt was empty - affects how we handle leftover space
+        let was_empty = self.items.is_empty();
+
         let stacks = source.pull_for_belt(available_slots);
         let received = !stacks.is_empty();
         let used_slots: u32 = stacks.iter().map(|s| s.multiplicity).sum();
@@ -892,17 +895,28 @@ impl Belt {
 
         let consumed_space = used_slots * ITEM_SIZE;
         let leftover = total_space.saturating_sub(consumed_space);
-        self.empty_space_back += leftover;
+
+        // When items enter an empty belt, they're placed at the back.
+        // In this case, leftover represents unused FRONT space, not back space.
+        // Only add leftover to empty_space_back when appending to existing items.
+        if was_empty && received {
+            // Items were placed at back of empty belt - no leftover back space
+            // (empty_space_back stays at 0, set by run_with_endpoints)
+        } else {
+            // Either belt had items (new items appended after them),
+            // or no items were received (restore the space)
+            self.empty_space_back += leftover;
+        }
 
         received
     }
 
     fn append_stack_from_connection(&mut self, stack: MultiStack) {
         if self.items.is_empty() {
-            // Empty belt: drop the incoming stack directly at the head position (front of belt).
-            // Front is 0 because items are at the very front, no gap before them.
-            // Back will be set by apply_input_connection to (length - occupied_space).
-            self.empty_space_front = 0;
+            // Empty belt: item enters at the back and must travel to reach the front.
+            // This matches add_item behavior - items don't teleport to the front.
+            let occupied_space = stack.multiplicity * ITEM_SIZE;
+            self.empty_space_front = self.length - occupied_space;
             self.items.push_back(BeltItem {
                 stack,
                 next_item_dist: None,
@@ -2150,6 +2164,84 @@ mod tests {
         assert_eq!(positions[0].item_type, 1);
         assert_eq!(positions[0].multiplicity, 2);
         assert_eq!(positions[0].distance_from_front, 0);
+    }
+
+    /// Regression test: items from input connections must enter at the back of the belt,
+    /// not teleport to the front. This ensures proper belt travel time.
+    ///
+    /// Previously, `append_stack_from_connection` on an empty belt would set
+    /// `empty_space_front = 0`, causing items to appear instantly at the front.
+    /// The fix places items at the back (`empty_space_front = length - occupied_space`),
+    /// matching the behavior of `add_item`.
+    #[test]
+    fn input_connection_places_items_at_back_not_front() {
+        // Create a 10-slot belt with speed = ITEM_SIZE (1 slot per tick)
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut connection = OutputItemBuffer::new(10, 1, None);
+
+        // Add items to the output buffer (simulating upstream factory output)
+        assert!(connection.accept_multistack(&MultiStack::new(42, 1)));
+
+        // Run one tick to pull items from connection onto belt
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None),
+        );
+
+        // Item should be on the belt
+        assert_eq!(belt.item_count(), 1);
+
+        // CRITICAL: Item should be at the BACK of the belt, not the front.
+        // For a 10-slot belt with 1 item, empty_space_front should be 9 slots.
+        // If the bug regresses (item at front), empty_space_front would be 0.
+        assert_eq!(
+            belt.empty_space_front,
+            slot_distance(9),
+            "Item from connection should enter at back of belt (9 slots from front), \
+             not teleport to front. If this fails, check append_stack_from_connection."
+        );
+        assert_eq!(belt.empty_space_back, 0);
+
+        // Verify item must travel the full distance to reach front
+        // Run 8 more ticks - item should still not be at front
+        for _ in 0..8 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+        assert_eq!(belt.empty_space_front, slot_distance(1));
+        assert!(belt.peek_front_stack().is_none() || belt.empty_space_front > 0);
+
+        // Run 1 more tick - NOW item should be at front
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.peek_front_stack(), Some((MultiStack::new(42, 1), 1)));
+
+        #[cfg(debug_assertions)]
+        belt.sanity_check();
+    }
+
+    /// Verify that `add_item` and input connection produce the same item placement.
+    #[test]
+    fn input_connection_matches_add_item_placement() {
+        // Belt 1: add item via add_item
+        let mut belt_add = belt_with_slots(10, ITEM_SIZE);
+        assert!(belt_add.add_item(sample_stack(42)));
+
+        // Belt 2: add item via input connection
+        let mut belt_conn = belt_with_slots(10, ITEM_SIZE);
+        let mut connection = OutputItemBuffer::new(10, 1, None);
+        assert!(connection.accept_multistack(&MultiStack::new(42, 1)));
+        belt_conn.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None),
+        );
+
+        // Both belts should have identical empty_space_front
+        assert_eq!(
+            belt_add.empty_space_front, belt_conn.empty_space_front,
+            "add_item and input connection should place items at the same position"
+        );
+        assert_eq!(belt_add.empty_space_back, belt_conn.empty_space_back);
+        assert_eq!(belt_add.item_count(), belt_conn.item_count());
     }
 }
 

@@ -1470,8 +1470,15 @@ fn production_to_drone_to_consumption_chain() {
     // In a real scenario, there would be belt connections from storage to station
 
     // For now, let's verify the production chain works and manually seed items
-    // Run production for a bit
-    for _ in 0..20 {
+    // Run production for a bit.
+    // With belt travel times (items enter at back, travel to front), we need:
+    // - Source produces at tick 5
+    // - Belt travel (4 slots, speed 128): 3 ticks
+    // - Processor receives both inputs at tick 8, produces at tick 13
+    // - Belt travel to storage: 3 ticks
+    // - Items reach storage around tick 16
+    // Run 30 ticks to ensure a few items accumulate.
+    for _ in 0..30 {
         world.run();
     }
 

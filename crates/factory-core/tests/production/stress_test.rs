@@ -507,11 +507,15 @@ fn stress_test_dense_world() {
             .unwrap();
     }
 
-    // Run simulation for 1000 ticks
-    // With 11 factories at 10 ticks each = 110 ticks minimum for factory processing
-    // Belt travel adds ~30 ticks per belt (BELT_LENGTH / ITEM_SIZE), 11 belts = ~330 ticks
-    // Total ~440 ticks for first item to reach storage in segments 1/2
-    let num_ticks = 1000;
+    // Run simulation for 2000 ticks
+    // With belt travel times properly accounted (items enter at back, travel to front):
+    // - 11 factories at 10 ticks each = 110 ticks for factory processing
+    // - Belt travel: 29 ticks per belt (30 slots, speed 128), 11 belts = 319 ticks
+    // - Total ~429 ticks for first item to reach storage in segments 1/2
+    // Additional time needed for cross-segment transfers to seg 3 and processing there.
+    // Segment 3 has mergers (need both seg 1 and 2 inputs), reduction layer (needs 10 inputs),
+    // and final factory (needs 5 inputs) - significant waiting time for multi-input factories.
+    let num_ticks = 5000;
     for _ in 0..num_ticks {
         world.run();
     }
@@ -603,6 +607,7 @@ fn stress_test_dense_world() {
 
     // Check that items exist somewhere in the system (production is working)
     let grand_total = seg1_total + seg2_total + seg3_total_items;
+
     assert!(
         grand_total > 0,
         "Items should exist somewhere in the system, got {} total (seg1={}, seg2={}, seg3={})",
