@@ -45,6 +45,7 @@
 use factory_core::logistics::Belt;
 use factory_types::{BeltId, ITEM_SIZE, ItemType, Ticks};
 use std::collections::HashMap;
+use std::fmt;
 
 /// Per-belt cache of item positions for efficient rendering.
 ///
@@ -192,37 +193,35 @@ impl LocalBeltState {
 
         self.cached_tick = tick;
     }
+}
 
-    // ========================================================================
-    // Display
-    // ========================================================================
-
-    /// Returns a string representation of the belt's cached state at the given tick.
-    ///
-    /// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
-    /// - `F<` indicates the front (output) direction
-    /// - `_` represents an empty slot
-    /// - Item types are shown using characters from [`Belt::item_type_char`]
-    ///
-    /// # Examples
-    ///
-    /// ```ignore
-    /// let mut state = LocalBeltState::new(belt_id);
-    /// state.sync(&belt, 100);
-    /// // Display at tick 105
-    /// println!("{}", state.display(105));
-    /// // Output: "F<[ * _ + _ _ _ _ _ ]"
-    /// ```
-    pub fn display(&mut self, tick: Ticks) -> String {
+/// Displays the belt's cached state as ASCII art.
+///
+/// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
+/// - `F<` indicates the front (output) direction
+/// - `_` represents an empty slot
+/// - Item types are shown using characters from [`Belt::item_type_char`]
+///
+/// Shows the state at the last cached tick. Call `distances(tick)` first
+/// if you need to display a specific tick.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut state = LocalBeltState::new(belt_id);
+/// state.sync(&belt, 100);
+/// // Compute distances at tick 105
+/// state.distances(105);
+/// // Display the cached state
+/// println!("{}", state);
+/// // Output: "F<[ * _ + _ _ _ _ _ ]"
+/// ```
+impl fmt::Display for LocalBeltState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let num_slots = (self.length / ITEM_SIZE) as usize;
         let mut slots: Vec<char> = vec!['_'; num_slots];
 
-        // Recompute distances if needed (so we can access item_types freely)
-        if tick != self.cached_tick {
-            self.recompute_distances(tick);
-        }
-
-        // Fill in items at their positions
+        // Fill in items at their cached positions
         for (i, &distance) in self.cached_distances.iter().enumerate() {
             let slot_idx = (distance / ITEM_SIZE) as usize;
             if slot_idx < num_slots {
@@ -232,8 +231,11 @@ impl LocalBeltState {
         }
 
         // Build the ASCII art string
-        let slots_str: String = slots.iter().map(|c| format!(" {}", c)).collect();
-        format!("F<[{} ]", slots_str)
+        write!(f, "F<[")?;
+        for c in &slots {
+            write!(f, " {}", c)?;
+        }
+        write!(f, " ]")
     }
 }
 
@@ -475,9 +477,10 @@ mod tests {
 
         let state = cache.get_mut(belt_id).expect("belt should be cached");
 
-        // At sync tick, display should match the belt's display
-        let local_display = state.display(100);
-        let belt_display = belt.display();
+        // Compute distances at sync tick, then display should match the belt's display
+        state.distances(100);
+        let local_display = state.to_string();
+        let belt_display = belt.to_string();
         assert_eq!(local_display, belt_display);
     }
 
@@ -500,8 +503,10 @@ mod tests {
 
         let state = cache.get_mut(belt_id).expect("belt should be cached");
 
+        // Compute distances at sync tick
+        state.distances(100);
         // Should display same as belt (first 3 slots filled with '*', last 2 empty)
-        assert_eq!(state.display(100), "F<[ * * * _ _ ]");
-        assert_eq!(state.display(100), belt.display());
+        assert_eq!(state.to_string(), "F<[ * * * _ _ ]");
+        assert_eq!(state.to_string(), belt.to_string());
     }
 }

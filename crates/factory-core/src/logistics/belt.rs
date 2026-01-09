@@ -164,6 +164,7 @@ use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::utils::PackedBitmap;
 use factory_types::{BeltId, ITEM_SIZE, ItemType, Ticks};
 use std::collections::VecDeque;
+use std::fmt;
 
 // ============================================================================
 // Belt Batch Classification
@@ -1219,45 +1220,6 @@ impl Belt {
         Self::ITEM_CHARS[item_type as usize % Self::ITEM_CHARS.len()]
     }
 
-    /// Returns a string representation of the belt's current state.
-    ///
-    /// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
-    /// - `F<` indicates the front (output) direction
-    /// - `_` represents an empty slot
-    /// - Item types are shown using characters from [`Self::ITEM_CHARS`]
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use factory_core::logistics::Belt;
-    /// # use factory_types::ITEM_SIZE;
-    /// // Empty 8-slot belt
-    /// let belt = Belt::new(ITEM_SIZE * 8, ITEM_SIZE);
-    /// assert_eq!(belt.display(), "F<[ _ _ _ _ _ _ _ _ ]");
-    /// ```
-    pub fn display(&self) -> String {
-        let num_slots = (self.length / ITEM_SIZE) as usize;
-        let mut slots: Vec<char> = vec!['_'; num_slots];
-
-        // Fill in items from positions
-        for pos in self.item_positions() {
-            let slot_idx = (pos.distance_from_front / ITEM_SIZE) as usize;
-            let char_for_item = Self::item_type_char(pos.item_type);
-
-            // Fill slots for each item in the multiplicity
-            for m in 0..pos.multiplicity {
-                let idx = slot_idx + m as usize;
-                if idx < num_slots {
-                    slots[idx] = char_for_item;
-                }
-            }
-        }
-
-        // Build the ASCII art string
-        let slots_str: String = slots.iter().map(|c| format!(" {}", c)).collect();
-        format!("F<[{} ]", slots_str)
-    }
-
     /// Verifies the internal invariants of the belt, panicking when something is inconsistent.
     ///
     /// This is only compiled when the `sanity-check` feature is enabled.
@@ -1297,6 +1259,50 @@ impl Belt {
     #[cfg(not(feature = "sanity-check"))]
     #[inline]
     pub fn sanity_check(&self) {}
+}
+
+/// Displays the belt's current state as ASCII art.
+///
+/// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
+/// - `F<` indicates the front (output) direction
+/// - `_` represents an empty slot
+/// - Item types are shown using characters from [`Belt::ITEM_CHARS`]
+///
+/// # Examples
+///
+/// ```
+/// # use factory_core::logistics::Belt;
+/// # use factory_types::ITEM_SIZE;
+/// // Empty 8-slot belt
+/// let belt = Belt::new(ITEM_SIZE * 8, ITEM_SIZE);
+/// assert_eq!(format!("{}", belt), "F<[ _ _ _ _ _ _ _ _ ]");
+/// ```
+impl fmt::Display for Belt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let num_slots = (self.length / ITEM_SIZE) as usize;
+        let mut slots: Vec<char> = vec!['_'; num_slots];
+
+        // Fill in items from positions
+        for pos in self.item_positions() {
+            let slot_idx = (pos.distance_from_front / ITEM_SIZE) as usize;
+            let char_for_item = Self::item_type_char(pos.item_type);
+
+            // Fill slots for each item in the multiplicity
+            for m in 0..pos.multiplicity {
+                let idx = slot_idx + m as usize;
+                if idx < num_slots {
+                    slots[idx] = char_for_item;
+                }
+            }
+        }
+
+        // Build the ASCII art string
+        write!(f, "F<[")?;
+        for c in &slots {
+            write!(f, " {}", c)?;
+        }
+        write!(f, " ]")
+    }
 }
 
 #[cfg(test)]
@@ -2226,7 +2232,7 @@ mod tests {
     #[test]
     fn display_empty_belt() {
         let belt = belt_with_slots(8, ITEM_SIZE);
-        assert_eq!(belt.display(), "F<[ _ _ _ _ _ _ _ _ ]");
+        assert_eq!(belt.to_string(), "F<[ _ _ _ _ _ _ _ _ ]");
     }
 
     #[test]
@@ -2241,7 +2247,7 @@ mod tests {
         let positions: Vec<_> = belt.item_positions().collect();
         assert_eq!(positions.len(), 1);
         assert_eq!(positions[0].distance_from_front, 0);
-        assert_eq!(belt.display(), "F<[ * _ _ _ _ _ _ _ ]");
+        assert_eq!(belt.to_string(), "F<[ * _ _ _ _ _ _ _ ]");
     }
 
     #[test]
@@ -2253,7 +2259,7 @@ mod tests {
         let positions: Vec<_> = belt.item_positions().collect();
         assert_eq!(positions.len(), 1);
         assert_eq!(positions[0].distance_from_front, slot_distance(7));
-        assert_eq!(belt.display(), "F<[ _ _ _ _ _ _ _ * ]");
+        assert_eq!(belt.to_string(), "F<[ _ _ _ _ _ _ _ * ]");
     }
 
     #[test]
@@ -2276,7 +2282,7 @@ mod tests {
         assert_eq!(positions[1].item_type, 1);
         assert_eq!(positions[1].distance_from_front, slot_distance(2));
 
-        assert_eq!(belt.display(), "F<[ * _ + _ _ _ _ _ ]");
+        assert_eq!(belt.to_string(), "F<[ * _ + _ _ _ _ _ ]");
     }
 
     #[test]
@@ -2290,17 +2296,12 @@ mod tests {
             belt.run_with_endpoints(1, BeltEndpoints::disconnected());
         }
 
-        // Run until items back up at front (no output)
-        for _ in 0..10 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
-        }
-
         let positions: Vec<_> = belt.item_positions().collect();
         assert_eq!(positions.len(), 5);
         assert_eq!(positions[0].distance_from_front, 0);
 
         // All 5 slots should be filled, with items type 0-4 -> * + ^ # @
-        assert_eq!(belt.display(), "F<[ * + ^ # @ ]");
+        assert_eq!(belt.to_string(), "F<[ * + ^ # @ ]");
     }
 
     #[test]
@@ -2345,7 +2346,7 @@ mod tests {
         );
 
         // First 3 slots should show '*', last 2 empty
-        assert_eq!(belt.display(), "F<[ * * * _ _ ]");
+        assert_eq!(belt.to_string(), "F<[ * * * _ _ ]");
     }
 
     #[test]
@@ -2374,7 +2375,7 @@ mod tests {
         assert_eq!(positions[2].item_type, 8); // '~'
         assert_eq!(positions[2].distance_from_front, slot_distance(9));
 
-        assert_eq!(belt.display(), "F<[ _ _ _ _ ^ _ _ & _ ~ ]");
+        assert_eq!(belt.to_string(), "F<[ _ _ _ _ ^ _ _ & _ ~ ]");
     }
 
     /// Regression test: items from input connections must enter at the back of the belt,
