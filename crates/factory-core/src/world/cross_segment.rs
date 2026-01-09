@@ -3,9 +3,9 @@
 //! This module contains functions for managing belt-like connections between
 //! segments, enabling items to flow from one segment to another.
 
-use crate::execution::{BufferedNodeId, CrossSegmentEdge, CrossSegmentEdgeId};
+use crate::execution::{BufferedNodeId, CrossSegmentEdge};
 use crate::world::graph::GraphNode;
-use factory_types::SegmentId;
+use factory_types::{CrossSegmentEdgeId, SegmentId};
 
 use super::World;
 

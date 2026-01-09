@@ -2,10 +2,9 @@
 //!
 //! Common segment configurations used across test files.
 
-use factory_core::power::PowerNetworkId;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{Energy, ItemType, Ticks};
+use factory_types::{Energy, ItemType, PowerNetworkId, Ticks};
 
 /// Builds a production chain segment with two sources feeding two processors.
 ///

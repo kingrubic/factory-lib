@@ -6,10 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::logistics::RouterId;
-use crate::power::PowerNetworkId;
-use crate::production::FactoryId;
-use factory_types::{ItemType, StorageId, Ticks};
+use factory_types::{FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
 
 /// External connection from a factory output to storage.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,8 +8,8 @@
 //! 2. Items propagate at a consistent speed regardless of topology
 //! 3. No "teleportation" through belt→storage→belt chains
 
-use crate::logistics::BeltId;
 use crate::world::graph::GraphNode;
+use factory_types::BeltId;
 
 /// A step in the linear execution order.
 /// Components are sorted topologically (sources first, sinks last)

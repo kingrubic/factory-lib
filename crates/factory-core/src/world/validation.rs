@@ -6,9 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::logistics::{BeltId, RouterId};
-use crate::production::FactoryId;
-use factory_types::{ItemType, StorageId, Ticks};
+use factory_types::{BeltId, FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
 
 use super::graph::GraphNode;
 use super::segment::NodeId;
@@ -252,14 +250,14 @@ pub enum ValidationError {
     /// All factories in a compiled segment must be on the same power network.
     MultipleNetworksInCompiledSegment {
         /// The distinct network IDs found in the segment.
-        network_ids: Vec<crate::power::PowerNetworkId>,
+        network_ids: Vec<PowerNetworkId>,
     },
     /// Exit factory is not ready for compilation.
     /// Exit factories must either be mid-cycle OR have sufficient input items buffered.
     /// This prevents compiled mode from "creating items from nothing".
     ExitFactoryNotReady {
         /// The factory that isn't ready.
-        factory: crate::production::FactoryId,
+        factory: FactoryId,
         /// Input requirements that aren't satisfied (item_type, needed, available).
         missing_inputs: Vec<(ItemType, u32, u32)>,
     },
@@ -841,7 +839,6 @@ pub fn validate_throughput(graph: &FlowGraph) -> Vec<ValidationError> {
 // =============================================================================
 
 use super::compiled_state::{ExternalInput, ExternalOutput, RouterStateSnapshot};
-use crate::power::PowerNetworkId;
 
 /// Result of compilation eligibility validation.
 #[derive(Debug, Clone)]

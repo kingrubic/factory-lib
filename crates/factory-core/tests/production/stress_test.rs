@@ -30,17 +30,19 @@
 
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
-    Belt, BeltId, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
-use factory_core::power::{PowerNetwork, PowerNetworkId};
-use factory_core::production::{FactoryArrays, FactoryId};
+use factory_core::power::PowerNetwork;
+use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
-use factory_core::world::segment::{Segment, StorageId};
-use factory_types::{ITEM_SIZE, ItemType, SegmentId, Ticks};
+use factory_core::world::segment::Segment;
+use factory_types::{
+    BeltId, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId, SegmentId, StorageId, Ticks,
+};
 
 // Configuration constants
 const NUM_PRODUCERS: usize = 50;
@@ -108,7 +110,7 @@ fn add_multi_input_processor(
 fn build_linear_pipeline_segment(
     segment_id: SegmentId,
     item_type_offset: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
@@ -239,10 +241,7 @@ fn build_linear_pipeline_segment(
 }
 
 /// Builds segment 3 which merges outputs from segments 1 and 2.
-fn build_merging_segment(
-    segment_id: SegmentId,
-    network_id: factory_core::power::PowerNetworkId,
-) -> Segment {
+fn build_merging_segment(segment_id: SegmentId, network_id: PowerNetworkId) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 

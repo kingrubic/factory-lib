@@ -21,6 +21,3 @@ pub use router::{
 };
 pub use stack::{MultiStack, Stack};
 pub use storage::{ObservedStorageState, Storage, StorageMode};
-
-// Re-export ID types from factory-types for convenience
-pub use factory_types::{BeltId, RouterId, StorageId};

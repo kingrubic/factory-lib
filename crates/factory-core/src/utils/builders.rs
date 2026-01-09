@@ -7,13 +7,16 @@
 use std::collections::HashMap;
 
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, BeltId, RouterArrays, Storage};
-use crate::power::{PowerNetwork, PowerNetworkId};
+use crate::logistics::{Belt, RouterArrays, Storage};
+use crate::power::PowerNetwork;
+use crate::production::FactoryArrays;
 use crate::production::factory::FactoryConfig;
-use crate::production::{FactoryArrays, FactoryId};
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
-use crate::world::segment::{Segment, StorageId};
-use factory_types::{Energy, ITEM_SIZE, ItemBatch, ItemType, SegmentId, Ticks};
+use crate::world::segment::Segment;
+use factory_types::{
+    BeltId, Energy, FactoryId, ITEM_SIZE, ItemBatch, ItemType, PowerNetworkId, SegmentId,
+    StorageId, Ticks,
+};
 
 // =============================================================================
 // FactoryBuilder - Compact Factory Description

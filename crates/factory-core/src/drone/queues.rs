@@ -10,8 +10,7 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
-use crate::power::PowerConsumerId;
-use factory_types::{RequestId, SegmentLocalStationId, Ticks};
+use factory_types::{PowerConsumerId, RequestId, SegmentLocalStationId, Ticks};
 
 /// Interval between capacity broadcasts (in ticks).
 pub const CAPACITY_BROADCAST_INTERVAL: Ticks = 10;

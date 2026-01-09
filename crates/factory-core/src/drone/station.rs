@@ -4,11 +4,10 @@
 //! Each station has multiple storage slots, each locked to a specific item type.
 
 use crate::logistics::{InputItemBuffer, OutputItemBuffer};
-use crate::power::PowerConsumerId;
-use crate::power::PowerNetworkId;
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, SegmentId,
-    SegmentLocalStationId, StationId, StationSlotId, Ticks, TransportMode,
+    Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, PowerConsumerId,
+    PowerNetworkId, SegmentId, SegmentLocalStationId, StationId, StationSlotId, Ticks,
+    TransportMode,
 };
 
 // =============================================================================

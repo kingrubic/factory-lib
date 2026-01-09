@@ -4,11 +4,10 @@
 //! when batch execution is not applicable.
 
 use crate::execution::ExecutionStep;
-use crate::logistics::{BeltEndpoints, BeltId, RouterId};
+use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
-use crate::production::FactoryId;
 use crate::world::graph::GraphNode;
-use factory_types::{NodeId, Ticks};
+use factory_types::{BeltId, FactoryId, NodeId, RouterId, Ticks};
 use std::collections::HashSet;
 
 use super::Segment;

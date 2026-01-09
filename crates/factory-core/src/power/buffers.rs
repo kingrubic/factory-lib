@@ -3,8 +3,7 @@
 //! Stations accumulate energy based on network satisfaction and consume it per-trip.
 //! Factories use network satisfaction directly and do not use power buffers.
 
-use crate::power::PowerNetworkId;
-use factory_types::{Energy, PowerConsumerId, SegmentLocalStationId};
+use factory_types::{Energy, PowerConsumerId, PowerNetworkId, SegmentLocalStationId};
 
 /// Type of power consumer (for wake event routing).
 /// Currently only stations use power buffers; factories use network satisfaction directly.

@@ -6,9 +6,9 @@
 //! routers as first-class citizens.
 
 use crate::logistics::buffer::BufferRef;
-use crate::logistics::{BeltId, RouterId};
-use crate::production::FactoryId;
-use factory_types::{GlobalStationId, NodeId, StationSlotId, StorageId};
+use factory_types::{
+    BeltId, FactoryId, GlobalStationId, NodeId, RouterId, StationSlotId, StorageId,
+};
 
 /// A node in the segment's graph topology.
 ///

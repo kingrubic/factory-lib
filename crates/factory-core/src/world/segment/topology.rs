@@ -4,10 +4,8 @@
 //! and deriving station slot adjacency information.
 
 use crate::execution::ExecutionStep;
-use crate::logistics::{BeltId, RouterId, StorageId};
-use crate::production::FactoryId;
 use crate::world::graph::GraphNode;
-use factory_types::{GlobalStationId, StationSlotId};
+use factory_types::{BeltId, FactoryId, GlobalStationId, RouterId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::Segment;

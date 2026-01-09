@@ -15,10 +15,10 @@
 //!
 //! ## Observation API
 //!
-//! For rendering, use the observation APIs to get current state:
+//! For rendering, use the cache-based observation APIs:
 //!
-//! - Factory/Storage/Flight: `observe_segment()` returns scalar entity states
-//! - Belts: `belt_cache_mut().get_mut(belt_id).distances(tick)` returns cached distances
+//! - Factories: `set_observed_factories()`, `update_observations()`, `factory_states()`
+//! - Belts: `set_observed_belts()`, `belt_cache_mut().get_mut(belt_id).distances(tick)`
 //!
 //! Belt positions use SoA (Structure-of-Arrays) layout for SIMD-friendly batch processing.
 //! Distances are cached and only recomputed when the observation tick changes.
@@ -36,7 +36,6 @@ pub use observation_cache::SegmentObservationCache;
 pub use services::ClientServices;
 
 // Re-export observation types from factory-core for convenience
-pub use factory_core::logistics::ObservedStorageState;
 pub use factory_core::production::ObservedFactoryState;
 pub use factory_core::world::WokenEntities;
 
@@ -48,7 +47,7 @@ use factory_core::power::PowerNetwork;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::{DroneFlightSchedule, ServerWelcome};
-use factory_types::{BeltId, FactoryId, PowerNetworkId, SegmentId, StorageId, Ticks};
+use factory_types::{BeltId, FactoryId, PowerNetworkId, SegmentId, Ticks};
 
 /// Client configuration.
 #[derive(Debug, Clone)]
@@ -93,20 +92,6 @@ pub struct TickData {
     pub power_satisfactions: HashMap<PowerNetworkId, u64>,
     /// Incoming drone flights from other clients' segments.
     pub incoming_flights: Vec<DroneFlightSchedule>,
-}
-
-/// Combined observation result for rendering scalar entities.
-///
-/// Belt observation is handled separately via `LocalBeltCache` for efficient
-/// per-frame position interpolation.
-#[derive(Debug, Clone)]
-pub struct SegmentObservation {
-    /// Tick at which observation was taken.
-    pub tick: Ticks,
-    /// Observed factory states (includes power satisfaction).
-    pub factory_states: Vec<ObservedFactoryState>,
-    /// Observed storage states.
-    pub storage_states: Vec<ObservedStorageState>,
 }
 
 /// The factory simulation client.
@@ -396,54 +381,6 @@ impl Client {
         (0..max_network_id)
             .map(|i| self.world.power_satisfaction(PowerNetworkId(i)))
             .collect()
-    }
-
-    // === Legacy Observation API ===
-
-    /// Observes scalar entity states for rendering (one-shot, allocates).
-    ///
-    /// This observes factories and storages. Factory states include power satisfaction
-    /// from the client's local power networks.
-    /// Belt observation should use `belt_cache().positions_at()` instead
-    /// for efficient per-frame interpolation.
-    ///
-    /// # Arguments
-    /// * `segment_id` - Segment to observe
-    /// * `factory_ids` - Factory IDs to observe (e.g., visible to camera)
-    /// * `storage_ids` - Storage IDs to observe (e.g., visible to camera)
-    ///
-    /// # Returns
-    /// `None` if the segment doesn't exist, otherwise observed states.
-    pub fn observe_segment(
-        &self,
-        segment_id: SegmentId,
-        factory_ids: &[FactoryId],
-        storage_ids: &[StorageId],
-    ) -> Option<SegmentObservation> {
-        let segment_arc = self.world.segment(segment_id)?;
-        let segment = segment_arc.lock().unwrap();
-        let tick = self.world.current_tick();
-
-        // Build power satisfaction array from world's power networks
-        let power_satisfactions = self.build_power_satisfactions();
-
-        // Observe factories with power satisfaction
-        let factory_states = segment
-            .factory_arrays()
-            .observe_batch(factory_ids, &power_satisfactions);
-
-        // Observe storages
-        let storages = segment.storages();
-        let storage_states: Vec<_> = storage_ids
-            .iter()
-            .filter_map(|&id| storages.get(id.idx()).map(|s| s.observe(id)))
-            .collect();
-
-        Some(SegmentObservation {
-            tick,
-            factory_states,
-            storage_states,
-        })
     }
 
     /// Disconnects from the server.

@@ -4,9 +4,11 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::DroneNetwork;
-use crate::execution::{CrossSegmentEdgeId, SegmentDependencyGraph, ThreadPool};
-use crate::power::{PowerNetwork, PowerNetworkId};
-use factory_types::{DroneNetworkId, ItemType, SegmentId, Ticks};
+use crate::execution::{SegmentDependencyGraph, ThreadPool};
+use crate::power::PowerNetwork;
+use factory_types::{
+    CrossSegmentEdgeId, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, SegmentId, Ticks,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
@@ -143,7 +145,7 @@ impl World {
 
         // Register factory power consumption with networks
         for i in 0..segment.factory_arrays().len() {
-            let factory_id = crate::production::FactoryId::new(i as u32, 0);
+            let factory_id = FactoryId::new(i as u32, 0);
             if let Some(config) = segment.factory_arrays().config(factory_id)
                 && config.energy_per_tick > 0
                 && let Some(network_id) = config.network_id
@@ -396,7 +398,7 @@ impl World {
             let segment_arc = self.segments.get(&segment_id).unwrap();
             let segment = segment_arc.lock().unwrap();
             for i in 0..segment.factory_arrays().len() {
-                let factory_id = crate::production::FactoryId::new(i as u32, 0);
+                let factory_id = FactoryId::new(i as u32, 0);
                 if let Some(config) = segment.factory_arrays().config(factory_id) {
                     // Unregister power consumer
                     if config.energy_per_tick > 0
@@ -759,10 +761,10 @@ mod tests {
     use crate::execution::BufferedNodeId;
     use crate::logistics::{ConnectionBufferArrays, RouterArrays};
     use crate::power::PowerNetwork;
+    use crate::production::FactoryArrays;
     use crate::production::factory::FactoryConfig;
-    use crate::production::{FactoryArrays, FactoryId};
     use crate::utils::{factories_only_segment, powered_source_factory, source_factory};
-    use factory_types::{Coordinates, ItemBatch};
+    use factory_types::{Coordinates, FactoryId, ItemBatch};
 
     #[test]
     fn world_runs_segment_without_power() {

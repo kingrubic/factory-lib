@@ -6,9 +6,7 @@
 //! - Organizing execution into topological layers
 
 use crate::execution::ExecutionStep;
-use crate::logistics::{BeltId, RouterId};
-use crate::production::FactoryId;
-use factory_types::StorageId;
+use factory_types::{BeltId, FactoryId, RouterId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 /// Classification for batch execution (set at runtime each tick).

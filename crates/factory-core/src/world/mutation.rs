@@ -30,12 +30,12 @@
 //! ```
 
 use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
-use crate::power::PowerNetworkId;
 use crate::production::FactoryConfig;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
-    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, RouterId, StorageId, Ticks,
+    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, RouterId,
+    StorageId, Ticks,
 };
 use std::collections::HashMap;
 

@@ -10,7 +10,7 @@ use super::super::common::build_dual_source_dual_processor_segment;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::create_power_network;
 use factory_core::world::World;
-use factory_types::ItemType;
+use factory_types::{ItemType, PowerNetworkId};
 
 // Item type constants
 const ITEM_A: ItemType = 1;
@@ -22,9 +22,7 @@ const CYCLE_TICKS: u64 = 5;
 const ENERGY_PER_TICK: u64 = 100;
 
 /// Helper to build the production segment with shared constants.
-fn build_production_segment(
-    network_id: factory_core::power::PowerNetworkId,
-) -> factory_core::world::segment::Segment {
+fn build_production_segment(network_id: PowerNetworkId) -> factory_core::world::segment::Segment {
     build_dual_source_dual_processor_segment(
         ITEM_A,
         ITEM_B,

@@ -47,13 +47,6 @@ pub use builders::{
     storage_to_sink_segment,
 };
 
-/// Deprecated alias for `FactoryBuilder`. Use `FactoryBuilder` instead.
-#[deprecated(since = "0.1.0", note = "Renamed to FactoryBuilder")]
-pub type FactorySpec = FactoryBuilder;
-
-/// Deprecated alias for `RouterBuilder`. Use `RouterBuilder` instead.
-#[deprecated(since = "0.1.0", note = "Renamed to RouterBuilder")]
-pub type RouterSpec = RouterBuilder;
 pub use metrics::print_batch_metrics;
 pub use packed_bitmap::PackedBitmap;
 pub use simd::{batch_decrement_u64, batch_decrement_u64_variable};

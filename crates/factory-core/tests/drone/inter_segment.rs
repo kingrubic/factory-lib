@@ -8,21 +8,18 @@
 //! Each segment has its own power network.
 
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
-use factory_core::logistics::{
-    Belt, BeltId, BufferRef, ConnectionBufferArrays, RouterArrays, Storage,
-};
-use factory_core::power::{POWER_SCALE, PowerNetwork, PowerNetworkId};
-use factory_core::production::{FactoryArrays, FactoryId};
+use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
+use factory_core::power::{POWER_SCALE, PowerNetwork};
+use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_types::StorageId;
 use factory_types::{
-    Coordinates, DroneNetworkId, ITEM_SIZE, ItemType, SegmentId, SegmentLocalStationId,
-    StationSlotId, Ticks,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId, SegmentId,
+    SegmentLocalStationId, StationSlotId, StorageId, Ticks,
 };
 
 // Item type constants
@@ -85,7 +82,7 @@ fn build_producer_segment_with_supplier(
     input1: ItemType,
     input2: ItemType,
     output: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u32,
 ) -> Segment {
@@ -240,7 +237,7 @@ fn build_producer_segment_with_supplier(
 /// Builds a demander segment with drone stations for receiving items.
 fn build_demander_segment(
     segment_id: SegmentId,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     demand_items: &[(ItemType, Coordinates)],
 ) -> Segment {
     let mut segment = Segment::with_id(
@@ -454,7 +451,7 @@ fn multi_segment_production_chain() {
 fn build_push_supplier_segment(
     segment_id: SegmentId,
     item_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u32,
     num_drones: u16,
@@ -498,7 +495,7 @@ fn build_push_supplier_segment(
 /// Builds a demander segment with configurable drone count.
 fn build_demander_segment_with_drones(
     segment_id: SegmentId,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     demand_items: &[(ItemType, Coordinates)],
     num_drones: u16,
     drone_network: DroneNetworkId,
@@ -528,7 +525,7 @@ fn build_demander_segment_with_drones(
 /// Builds a demander segment with configurable slot capacity.
 fn build_demander_segment_with_capacity(
     segment_id: SegmentId,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     item_type: ItemType,
     coords: Coordinates,
     slot_capacity: u32,
@@ -1605,7 +1602,7 @@ use factory_types::TransportMode;
 fn build_warp_supplier_segment(
     segment_id: SegmentId,
     item_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u32,
     regular_drones: u16,
@@ -1653,7 +1650,7 @@ fn build_warp_supplier_segment(
 fn build_warp_demander_segment(
     segment_id: SegmentId,
     item_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     station_coords: Coordinates,
     regular_drones: u16,
     warp_drones: u16,
@@ -2243,7 +2240,7 @@ fn warp_drone_returns_to_warp_pool() {
 fn build_warp_push_supplier_segment(
     segment_id: SegmentId,
     item_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u32,
     regular_drones: u16,
@@ -2292,7 +2289,7 @@ fn build_warp_push_supplier_segment(
 fn build_no_drone_demander_segment(
     segment_id: SegmentId,
     item_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     station_coords: Coordinates,
     drone_network: DroneNetworkId,
 ) -> Segment {

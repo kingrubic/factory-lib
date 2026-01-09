@@ -19,11 +19,11 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::power::{PowerNetwork, PowerNetworkId};
+use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, SegmentId, Ticks};
+use factory_types::{ItemType, PowerNetworkId, SegmentId, Ticks};
 
 // === Item Types ===
 

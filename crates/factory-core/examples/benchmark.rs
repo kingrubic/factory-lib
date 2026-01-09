@@ -20,11 +20,10 @@ use tracing_subscriber::prelude::*;
 
 use factory_core::execution::BufferedNodeId;
 use factory_core::power::PowerNetwork;
-use factory_core::production::FactoryId;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, SegmentId, Ticks};
+use factory_types::{FactoryId, ItemType, PowerNetworkId, SegmentId, Ticks};
 
 // === Configuration ===
 
@@ -116,10 +115,7 @@ fn print_help() {
 
 // === Factory Specifications ===
 
-fn producer_spec(
-    output_type: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
-) -> FactoryBuilder {
+fn producer_spec(output_type: ItemType, network_id: PowerNetworkId) -> FactoryBuilder {
     FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
         .with_power(ENERGY_PER_TICK, network_id)
         .with_buffers(50, 50)
@@ -129,7 +125,7 @@ fn linear_processor_spec(
     input_type: ItemType,
     output_type: ItemType,
     cycle_ticks: Ticks,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
         .with_power(ENERGY_PER_TICK, network_id)
@@ -142,7 +138,7 @@ fn multi_input_processor_spec(
     output_type: ItemType,
     output_quantity: u32,
     cycle_ticks: Ticks,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> FactoryBuilder {
     let inputs: Vec<(ItemType, u32)> = input_types
         .iter()
@@ -160,7 +156,7 @@ fn multi_input_processor_spec(
 fn build_linear_pipeline_segment(
     segment_id: SegmentId,
     item_type_offset: ItemType,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     num_producers: usize,
     num_layers: usize,
 ) -> Segment {
@@ -212,7 +208,7 @@ fn build_linear_pipeline_segment(
 
 fn build_merging_segment(
     segment_id: SegmentId,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
     num_producers: usize,
     num_layers: usize,
 ) -> Segment {

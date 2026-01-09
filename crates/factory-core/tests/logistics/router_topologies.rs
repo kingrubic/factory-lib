@@ -20,9 +20,9 @@
 //! - Records endpoint mappings for proper GraphEdge construction
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
-use factory_core::logistics::{Belt, MultiStack, RouterId, Storage};
+use factory_core::logistics::{Belt, MultiStack, Storage};
 use factory_core::utils::builders::{RouterConnectionKind, SegmentBuilder};
-use factory_types::{ITEM_SIZE, ItemType};
+use factory_types::{ITEM_SIZE, ItemType, RouterId};
 
 // Test item types
 const ITEM_A: ItemType = 1;
@@ -60,7 +60,7 @@ fn test_1_to_n_split() {
         .build();
 
     // Verify buffer model is being used
-    let rid = factory_core::logistics::RouterId::new(0, 0);
+    let rid = RouterId::new(0, 0);
     assert!(segment.router_arrays().uses_buffer_model(rid));
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
 
@@ -100,9 +100,7 @@ fn test_n_to_1_merge() {
         .build();
 
     // Wake the router to start processing
-    segment
-        .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId::new(0, 0), 1);
+    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
 
     for _ in 0..1000 {
         segment.run(&[]);
@@ -141,9 +139,7 @@ fn test_m_to_n_round_robin() {
         .build();
 
     // Wake the router to start processing
-    segment
-        .router_arrays_mut()
-        .wake(factory_core::logistics::RouterId::new(0, 0), 1);
+    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
 
     for _ in 0..1000 {
         segment.run(&[]);

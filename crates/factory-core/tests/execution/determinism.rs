@@ -7,7 +7,7 @@
 
 use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_types::{ItemType, SegmentId};
+use factory_types::{ItemType, PowerNetworkId, SegmentId};
 
 // Item type constants
 const FUEL: ItemType = 100;
@@ -27,7 +27,7 @@ const PROCESSOR_CYCLE_TICKS: u64 = 5;
 /// Helper to build a complex segment with fuel generators, factories, and routers.
 fn build_complex_segment(
     segment_id: SegmentId,
-    network_id: factory_core::power::PowerNetworkId,
+    network_id: PowerNetworkId,
 ) -> factory_core::world::Segment {
     SegmentBuilder::new()
         .with_id(segment_id)
@@ -109,7 +109,7 @@ fn build_complex_segment(
 fn segment_determinism_with_power_and_routers() {
     // Create a shared power network
     let network = PowerNetwork::new();
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     // Build two identical segments
     let mut segment_a = build_complex_segment(SegmentId(0), network_id);
@@ -156,7 +156,7 @@ fn segment_determinism_with_power_and_routers() {
 #[test]
 fn segment_determinism_simple_fuel_bootstrap() {
     let network = PowerNetwork::new();
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     // Build a simpler segment: fuel storage -> generator -> powered factory -> output storage
     let build_segment = |segment_id: SegmentId| {
@@ -208,7 +208,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
 #[test]
 fn segment_determinism_router_distribution() {
     let network = PowerNetwork::new();
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()

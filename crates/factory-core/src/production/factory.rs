@@ -201,9 +201,9 @@
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
-use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork, PowerNetworkId};
+use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
-use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, Ticks};
+use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, PowerNetworkId, Ticks};
 
 /// Immutable configuration data for a factory.
 /// Separated from hot execution state for cache efficiency in SoA layouts.

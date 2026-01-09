@@ -8,7 +8,7 @@
 use factory_core::power::{POWER_SCALE, PowerNetwork};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::ItemType;
+use factory_types::{FactoryId, ItemType};
 
 // Item type constants
 const COAL: ItemType = 50;
@@ -154,7 +154,7 @@ fn partial_power_bootstraps_to_full_power() {
     // Verify fuel generator is online
     let segment_arc = world.segment(segment_id).unwrap();
     let guard = segment_arc.lock().unwrap();
-    let gen_id = factory_core::production::FactoryId::new(1, 0);
+    let gen_id = FactoryId::new(1, 0);
     assert!(
         guard.factory_arrays().is_online(gen_id),
         "Fuel generator should be online"
@@ -216,7 +216,7 @@ fn fuel_generator_adds_capacity() {
 
         let segment_arc = world.segment(segment_id).unwrap();
         let guard = segment_arc.lock().unwrap();
-        let gen_id = factory_core::production::FactoryId::new(0, 0);
+        let gen_id = FactoryId::new(0, 0);
         let is_online = guard.factory_arrays().is_online(gen_id);
         drop(guard);
 
@@ -305,7 +305,7 @@ fn fuel_generator_increases_capacity_headroom() {
 
         let segment_arc = world.segment(segment_id).unwrap();
         let guard = segment_arc.lock().unwrap();
-        let gen_id = factory_core::production::FactoryId::new(0, 0);
+        let gen_id = FactoryId::new(0, 0);
         if guard.factory_arrays().is_online(gen_id) {
             saw_generator_online = true;
             break;

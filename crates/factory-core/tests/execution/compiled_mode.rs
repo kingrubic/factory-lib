@@ -7,7 +7,7 @@
 use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::DecompileReason;
-use factory_types::{ItemType, SegmentId};
+use factory_types::{FactoryId, ItemType, PowerNetworkId, SegmentId};
 
 // Item type constants
 const PRODUCT: ItemType = 3;
@@ -34,7 +34,7 @@ fn empty_segment_can_compile() {
 /// Tests that a single source factory can compile.
 #[test]
 fn single_source_factory_can_compile() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let mut segment = SegmentBuilder::new()
         .with_id(SegmentId(0))
         // Factory 0: Power generator (source - no inputs needed from internal)
@@ -60,15 +60,15 @@ fn single_source_factory_can_compile() {
     let state = segment
         .compiled_state()
         .expect("Should have compiled state");
-    assert!(state.is_source(factory_core::production::FactoryId::new(0, 0)));
-    assert!(state.is_executed(factory_core::production::FactoryId::new(0, 0)));
+    assert!(state.is_source(FactoryId::new(0, 0)));
+    assert!(state.is_executed(FactoryId::new(0, 0)));
 }
 
 /// Tests that compilation fails when factories are on multiple power networks.
 #[test]
 fn multiple_networks_prevents_compilation() {
-    let network_a = factory_core::power::PowerNetworkId(0);
-    let network_b = factory_core::power::PowerNetworkId(1);
+    let network_a = PowerNetworkId(0);
+    let network_b = PowerNetworkId(1);
 
     // Use source factories that don't need storage input (to avoid ProductionDeficit errors)
     let mut segment = SegmentBuilder::new()
@@ -108,7 +108,7 @@ fn multiple_networks_prevents_compilation() {
 /// Tests decompilation when power drops to zero.
 #[test]
 fn decompile_on_no_power() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let network = PowerNetwork::new();
 
     // Use a simple source factory that can compile
@@ -145,7 +145,7 @@ fn decompile_on_no_power() {
 /// Tests that decompilation properly restores state.
 #[test]
 fn decompile_restores_state() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let network = PowerNetwork::new();
 
     // Use a simple source factory that can compile
@@ -193,7 +193,7 @@ fn decompile_restores_state() {
 /// Tests that compiled and interpreted modes produce equivalent tick counts.
 #[test]
 fn compiled_advances_tick_counter() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let network = PowerNetwork::new();
 
     let mut segment = SegmentBuilder::new()
@@ -234,7 +234,7 @@ fn compiled_advances_tick_counter() {
 /// Tests factory classification in compiled state.
 #[test]
 fn factory_classification() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     // Build a balanced factory chain where all production rates match:
     // Source(1 product/5 ticks) -> Sink(1 product/5 ticks)
@@ -279,7 +279,7 @@ fn factory_classification() {
 
     // Verify factories are classified
     assert!(
-        state.is_executed(factory_core::production::FactoryId::new(0, 0)),
+        state.is_executed(FactoryId::new(0, 0)),
         "Generator/source should be executed"
     );
 
@@ -290,7 +290,7 @@ fn factory_classification() {
 /// Tests that compilation captures factory state.
 #[test]
 fn compilation_captures_factory_state() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     // Use a balanced source -> sink chain
     let mut segment = SegmentBuilder::new()
@@ -334,8 +334,8 @@ fn compilation_captures_factory_state() {
 /// Tests can_compile returns appropriate validation errors.
 #[test]
 fn can_compile_reports_errors() {
-    let network_a = factory_core::power::PowerNetworkId(0);
-    let network_b = factory_core::power::PowerNetworkId(1);
+    let network_a = PowerNetworkId(0);
+    let network_b = PowerNetworkId(1);
 
     // Use source factories on different networks
     let segment = SegmentBuilder::new()
@@ -367,7 +367,7 @@ fn can_compile_reports_errors() {
 /// Tests that already-compiled segment returns Ok from compile().
 #[test]
 fn compile_idempotent() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     let mut segment = SegmentBuilder::new()
         .with_id(SegmentId(0))
@@ -392,7 +392,7 @@ fn compile_idempotent() {
 /// Tests TopologyChanged decompile reason.
 #[test]
 fn decompile_reason_topology_changed() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
 
     let mut segment = SegmentBuilder::new()
         .with_id(SegmentId(0))
@@ -416,7 +416,7 @@ fn decompile_reason_topology_changed() {
 /// Tests that decompile reason Display works correctly.
 #[test]
 fn decompile_reason_display() {
-    use factory_core::production::FactoryId;
+    use factory_types::FactoryId;
 
     let reason1 = DecompileReason::NoPower;
     assert!(
@@ -463,7 +463,7 @@ fn decompile_reason_display() {
 /// Tests that a balanced source->sink chain can compile and run.
 #[test]
 fn balanced_chain_compiles() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let network = PowerNetwork::new();
 
     // Source produces 1 PRODUCT every 5 ticks
@@ -517,7 +517,7 @@ fn balanced_chain_compiles() {
 /// Tests that compiled and interpreted modes produce identical outputs.
 #[test]
 fn compiled_vs_interpreted_output_equivalence() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let network = PowerNetwork::new();
 
     // Helper to build a segment with a source factory outputting to storage
@@ -602,7 +602,7 @@ fn compiled_vs_interpreted_output_equivalence() {
 /// Tests output equivalence with a more complex balanced chain.
 #[test]
 fn compiled_vs_interpreted_balanced_chain_equivalence() {
-    let network_id = factory_core::power::PowerNetworkId(0);
+    let network_id = PowerNetworkId(0);
     let network = PowerNetwork::new();
 
     // Build a source -> sink chain where throughput is balanced

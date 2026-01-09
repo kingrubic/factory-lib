@@ -4,11 +4,10 @@
 //! for cache-efficient parallel processing.
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
-use crate::logistics::{BeltEndpoints, BeltId, RouterId, StorageId};
+use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
-use crate::production::FactoryId;
 use crate::world::graph::GraphNode;
-use factory_types::Ticks;
+use factory_types::{BeltId, FactoryId, RouterId, StorageId, Ticks};
 use std::collections::HashSet;
 
 use super::Segment;

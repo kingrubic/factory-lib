@@ -30,8 +30,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::logistics::Stack;
-use crate::production::FactoryId;
-use factory_types::{CrossSegmentEdgeId, NodeId, SegmentId, StorageId};
+use factory_types::{CrossSegmentEdgeId, FactoryId, NodeId, SegmentId, StorageId};
 
 // =============================================================================
 // BufferedNodeId - Type-safe cross-segment endpoints
@@ -386,9 +385,9 @@ mod tests {
         CrossSegmentEdge::new(
             SegmentId(from),
             SegmentId(to),
-            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
-            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
         )
     }
@@ -495,9 +494,9 @@ mod tests {
         graph.add_edge(CrossSegmentEdge::new(
             SegmentId(10),
             SegmentId(50),
-            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
-            BufferedNodeId::Factory(crate::production::FactoryId::new(0, 0)),
+            BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
         ));
 

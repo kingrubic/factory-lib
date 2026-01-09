@@ -34,5 +34,4 @@ pub use lazy::ExecutionStep;
 pub use thread_pool::ThreadPool;
 
 // Wave-based parallel execution
-pub use factory_types::CrossSegmentEdgeId;
 pub use waves::{BufferedNodeId, CrossSegmentEdge, InvalidBufferedNode, SegmentDependencyGraph};

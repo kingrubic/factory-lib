@@ -8,15 +8,15 @@
 
 use factory_core::execution::{BatchStep, BatchType};
 use factory_core::logistics::{
-    Belt, BeltId, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
+use factory_core::production::FactoryArrays;
 use factory_core::production::factory::FactoryConfig;
-use factory_core::production::{FactoryArrays, FactoryId};
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_types::{ITEM_SIZE, ItemBatch, SegmentId, StorageId};
+use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, SegmentId, StorageId};
 
 fn dummy_buffer_ref(idx: u32) -> BufferRef {
     BufferRef::Buffer(ConnectionBufferId::new(idx, 0))

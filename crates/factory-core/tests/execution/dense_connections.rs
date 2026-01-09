@@ -8,17 +8,15 @@
 //! Factories have no power requirements - they run freely.
 //! This should trigger a bug in the belt code under certain conditions.
 
-use factory_core::logistics::{
-    Belt, BeltId, BufferRef, ConnectionBufferArrays, RouterArrays, Storage,
-};
+use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
+use factory_core::production::FactoryArrays;
 use factory_core::production::factory::FactoryConfig;
-use factory_core::production::{FactoryArrays, FactoryId};
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
-use factory_core::world::segment::{Segment, StorageId};
-use factory_types::{ITEM_SIZE, ItemBatch, Ticks};
+use factory_core::world::segment::Segment;
+use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, StorageId, Ticks};
 
 const NUM_PRODUCERS: usize = 50;
 const CYCLE_TICKS: Ticks = 10;

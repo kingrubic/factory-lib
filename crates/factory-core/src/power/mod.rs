@@ -17,6 +17,3 @@ pub mod network;
 
 pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
-
-// Re-export ID types from factory-types for convenience
-pub use factory_types::{PowerConsumerId, PowerNetworkId};
