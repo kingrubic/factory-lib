@@ -118,9 +118,7 @@ pub use messages::{
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
-pub use station::{
-    DroneModeConfig, SegmentStationArrays, SlotMode, StationSlotConfig, StationSlotState,
-};
+pub use station::{DroneModeConfig, SegmentStationArrays, SlotMode, StationSlotConfig};
 pub use transport::{TripCost, TripParams};
 
 // =============================================================================
@@ -297,8 +295,7 @@ impl SegmentDroneState {
 
         let available = self
             .station_arrays
-            .slot_state(station_id, slot_id)
-            .map(|s| s.available_to_supply())
+            .slot_available_to_supply(station_id, slot_id)
             .unwrap_or(0);
 
         // Get station config for drone parameters and push_enabled
@@ -510,11 +507,12 @@ impl SegmentDroneState {
             }
 
             let slot_id = StationSlotId(slot_idx);
-            if let Some(state) = self.station_arrays.slot_state(station_id, slot_id) {
-                let needed = state.space_needed(slot_config.capacity);
-                if needed > 0 {
-                    slots.push((slot_id, item_type, needed, slot_config.min_batch_size));
-                }
+            if let Some(needed) = self
+                .station_arrays
+                .slot_space_needed(station_id, slot_id, slot_config.capacity)
+                .filter(|&n| n > 0)
+            {
+                slots.push((slot_id, item_type, needed, slot_config.min_batch_size));
             }
         }
         slots
@@ -662,8 +660,7 @@ impl SegmentDroneState {
             let slot_id = StationSlotId(slot_idx);
             let available = self
                 .station_arrays
-                .slot_state(station_id, slot_id)
-                .map(|s| s.available_to_supply())
+                .slot_available_to_supply(station_id, slot_id)
                 .unwrap_or(0);
 
             let update = CapacityUpdate {

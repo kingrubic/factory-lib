@@ -323,8 +323,8 @@ fn drone_transfers_items_between_segments() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
-        .map(|s| s.item_count)
+        .slot_states()
+        .item_count(0, 0)
         .unwrap_or(0);
 
     assert!(
@@ -421,14 +421,14 @@ fn multi_segment_production_chain() {
     let demander_c_items = segment_2_guard
         .drone_state()
         .station_arrays()
-        .slot_state(factory_types::SegmentLocalStationId(0), StationSlotId(0))
-        .map(|s| s.item_count)
+        .slot_states()
+        .item_count(0, 0)
         .unwrap_or(0);
     let demander_f_items = segment_2_guard
         .drone_state()
         .station_arrays()
-        .slot_state(factory_types::SegmentLocalStationId(1), StationSlotId(0))
-        .map(|s| s.item_count)
+        .slot_states()
+        .item_count(1, 0)
         .unwrap_or(0);
 
     assert!(
@@ -567,8 +567,8 @@ fn get_station_slot_items(
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_state(SegmentLocalStationId(station_idx), StationSlotId(slot_idx))
-        .map(|s| s.item_count)
+        .slot_states()
+        .item_count(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
 

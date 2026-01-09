@@ -1083,9 +1083,9 @@ mod tests {
                 .unwrap()
                 .drone_state()
                 .station_arrays()
-                .slot_state(demander_global_id.local_id, StationSlotId(0))
-                .unwrap()
-                .item_count,
+                .slot_states()
+                .item_count(demander_global_id.local_id.0 as usize, 0)
+                .unwrap(),
             0
         );
 
@@ -1107,9 +1107,9 @@ mod tests {
             .unwrap()
             .drone_state()
             .station_arrays()
-            .slot_state(demander_global_id.local_id, StationSlotId(0))
-            .unwrap()
-            .item_count;
+            .slot_states()
+            .item_count(demander_global_id.local_id.0 as usize, 0)
+            .unwrap();
         assert!(
             demander_items > 0,
             "Demander should have received items via drone, but has {}",
@@ -1125,9 +1125,9 @@ mod tests {
             .unwrap()
             .drone_state()
             .station_arrays()
-            .slot_state(supplier_global_id.local_id, StationSlotId(0))
-            .unwrap()
-            .item_count;
+            .slot_states()
+            .item_count(supplier_global_id.local_id.0 as usize, 0)
+            .unwrap();
         assert!(
             supplier_items < 50,
             "Supplier should have fewer items after shipping, but has {}",
