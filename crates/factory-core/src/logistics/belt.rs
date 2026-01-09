@@ -1198,6 +1198,66 @@ impl Belt {
         }
     }
 
+    // ========================================================================
+    // Display
+    // ========================================================================
+
+    /// Character set for displaying item types.
+    /// Item types are mapped using `item_type % ITEM_CHARS.len()`.
+    /// All characters are single-width for consistent terminal alignment.
+    const ITEM_CHARS: &'static [char] = &[
+        // ASCII
+        '*', '+', '^', '#', '@', '&', '%', '=', '~', 'x', 'o', // fun symbols
+        '●', '■', '◆', '▲', '▼', '♠', '♥', '★',
+    ];
+
+    /// Returns the character representation for an item type.
+    ///
+    /// Uses `item_type % ITEM_CHARS.len()` to select from the character set.
+    #[inline]
+    pub fn item_type_char(item_type: ItemType) -> char {
+        Self::ITEM_CHARS[item_type as usize % Self::ITEM_CHARS.len()]
+    }
+
+    /// Returns a string representation of the belt's current state.
+    ///
+    /// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
+    /// - `F<` indicates the front (output) direction
+    /// - `_` represents an empty slot
+    /// - Item types are shown using characters from [`Self::ITEM_CHARS`]
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use factory_core::logistics::Belt;
+    /// # use factory_types::ITEM_SIZE;
+    /// // Empty 8-slot belt
+    /// let belt = Belt::new(ITEM_SIZE * 8, ITEM_SIZE);
+    /// assert_eq!(belt.display(), "F<[ _ _ _ _ _ _ _ _ ]");
+    /// ```
+    pub fn display(&self) -> String {
+        let num_slots = (self.length / ITEM_SIZE) as usize;
+        let mut slots: Vec<char> = vec!['_'; num_slots];
+
+        // Fill in items from positions
+        for pos in self.item_positions() {
+            let slot_idx = (pos.distance_from_front / ITEM_SIZE) as usize;
+            let char_for_item = Self::item_type_char(pos.item_type);
+
+            // Fill slots for each item in the multiplicity
+            for m in 0..pos.multiplicity {
+                let idx = slot_idx + m as usize;
+                if idx < num_slots {
+                    slots[idx] = char_for_item;
+                }
+            }
+        }
+
+        // Build the ASCII art string
+        let slots_str: String = slots.iter().map(|c| format!(" {}", c)).collect();
+        format!("F<[{} ]", slots_str)
+    }
+
     /// Verifies the internal invariants of the belt, panicking when something is inconsistent.
     ///
     /// This is only compiled when the `sanity-check` feature is enabled.
@@ -2157,6 +2217,164 @@ mod tests {
         assert_eq!(positions[0].item_type, 1);
         assert_eq!(positions[0].multiplicity, 2);
         assert_eq!(positions[0].distance_from_front, 0);
+    }
+
+    // =========================================================================
+    // display() tests
+    // =========================================================================
+
+    #[test]
+    fn display_empty_belt() {
+        let belt = belt_with_slots(8, ITEM_SIZE);
+        assert_eq!(belt.display(), "F<[ _ _ _ _ _ _ _ _ ]");
+    }
+
+    #[test]
+    fn display_single_item_at_front() {
+        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        belt.add_item(sample_stack(0)); // item_type 0 -> '*'
+        // Run until item reaches front
+        for _ in 0..8 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].distance_from_front, 0);
+        assert_eq!(belt.display(), "F<[ * _ _ _ _ _ _ _ ]");
+    }
+
+    #[test]
+    fn display_single_item_at_back() {
+        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        belt.add_item(sample_stack(0)); // item_type 0 -> '*'
+
+        // Item just added, should be at slot 7 (back)
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].distance_from_front, slot_distance(7));
+        assert_eq!(belt.display(), "F<[ _ _ _ _ _ _ _ * ]");
+    }
+
+    #[test]
+    fn display_two_items_with_gap() {
+        let mut belt = belt_with_slots(8, ITEM_SIZE);
+
+        // Add '*' (type 0) at back (slot 7)
+        belt.add_item(sample_stack(0));
+        // Run 2 ticks: '*' moves from slot 7 to slot 5
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected());
+        // Add '+' (type 1) at back (slot 7)
+        belt.add_item(sample_stack(1));
+        // Run 5 ticks: '*' moves to slot 0 (front), '+' moves to slot 2
+        belt.run_with_endpoints(5, BeltEndpoints::disconnected());
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].item_type, 0);
+        assert_eq!(positions[0].distance_from_front, 0);
+        assert_eq!(positions[1].item_type, 1);
+        assert_eq!(positions[1].distance_from_front, slot_distance(2));
+
+        assert_eq!(belt.display(), "F<[ * _ + _ _ _ _ _ ]");
+    }
+
+    #[test]
+    fn display_backed_up_items() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+
+        // Add items with different types, run to front and back up
+        for i in 0..5 {
+            belt.add_item(sample_stack(i));
+            // Run one tick to make room at back
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        // Run until items back up at front (no output)
+        for _ in 0..10 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 5);
+        assert_eq!(positions[0].distance_from_front, 0);
+
+        // All 5 slots should be filled, with items type 0-4 -> * + ^ # @
+        assert_eq!(belt.display(), "F<[ * + ^ # @ ]");
+    }
+
+    #[test]
+    fn display_item_type_hashing() {
+        // Test that item types are correctly hashed to characters (19 chars total)
+        // ASCII
+        assert_eq!(Belt::item_type_char(0), '*');
+        assert_eq!(Belt::item_type_char(1), '+');
+        assert_eq!(Belt::item_type_char(2), '^');
+        assert_eq!(Belt::item_type_char(3), '#');
+        assert_eq!(Belt::item_type_char(4), '@');
+        assert_eq!(Belt::item_type_char(5), '&');
+        assert_eq!(Belt::item_type_char(6), '%');
+        assert_eq!(Belt::item_type_char(7), '=');
+        assert_eq!(Belt::item_type_char(8), '~');
+        assert_eq!(Belt::item_type_char(9), 'x');
+        assert_eq!(Belt::item_type_char(10), 'o');
+        // Fun symbols
+        assert_eq!(Belt::item_type_char(11), '●');
+        assert_eq!(Belt::item_type_char(12), '■');
+        assert_eq!(Belt::item_type_char(13), '◆');
+        assert_eq!(Belt::item_type_char(14), '▲');
+        assert_eq!(Belt::item_type_char(15), '▼');
+        assert_eq!(Belt::item_type_char(16), '♠');
+        assert_eq!(Belt::item_type_char(17), '♥');
+        assert_eq!(Belt::item_type_char(18), '★');
+        // Wrap around (19 chars)
+        assert_eq!(Belt::item_type_char(19), '*');
+        assert_eq!(Belt::item_type_char(20), '+');
+        assert_eq!(Belt::item_type_char(100), Belt::item_type_char(100 % 19));
+    }
+
+    #[test]
+    fn display_with_multiplicity() {
+        // Create a belt with a multiplicity=3 item at front
+        let belt = Belt::with_state(
+            slot_distance(5), // 5 slots
+            ITEM_SIZE,
+            0,                // empty_space_front = 0 (item at front)
+            slot_distance(2), // empty_space_back = 2 slots
+            vec![(MultiStack::with_multiplicity(0, 1, 3), None, 1)], // type 0, multiplicity = 3
+        );
+
+        // First 3 slots should show '*', last 2 empty
+        assert_eq!(belt.display(), "F<[ * * * _ _ ]");
+    }
+
+    #[test]
+    fn display_matches_positions() {
+        // Create a more complex belt state and verify display matches positions
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+
+        // Add '^' (type 2) at back (slot 9)
+        belt.add_item(sample_stack(2));
+        // Run 3 ticks: '^' moves to slot 6
+        belt.run_with_endpoints(3, BeltEndpoints::disconnected());
+        // Add '&' (type 5) at back (slot 9)
+        belt.add_item(sample_stack(5));
+        // Run 2 ticks: '^' moves to slot 4, '&' moves to slot 7
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected());
+        // Add '~' (type 8) at back (slot 9)
+        belt.add_item(sample_stack(8));
+
+        // Expected positions: '^' at slot 4, '&' at slot 7, '~' at slot 9
+        let positions: Vec<_> = belt.item_positions().collect();
+        assert_eq!(positions.len(), 3);
+        assert_eq!(positions[0].item_type, 2); // '^'
+        assert_eq!(positions[0].distance_from_front, slot_distance(4));
+        assert_eq!(positions[1].item_type, 5); // '&'
+        assert_eq!(positions[1].distance_from_front, slot_distance(7));
+        assert_eq!(positions[2].item_type, 8); // '~'
+        assert_eq!(positions[2].distance_from_front, slot_distance(9));
+
+        assert_eq!(belt.display(), "F<[ _ _ _ _ ^ _ _ & _ ~ ]");
     }
 
     /// Regression test: items from input connections must enter at the back of the belt,
