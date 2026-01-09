@@ -7,7 +7,7 @@ use crate::execution::ExecutionStep;
 use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, NodeId, RouterId, Ticks};
+use factory_types::{BeltId, FactoryId, NodeId, RouterId, TICK_NEVER, Ticks};
 use std::collections::HashSet;
 
 use super::Segment;
@@ -165,8 +165,8 @@ impl Segment {
         let result = belt.run_lazy(endpoints, current_tick);
 
         // Schedule the next wake if provided (drain_due_belts already cleared the one-shot wake)
-        if let Some(wake_tick) = result.wake_at_tick {
-            self.belt_sleep_arrays.wake(belt_id, wake_tick);
+        if result.wake_at_tick != TICK_NEVER {
+            self.belt_sleep_arrays.wake(belt_id, result.wake_at_tick);
         }
 
         // Mark the belt as computed

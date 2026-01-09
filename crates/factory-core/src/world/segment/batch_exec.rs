@@ -7,7 +7,7 @@ use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
 use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, RouterId, StorageId, Ticks};
+use factory_types::{BeltId, FactoryId, RouterId, StorageId, TICK_NEVER, Ticks};
 use std::collections::HashSet;
 
 use super::Segment;
@@ -375,8 +375,8 @@ impl Segment {
             let _batch_span = tracing::trace_span!("batch_wake_update").entered();
             for &(belt_id, ref result, _) in &results {
                 // Schedule the next wake if provided
-                if let Some(wake_tick) = result.wake_at_tick {
-                    self.belt_sleep_arrays.wake(belt_id, wake_tick);
+                if result.wake_at_tick != TICK_NEVER {
+                    self.belt_sleep_arrays.wake(belt_id, result.wake_at_tick);
                 }
                 // Mark as computed
                 self.belt_sleep_arrays.mark_computed(belt_id, current_tick);

@@ -6,7 +6,7 @@
 use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, PowerConsumerId,
-    PowerNetworkId, SegmentId, SegmentLocalStationId, StationId, StationSlotId, Ticks,
+    PowerNetworkId, SegmentId, SegmentLocalStationId, StationId, StationSlotId, TICK_NEVER, Ticks,
     TransportMode,
 };
 
@@ -629,7 +629,8 @@ pub struct StationArrays {
     /// Is this station awake (has pending work)?
     is_awake: Vec<bool>,
     /// Scheduled wake tick (if sleeping).
-    wake_at_tick: Vec<Option<Ticks>>,
+    /// Uses `TICK_NEVER` to indicate no wake is scheduled.
+    wake_at_tick: Vec<Ticks>,
     /// Number of regular drones currently available at this station.
     available_regular_drones: Vec<u16>,
     /// Number of regular drones currently in flight from this station.
@@ -691,7 +692,7 @@ impl StationArrays {
         let slot_count = config.slots.len();
 
         self.is_awake.push(true); // Start awake
-        self.wake_at_tick.push(None);
+        self.wake_at_tick.push(TICK_NEVER);
         self.available_regular_drones.push(regular_drones);
         self.in_flight_regular_drones.push(0);
         self.available_warp_drones.push(warp_drones);
@@ -1669,7 +1670,8 @@ pub struct SegmentStationArrays {
     /// Is this station awake (has pending work)?
     is_awake: Vec<bool>,
     /// Scheduled wake tick (if sleeping).
-    wake_at_tick: Vec<Option<Ticks>>,
+    /// Uses `TICK_NEVER` to indicate no wake is scheduled.
+    wake_at_tick: Vec<Ticks>,
     /// Number of regular drones currently available at this station.
     available_regular_drones: Vec<u16>,
     /// Number of regular drones currently in flight from this station.
@@ -1728,7 +1730,7 @@ impl SegmentStationArrays {
         let slot_count = config.slots.len();
 
         self.is_awake.push(true); // Start awake
-        self.wake_at_tick.push(None);
+        self.wake_at_tick.push(TICK_NEVER);
         self.available_regular_drones.push(regular_drones);
         self.in_flight_regular_drones.push(0);
         self.available_warp_drones.push(warp_drones);
@@ -1769,16 +1771,20 @@ impl SegmentStationArrays {
     }
 
     /// Returns the wake_at_tick for a station.
+    /// Returns `TICK_NEVER` if no wake is scheduled.
     #[inline]
-    pub fn wake_at_tick(&self, id: SegmentLocalStationId) -> Option<Ticks> {
-        self.wake_at_tick.get(id.0 as usize).copied().flatten()
+    pub fn wake_at_tick(&self, id: SegmentLocalStationId) -> Ticks {
+        self.wake_at_tick
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(TICK_NEVER)
     }
 
     /// Schedules a timed wake for a station.
     #[inline]
     pub fn schedule_wake(&mut self, id: SegmentLocalStationId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
-            *slot = Some(tick);
+            *slot = tick;
         }
     }
 

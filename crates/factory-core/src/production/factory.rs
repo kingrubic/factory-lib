@@ -203,7 +203,9 @@
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
-use factory_types::{Energy, FactoryId, ItemBatch, ItemType, Power, PowerNetworkId, Ticks};
+use factory_types::{
+    Energy, FactoryId, ItemBatch, ItemType, Power, PowerNetworkId, TICK_NEVER, Ticks,
+};
 
 /// Immutable configuration data for a factory.
 /// Separated from hot execution state for cache efficiency in SoA layouts.
@@ -294,11 +296,6 @@ pub struct ObservedFactoryState {
     /// For unpowered factories, this is always 1024.
     pub power_satisfaction: u64,
 }
-
-/// Sentinel value indicating no wake is scheduled.
-/// Using u64::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
-/// since no real tick will ever equal u64::MAX.
-pub const TICK_NEVER: Ticks = Ticks::MAX;
 
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
@@ -439,7 +436,7 @@ impl FactoryArrays {
         config: FactoryConfig,
         ticks_per_cycle: Ticks,
         remaining_ticks_in_cycle: Ticks,
-        wake_at_tick: Option<Ticks>,
+        wake_at_tick: Ticks,
         last_computed_tick: Ticks,
         is_online: bool,
     ) -> FactoryId {
@@ -452,7 +449,7 @@ impl FactoryArrays {
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.wake_at_tick.push(wake_at_tick.unwrap_or(TICK_NEVER));
+        self.wake_at_tick.push(wake_at_tick);
         self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
         self.last_computed_tick.push(last_computed_tick);
         self.ticks_per_cycle_stored.push(ticks_per_cycle);
@@ -505,13 +502,13 @@ impl FactoryArrays {
     }
 
     /// Returns the wake_at_tick for a factory.
-    /// Returns `None` if no wake is scheduled (internal value is `TICK_NEVER`).
+    /// Returns `TICK_NEVER` if no wake is scheduled.
     #[inline]
-    pub fn wake_at_tick(&self, id: FactoryId) -> Option<Ticks> {
+    pub fn wake_at_tick(&self, id: FactoryId) -> Ticks {
         self.wake_at_tick
             .get(id.idx())
             .copied()
-            .filter(|&t| t != TICK_NEVER)
+            .unwrap_or(TICK_NEVER)
     }
 
     /// Schedules a factory to run at a specific tick.
@@ -1985,7 +1982,7 @@ mod tests {
         arrays.wake(fid, 200);
 
         // SoA should still show tick 100 (earlier wake kept)
-        assert_eq!(arrays.wake_at_tick(fid), Some(100));
+        assert_eq!(arrays.wake_at_tick(fid), 100);
 
         // Process tick 100 - should wake
         let awake = arrays.drain_due_factories(100);
@@ -2008,7 +2005,7 @@ mod tests {
         arrays.wake(fid, 100);
 
         // SoA should show tick 100
-        assert_eq!(arrays.wake_at_tick(fid), Some(100));
+        assert_eq!(arrays.wake_at_tick(fid), 100);
 
         // Process tick 100 - should wake
         let awake = arrays.drain_due_factories(100);
@@ -2031,7 +2028,7 @@ mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // SoA should be None
-        assert_eq!(arrays.wake_at_tick(fid), None);
+        assert_eq!(arrays.wake_at_tick(fid), TICK_NEVER);
 
         // Process tick 100 - stale entry filtered
         let awake = arrays.drain_due_factories(100);
@@ -2050,14 +2047,14 @@ mod tests {
         arrays.wake(fid, 51);
 
         // Wake not yet due at tick 50
-        assert_eq!(arrays.wake_at_tick(fid), Some(51));
+        assert_eq!(arrays.wake_at_tick(fid), 51);
 
         // Wake again with same tick - should be de-duplicated (no-op)
         arrays.wake(fid, 51);
 
         assert_eq!(
             arrays.wake_at_tick(fid),
-            Some(51),
+            51,
             "wake_at_tick should not change after de-duplicated wake"
         );
     }
@@ -2074,7 +2071,7 @@ mod tests {
         arrays.wake(fid, 51);
 
         // Wake scheduled at tick 51 (not due at 50, due at 51+)
-        assert_eq!(arrays.wake_at_tick(fid), Some(51));
+        assert_eq!(arrays.wake_at_tick(fid), 51);
     }
 
     #[test]
@@ -2091,12 +2088,10 @@ mod tests {
             power_output_per_tick: None,
         };
         let fid = arrays.add_with_state(
-            config,
-            10,
-            5,         // remaining_ticks
-            Some(100), // wake_at_tick
-            95,        // last_computed_tick
-            false,     // is_online
+            config, 10, 5,     // remaining_ticks
+            100,   // wake_at_tick
+            95,    // last_computed_tick
+            false, // is_online
         );
 
         // Process the same bucket tick - entry fires because wake_at_tick <= now
@@ -2121,7 +2116,7 @@ mod tests {
             network_id: None,
             power_output_per_tick: None,
         };
-        let fid = arrays.add_with_state(config, 10, 5, Some(100), 95, false);
+        let fid = arrays.add_with_state(config, 10, 5, 100, 95, false);
 
         // Processing tick 4196 (same bucket as 100: 4196 & 4095 = 100)
         // The entry (100, fid) is due because 100 <= 4196
@@ -2155,7 +2150,7 @@ mod tests {
         }
 
         // SoA should show first scheduled tick (0) since it's earliest
-        assert_eq!(arrays.wake_at_tick(fid), Some(0));
+        assert_eq!(arrays.wake_at_tick(fid), 0);
 
         // Processing tick 0 should wake
         let awake = arrays.drain_due_factories(0);
@@ -2186,7 +2181,7 @@ mod tests {
         arrays.wake(fid, 51); // Earlier wake replaces tick 100
 
         // wake_at_tick is now 51 (earlier wake wins)
-        assert_eq!(arrays.wake_at_tick(fid), Some(51));
+        assert_eq!(arrays.wake_at_tick(fid), 51);
 
         // Process tick 51 - factory wakes up, sees no power
         let awake = arrays.drain_due_factories(51);
@@ -2198,7 +2193,7 @@ mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // The old scheduled wake at tick 100 is now stale (cleared above)
-        // Process tick 100 - should NOT wake (factory is sleeping, wake_at_tick = None)
+        // Process tick 100 - should NOT wake (factory is sleeping, wake_at_tick = TICK_NEVER)
         let awake = arrays.drain_due_factories(100);
         assert!(
             awake.is_empty(),
@@ -2222,7 +2217,7 @@ mod tests {
         arrays.wake(fid, 201);
 
         // Factory due to run at tick 201
-        assert_eq!(arrays.wake_at_tick(fid), Some(201));
+        assert_eq!(arrays.wake_at_tick(fid), 201);
 
         // Process tick 201 - factory wakes and reschedules for completion
         let awake = arrays.drain_due_factories(201);
@@ -2285,7 +2280,7 @@ mod tests {
         arrays.mark_computed(fid, 500);
 
         // Verify the scheduled wake is correct
-        assert_eq!(arrays.wake_at_tick(fid), Some(570));
+        assert_eq!(arrays.wake_at_tick(fid), 570);
 
         // Process tick 570 - factory completes
         let awake = arrays.drain_due_factories(570);
@@ -2740,8 +2735,8 @@ mod tests {
         assert_eq!(arrays.remaining_ticks_in_cycle(fid1), 3);
 
         // Wakes scheduled at current_tick + remaining
-        assert_eq!(arrays.wake_at_tick(fid0), Some(105));
-        assert_eq!(arrays.wake_at_tick(fid1), Some(103));
+        assert_eq!(arrays.wake_at_tick(fid0), 105);
+        assert_eq!(arrays.wake_at_tick(fid1), 103);
     }
 
     #[test]
@@ -2819,7 +2814,7 @@ mod tests {
         assert_eq!(arrays.remaining_ticks_in_cycle(fid), 5);
 
         // Wake scheduled for tick 105 (current_tick + ticks_per_cycle)
-        assert_eq!(arrays.wake_at_tick(fid), Some(105));
+        assert_eq!(arrays.wake_at_tick(fid), 105);
     }
 
     #[test]
@@ -2864,7 +2859,7 @@ mod tests {
         assert_eq!(output_buffer.buffered_item_count(), 0);
 
         // Wake scheduled for tick 101 (current_tick + ticks_per_cycle)
-        assert_eq!(arrays.wake_at_tick(fid), Some(101));
+        assert_eq!(arrays.wake_at_tick(fid), 101);
     }
 
     #[test]
@@ -2899,14 +2894,14 @@ mod tests {
         let fid1 = sample_factory_legacy(&mut arrays, 10);
 
         // Factories start with wake at tick 1
-        assert_eq!(arrays.wake_at_tick(fid0), Some(1));
-        assert_eq!(arrays.wake_at_tick(fid1), Some(1));
+        assert_eq!(arrays.wake_at_tick(fid0), 1);
+        assert_eq!(arrays.wake_at_tick(fid1), 1);
 
         arrays.clear_awake_batch(&[fid0, fid1]);
 
         // Wakes cleared
-        assert_eq!(arrays.wake_at_tick(fid0), None);
-        assert_eq!(arrays.wake_at_tick(fid1), None);
+        assert_eq!(arrays.wake_at_tick(fid0), TICK_NEVER);
+        assert_eq!(arrays.wake_at_tick(fid1), TICK_NEVER);
     }
 
     // === Slice Accessor Tests ===
@@ -2928,7 +2923,7 @@ mod tests {
         // wake() keeps earlier wake, so clear first then wake
         arrays.clear_scheduled_wake(fid1);
         arrays.wake(fid1, 100);
-        assert_eq!(arrays.wake_at_tick(fid1), Some(100));
+        assert_eq!(arrays.wake_at_tick(fid1), 100);
     }
 
     // =========================================================================

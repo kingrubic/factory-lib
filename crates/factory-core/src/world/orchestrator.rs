@@ -6,6 +6,8 @@
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::power::PowerNetwork;
+#[cfg(test)]
+use factory_types::TICK_NEVER;
 use factory_types::{
     CrossSegmentEdgeId, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, SegmentId, Ticks,
 };
@@ -954,7 +956,7 @@ mod tests {
                 .unwrap()
                 .factory_arrays()
                 .wake_at_tick(fid)
-                .is_none(),
+                == TICK_NEVER,
             "Factory should be sleeping when starved of power"
         );
 

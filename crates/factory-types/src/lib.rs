@@ -22,6 +22,11 @@ pub type Power = u64;
 /// Number of simulation ticks.
 pub type Ticks = u64;
 
+/// Sentinel value indicating no wake is scheduled.
+/// Using u64::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
+/// since no real tick will ever equal u64::MAX.
+pub const TICK_NEVER: Ticks = Ticks::MAX;
+
 /// The size of a single item in world units.
 /// This value should remain a power of two for performance reasons.
 pub const ITEM_SIZE: u32 = 128;

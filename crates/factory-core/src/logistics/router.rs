@@ -130,7 +130,7 @@
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, MultiStack};
 use crate::utils::PackedBitmap;
-use factory_types::{RouterId, Ticks};
+use factory_types::{RouterId, TICK_NEVER, Ticks};
 
 // =============================================================================
 // Router Port Kind
@@ -235,8 +235,9 @@ pub struct RouterArrays {
     free_list: Vec<u32>,
 
     // === HOT PATH (every tick) ===
-    /// Wake state - router runs when wake_at_tick <= current_tick
-    wake_at_tick: Vec<Option<Ticks>>,
+    /// Wake state - router runs when wake_at_tick <= current_tick.
+    /// Uses `TICK_NEVER` to indicate no wake is scheduled.
+    wake_at_tick: Vec<Ticks>,
 
     // === WARM PATH (execution) ===
     /// Current round-robin index for inputs (persistent across ticks).
@@ -290,7 +291,7 @@ impl RouterArrays {
         self.is_alive.resize(idx + 1);
         self.is_alive.set(idx);
         self.generations.push(0);
-        self.wake_at_tick.push(Some(1)); // Schedule for tick 1
+        self.wake_at_tick.push(1); // Schedule for tick 1
 
         // Pre-allocate connection ID vectors (to be populated later)
         self.priority_input_connections
@@ -370,7 +371,7 @@ impl RouterArrays {
         num_rr_outputs: usize,
         input_rr_index: usize,
         output_rr_index: usize,
-        wake_at_tick: Option<Ticks>,
+        wake_at_tick: Ticks,
     ) -> RouterId {
         let idx = self.wake_at_tick.len();
         let id = RouterId::new(idx as u32, 0);
@@ -463,7 +464,7 @@ impl RouterArrays {
         self.rr_output_connections[idx].clear();
 
         self.is_alive.clear_bit(idx);
-        self.wake_at_tick[idx] = None;
+        self.wake_at_tick[idx] = TICK_NEVER;
         self.dead_count += 1;
         self.free_list.push(id.index);
         Some(buffer_ids)
@@ -487,13 +488,10 @@ impl RouterArrays {
     /// If already scheduled for an earlier tick, keeps the earlier wake.
     #[inline]
     pub fn wake(&mut self, id: RouterId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            match *slot {
-                Some(existing) if existing <= tick => (),
-                _ => {
-                    *slot = Some(tick);
-                }
-            }
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx())
+            && *slot > tick
+        {
+            *slot = tick;
         }
     }
 
@@ -508,10 +506,10 @@ impl RouterArrays {
 
         // Scan using is_alive bitmap to skip dead slots efficiently
         for i in self.is_alive.iter_set_bits() {
-            let timed_wake_due = self.wake_at_tick[i].is_some_and(|t| t <= current_tick);
+            let timed_wake_due = self.wake_at_tick[i] <= current_tick;
 
             if timed_wake_due {
-                self.wake_at_tick[i] = None; // One-shot: clear after firing
+                self.wake_at_tick[i] = TICK_NEVER; // One-shot: clear after firing
                 let rid = RouterId {
                     index: i as u32,
                     generation: self.generations[i],

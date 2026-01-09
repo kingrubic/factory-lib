@@ -5,7 +5,7 @@
 //!
 //! True SIMD gather/scatter would require nightly or `std::arch` intrinsics.
 
-use factory_types::Ticks;
+use factory_types::{TICK_NEVER, Ticks};
 
 /// Batch decrement remaining_ticks_in_cycle for mid-cycle factories.
 ///
@@ -36,19 +36,19 @@ pub fn batch_check_zero(items: &[usize]) -> u64 {
 }
 
 /// Batch schedule wake times.
-pub fn batch_schedule_wake(wake_at_tick: &mut [Option<Ticks>], indices: &[usize], tick: Ticks) {
+pub fn batch_schedule_wake(wake_at_tick: &mut [Ticks], indices: &[usize], tick: Ticks) {
     for &idx in indices {
         if let Some(slot) = wake_at_tick.get_mut(idx) {
-            *slot = Some(tick);
+            *slot = tick;
         }
     }
 }
 
 /// Batch clear scheduled wakes.
-pub fn batch_clear_scheduled_wake(wake_at_tick: &mut [Option<Ticks>], indices: &[usize]) {
+pub fn batch_clear_scheduled_wake(wake_at_tick: &mut [Ticks], indices: &[usize]) {
     for &idx in indices {
         if let Some(slot) = wake_at_tick.get_mut(idx) {
-            *slot = None;
+            *slot = TICK_NEVER;
         }
     }
 }
@@ -102,26 +102,26 @@ mod tests {
 
     #[test]
     fn test_batch_schedule_wake() {
-        let mut wake_at: Vec<Option<Ticks>> = vec![None; 5];
+        let mut wake_at: Vec<Ticks> = vec![TICK_NEVER; 5];
         batch_schedule_wake(&mut wake_at, &[1, 3], 100);
 
-        assert_eq!(wake_at[0], None);
-        assert_eq!(wake_at[1], Some(100));
-        assert_eq!(wake_at[2], None);
-        assert_eq!(wake_at[3], Some(100));
-        assert_eq!(wake_at[4], None);
+        assert_eq!(wake_at[0], TICK_NEVER);
+        assert_eq!(wake_at[1], 100);
+        assert_eq!(wake_at[2], TICK_NEVER);
+        assert_eq!(wake_at[3], 100);
+        assert_eq!(wake_at[4], TICK_NEVER);
     }
 
     #[test]
     fn test_batch_clear_scheduled_wake() {
-        let mut wake_at: Vec<Option<Ticks>> = vec![Some(50); 5];
+        let mut wake_at: Vec<Ticks> = vec![50; 5];
         batch_clear_scheduled_wake(&mut wake_at, &[0, 2, 4]);
 
-        assert_eq!(wake_at[0], None);
-        assert_eq!(wake_at[1], Some(50));
-        assert_eq!(wake_at[2], None);
-        assert_eq!(wake_at[3], Some(50));
-        assert_eq!(wake_at[4], None);
+        assert_eq!(wake_at[0], TICK_NEVER);
+        assert_eq!(wake_at[1], 50);
+        assert_eq!(wake_at[2], TICK_NEVER);
+        assert_eq!(wake_at[3], 50);
+        assert_eq!(wake_at[4], TICK_NEVER);
     }
 
     #[test]
