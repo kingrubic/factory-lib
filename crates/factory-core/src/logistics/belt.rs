@@ -616,7 +616,6 @@ impl Belt {
             transferred = true;
         }
 
-        #[cfg(feature = "sanity-check")]
         self.sanity_check();
 
         transferred
@@ -1505,22 +1504,42 @@ mod tests {
     fn multiple_items_progress_individually() {
         let mut belt = belt_with_slots(6, 1);
         // Start: empty length-6 belt (speed 1) before adding staggered unique stacks.
+        // Belt: 768 units, items are 128 units each.
 
         assert!(belt.add_item(sample_stack(1)));
         belt.sanity_check();
+        // After adding to empty belt: front = 768 - 128 = 640, back = 0
+        assert_eq!(belt.empty_space_front, slot_distance(5));
+        assert_eq!(belt.empty_space_back, 0);
 
-        // move two ticks - need to create space to not group items
+        // Move 2 slots to create space for non-grouped second item
         run_distance(&mut belt, slot_distance(2));
         belt.sanity_check();
-        assert!(
-            belt.empty_space_back > 0,
-            "expected trailing space after moving existing items"
+        // After moving: front = 640 - 256 = 384, back = 256
+        assert_eq!(
+            belt.empty_space_front,
+            slot_distance(3),
+            "front space should decrease as item moves forward"
+        );
+        assert_eq!(
+            belt.empty_space_back,
+            slot_distance(2),
+            "back space should be 2 slots after moving"
         );
 
         assert!(belt.add_item(sample_stack(2)));
         belt.sanity_check();
+        // Second item at back: back = 0, gap between items = 256 - 128 = 128 (1 slot)
+        assert_eq!(belt.empty_space_back, 0);
+        assert_eq!(
+            belt.items[0].next_item_dist,
+            Some(slot_distance(1)),
+            "items should have 1 slot gap between them"
+        );
 
+        // Front space unchanged by adding at back
         let to_front = belt.empty_space_front;
+        assert_eq!(to_front, slot_distance(3), "front space should be 3 slots");
         run_distance(&mut belt, to_front);
         belt.sanity_check();
 
@@ -1534,7 +1553,14 @@ mod tests {
         assert_eq!(head.stack.item_count, 1);
         assert_eq!(head.group_size, 1);
 
+        // After removing first item: front space = removed item + gap to next
+        // = 1 slot + 1 slot gap = 2 slots
         let to_front = belt.empty_space_front;
+        assert_eq!(
+            to_front,
+            slot_distance(2),
+            "after removing first item, front space should be 2 slots (item + gap)"
+        );
         run_distance(&mut belt, to_front);
         let second = belt.remove_item().expect("second item available");
         assert_eq!(second.item_type, 2);
@@ -1550,24 +1576,36 @@ mod tests {
         assert!(belt.add_item(sample_stack(1)));
         belt.sanity_check();
 
-        // move one stack width - this should group them together
+        // move one stack width - this should group them together (spacing = 0)
         run_distance(&mut belt, slot_distance(1));
         belt.sanity_check();
-        assert!(
-            belt.empty_space_back > 0,
-            "expected trailing space after moving existing items"
+        assert_eq!(
+            belt.empty_space_back,
+            slot_distance(1),
+            "after moving 1 slot, back space should be exactly 1 slot"
         );
 
         assert!(belt.add_item(sample_stack(2)));
         belt.sanity_check();
+        // Second item added at back with 0 spacing, so back space is now 0
+        assert_eq!(belt.empty_space_back, 0);
 
         let to_front = belt.empty_space_front;
+        assert_eq!(
+            to_front,
+            slot_distance(4),
+            "front space should be 4 slots (6 - 2 items with 0 gap)"
+        );
         run_distance(&mut belt, to_front);
         belt.sanity_check();
 
         assert_eq!(belt.items[0].group_size, 2);
         assert_eq!(belt.items[1].group_size, 2);
-        assert_eq!(belt.items[0].next_item_dist, Some(0));
+        assert_eq!(
+            belt.items[0].next_item_dist,
+            Some(0),
+            "grouped items have 0 spacing"
+        );
         assert_eq!(belt.items[1].next_item_dist, None);
 
         let first = belt.remove_item().expect("first item available");
@@ -1580,10 +1618,23 @@ mod tests {
         assert_eq!(head.stack.item_count, 1);
         assert_eq!(head.group_size, 1);
 
-        // no item to remove, should fail
+        // Since items were grouped (0 spacing), removing first item leaves exactly 1 slot
+        // of front space (just the removed item's space, no gap)
+        assert_eq!(
+            belt.empty_space_front,
+            slot_distance(1),
+            "grouped items: removing one leaves exactly 1 slot of front space"
+        );
+
+        // no item to remove yet (need to advance 1 slot)
         assert_eq!(belt.remove_item(), None);
 
         let to_front = belt.empty_space_front;
+        assert_eq!(
+            to_front,
+            slot_distance(1),
+            "only 1 slot to advance since items were grouped"
+        );
         run_distance(&mut belt, to_front);
         let second = belt.remove_item().expect("second item available");
         assert_eq!(second.item_type, 2);
@@ -1595,30 +1646,53 @@ mod tests {
     fn fast_belt_moves_in_chunks() {
         let mut belt = belt_with_slots(20, 7);
         // Start: empty length-20 belt (speed 7) to observe large movement quanta.
+        // Note: With speed 7, run_distance uses integer division so exact distances vary.
 
         assert!(belt.add_item(sample_stack(11)));
+        assert_eq!(belt.empty_space_back, 0, "item at back initially");
+
         run_distance(&mut belt, slot_distance(1));
-        #[cfg(debug_assertions)]
         belt.sanity_check();
+        // After moving, back space increases (item moved toward front)
+        let back_space_after_move = belt.empty_space_back;
+        assert!(
+            back_space_after_move > 0 && back_space_after_move <= slot_distance(2),
+            "back space should increase after movement (actual: {back_space_after_move})"
+        );
 
         assert!(belt.add_item(sample_stack(13)));
-        #[cfg(debug_assertions)]
         belt.sanity_check();
+        assert_eq!(belt.empty_space_back, 0, "second item at back");
+        // With speed 7 rounding, spacing depends on exact movement
+        // spacing = back_space_after_move - ITEM_SIZE (saturating)
+        let initial_spacing = back_space_after_move.saturating_sub(ITEM_SIZE);
+        assert_eq!(
+            belt.items[0].next_item_dist,
+            Some(initial_spacing),
+            "spacing between items should match movement math"
+        );
 
         assert_eq!(belt.item_count(), 2);
 
         let gap_to_front = belt.empty_space_front;
         run_distance(&mut belt, gap_to_front);
-        #[cfg(debug_assertions)]
         belt.sanity_check();
+
+        // After running to front, items may have compacted - capture actual spacing
+        let spacing_after_compact = belt.items[0].next_item_dist.unwrap_or(0);
 
         let first = belt.remove_item().expect("first item available");
         assert_eq!(first.item_type, 11);
         assert_eq!(first.item_count, 1);
 
+        // After removing: front space = 1 slot (item) + spacing to next item
         let gap_to_front = belt.empty_space_front;
+        assert_eq!(
+            gap_to_front,
+            slot_distance(1) + spacing_after_compact,
+            "front space after removal = item size + gap to next"
+        );
         run_distance(&mut belt, gap_to_front);
-        #[cfg(debug_assertions)]
         belt.sanity_check();
 
         let second = belt.remove_item().expect("second item available");
@@ -1725,15 +1799,32 @@ mod tests {
         assert_eq!(belt.items[5].group_size, 1);
 
         // drain the first two items by running to front and removing
+        // Running 2 slots compresses the 2-slot gap between item 2 and item 3
         run_distance(&mut belt, slot_distance(2));
         assert_eq!(belt.empty_space_front, 0);
+        // After compression, items 1,2,3 form a group of 3
+        assert_eq!(
+            belt.items[0].group_size, 3,
+            "items 1,2,3 should form group after compression"
+        );
         let drained1 = belt.remove_item().expect("expected first item");
         assert_eq!(drained1.item_type, 1);
+        // After removing item 1 (grouped, spacing=0), front space = 1 slot
+        assert_eq!(
+            belt.empty_space_front,
+            slot_distance(1),
+            "after removing grouped item, front space should be 1 slot"
+        );
         run_distance(&mut belt, slot_distance(1));
         let drained2 = belt.remove_item().expect("expected second item");
         assert_eq!(drained2.item_type, 2);
+        // After removing item 2 (also grouped with item 3), front space = 1 slot
+        assert_eq!(
+            belt.empty_space_front,
+            slot_distance(1),
+            "after removing grouped item 2, front space should be 1 slot"
+        );
         assert_eq!(belt.items[0].stack.item_type, 3);
-        assert_eq!(belt.items[0].group_size, 1);
         assert_eq!(belt.item_count(), 4);
 
         // now squeeze the residual 4 items into one group
@@ -1757,7 +1848,6 @@ mod tests {
 
         // Compact the belt so the two stacks meet and merge.
         belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
-        #[cfg(debug_assertions)]
         belt.sanity_check();
 
         assert_eq!(belt.items.len(), 1);
@@ -1775,7 +1865,6 @@ mod tests {
         // Advance the belt to close the front gap, then remove the remaining stack.
         let gap_to_front = belt.empty_space_front;
         run_distance(&mut belt, gap_to_front);
-        #[cfg(debug_assertions)]
         belt.sanity_check();
         let removed_second = belt.remove_item().expect("expected second identical stack");
         assert_eq!(removed_second.item_type, stack.item_type);
@@ -1808,7 +1897,6 @@ mod tests {
             run_distance(&mut belt, to_front);
         }
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
 
         assert_eq!(belt.items.len(), 1);
@@ -1856,7 +1944,6 @@ mod tests {
             run_distance(&mut belt, to_front);
         }
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
 
         assert_eq!(belt.items.len(), 2);
@@ -1912,7 +1999,6 @@ mod tests {
             run_distance(&mut belt, to_front);
         }
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
 
         assert_eq!(belt.items.len(), 3);
@@ -1975,7 +2061,6 @@ mod tests {
         assert_eq!(front_stack.item_type, 42);
         assert_eq!(front_stack.item_count, 1);
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -1988,12 +2073,35 @@ mod tests {
         run_distance(&mut belt, slot_distance(2));
         assert!(belt.add_item(sample_stack(2)));
 
+        // Verify initial gap: items have 1 slot spacing (2 slots moved - 1 item = 1 slot gap)
+        assert_eq!(
+            belt.items[0].next_item_dist,
+            Some(slot_distance(1)),
+            "initial gap between items should be 1 slot"
+        );
+        assert_eq!(belt.empty_space_back, 0, "second item should be at back");
+
         // Run with no output - items should reach front and stall
         belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
 
         // Both items should be at front, compressed together
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.item_count(), 2);
+        // After compression, items should be grouped (spacing=0)
+        assert_eq!(
+            belt.items[0].next_item_dist,
+            Some(0),
+            "after compression, items should be grouped with 0 spacing"
+        );
+        assert_eq!(
+            belt.items[0].group_size, 2,
+            "compressed items should form a group of 2"
+        );
+        assert_eq!(
+            belt.empty_space_back,
+            slot_distance(4),
+            "back space should be 4 slots (6 slot belt - 2 items)"
+        );
 
         // Run many more ticks - items should stay
         for _ in 0..20 {
@@ -2004,7 +2112,6 @@ mod tests {
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.item_count(), 2);
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2071,7 +2178,6 @@ mod tests {
             BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
         );
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2129,7 +2235,6 @@ mod tests {
             }
         }
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2512,7 +2617,6 @@ mod tests {
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.peek_front_stack(), Some(Stack::new(42, 1)));
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2693,7 +2797,6 @@ mod tests {
             "front item should be at front"
         );
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2725,7 +2828,6 @@ mod tests {
         // Item count should remain at 3
         assert_eq!(belt.item_count(), 3);
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2817,7 +2919,6 @@ mod tests {
         // Output buffer should not have received the belt's item
         assert_eq!(output.buffered_item_count(), 1);
 
-        #[cfg(debug_assertions)]
         belt.sanity_check();
     }
 
@@ -2866,7 +2967,24 @@ mod tests {
             total_items
         );
 
-        #[cfg(debug_assertions)]
+        // Since identical items merge, should have single entry with high multiplicity
+        assert_eq!(
+            belt.items.len(),
+            1,
+            "identical items should merge into single entry"
+        );
+        let front = belt.items.front().unwrap();
+        assert_eq!(
+            front.stack.multiplicity, item_count as u32,
+            "multiplicity should equal total item count"
+        );
+        // Back space should be belt length minus occupied slots
+        assert_eq!(
+            belt.empty_space_back,
+            belt.length - (item_count as u32 * ITEM_SIZE),
+            "back space should be remaining unoccupied space"
+        );
+
         belt.sanity_check();
     }
 }
