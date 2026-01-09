@@ -3074,81 +3074,112 @@ mod classification_tests {
     }
 
     #[test]
-    fn classify_single_empty_no_input() {
-        let belt = belt_with_slots(10, ITEM_SIZE);
-        let arrays = BeltSleepArrays::new();
+    fn classify_single_all_variants() {
+        // Test all classification variants with parameterized test cases.
+        // Each case specifies: belt state, inputs, outputs, batchable, expected result.
 
-        let class = arrays.classify_single(&belt, false, false, true);
-        assert_eq!(class, BeltBatchClassification::EmptyNoInput);
-    }
-
-    #[test]
-    fn classify_single_empty_with_input() {
-        let belt = belt_with_slots(10, ITEM_SIZE);
-        let arrays = BeltSleepArrays::new();
-
-        let class = arrays.classify_single(&belt, true, false, true);
-        assert_eq!(class, BeltBatchClassification::EmptyWithInput);
-    }
-
-    #[test]
-    fn classify_single_can_advance_internal() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
-        let arrays = BeltSleepArrays::new();
-
-        // No endpoints - can advance internally
-        let class = arrays.classify_single(&belt, false, false, true);
-        assert_eq!(class, BeltBatchClassification::CanAdvanceInternal);
-    }
-
-    #[test]
-    fn classify_single_needs_endpoint_run() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
-        let arrays = BeltSleepArrays::new();
-
-        // Has output - needs endpoint run
-        let class = arrays.classify_single(&belt, false, true, true);
-        assert_eq!(class, BeltBatchClassification::NeedsEndpointRun);
-    }
-
-    #[test]
-    fn classify_single_item_at_front_with_output() {
-        let mut belt = belt_with_slots(3, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
-        // Advance to front
-        while belt.empty_space_front() > 0 {
-            belt.advance_without_connections(ITEM_SIZE);
+        #[derive(Debug, Clone, Copy)]
+        enum BeltState {
+            Empty,
+            ItemNotAtFront,
+            ItemAtFront,
         }
-        let arrays = BeltSleepArrays::new();
 
-        let class = arrays.classify_single(&belt, false, true, true);
-        assert_eq!(class, BeltBatchClassification::NeedsOutputDrain);
-    }
-
-    #[test]
-    fn classify_single_stalled_no_output() {
-        let mut belt = belt_with_slots(3, ITEM_SIZE);
-        assert!(belt.add_item(MultiStack::new(1, 1)));
-        // Advance to front
-        while belt.empty_space_front() > 0 {
-            belt.advance_without_connections(ITEM_SIZE);
+        struct TestCase {
+            state: BeltState,
+            has_input: bool,
+            has_output: bool,
+            batchable: bool,
+            expected: BeltBatchClassification,
         }
+
+        let test_cases = [
+            TestCase {
+                state: BeltState::Empty,
+                has_input: false,
+                has_output: false,
+                batchable: true,
+                expected: BeltBatchClassification::EmptyNoInput,
+            },
+            TestCase {
+                state: BeltState::Empty,
+                has_input: true,
+                has_output: false,
+                batchable: true,
+                expected: BeltBatchClassification::EmptyWithInput,
+            },
+            TestCase {
+                state: BeltState::ItemNotAtFront,
+                has_input: false,
+                has_output: false,
+                batchable: true,
+                expected: BeltBatchClassification::CanAdvanceInternal,
+            },
+            TestCase {
+                state: BeltState::ItemNotAtFront,
+                has_input: false,
+                has_output: true,
+                batchable: true,
+                expected: BeltBatchClassification::NeedsEndpointRun,
+            },
+            TestCase {
+                state: BeltState::ItemAtFront,
+                has_input: false,
+                has_output: true,
+                batchable: true,
+                expected: BeltBatchClassification::NeedsOutputDrain,
+            },
+            TestCase {
+                state: BeltState::ItemAtFront,
+                has_input: false,
+                has_output: false,
+                batchable: true,
+                expected: BeltBatchClassification::StalledNoOutput,
+            },
+            TestCase {
+                state: BeltState::Empty,
+                has_input: false,
+                has_output: false,
+                batchable: false,
+                expected: BeltBatchClassification::NeedsScalar,
+            },
+        ];
+
         let arrays = BeltSleepArrays::new();
 
-        let class = arrays.classify_single(&belt, false, false, true);
-        assert_eq!(class, BeltBatchClassification::StalledNoOutput);
-    }
+        for (idx, case) in test_cases.iter().enumerate() {
+            let belt = match case.state {
+                BeltState::Empty => belt_with_slots(10, ITEM_SIZE),
+                BeltState::ItemNotAtFront => {
+                    let mut b = belt_with_slots(10, ITEM_SIZE);
+                    assert!(b.add_item(MultiStack::new(1, 1)));
+                    b
+                }
+                BeltState::ItemAtFront => {
+                    let mut b = belt_with_slots(3, ITEM_SIZE);
+                    assert!(b.add_item(MultiStack::new(1, 1)));
+                    while b.empty_space_front() > 0 {
+                        b.advance_without_connections(ITEM_SIZE);
+                    }
+                    b
+                }
+            };
 
-    #[test]
-    fn classify_single_needs_scalar() {
-        let belt = belt_with_slots(10, ITEM_SIZE);
-        let arrays = BeltSleepArrays::new();
-
-        // Not batchable -> scalar
-        let class = arrays.classify_single(&belt, false, false, false);
-        assert_eq!(class, BeltBatchClassification::NeedsScalar);
+            let class =
+                arrays.classify_single(&belt, case.has_input, case.has_output, case.batchable);
+            assert_eq!(
+                class,
+                case.expected,
+                "Case {}: state={:?}, has_input={}, has_output={}, batchable={} -> expected {:?}, got {:?}",
+                idx,
+                case.state,
+                case.has_input,
+                case.has_output,
+                case.batchable,
+                case.expected,
+                class
+            );
+        }
     }
 
     #[test]
