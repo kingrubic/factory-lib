@@ -307,6 +307,7 @@ fn belt_observation_shows_backup_when_full() {
     );
 
     // Check belt cache reflects the backup using new SoA API
+    // Items with multiplicity > 1 are expanded into individual entries
     let belt_cache = game
         .services_mut()
         .belt_cache_mut(segment_id)
@@ -314,7 +315,6 @@ fn belt_observation_shows_backup_when_full() {
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
     let distances = state.distances(ticks_to_run).to_vec();
     let item_types = state.item_types().to_vec();
-    let multiplicities = state.multiplicities().to_vec();
 
     // Should have at least one position entry
     assert!(
@@ -350,9 +350,9 @@ fn belt_observation_shows_backup_when_full() {
     }
 
     // Verify items are contiguous (backed up against each other, no gaps)
-    // Each item's position should be exactly after the previous item's space
+    // Each entry is now a single item (multiplicity expanded), so items are ITEM_SIZE apart
     for i in 0..distances.len().saturating_sub(1) {
-        let prev_end = distances[i] + multiplicities[i] * ITEM_SIZE;
+        let prev_end = distances[i] + ITEM_SIZE;
         assert_eq!(
             distances[i + 1],
             prev_end,
@@ -367,8 +367,8 @@ fn belt_observation_shows_backup_when_full() {
 
     // Verify all items fit within belt length (no wrap-around)
     let belt_length = ITEM_SIZE * belt_slots as u32;
-    for i in 0..distances.len() {
-        let item_end = distances[i] + multiplicities[i] * ITEM_SIZE;
+    for (i, &distance) in distances.iter().enumerate() {
+        let item_end = distance + ITEM_SIZE;
         assert!(
             item_end <= belt_length,
             "item {} extends past belt end: ends at {} but belt length is {} (wrap-around bug)",
@@ -378,8 +378,8 @@ fn belt_observation_shows_backup_when_full() {
         );
     }
 
-    // Total items (including multiplicity) should reflect backup
-    let total_observed: u32 = multiplicities.iter().sum();
+    // Total items should reflect backup (each entry is now one item)
+    let total_observed = distances.len();
     assert!(
         total_observed >= 2,
         "observation should show multiple items backed up, got {}",
@@ -439,15 +439,15 @@ fn factory_stalls_when_belt_backed_up() {
     };
     assert!(belt_backed_up, "belt should be backed up (item at front)");
 
-    // Belt should be full (3 slots = 3 items with multiplicity)
+    // Belt should be full (3 slots = 3 items)
     // Items are type 1 and will merge, so we check total item count using new SoA API
+    // Items with multiplicity > 1 are expanded into individual entries
     let belt_cache = game
         .services_mut()
         .belt_cache_mut(segment_id)
         .expect("cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
     let distances = state.distances(ticks_to_run).to_vec();
-    let multiplicities = state.multiplicities().to_vec();
 
     // === CRITICAL: Verify backup starts at the FRONT ===
 
@@ -460,9 +460,10 @@ fn factory_stalls_when_belt_backed_up() {
     );
 
     // Items must be contiguous (piled up against each other)
+    // Each entry is now a single item (multiplicity expanded), so items are ITEM_SIZE apart
     let belt_length = ITEM_SIZE * belt_slots as u32;
     for i in 0..distances.len().saturating_sub(1) {
-        let prev_end = distances[i] + multiplicities[i] * ITEM_SIZE;
+        let prev_end = distances[i] + ITEM_SIZE;
         assert_eq!(
             distances[i + 1],
             prev_end,
@@ -477,7 +478,8 @@ fn factory_stalls_when_belt_backed_up() {
         );
     }
 
-    let total_on_belt: u32 = multiplicities.iter().sum();
+    // Each entry is now one item (multiplicity expanded)
+    let total_on_belt = distances.len() as u32;
     assert!(
         total_on_belt >= 3,
         "belt should have at least 3 items backed up, got {} (entries: {}, item_count: {})",
@@ -507,8 +509,8 @@ fn factory_stalls_when_belt_backed_up() {
         .belt_cache_mut(segment_id)
         .expect("cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
-    let final_multiplicities = state.multiplicities();
-    let final_belt_items: u32 = final_multiplicities.iter().sum();
+    // Each entry is now one item (multiplicity expanded)
+    let final_belt_items = state.distances(ticks_to_run + 10).len() as u32;
     let final_total = final_storage_count + final_belt_items;
 
     // Total should not have increased much (at most 1 from output buffer draining)

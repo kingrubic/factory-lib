@@ -17,6 +17,9 @@
 //! for SIMD-friendly batch subtraction. Computed distances are cached and only
 //! recomputed when the observation tick changes.
 //!
+//! Items with multiplicity > 1 are expanded into individual entries at adjacent positions,
+//! spaced by `ITEM_SIZE`. This simplifies rendering code by eliminating multiplicity handling.
+//!
 //! # Usage
 //!
 //! ```ignore
@@ -30,25 +33,26 @@
 //! if let Some(state) = belt_cache.get_mut(belt_id) {
 //!     let distances = state.distances(current_tick);
 //!     let item_types = state.item_types();
-//!     let multiplicities = state.multiplicities();
 //!
 //!     for i in 0..state.len() {
 //!         let distance = distances[i];
 //!         let item_type = item_types[i];
-//!         let multiplicity = multiplicities[i];
 //!         // Render item at distance...
 //!     }
 //! }
 //! ```
 
 use factory_core::logistics::Belt;
-use factory_types::{BeltId, ItemType, Ticks};
+use factory_types::{BeltId, ITEM_SIZE, ItemType, Ticks};
 use std::collections::HashMap;
 
 /// Per-belt cache of item positions for efficient rendering.
 ///
 /// Uses Structure-of-Arrays (SoA) layout for SIMD-friendly distance computation.
 /// Distances are cached and only recomputed when the observation tick changes.
+///
+/// Items with multiplicity > 1 from the source `Belt` are expanded into separate
+/// entries at adjacent positions (spaced by `ITEM_SIZE`), simplifying rendering code.
 #[derive(Debug, Clone)]
 pub struct LocalBeltState {
     /// Belt ID for correlation.
@@ -61,10 +65,10 @@ pub struct LocalBeltState {
     length: u32,
 
     // SoA layout for base values (populated on sync)
+    // Items with multiplicity > 1 are expanded into separate entries
     base_distances: Vec<u32>,
     item_types: Vec<ItemType>,
     item_counts: Vec<u16>,
-    multiplicities: Vec<u32>,
 
     // Cached computed distances (populated lazily)
     cached_tick: Ticks,
@@ -82,7 +86,6 @@ impl LocalBeltState {
             base_distances: Vec::new(),
             item_types: Vec::new(),
             item_counts: Vec::new(),
-            multiplicities: Vec::new(),
             cached_tick: 0,
             cached_distances: Vec::new(),
         }
@@ -91,6 +94,8 @@ impl LocalBeltState {
     /// Syncs from authoritative Belt state.
     ///
     /// Call this when the belt is woken (executed) to update base positions.
+    /// Items with multiplicity > 1 are expanded into separate entries at adjacent
+    /// positions (spaced by `ITEM_SIZE`).
     pub fn sync(&mut self, belt: &Belt, tick: Ticks) {
         self.sync_tick = tick;
         self.speed = belt.speed();
@@ -100,14 +105,15 @@ impl LocalBeltState {
         self.base_distances.clear();
         self.item_types.clear();
         self.item_counts.clear();
-        self.multiplicities.clear();
 
-        // Populate from belt's current state
+        // Populate from belt's current state, expanding multiplicity
         for pos in belt.item_positions() {
-            self.base_distances.push(pos.distance_from_front);
-            self.item_types.push(pos.item_type);
-            self.item_counts.push(pos.item_count);
-            self.multiplicities.push(pos.multiplicity);
+            for m in 0..pos.multiplicity {
+                self.base_distances
+                    .push(pos.distance_from_front + m * ITEM_SIZE);
+                self.item_types.push(pos.item_type);
+                self.item_counts.push(pos.item_count);
+            }
         }
 
         // Invalidate cached distances (will be recomputed on next access)
@@ -165,11 +171,6 @@ impl LocalBeltState {
         &self.item_counts
     }
 
-    /// Returns the multiplicities slice.
-    pub fn multiplicities(&self) -> &[u32] {
-        &self.multiplicities
-    }
-
     /// Returns the base distances slice (distances at sync_tick).
     pub fn base_distances(&self) -> &[u32] {
         &self.base_distances
@@ -190,6 +191,49 @@ impl LocalBeltState {
         }
 
         self.cached_tick = tick;
+    }
+
+    // ========================================================================
+    // Display
+    // ========================================================================
+
+    /// Returns a string representation of the belt's cached state at the given tick.
+    ///
+    /// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
+    /// - `F<` indicates the front (output) direction
+    /// - `_` represents an empty slot
+    /// - Item types are shown using characters from [`Belt::item_type_char`]
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let mut state = LocalBeltState::new(belt_id);
+    /// state.sync(&belt, 100);
+    /// // Display at tick 105
+    /// println!("{}", state.display(105));
+    /// // Output: "F<[ * _ + _ _ _ _ _ ]"
+    /// ```
+    pub fn display(&mut self, tick: Ticks) -> String {
+        let num_slots = (self.length / ITEM_SIZE) as usize;
+        let mut slots: Vec<char> = vec!['_'; num_slots];
+
+        // Recompute distances if needed (so we can access item_types freely)
+        if tick != self.cached_tick {
+            self.recompute_distances(tick);
+        }
+
+        // Fill in items at their positions
+        for (i, &distance) in self.cached_distances.iter().enumerate() {
+            let slot_idx = (distance / ITEM_SIZE) as usize;
+            if slot_idx < num_slots {
+                let char_for_item = Belt::item_type_char(self.item_types[i]);
+                slots[slot_idx] = char_for_item;
+            }
+        }
+
+        // Build the ASCII art string
+        let slots_str: String = slots.iter().map(|c| format!(" {}", c)).collect();
+        format!("F<[{} ]", slots_str)
     }
 }
 
@@ -343,12 +387,10 @@ mod tests {
         assert_eq!(state.base_distances().len(), len);
         assert_eq!(state.item_types().len(), len);
         assert_eq!(state.item_counts().len(), len);
-        assert_eq!(state.multiplicities().len(), len);
 
         // Check values
         assert_eq!(state.item_types()[0], 1);
         assert_eq!(state.item_counts()[0], 5);
-        assert_eq!(state.multiplicities()[0], 1);
     }
 
     #[test]
@@ -389,5 +431,77 @@ mod tests {
         // Different tick should recompute
         let distances3 = state.distances(110).to_vec();
         assert_ne!(distances1, distances3);
+    }
+
+    #[test]
+    fn multiplicity_expands_to_individual_items() {
+        use factory_core::logistics::MultiStack;
+
+        // Create a belt with an item that has multiplicity > 1
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5, // 5 slots
+            ITEM_SIZE,
+            0,             // empty_space_front = 0 (item at front)
+            ITEM_SIZE * 2, // empty_space_back = 2 slots
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)], // multiplicity = 3
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let state = cache.get(belt_id).expect("belt should be cached");
+
+        // Should have 3 individual entries, not 1 entry with multiplicity
+        assert_eq!(state.len(), 3);
+
+        // Each entry should have the same item type
+        assert_eq!(state.item_types(), &[1, 1, 1]);
+
+        // Distances should be spaced by ITEM_SIZE
+        let distances = state.base_distances();
+        assert_eq!(distances[0], 0);
+        assert_eq!(distances[1], ITEM_SIZE);
+        assert_eq!(distances[2], ITEM_SIZE * 2);
+    }
+
+    #[test]
+    fn display_matches_belt_display() {
+        let belt = make_test_belt();
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let state = cache.get_mut(belt_id).expect("belt should be cached");
+
+        // At sync tick, display should match the belt's display
+        let local_display = state.display(100);
+        let belt_display = belt.display();
+        assert_eq!(local_display, belt_display);
+    }
+
+    #[test]
+    fn display_with_multiplicity() {
+        use factory_core::logistics::MultiStack;
+
+        // Create a belt with multiplicity=3 item at front
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5, // 5 slots
+            ITEM_SIZE,
+            0,             // empty_space_front = 0 (item at front)
+            ITEM_SIZE * 2, // empty_space_back = 2 slots
+            vec![(MultiStack::with_multiplicity(0, 1, 3), None, 1)], // type 0, multiplicity = 3
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let state = cache.get_mut(belt_id).expect("belt should be cached");
+
+        // Should display same as belt (first 3 slots filled with '*', last 2 empty)
+        assert_eq!(state.display(100), "F<[ * * * _ _ ]");
+        assert_eq!(state.display(100), belt.display());
     }
 }
