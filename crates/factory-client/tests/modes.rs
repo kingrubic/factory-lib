@@ -5,7 +5,7 @@ use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{BeltId, FactoryId, ITEM_SIZE, SegmentId};
+use factory_types::{BeltId, ITEM_SIZE, SegmentId};
 
 /// Creates an empty segment for testing.
 fn empty_segment() -> Segment {
@@ -106,18 +106,38 @@ fn single_player_world_access() {
 /// Tests that items produced by a factory appear on the belt and can be observed
 /// moving toward the destination over multiple ticks.
 ///
-/// Verifies:
-/// - Items appear on the belt after production
-/// - Belt cache correctly interpolates positions over time
-/// - Multiple items are correctly ordered by distance from front
+/// Uses explicit display assertions to verify belt state visually:
+/// - Items enter at the BACK of the belt (right side in display)
+/// - Items travel toward the FRONT (left side, marked with `F<`)
+/// - Items exit to storage when they reach the front
+///
+/// The belt uses lazy evaluation with fast-forward: when it wakes after sleeping,
+/// it advances items by the full elapsed time. The cache interpolates between
+/// sync events for smooth rendering.
+///
+/// Timeline (5-slot belt, factory cycle = 3 ticks, belt speed = 1 slot/tick):
+/// ```text
+/// Tick 1-4: Factory producing, belt empty      F<[ _ _ _ _ _ ]
+/// Tick 5:   First item enters at back          F<[ _ _ _ _ + ]
+/// Tick 6:   Item moves (interpolated)          F<[ _ _ _ + _ ]
+/// Tick 7:   Item continues (interpolated)      F<[ _ _ + _ _ ]
+/// Tick 8:   Belt wakes, second enters at back  F<[ _ + _ _ + ]
+/// Tick 9:   First reaches front and delivers   F<[ _ _ _ + _ ]
+/// Tick 10:  Second advances toward front       F<[ _ _ + _ _ ]
+/// Tick 11:  Second at slot 1, third enters     F<[ _ + _ _ + ]
+/// ```
 #[test]
 fn belt_observation_sees_items_moving() {
-    // Source produces 1 item every 3 ticks (fast enough to see multiple items)
+    use factory_core::utils::builders::EdgeSpec;
+
+    // Source produces 1 item (type 1) every 3 ticks
     let cycle_ticks: u64 = 3;
+    let belt_slots = 5;
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         .storage(100)
-        .connect_factory_to_storage(0, 0)
+        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots, ITEM_SIZE))
         .build();
 
     // Verify the segment is properly constructed
@@ -125,15 +145,6 @@ fn belt_observation_sees_items_moving() {
     assert_eq!(segment.belts().len(), 1, "should have 1 belt");
     assert_eq!(segment.storages().len(), 1, "should have 1 storage");
 
-    // Verify factory has output buffer configured
-    let fid = FactoryId::new(0, 0);
-    let output_buffer_ids = segment.factory_arrays().output_buffer_ids(fid);
-    assert!(
-        !output_buffer_ids.is_empty(),
-        "factory should have output buffer IDs configured"
-    );
-
-    // Create game and add the segment
     let mut game = SinglePlayerGame::empty();
     let segment_id = SegmentId(0);
     game.add_segment(segment_id, segment);
@@ -141,94 +152,111 @@ fn belt_observation_sees_items_moving() {
     let belt_id = BeltId::new(0, 0);
     game.services_mut().observe_belt(segment_id, belt_id);
 
-    // Run for 3 production cycles plus buffer for emission
-    let ticks_to_run = (cycle_ticks * 3) + 5;
-    for _ in 0..ticks_to_run {
-        game.tick();
-    }
-
-    // Check what's on the belt directly
-    let item_count_on_belt = {
-        let segment_arc = game.segment(segment_id).unwrap();
-        let segment = segment_arc.lock().unwrap();
-        let belt = &segment.belts()[0];
-        belt.item_positions().map(|p| p.multiplicity).sum::<u32>()
+    // Helper to get current belt display (interpolated cache state)
+    let get_display = |game: &mut SinglePlayerGame, tick: u64| -> String {
+        let belt_cache = game.services_mut().belt_cache_mut(segment_id).unwrap();
+        let state = belt_cache.get_mut(belt_id).unwrap();
+        state.distances(tick);
+        state.to_string()
     };
 
-    // Check storage to see how many items made it through (item type 1)
+    // Tick 1-4: Factory is producing, belt is empty
+    for tick in 1..=4 {
+        game.tick();
+        assert_eq!(
+            get_display(&mut game, tick),
+            "F<[ _ _ _ _ _ ]",
+            "tick {}: belt should be empty while factory produces first item",
+            tick
+        );
+    }
+
+    // Tick 5: First item enters belt at the BACK (rightmost slot)
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 5),
+        "F<[ _ _ _ _ + ]",
+        "tick 5: first item should enter at BACK of belt"
+    );
+
+    // Tick 6-7: Item moves toward front (interpolated by cache)
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 6),
+        "F<[ _ _ _ + _ ]",
+        "tick 6: item should move toward front (interpolated)"
+    );
+
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 7),
+        "F<[ _ _ + _ _ ]",
+        "tick 7: item continues toward front (interpolated)"
+    );
+
+    // Tick 8: Belt wakes (new item arriving), second item enters at back
+    // First item has advanced to slot 1, second enters at slot 4 (back)
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 8),
+        "F<[ _ + _ _ + ]",
+        "tick 8: first at slot 1, second enters at back"
+    );
+
+    // Tick 9: First item reaches front and is immediately delivered to storage
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 9),
+        "F<[ _ _ _ + _ ]",
+        "tick 9: first delivered, second at slot 3"
+    );
+
+    // Tick 10: Second item advances toward front
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 10),
+        "F<[ _ _ + _ _ ]",
+        "tick 10: second at slot 2"
+    );
+
+    // Tick 11: Second item continues toward front, third item enters at back
+    // Factory produced at ticks 3, 6, 9, so item 3 enters now
+    game.tick();
+    assert_eq!(
+        get_display(&mut game, 11),
+        "F<[ _ + _ _ + ]",
+        "tick 11: second at slot 1, third enters at back"
+    );
+
+    // Verify storage received first item (second still on belt at slot 1)
     let storage_count = {
         let segment_arc = game.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
-
-    // Total items produced should be around 3 (depending on timing)
-    let total_items = item_count_on_belt + storage_count;
     assert!(
-        total_items >= 2,
-        "should have produced at least 2 items after {} ticks, got {} (belt: {}, storage: {})",
-        ticks_to_run,
-        total_items,
-        item_count_on_belt,
+        storage_count >= 1,
+        "storage should have received at least 1 item, got {}",
         storage_count
     );
 
-    // Check belt cache for observed positions using new SoA API
-    let belt_cache = game
-        .services_mut()
-        .belt_cache_mut(segment_id)
-        .expect("belt cache exists");
-    let state = belt_cache.get_mut(belt_id).expect("belt cached");
-    let distances = state.distances(ticks_to_run).to_vec();
-    let item_types = state.item_types().to_vec();
-
-    // Verify all items are the correct type
-    for &item_type in &item_types {
-        assert_eq!(item_type, 1, "all items should be type 1");
+    // Run more ticks to see the cycle repeat
+    for tick in 12..=20 {
+        game.tick();
+        let _display = get_display(&mut game, tick);
     }
 
-    // Items should be ordered by distance from front (closest first)
-    if distances.len() >= 2 {
-        for window in distances.windows(2) {
-            assert!(
-                window[0] <= window[1],
-                "items should be ordered by distance from front"
-            );
-        }
-    }
-
-    // Test position interpolation: record position, run more ticks, verify movement
-    if !distances.is_empty() {
-        let initial_distance = distances[0];
-
-        // Run a few more ticks to see the item move
-        let additional_ticks = 3u64;
-        for _ in 0..additional_ticks {
-            game.tick();
-        }
-
-        // Get updated positions - items should have moved toward the front
-        let current_tick = ticks_to_run + additional_ticks;
-        let belt_cache = game
-            .services_mut()
-            .belt_cache_mut(segment_id)
-            .expect("belt cache exists");
-        let state = belt_cache.get_mut(belt_id).expect("belt cached");
-        let updated_distances = state.distances(current_tick);
-
-        if !updated_distances.is_empty() {
-            // Item should have moved closer to front (smaller distance)
-            // Movement = additional_ticks * belt_speed (ITEM_SIZE per tick for default belts)
-            let expected_movement = additional_ticks as u32 * ITEM_SIZE;
-            let expected_distance = initial_distance.saturating_sub(expected_movement);
-
-            assert_eq!(
-                updated_distances[0], expected_distance,
-                "item should have moved {} units (was {}, expected {})",
-                expected_movement, updated_distances[0], expected_distance
-            );
-        }
-    }
+    // Verify more items delivered
+    let final_storage_count = {
+        let segment_arc = game.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        segment.storages()[0].item_count(1)
+    };
+    assert!(
+        final_storage_count >= 4,
+        "storage should have received more items, got {}",
+        final_storage_count
+    );
 }
 
 /// Tests that belts back up correctly when production outpaces consumption,
@@ -270,8 +298,8 @@ fn belt_observation_shows_backup_when_full() {
     game.services_mut().observe_belt(segment_id, belt_id);
 
     // Run for enough ticks to produce many items (storage fills, belt backs up)
-    // Factory produces 1 item every 2 ticks, so in 30 ticks we produce ~15 items
-    // Storage holds 2, so 13 items should be on the belt or backed up
+    // Factory produces 1 item every 2 ticks, so in 40 ticks we produce 20 items
+    // Storage holds 2, belt holds 5, so items back up
     let ticks_to_run = 40;
     for _ in 0..ticks_to_run {
         game.tick();

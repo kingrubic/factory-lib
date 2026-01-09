@@ -554,8 +554,11 @@ impl Belt {
             }
         }
 
+        // The new front gap is the old front gap + popped item's size + gap to next item.
+        // This correctly positions the remaining items after the front item is removed.
+        let item_size = item.stack.multiplicity * ITEM_SIZE;
         self.empty_space_front = match item.next_item_dist {
-            Some(offset) => offset + ITEM_SIZE,
+            Some(offset) => self.empty_space_front + item_size + offset,
             None => self.length,
         };
 
@@ -604,6 +607,9 @@ impl Belt {
         if self.apply_input_connection(total_back_space, endpoints.input) {
             transferred = true;
         }
+
+        #[cfg(feature = "sanity-check")]
+        self.sanity_check();
 
         transferred
     }
@@ -659,9 +665,14 @@ impl Belt {
             };
 
             if max_by_distance == 0 && !allow_immediate {
-                self.empty_space_front = distance_to_move;
-                self.empty_space_back += distance_to_move;
-                consumed += distance_to_move;
+                // No items can be drained this tick. If there's remaining distance,
+                // it becomes leading empty space. If distance_to_move is 0 (e.g., after
+                // draining an item with allow_immediate), just break without modifying.
+                if distance_to_move > 0 {
+                    self.empty_space_front = distance_to_move;
+                    self.empty_space_back += distance_to_move;
+                    consumed += distance_to_move;
+                }
                 break;
             }
 
@@ -695,7 +706,10 @@ impl Belt {
             }
 
             let moved = removable * ITEM_SIZE;
-            self.empty_space_back += moved;
+            // Note: We do NOT add to empty_space_back here. Items drain from the
+            // FRONT of the belt, and pop_front_entry will correctly update
+            // empty_space_front to account for the removed item. Back space only
+            // changes when items physically move forward (via consume_front_gap).
             consumed += moved;
             distance_to_move = distance_to_move.saturating_sub(moved);
 
@@ -704,11 +718,18 @@ impl Belt {
                     front_item.stack.multiplicity -= removable;
                 }
 
+                // The removed items free up space at the back of the stack.
+                // (Items in a multi-stack are contiguous; when we remove from the front,
+                // the remaining items stay at the front and back space increases.)
+                self.empty_space_back += removable * ITEM_SIZE;
+
                 // When distance remains after partially removing a stack, the leftover
-                // distance turns into a leading gap that will be consumed.
+                // distance turns into a leading gap.
                 if distance_to_move > 0 {
                     self.empty_space_front = distance_to_move;
-                    self.empty_space_back += distance_to_move;
+                    // Note: We do NOT add to empty_space_back here. The front gap will
+                    // be consumed by advance_without_connections (via consume_front_gap),
+                    // which correctly transfers front space to back space.
                     consumed += distance_to_move;
                 }
 
@@ -877,7 +898,13 @@ impl Belt {
             return false;
         };
 
-        let available_slots = total_space / ITEM_SIZE;
+        // Calculate available slots from back space, but cap by remaining item capacity.
+        // This prevents accepting items when gaps close and create back space but belt
+        // is already at full item capacity.
+        let current_items = self.item_count() as u32;
+        let max_items = self.length / ITEM_SIZE;
+        let remaining_capacity = max_items.saturating_sub(current_items);
+        let available_slots = (total_space / ITEM_SIZE).min(remaining_capacity);
         if available_slots == 0 {
             self.empty_space_back += total_space;
             return false;
@@ -890,23 +917,36 @@ impl Belt {
         let received = !stacks.is_empty();
         let used_slots: u32 = stacks.iter().map(|s| s.multiplicity).sum();
 
+        // Track whether this is the first item being appended.
+        // The first item gets the full gap from the existing tail to the back entrance.
+        // Subsequent items are placed immediately adjacent (gap = 0).
+        let mut is_first_append = true;
         for stack in stacks {
+            if is_first_append && !self.items.is_empty() {
+                // Set the gap for the first appended item: the distance from
+                // the existing tail to the back entrance of the belt.
+                let item_space = stack.multiplicity * ITEM_SIZE;
+                self.empty_space_back = total_space.saturating_sub(item_space);
+                is_first_append = false;
+            }
             self.append_stack_from_connection(stack);
         }
 
         let consumed_space = used_slots * ITEM_SIZE;
         let leftover = total_space.saturating_sub(consumed_space);
 
-        // When items enter an empty belt, they're placed at the back.
-        // In this case, leftover represents unused FRONT space, not back space.
-        // Only add leftover to empty_space_back when appending to existing items.
-        if was_empty && received {
-            // Items were placed at back of empty belt - no leftover back space
-            // (empty_space_back stays at 0, set by run_with_endpoints)
-        } else {
-            // Either belt had items (new items appended after them),
-            // or no items were received (restore the space)
+        // Handle leftover space based on how items were placed:
+        if !received {
+            // No items received, restore all the space
             self.empty_space_back += leftover;
+        } else if was_empty {
+            // Items were placed at back of empty belt.
+            // empty_space_back = 0 (new items are at the back entrance)
+            // leftover represents unused FRONT space, not back space.
+        } else {
+            // Items were placed at back with a gap from existing tail.
+            // The leftover was incorporated into next_item_dist (the gap),
+            // so empty_space_back should remain 0.
         }
 
         received
@@ -918,6 +958,7 @@ impl Belt {
             // This matches add_item behavior - items don't teleport to the front.
             let occupied_space = stack.multiplicity * ITEM_SIZE;
             self.empty_space_front = self.length - occupied_space;
+            self.empty_space_back = 0; // Item is at the back entrance
             self.items.push_back(BeltItem {
                 stack,
                 next_item_dist: None,
@@ -926,23 +967,38 @@ impl Belt {
             return;
         }
 
+        // Check if items are adjacent (can merge into same group)
+        let can_merge = self.empty_space_back == 0;
         let tail_group_size = self.items.back().map(|item| item.group_size).unwrap_or(1);
 
         if let Some(tail) = self.items.back_mut() {
-            // Keep the existing group contiguous; this new stack slides in immediately after.
-            tail.next_item_dist = Some(0);
+            // New item enters at the physical back of the belt.
+            // The gap between tail and new item is the empty space at the back.
+            tail.next_item_dist = Some(self.empty_space_back);
         }
+        // New item is now at the back entrance, so no empty space at back
+        self.empty_space_back = 0;
 
-        let group_head_index = self.items.len() - tail_group_size as usize;
-        let group_tail_index = self.items.len() - 1;
-        let new_group_size = tail_group_size + 1;
-        self.update_group_metadata(group_head_index, group_tail_index, new_group_size, None);
+        if can_merge {
+            // Items are adjacent, merge into the same group
+            let group_head_index = self.items.len() - tail_group_size as usize;
+            let group_tail_index = self.items.len() - 1;
+            let new_group_size = tail_group_size + 1;
+            self.update_group_metadata(group_head_index, group_tail_index, new_group_size, None);
 
-        self.items.push_back(BeltItem {
-            stack,
-            next_item_dist: None,
-            group_size: new_group_size,
-        });
+            self.items.push_back(BeltItem {
+                stack,
+                next_item_dist: None,
+                group_size: new_group_size,
+            });
+        } else {
+            // Items have a gap, new item starts its own group
+            self.items.push_back(BeltItem {
+                stack,
+                next_item_dist: None,
+                group_size: 1,
+            });
+        }
     }
 
     /// Returns `true` when the belt contains no stacks.
@@ -1123,16 +1179,22 @@ impl Belt {
     }
 
     /// Lazy execution with external sleep state (SoA pattern).
+    ///
+    /// Computes elapsed ticks since `last_computed_tick` and fast-forwards the belt
+    /// state accordingly. Updates `last_computed_tick` to `current_tick` after execution.
+    ///
     /// Returns updated state in BeltRunResult. Caller should use the event flags
     /// (item_newly_at_front, space_newly_at_back) to wake downstream/upstream components.
-    pub fn run_lazy(
-        &mut self,
-        ticks: Ticks,
-        endpoints: BeltEndpoints<'_>,
-        current_tick: Ticks,
-    ) -> BeltRunResult {
+    pub fn run_lazy(&mut self, endpoints: BeltEndpoints<'_>, current_tick: Ticks) -> BeltRunResult {
+        // Compute elapsed ticks for lazy fast-forward
+        let elapsed_ticks = current_tick.saturating_sub(self.last_computed_tick).max(1);
+
         let snapshot = BeltStateSnapshot::capture(self);
-        let transferred = self.run_with_endpoints(ticks, endpoints);
+        let transferred = self.run_with_endpoints(elapsed_ticks, endpoints);
+
+        // Update last_computed_tick for next lazy evaluation
+        self.last_computed_tick = current_tick;
+
         snapshot.into_run_result(self, current_tick, transferred)
     }
 
@@ -2454,6 +2516,111 @@ mod tests {
         );
         assert_eq!(belt_add.empty_space_back, belt_conn.empty_space_back);
         assert_eq!(belt_add.item_count(), belt_conn.item_count());
+    }
+
+    /// Tests that `append_stack_from_connection` correctly sets `empty_space_back = 0`
+    /// when adding an item to an empty belt.
+    ///
+    /// Regression test: Previously, adding to an empty belt would leave `empty_space_back`
+    /// at its initial value (equal to belt length), violating the belt invariant.
+    #[test]
+    fn append_to_empty_belt_sets_back_space_to_zero() {
+        // Create an empty belt
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+
+        // Initial state: empty belt has front = back = length
+        assert_eq!(belt.empty_space_front(), belt.length());
+        assert_eq!(belt.empty_space_back(), belt.length());
+
+        // Add item via input connection (uses append_stack_from_connection internally)
+        let mut connection = OutputItemBuffer::new(10, 1, None);
+        assert!(connection.accept_multistack(&MultiStack::new(1, 1)));
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None),
+        );
+
+        // After adding one item at the back:
+        // - front space = length - ITEM_SIZE (item must travel to front)
+        // - back space = 0 (item is at the back entrance)
+        assert_eq!(belt.item_count(), 1, "should have 1 item");
+        assert_eq!(
+            belt.empty_space_front(),
+            belt.length() - ITEM_SIZE,
+            "front space should be length - item_size"
+        );
+        assert_eq!(
+            belt.empty_space_back(),
+            0,
+            "back space should be 0 after adding item to empty belt"
+        );
+
+        // Verify invariant: front + items + back = length
+        let total = belt.empty_space_front() + ITEM_SIZE + belt.empty_space_back();
+        assert_eq!(total, belt.length(), "belt invariant violated");
+
+        #[cfg(feature = "sanity-check")]
+        belt.sanity_check();
+    }
+
+    /// Tests that partial drain of a multi-item stack correctly updates `empty_space_back`.
+    ///
+    /// Regression test: Previously, when draining part of a stack with multiplicity > 1,
+    /// the freed space wasn't being added to `empty_space_back`, causing invariant violations.
+    #[test]
+    fn partial_drain_updates_back_space() {
+        // Create a belt with a multiplicity=2 stack at the front using with_state
+        // Belt: 3 slots (384 length), item with mult=2 at front, 1 slot of back space
+        let mut belt = Belt::with_state(
+            slot_distance(3),                                        // length = 3 slots
+            ITEM_SIZE,                                               // speed = 1 slot/tick
+            0,         // empty_space_front = 0 (item at front)
+            ITEM_SIZE, // empty_space_back = 1 slot
+            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 1)], // mult=2 item at front
+        );
+
+        // Verify initial state
+        let back_before = belt.empty_space_back();
+        // peek_front_stack returns (stack_with_mult_1, original_multiplicity)
+        let mult_before = belt.peek_front_stack().map(|(_, mult)| mult).unwrap_or(0);
+        assert_eq!(mult_before, 2, "should have multiplicity=2 at front");
+        assert_eq!(back_before, ITEM_SIZE, "should have 1 slot of back space");
+
+        // Create an output that accepts only 1 item
+        let mut output = InputItemBuffer::new(1, None);
+
+        // Drain with allow_immediate (item at front, 0 ticks of movement)
+        belt.run_with_endpoints(
+            0, // No movement, just immediate drain
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+
+        // Output should have received 1 item
+        assert_eq!(output.buffered_item_count(), 1, "output should have 1 item");
+
+        // Multiplicity should have decreased
+        let mult_after = belt.peek_front_stack().map(|(_, mult)| mult).unwrap_or(0);
+        assert_eq!(mult_after, 1, "multiplicity should decrease to 1");
+
+        // Back space should have increased by ITEM_SIZE (the freed space)
+        let back_after = belt.empty_space_back();
+        assert_eq!(
+            back_after,
+            back_before + ITEM_SIZE,
+            "back space should increase when partial drain frees space"
+        );
+
+        // Verify invariant holds: front + items + back = length
+        let items_space = mult_after * ITEM_SIZE;
+        let total = belt.empty_space_front() + items_space + back_after;
+        assert_eq!(
+            total,
+            belt.length(),
+            "belt invariant violated after partial drain"
+        );
+
+        #[cfg(feature = "sanity-check")]
+        belt.sanity_check();
     }
 
     // =========================================================================

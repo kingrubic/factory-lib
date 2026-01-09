@@ -365,7 +365,7 @@ impl Segment {
                 None => continue,
             };
 
-            let result = belt.run_lazy(1, endpoints, current_tick);
+            let result = belt.run_lazy(endpoints, current_tick);
             results.push((belt_id, result, edge_idx));
         }
 
