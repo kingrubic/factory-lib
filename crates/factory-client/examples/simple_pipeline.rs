@@ -11,11 +11,9 @@
 use std::time::{Duration, Instant};
 
 use factory_client::{RenderTick, SinglePlayerGame};
-use factory_core::utils::builders::{
-    FactoryBuilder, NodeSpec, RouterConnectionKind, RouterEdgeSpec, SegmentBuilder,
-};
+use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{ITEM_SIZE, SegmentId};
+use factory_types::SegmentId;
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u64 = 60;
@@ -24,15 +22,8 @@ const TICK_RATE: u64 = 60;
 const ITEM_A: u16 = 1; // Raw material
 const ITEM_B: u16 = 2; // Processed output
 
-/// Belt speeds (distance units per tick).
-/// For 1-slot gap at production rate R items/sec:
-///   speed = 2 * ITEM_SIZE * R / TICK_RATE
-const FAST_SPEED: u32 = 4; // ~2 slots/sec at 60 Hz (for 1 item/sec flow)
-const SLOW_SPEED: u32 = 1; // ~0.5 slots/sec at 60 Hz (for 0.25 items/sec flow)
-
-/// Belt lengths.
-const FAST_BELT_LEN: u32 = ITEM_SIZE * 4; // 4 slots (512 units)
-const SLOW_BELT_LEN: u32 = ITEM_SIZE * 2; // 2 slots (256 units)
+// Note: Using default belt lengths (ITEM_SIZE) via splitter/merger patterns.
+// For custom belt speeds, use EdgeSpec::to_router/from_router with .with_belt().
 
 /// Builds the diamond pipeline segment.
 ///
@@ -79,55 +70,9 @@ fn build_segment() -> Segment {
         // Factory 5: Sink (consumes 1 item B every 60 ticks = 1/sec)
         .factory(FactoryBuilder::sink(vec![(ITEM_B, 1)], TICK_RATE))
         // Router 0: Splitter (Source → 4 transformers, round-robin)
-        .router_edge(
-            RouterEdgeSpec::node_to_router(
-                NodeSpec::Factory(0),
-                0,
-                RouterConnectionKind::PriorityInput,
-            )
-            .with_belt(FAST_BELT_LEN, FAST_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::router_to_node(0, RouterConnectionKind::RrOutput, NodeSpec::Factory(1))
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::router_to_node(0, RouterConnectionKind::RrOutput, NodeSpec::Factory(2))
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::router_to_node(0, RouterConnectionKind::RrOutput, NodeSpec::Factory(3))
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::router_to_node(0, RouterConnectionKind::RrOutput, NodeSpec::Factory(4))
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
+        .splitter(Endpoint::factory(0), 0, (1..=4).map(Endpoint::factory))
         // Router 1: Merger (4 transformers → Sink)
-        .router_edge(
-            RouterEdgeSpec::node_to_router(NodeSpec::Factory(1), 1, RouterConnectionKind::RrInput)
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::node_to_router(NodeSpec::Factory(2), 1, RouterConnectionKind::RrInput)
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::node_to_router(NodeSpec::Factory(3), 1, RouterConnectionKind::RrInput)
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::node_to_router(NodeSpec::Factory(4), 1, RouterConnectionKind::RrInput)
-                .with_belt(SLOW_BELT_LEN, SLOW_SPEED),
-        )
-        .router_edge(
-            RouterEdgeSpec::router_to_node(
-                1,
-                RouterConnectionKind::PriorityOutput,
-                NodeSpec::Factory(5),
-            )
-            .with_belt(FAST_BELT_LEN, FAST_SPEED),
-        )
+        .merger((1..=4).map(Endpoint::factory), 1, Endpoint::factory(5))
         .build()
 }
 

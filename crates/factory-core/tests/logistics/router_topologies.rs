@@ -1,5 +1,8 @@
 //! Integration tests for router configurations.
 //!
+//! Note: Uses deprecated router APIs for backwards compatibility testing.
+#![allow(deprecated)]
+//!
 //! Tests various router topologies:
 //! - 1:N split (splitter)
 //! - N:1 merge (merger)

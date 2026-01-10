@@ -12,6 +12,7 @@
 //! Output file: `modular_frame_benchmark.json`
 //!
 //! View in Chrome: `chrome://tracing` or https://ui.perfetto.dev
+#![allow(deprecated)]
 
 use std::env;
 use std::time::Instant;

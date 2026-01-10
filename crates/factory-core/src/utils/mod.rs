@@ -14,10 +14,11 @@ pub mod simd;
 pub mod wake_wheel;
 
 // Re-export builder types
-pub use builders::{
-    EdgeSpec, FactoryBuilder, NodeSpec, RouterBuilder, RouterConnectionKind, RouterEdgeSpec,
-    RouterPort, SegmentBuilder,
-};
+pub use builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterBuilder, RouterPort, SegmentBuilder};
+
+// Deprecated re-exports (use Endpoint and EdgeSpec instead)
+#[allow(deprecated)]
+pub use builders::{NodeSpec, RouterConnectionKind, RouterEdgeSpec};
 
 // Re-export standalone test helpers
 pub use builders::{
