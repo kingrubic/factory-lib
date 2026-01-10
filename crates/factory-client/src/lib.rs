@@ -236,12 +236,15 @@ impl Client {
         let _ = &tick_data.incoming_flights;
 
         // Run the full world simulation
+        let world_run_span = tracing::info_span!("world_run", tick = tick_data.tick).entered();
         let all_woken = self.world.run();
+        world_run_span.exit();
 
         // Build power satisfaction array for factory sync
         let power_satisfactions = self.build_power_satisfactions();
 
         // Sync woken entities to caches for rendering
+        let sync_woken_span = tracing::info_span!("sync_woken").entered();
         for (segment_id, woken) in &all_woken {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
@@ -255,6 +258,7 @@ impl Client {
                 );
             }
         }
+        sync_woken_span.exit();
 
         Ok(all_woken)
     }
