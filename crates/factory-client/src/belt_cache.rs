@@ -15,7 +15,7 @@
 //!
 //! This module caches base positions on wake events in Structure-of-Arrays (SoA) layout
 //! for SIMD-friendly batch subtraction. Computed distances are cached and only
-//! recomputed when the observation tick changes.
+//! recomputed when the render tick changes.
 //!
 //! Items with multiplicity > 1 are expanded into individual entries at adjacent positions,
 //! spaced by `ITEM_SIZE`. This simplifies rendering code by eliminating multiplicity handling.
@@ -23,18 +23,21 @@
 //! # Usage
 //!
 //! ```ignore
+//! use factory_client::RenderTick;
+//!
 //! // After running a tick
 //! let woken = segment.run(networks);
 //!
 //! // Sync woken belts to cache
 //! belt_cache.sync_woken(&woken.belts, &segment.belts, segment.current_tick());
 //!
-//! // Per-frame: get mutable state and query distances
-//! if let Some(state) = belt_cache.get_mut(belt_id) {
-//!     let distances = state.distances(current_tick);
-//!     let item_types = state.item_types();
+//! // Per-frame: get mutable state and query distances with fractional tick
+//! let render = RenderTick::new(current_tick, frame_fraction);
+//! if let Some(entry) = belt_cache.get_mut(belt_id) {
+//!     let distances = entry.distances(render);
+//!     let item_types = entry.item_types();
 //!
-//!     for i in 0..state.len() {
+//!     for i in 0..entry.len() {
 //!         let distance = distances[i];
 //!         let item_type = item_types[i];
 //!         // Render item at distance...
@@ -47,15 +50,17 @@ use factory_types::{BeltId, ITEM_SIZE, ItemType, Ticks};
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::RenderTick;
+
 /// Per-belt cache of item positions for efficient rendering.
 ///
 /// Uses Structure-of-Arrays (SoA) layout for SIMD-friendly distance computation.
-/// Distances are cached and only recomputed when the observation tick changes.
+/// Distances are cached and only recomputed when the render tick changes.
 ///
 /// Items with multiplicity > 1 from the source `Belt` are expanded into separate
 /// entries at adjacent positions (spaced by `ITEM_SIZE`), simplifying rendering code.
 #[derive(Debug, Clone)]
-pub struct LocalBeltState {
+pub struct BeltCacheEntry {
     /// Belt ID for correlation.
     belt_id: BeltId,
     /// Tick when positions were last synced from authoritative Belt.
@@ -72,12 +77,12 @@ pub struct LocalBeltState {
     item_counts: Vec<u16>,
 
     // Cached computed distances (populated lazily)
-    cached_tick: Ticks,
+    cached_render: RenderTick,
     cached_distances: Vec<u32>,
 }
 
-impl LocalBeltState {
-    /// Creates a new cache state for a belt.
+impl BeltCacheEntry {
+    /// Creates a new cache entry for a belt.
     pub fn new(belt_id: BeltId) -> Self {
         Self {
             belt_id,
@@ -87,7 +92,7 @@ impl LocalBeltState {
             base_distances: Vec::new(),
             item_types: Vec::new(),
             item_counts: Vec::new(),
-            cached_tick: 0,
+            cached_render: RenderTick::default(),
             cached_distances: Vec::new(),
         }
     }
@@ -117,8 +122,8 @@ impl LocalBeltState {
             }
         }
 
-        // Invalidate cached distances (will be recomputed on next access)
-        self.cached_tick = tick.wrapping_sub(1); // Ensures recomputation
+        // Invalidate cached distances by setting to an impossible value
+        self.cached_render = RenderTick::new(tick.wrapping_sub(1), 0.5);
     }
 
     /// Returns the belt ID.
@@ -151,13 +156,14 @@ impl LocalBeltState {
         self.base_distances.len()
     }
 
-    /// Returns computed distances at the given observation tick.
+    /// Returns computed distances at the given render tick.
     ///
-    /// Lazily recomputes if the tick has changed since the last call.
+    /// Lazily recomputes if the render tick has changed since the last call.
     /// The returned slice is contiguous for SIMD-friendly processing.
-    pub fn distances(&mut self, tick: Ticks) -> &[u32] {
-        if tick != self.cached_tick {
-            self.recompute_distances(tick);
+    /// Supports fractional ticks for smooth sub-tick interpolation.
+    pub fn distances(&mut self, render: RenderTick) -> &[u32] {
+        if render != self.cached_render {
+            self.recompute_distances(render);
         }
         &self.cached_distances
     }
@@ -177,10 +183,11 @@ impl LocalBeltState {
         &self.base_distances
     }
 
-    /// Recomputes cached distances for the given tick.
-    fn recompute_distances(&mut self, tick: Ticks) {
-        let elapsed = tick.saturating_sub(self.sync_tick);
-        let offset = (elapsed as u32).saturating_mul(self.speed);
+    /// Recomputes cached distances for the given render tick.
+    fn recompute_distances(&mut self, render: RenderTick) {
+        // Use float arithmetic for fractional tick support
+        let elapsed = render.elapsed_from(self.sync_tick);
+        let offset = (elapsed * self.speed as f32) as u32;
 
         // Resize cached_distances to match base_distances
         self.cached_distances.clear();
@@ -191,7 +198,7 @@ impl LocalBeltState {
             self.cached_distances.push(base.saturating_sub(offset));
         }
 
-        self.cached_tick = tick;
+        self.cached_render = render;
     }
 }
 
@@ -202,21 +209,21 @@ impl LocalBeltState {
 /// - `_` represents an empty slot
 /// - Item types are shown using characters from [`Belt::item_type_char`]
 ///
-/// Shows the state at the last cached tick. Call `distances(tick)` first
+/// Shows the state at the last cached tick. Call `distances(render)` first
 /// if you need to display a specific tick.
 ///
 /// # Examples
 ///
 /// ```ignore
-/// let mut state = LocalBeltState::new(belt_id);
-/// state.sync(&belt, 100);
+/// let mut entry = BeltCacheEntry::new(belt_id);
+/// entry.sync(&belt, 100);
 /// // Compute distances at tick 105
-/// state.distances(105);
+/// entry.distances(RenderTick::at_tick(105));
 /// // Display the cached state
-/// println!("{}", state);
+/// println!("{}", entry);
 /// // Output: "F<[ * _ + _ _ _ _ _ ]"
 /// ```
-impl fmt::Display for LocalBeltState {
+impl fmt::Display for BeltCacheEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let num_slots = (self.length / ITEM_SIZE) as usize;
         let mut slots: Vec<char> = vec!['_'; num_slots];
@@ -239,13 +246,29 @@ impl fmt::Display for LocalBeltState {
     }
 }
 
+impl Default for BeltCacheEntry {
+    fn default() -> Self {
+        Self {
+            belt_id: BeltId::new(0, 0),
+            sync_tick: 0,
+            speed: 0,
+            length: 0,
+            base_distances: Vec::new(),
+            item_types: Vec::new(),
+            item_counts: Vec::new(),
+            cached_render: RenderTick::default(),
+            cached_distances: Vec::new(),
+        }
+    }
+}
+
 /// Manages belt position caches for all belts in a segment.
 ///
 /// Provides efficient per-frame position queries with lazy sync on wake events.
 #[derive(Debug, Clone, Default)]
 pub struct LocalBeltCache {
     /// Cached state per belt ID.
-    belts: HashMap<BeltId, LocalBeltState>,
+    belts: HashMap<BeltId, BeltCacheEntry>,
 }
 
 impl LocalBeltCache {
@@ -273,7 +296,7 @@ impl LocalBeltCache {
         let entry = self
             .belts
             .entry(belt_id)
-            .or_insert_with(|| LocalBeltState::new(belt_id));
+            .or_insert_with(|| BeltCacheEntry::new(belt_id));
         entry.sync(belt, tick);
     }
 
@@ -293,15 +316,15 @@ impl LocalBeltCache {
         }
     }
 
-    /// Get cached state for a belt (immutable).
-    pub fn get(&self, belt_id: BeltId) -> Option<&LocalBeltState> {
+    /// Get cached entry for a belt (immutable).
+    pub fn get(&self, belt_id: BeltId) -> Option<&BeltCacheEntry> {
         self.belts.get(&belt_id)
     }
 
-    /// Get cached state for a belt (mutable).
+    /// Get cached entry for a belt (mutable).
     ///
-    /// Use this to call `distances(tick)` which may recompute cached values.
-    pub fn get_mut(&mut self, belt_id: BeltId) -> Option<&mut LocalBeltState> {
+    /// Use this to call `distances(render)` which may recompute cached values.
+    pub fn get_mut(&mut self, belt_id: BeltId) -> Option<&mut BeltCacheEntry> {
         self.belts.get_mut(&belt_id)
     }
 
@@ -337,11 +360,11 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get(belt_id).expect("belt should be cached");
-        assert_eq!(state.sync_tick(), 100);
-        assert_eq!(state.speed(), ITEM_SIZE);
-        assert!(!state.is_empty());
-        assert_eq!(state.len(), 1);
+        let entry = cache.get(belt_id).expect("belt should be cached");
+        assert_eq!(entry.sync_tick(), 100);
+        assert_eq!(entry.speed(), ITEM_SIZE);
+        assert!(!entry.is_empty());
+        assert_eq!(entry.len(), 1);
     }
 
     #[test]
@@ -352,22 +375,39 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
 
         // Get base distance at sync tick
-        let base_distance = state.base_distances()[0];
+        let base_distance = entry.base_distances()[0];
 
         // At sync tick, distances should match base
-        let distances_at_sync = state.distances(100);
+        let distances_at_sync = entry.distances(RenderTick::at_tick(100));
         assert_eq!(distances_at_sync[0], base_distance);
 
         // After 5 ticks, items should have moved by 5 * speed
-        let distances_at_105 = state.distances(105);
+        let distances_at_105 = entry.distances(RenderTick::at_tick(105));
         let expected_offset = 5 * ITEM_SIZE;
         assert_eq!(
             distances_at_105[0],
             base_distance.saturating_sub(expected_offset)
         );
+    }
+
+    #[test]
+    fn distances_supports_fractional_ticks() {
+        let belt = make_test_belt();
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+        let base_distance = entry.base_distances()[0];
+
+        // At tick 105.5, items should have moved by 5.5 * speed
+        let distances = entry.distances(RenderTick::new(105, 0.5));
+        let expected_offset = (5.5 * ITEM_SIZE as f32) as u32;
+        assert_eq!(distances[0], base_distance.saturating_sub(expected_offset));
     }
 
     #[test]
@@ -378,17 +418,17 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get(belt_id).expect("belt should be cached");
+        let entry = cache.get(belt_id).expect("belt should be cached");
 
         // All SoA arrays should have the same length
-        let len = state.len();
-        assert_eq!(state.base_distances().len(), len);
-        assert_eq!(state.item_types().len(), len);
-        assert_eq!(state.item_counts().len(), len);
+        let len = entry.len();
+        assert_eq!(entry.base_distances().len(), len);
+        assert_eq!(entry.item_types().len(), len);
+        assert_eq!(entry.item_counts().len(), len);
 
         // Check values
-        assert_eq!(state.item_types()[0], 1);
-        assert_eq!(state.item_counts()[0], 5);
+        assert_eq!(entry.item_types()[0], 1);
+        assert_eq!(entry.item_counts()[0], 5);
     }
 
     #[test]
@@ -414,21 +454,24 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
 
         // First call computes
-        let _ = state.distances(105);
+        let render = RenderTick::at_tick(101);
+        let _ = entry.distances(render);
 
         // Second call with same tick should return cached result
-        // (We can't easily verify caching without internal inspection,
-        // but we can verify the result is consistent)
-        let distances1 = state.distances(105).to_vec();
-        let distances2 = state.distances(105).to_vec();
+        let distances1 = entry.distances(render).to_vec();
+        let distances2 = entry.distances(render).to_vec();
         assert_eq!(distances1, distances2);
 
-        // Different tick should recompute
-        let distances3 = state.distances(110).to_vec();
+        // Different tick should recompute (use tick 102, item still has space to move)
+        let distances3 = entry.distances(RenderTick::at_tick(102)).to_vec();
         assert_ne!(distances1, distances3);
+
+        // Different fraction should also recompute (use tick 102.5)
+        let distances4 = entry.distances(RenderTick::new(102, 0.5)).to_vec();
+        assert_ne!(distances3, distances4);
     }
 
     #[test]
@@ -448,16 +491,16 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get(belt_id).expect("belt should be cached");
+        let entry = cache.get(belt_id).expect("belt should be cached");
 
         // Should have 3 individual entries, not 1 entry with multiplicity
-        assert_eq!(state.len(), 3);
+        assert_eq!(entry.len(), 3);
 
         // Each entry should have the same item type
-        assert_eq!(state.item_types(), &[1, 1, 1]);
+        assert_eq!(entry.item_types(), &[1, 1, 1]);
 
         // Distances should be spaced by ITEM_SIZE
-        let distances = state.base_distances();
+        let distances = entry.base_distances();
         assert_eq!(distances[0], 0);
         assert_eq!(distances[1], ITEM_SIZE);
         assert_eq!(distances[2], ITEM_SIZE * 2);
@@ -471,11 +514,11 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
 
         // Compute distances at sync tick, then display should match the belt's display
-        state.distances(100);
-        let local_display = state.to_string();
+        entry.distances(RenderTick::at_tick(100));
+        let local_display = entry.to_string();
         let belt_display = belt.to_string();
         assert_eq!(local_display, belt_display);
     }
@@ -497,12 +540,12 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let state = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
 
         // Compute distances at sync tick
-        state.distances(100);
+        entry.distances(RenderTick::at_tick(100));
         // Should display same as belt (first 3 slots filled with '*', last 2 empty)
-        assert_eq!(state.to_string(), "F<[ * * * _ _ ]");
-        assert_eq!(state.to_string(), belt.to_string());
+        assert_eq!(entry.to_string(), "F<[ * * * _ _ ]");
+        assert_eq!(entry.to_string(), belt.to_string());
     }
 }

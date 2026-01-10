@@ -186,7 +186,7 @@ mod tests {
     fn services_are_accessible() {
         let game = SinglePlayerGame::empty();
         assert_eq!(game.services().belt_cache_count(), 0);
-        assert_eq!(game.services().observation_cache_count(), 0);
+        assert_eq!(game.services().factory_cache_count(), 0);
     }
 
     #[test]

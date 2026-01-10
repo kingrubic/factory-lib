@@ -1,6 +1,6 @@
 //! Integration tests for game modes.
 
-use factory_client::SinglePlayerGame;
+use factory_client::{RenderTick, SinglePlayerGame};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -69,7 +69,7 @@ fn single_player_services_integration() {
 
     // Initially no caches
     assert_eq!(game.services().belt_cache_count(), 0);
-    assert_eq!(game.services().observation_cache_count(), 0);
+    assert_eq!(game.services().factory_cache_count(), 0);
 
     // Run a tick - belt cache is created during sync_woken_belts
     game.tick();
@@ -78,9 +78,9 @@ fn single_player_services_integration() {
     assert_eq!(game.services().belt_cache_count(), 1);
     assert!(game.services().belt_cache(segment_id).is_some());
 
-    // Manually create observation cache
+    // Manually create factory cache
     game.services_mut().set_observed_factories(segment_id, &[]);
-    assert_eq!(game.services().observation_cache_count(), 1);
+    assert_eq!(game.services().factory_cache_count(), 1);
 }
 
 #[test]
@@ -150,13 +150,12 @@ fn belt_observation_sees_items_moving() {
     game.add_segment(segment_id, segment);
 
     let belt_id = BeltId::new(0, 0);
-    game.services_mut().observe_belt(segment_id, belt_id);
 
     // Helper to get current belt display (interpolated cache state)
     let get_display = |game: &mut SinglePlayerGame, tick: u64| -> String {
         let belt_cache = game.services_mut().belt_cache_mut(segment_id).unwrap();
         let state = belt_cache.get_mut(belt_id).unwrap();
-        state.distances(tick);
+        state.distances(RenderTick::at_tick(tick));
         state.to_string()
     };
 
@@ -295,7 +294,6 @@ fn belt_observation_shows_backup_when_full() {
     game.add_segment(segment_id, segment);
 
     let belt_id = BeltId::new(0, 0);
-    game.services_mut().observe_belt(segment_id, belt_id);
 
     // Run for enough ticks to produce many items (storage fills, belt backs up)
     // Factory produces 1 item every 2 ticks, so in 40 ticks we produce 20 items
@@ -341,7 +339,7 @@ fn belt_observation_shows_backup_when_full() {
         .belt_cache_mut(segment_id)
         .expect("belt cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
-    let distances = state.distances(ticks_to_run).to_vec();
+    let distances = state.distances(RenderTick::at_tick(ticks_to_run)).to_vec();
     let item_types = state.item_types().to_vec();
 
     // Should have at least one position entry
@@ -441,7 +439,6 @@ fn factory_stalls_when_belt_backed_up() {
     game.add_segment(segment_id, segment);
 
     let belt_id = BeltId::new(0, 0);
-    game.services_mut().observe_belt(segment_id, belt_id);
 
     // Run enough ticks to fill storage and belt
     // Storage: 1 item, Belt: 3 items, so after 4+ items produced, should back up
@@ -475,7 +472,7 @@ fn factory_stalls_when_belt_backed_up() {
         .belt_cache_mut(segment_id)
         .expect("cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
-    let distances = state.distances(ticks_to_run).to_vec();
+    let distances = state.distances(RenderTick::at_tick(ticks_to_run)).to_vec();
 
     // === CRITICAL: Verify backup starts at the FRONT ===
 
@@ -538,7 +535,9 @@ fn factory_stalls_when_belt_backed_up() {
         .expect("cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
     // Each entry is now one item (multiplicity expanded)
-    let final_belt_items = state.distances(ticks_to_run + 10).len() as u32;
+    let final_belt_items = state
+        .distances(RenderTick::at_tick(ticks_to_run + 10))
+        .len() as u32;
     let final_total = final_storage_count + final_belt_items;
 
     // Total should not have increased much (at most 1 from output buffer draining)

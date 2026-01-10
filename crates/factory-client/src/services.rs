@@ -1,7 +1,7 @@
 //! Client-side rendering and observation services.
 //!
-//! This module contains `ClientServices`, which manages belt caches and observation
-//! caches for efficient rendering. These services work with any World/Segment source
+//! This module contains `ClientServices`, which manages observation caches for
+//! efficient rendering. These services work with any World/Segment source
 //! and do not own simulation state.
 //!
 //! Used by all game modes that have a local player (single player, remote client,
@@ -10,30 +10,116 @@
 use std::collections::HashMap;
 
 use factory_core::logistics::Belt;
-use factory_core::production::{FactoryArrays, ObservedFactoryState};
+use factory_core::production::FactoryArrays;
 use factory_core::world::WokenEntities;
-use factory_types::{BeltId, FactoryId, SegmentId, Ticks};
+use factory_types::{FactoryId, SegmentId, Ticks};
 
 use crate::belt_cache::LocalBeltCache;
-use crate::observation_cache::SegmentObservationCache;
+use crate::entity_cache::EntityCache;
+use crate::factory_cache::FactoryCacheEntry;
 
 /// Client-side rendering and observation services.
 ///
 /// Works with any World/Segment source - does not own simulation state.
-/// Manages per-segment belt position caches and observation caches for
-/// efficient per-frame rendering.
+/// Manages per-segment caches for factories and belts with:
+///
+/// - **Sync-on-wake**: Only sync entities that executed this tick
+/// - **Observation tracking**: Only cache entities the client is observing
+/// - **Lazy interpolation**: Compute render values on query with fractional tick support
 #[derive(Debug, Default)]
 pub struct ClientServices {
-    /// Per-segment belt position caches for efficient rendering.
+    /// Per-segment factory caches with observation tracking.
+    factory_caches: HashMap<SegmentId, EntityCache<FactoryId, FactoryCacheEntry>>,
+    /// Per-segment belt position caches.
     belt_caches: HashMap<SegmentId, LocalBeltCache>,
-    /// Per-segment observation caches for factories/belts.
-    observation_caches: HashMap<SegmentId, SegmentObservationCache>,
 }
 
 impl ClientServices {
     /// Creates new empty client services.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // === Factory Cache Operations ===
+
+    /// Returns a reference to the factory cache for a segment.
+    pub fn factory_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.factory_caches.get(&segment_id)
+    }
+
+    /// Returns a mutable reference to the factory cache for a segment.
+    pub fn factory_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.factory_caches.get_mut(&segment_id)
+    }
+
+    /// Returns a mutable reference to the factory cache, creating it if needed.
+    pub fn ensure_factory_cache(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> &mut EntityCache<FactoryId, FactoryCacheEntry> {
+        self.factory_caches.entry(segment_id).or_default()
+    }
+
+    /// Sets the factories to observe for a segment (replaces current set).
+    ///
+    /// Use this after camera frustum culling to set which factories are visible.
+    /// Factories will be synced automatically when they wake.
+    pub fn set_observed_factories(&mut self, segment_id: SegmentId, ids: &[FactoryId]) {
+        self.factory_caches
+            .entry(segment_id)
+            .or_default()
+            .set_observed(ids);
+    }
+
+    /// Adds a factory to the observation set.
+    pub fn observe_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
+        self.factory_caches
+            .entry(segment_id)
+            .or_default()
+            .observe(id);
+    }
+
+    /// Removes a factory from the observation set.
+    pub fn unobserve_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
+        if let Some(cache) = self.factory_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+        }
+    }
+
+    /// Returns observed factory IDs for a segment.
+    pub fn observed_factories(&self, segment_id: SegmentId) -> Option<&[FactoryId]> {
+        self.factory_caches.get(&segment_id).map(|c| c.observed())
+    }
+
+    /// Syncs factory caches for woken factories after a tick runs.
+    ///
+    /// Only syncs factories that are both woken AND observed.
+    /// Call this after `segment.run()` to update factory caches.
+    pub fn sync_woken_factories(
+        &mut self,
+        segment_id: SegmentId,
+        woken: &WokenEntities,
+        factory_arrays: &FactoryArrays,
+        power_satisfactions: &[u64],
+        tick: Ticks,
+    ) {
+        let Some(cache) = self.factory_caches.get_mut(&segment_id) else {
+            return;
+        };
+
+        // Only sync factories that are both woken and observed
+        for &id in &woken.factories {
+            if cache.is_observed(id) {
+                let entry = cache.get_or_create(id);
+                entry.sync(factory_arrays, power_satisfactions, tick);
+            }
+        }
     }
 
     // === Belt Cache Operations ===
@@ -70,140 +156,60 @@ impl ClientServices {
         cache.sync_woken(&woken.belts, belts, tick);
     }
 
-    // === Observation Cache Operations ===
+    // === Combined Sync ===
 
-    /// Returns a reference to the observation cache for a segment.
-    pub fn observation_cache(&self, segment_id: SegmentId) -> Option<&SegmentObservationCache> {
-        self.observation_caches.get(&segment_id)
-    }
-
-    /// Returns a mutable reference to the observation cache for a segment.
-    pub fn observation_cache_mut(
+    /// Syncs all caches for woken entities after a tick runs.
+    ///
+    /// Call this after `segment.run()` to update all caches in one call.
+    pub fn sync_woken(
         &mut self,
         segment_id: SegmentId,
-    ) -> Option<&mut SegmentObservationCache> {
-        self.observation_caches.get_mut(&segment_id)
-    }
-
-    /// Returns a mutable reference to the observation cache, creating it if needed.
-    pub fn ensure_observation_cache(
-        &mut self,
-        segment_id: SegmentId,
-    ) -> &mut SegmentObservationCache {
-        self.observation_caches.entry(segment_id).or_default()
-    }
-
-    /// Sets the factories to observe for a segment (replaces current set).
-    ///
-    /// Use this after camera frustum culling to set which factories are visible.
-    /// Call `update_factory_observations()` after to populate the state cache.
-    pub fn set_observed_factories(&mut self, segment_id: SegmentId, ids: &[FactoryId]) {
-        self.observation_caches
-            .entry(segment_id)
-            .or_default()
-            .set_observed_factories(ids);
-    }
-
-    /// Sets the belts to observe for a segment (replaces current set).
-    ///
-    /// Use this after camera frustum culling to set which belts are visible.
-    /// Belt positions are read via `belt_cache().positions_at()`.
-    pub fn set_observed_belts(&mut self, segment_id: SegmentId, ids: &[BeltId]) {
-        self.observation_caches
-            .entry(segment_id)
-            .or_default()
-            .set_observed_belts(ids);
-    }
-
-    /// Adds a factory to the observation set.
-    pub fn observe_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
-        self.observation_caches
-            .entry(segment_id)
-            .or_default()
-            .observe_factory(id);
-    }
-
-    /// Removes a factory from the observation set.
-    pub fn unobserve_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
-        if let Some(cache) = self.observation_caches.get_mut(&segment_id) {
-            cache.unobserve_factory(id);
-        }
-    }
-
-    /// Adds a belt to the observation set.
-    pub fn observe_belt(&mut self, segment_id: SegmentId, id: BeltId) {
-        self.observation_caches
-            .entry(segment_id)
-            .or_default()
-            .observe_belt(id);
-    }
-
-    /// Removes a belt from the observation set.
-    pub fn unobserve_belt(&mut self, segment_id: SegmentId, id: BeltId) {
-        if let Some(cache) = self.observation_caches.get_mut(&segment_id) {
-            cache.unobserve_belt(id);
-        }
-    }
-
-    /// Updates all observed factory states for a segment.
-    ///
-    /// Call this after `run_tick()` to refresh cached states.
-    /// States are updated in-place to avoid allocations.
-    pub fn update_factory_observations(
-        &mut self,
-        segment_id: SegmentId,
+        woken: &WokenEntities,
+        belts: &[Belt],
         factory_arrays: &FactoryArrays,
         power_satisfactions: &[u64],
+        tick: Ticks,
     ) {
-        let Some(cache) = self.observation_caches.get_mut(&segment_id) else {
-            return;
-        };
+        // Sync belts
+        let belt_cache = self.belt_caches.entry(segment_id).or_default();
+        belt_cache.sync_woken(&woken.belts, belts, tick);
 
-        // Collect observed IDs first to avoid holding an immutable borrow on cache
-        let observed_ids: Vec<_> = cache.observed_factories().to_vec();
-        let states = cache.factory_states_mut();
-        for id in observed_ids {
-            if let Some(state) = factory_arrays.observe_at(id, power_satisfactions) {
-                states.insert(id, state);
+        // Sync factories (only observed ones)
+        if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
+            for &id in &woken.factories {
+                if factory_cache.is_observed(id) {
+                    let entry = factory_cache.get_or_create(id);
+                    entry.sync(factory_arrays, power_satisfactions, tick);
+                }
             }
         }
     }
 
-    /// Returns the cached factory states for a segment (no allocation).
-    ///
-    /// Returns `None` if the segment has no observation cache.
-    pub fn factory_states(
-        &self,
-        segment_id: SegmentId,
-    ) -> Option<&HashMap<FactoryId, ObservedFactoryState>> {
-        self.observation_caches
-            .get(&segment_id)
-            .map(|c| c.factory_states())
-    }
+    // === Cleanup ===
 
-    /// Cleans up stale entries from the observation cache.
+    /// Cleans up stale entries from the factory cache.
     ///
     /// Call periodically (not every frame) to free memory.
-    pub fn cleanup_observations(&mut self, segment_id: SegmentId) {
-        if let Some(cache) = self.observation_caches.get_mut(&segment_id) {
-            cache.cleanup_stale_entries();
+    pub fn cleanup_factory_cache(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.factory_caches.get_mut(&segment_id) {
+            cache.cleanup_stale();
         }
     }
 
     /// Removes all caches for a segment.
     pub fn remove_segment(&mut self, segment_id: SegmentId) {
+        self.factory_caches.remove(&segment_id);
         self.belt_caches.remove(&segment_id);
-        self.observation_caches.remove(&segment_id);
+    }
+
+    /// Returns the number of segments with factory caches.
+    pub fn factory_cache_count(&self) -> usize {
+        self.factory_caches.len()
     }
 
     /// Returns the number of segments with belt caches.
     pub fn belt_cache_count(&self) -> usize {
         self.belt_caches.len()
-    }
-
-    /// Returns the number of segments with observation caches.
-    pub fn observation_cache_count(&self) -> usize {
-        self.observation_caches.len()
     }
 }
 
@@ -214,8 +220,20 @@ mod tests {
     #[test]
     fn new_services_are_empty() {
         let services = ClientServices::new();
+        assert_eq!(services.factory_cache_count(), 0);
         assert_eq!(services.belt_cache_count(), 0);
-        assert_eq!(services.observation_cache_count(), 0);
+    }
+
+    #[test]
+    fn ensure_factory_cache_creates_on_demand() {
+        let mut services = ClientServices::new();
+        let segment_id = SegmentId(42);
+
+        assert!(services.factory_cache(segment_id).is_none());
+
+        let _cache = services.ensure_factory_cache(segment_id);
+        assert!(services.factory_cache(segment_id).is_some());
+        assert_eq!(services.factory_cache_count(), 1);
     }
 
     #[test]
@@ -231,30 +249,18 @@ mod tests {
     }
 
     #[test]
-    fn ensure_observation_cache_creates_on_demand() {
-        let mut services = ClientServices::new();
-        let segment_id = SegmentId(42);
-
-        assert!(services.observation_cache(segment_id).is_none());
-
-        let _cache = services.ensure_observation_cache(segment_id);
-        assert!(services.observation_cache(segment_id).is_some());
-        assert_eq!(services.observation_cache_count(), 1);
-    }
-
-    #[test]
     fn remove_segment_clears_both_caches() {
         let mut services = ClientServices::new();
         let segment_id = SegmentId(42);
 
+        services.ensure_factory_cache(segment_id);
         services.ensure_belt_cache(segment_id);
-        services.ensure_observation_cache(segment_id);
+        assert_eq!(services.factory_cache_count(), 1);
         assert_eq!(services.belt_cache_count(), 1);
-        assert_eq!(services.observation_cache_count(), 1);
 
         services.remove_segment(segment_id);
+        assert_eq!(services.factory_cache_count(), 0);
         assert_eq!(services.belt_cache_count(), 0);
-        assert_eq!(services.observation_cache_count(), 0);
     }
 
     #[test]
@@ -265,8 +271,8 @@ mod tests {
 
         services.set_observed_factories(segment_id, &[factory_id]);
 
-        let cache = services.observation_cache(segment_id).unwrap();
-        assert!(cache.observed_factories().contains(&factory_id));
+        let cache = services.factory_cache(segment_id).unwrap();
+        assert!(cache.is_observed(factory_id));
     }
 
     #[test]
@@ -278,44 +284,17 @@ mod tests {
         services.observe_factory(segment_id, factory_id);
         assert!(
             services
-                .observation_cache(segment_id)
+                .factory_cache(segment_id)
                 .unwrap()
-                .observed_factories()
-                .contains(&factory_id)
+                .is_observed(factory_id)
         );
 
         services.unobserve_factory(segment_id, factory_id);
         assert!(
             !services
-                .observation_cache(segment_id)
+                .factory_cache(segment_id)
                 .unwrap()
-                .observed_factories()
-                .contains(&factory_id)
-        );
-    }
-
-    #[test]
-    fn observe_unobserve_belt() {
-        let mut services = ClientServices::new();
-        let segment_id = SegmentId(0);
-        let belt_id = BeltId::new(1, 0);
-
-        services.observe_belt(segment_id, belt_id);
-        assert!(
-            services
-                .observation_cache(segment_id)
-                .unwrap()
-                .observed_belts()
-                .contains(&belt_id)
-        );
-
-        services.unobserve_belt(segment_id, belt_id);
-        assert!(
-            !services
-                .observation_cache(segment_id)
-                .unwrap()
-                .observed_belts()
-                .contains(&belt_id)
+                .is_observed(factory_id)
         );
     }
 }

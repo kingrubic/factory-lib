@@ -15,28 +15,33 @@
 //!
 //! ## Observation API
 //!
-//! For rendering, use the cache-based observation APIs:
+//! For rendering, use the unified cache-based observation APIs with sub-tick interpolation:
 //!
-//! - Factories: `set_observed_factories()`, `update_observations()`, `factory_states()`
-//! - Belts: `set_observed_belts()`, `belt_cache_mut().get_mut(belt_id).distances(tick)`
+//! - Factories: `set_observed_factories()` + sync-on-wake + `factory_cache().get(id).progress(render)`
+//! - Belts: `belt_cache_mut().get_mut(belt_id).distances(render)`
 //!
-//! Belt positions use SoA (Structure-of-Arrays) layout for SIMD-friendly batch processing.
-//! Distances are cached and only recomputed when the observation tick changes.
+//! Use [`RenderTick`] for sub-tick interpolation (combines integer tick + fractional component).
+//!
+//! Belt and factory caches use lazy computation - values are synced on wake events and
+//! interpolated on query, enabling smooth rendering between simulation ticks.
 
 mod belt_cache;
+mod entity_cache;
+mod factory_cache;
 mod modes;
 mod network;
-mod observation_cache;
+mod render_tick;
 mod services;
 
-pub use belt_cache::{LocalBeltCache, LocalBeltState};
+pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
+pub use entity_cache::EntityCache;
+pub use factory_cache::FactoryCacheEntry;
 pub use modes::SinglePlayerGame;
 pub use network::NetworkConnection;
-pub use observation_cache::SegmentObservationCache;
+pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
-// Re-export observation types from factory-core for convenience
-pub use factory_core::production::ObservedFactoryState;
+// Re-export WokenEntities from factory-core for convenience
 pub use factory_core::world::WokenEntities;
 
 use std::collections::HashMap;
@@ -47,7 +52,7 @@ use factory_core::power::PowerNetwork;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::{DroneFlightSchedule, ServerWelcome};
-use factory_types::{BeltId, FactoryId, PowerNetworkId, SegmentId, Ticks};
+use factory_types::{FactoryId, PowerNetworkId, SegmentId, Ticks};
 
 /// Client configuration.
 #[derive(Debug, Clone)]
@@ -234,7 +239,7 @@ impl Client {
     ///
     /// Advances all assigned segments and returns woken entities for cache sync.
     ///
-    /// Belt caches are automatically synced for woken belts.
+    /// Belt and factory caches are automatically synced for woken entities.
     ///
     /// Note: Currently runs segments directly rather than via `world.run()` to
     /// capture per-segment `WokenEntities`. Future versions may add parallel
@@ -250,6 +255,9 @@ impl Client {
 
         // TODO: Apply incoming drone flights to local segments
 
+        // Build power satisfaction array for factory sync
+        let power_satisfactions = self.build_power_satisfactions();
+
         // Run each assigned segment and collect woken entities
         // Note: Using direct segment.run() instead of world.run() to capture
         // WokenEntities for cache synchronization
@@ -262,9 +270,15 @@ impl Client {
                 // use Arc<RwLock<>> which can't be easily converted to &[&PowerNetwork])
                 let woken = segment.run(&[]);
 
-                // Sync woken belts to services cache
-                self.services
-                    .sync_woken_belts(segment_id, &woken, segment.belts(), tick_data.tick);
+                // Sync woken belts and factories to services cache
+                self.services.sync_woken(
+                    segment_id,
+                    &woken,
+                    segment.belts(),
+                    segment.factory_arrays(),
+                    &power_satisfactions,
+                    tick_data.tick,
+                );
 
                 all_woken.insert(segment_id, woken);
             }
@@ -293,27 +307,32 @@ impl Client {
         self.services.belt_cache_mut(segment_id)
     }
 
-    // === Observation Cache APIs ===
+    // === Factory Cache APIs ===
 
-    /// Returns a reference to the observation cache for a segment.
-    pub fn observation_cache(&self, segment_id: SegmentId) -> Option<&SegmentObservationCache> {
-        self.services.observation_cache(segment_id)
+    /// Returns a reference to the factory cache for a segment.
+    ///
+    /// Use this to query cached factory states with [`RenderTick`] for interpolation.
+    pub fn factory_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.services.factory_cache(segment_id)
+    }
+
+    /// Returns a mutable reference to the factory cache for a segment.
+    pub fn factory_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.services.factory_cache_mut(segment_id)
     }
 
     /// Sets the factories to observe for a segment (replaces current set).
     ///
     /// Use this after camera frustum culling to set which factories are visible.
-    /// Call `update_observations()` after to populate the state cache.
+    /// Factories will be synced automatically when they wake.
     pub fn set_observed_factories(&mut self, segment_id: SegmentId, ids: &[FactoryId]) {
         self.services.set_observed_factories(segment_id, ids);
-    }
-
-    /// Sets the belts to observe for a segment (replaces current set).
-    ///
-    /// Use this after camera frustum culling to set which belts are visible.
-    /// Belt positions are read via `belt_cache_mut().get_mut(belt_id).distances(tick)`.
-    pub fn set_observed_belts(&mut self, segment_id: SegmentId, ids: &[BeltId]) {
-        self.services.set_observed_belts(segment_id, ids);
     }
 
     /// Adds a factory to the observation set.
@@ -326,51 +345,16 @@ impl Client {
         self.services.unobserve_factory(segment_id, id);
     }
 
-    /// Adds a belt to the observation set.
-    pub fn observe_belt(&mut self, segment_id: SegmentId, id: BeltId) {
-        self.services.observe_belt(segment_id, id);
+    /// Returns observed factory IDs for a segment.
+    pub fn observed_factories(&self, segment_id: SegmentId) -> Option<&[FactoryId]> {
+        self.services.observed_factories(segment_id)
     }
 
-    /// Removes a belt from the observation set.
-    pub fn unobserve_belt(&mut self, segment_id: SegmentId, id: BeltId) {
-        self.services.unobserve_belt(segment_id, id);
-    }
-
-    /// Updates all observed factory states for a segment.
-    ///
-    /// Call this after `run_tick()` to refresh cached states.
-    /// States are updated in-place to avoid allocations.
-    pub fn update_observations(&mut self, segment_id: SegmentId) {
-        let Some(segment_arc) = self.world.segment(segment_id) else {
-            return;
-        };
-        let segment = segment_arc.lock().unwrap();
-
-        // Build power satisfaction array from world's power networks
-        let power_satisfactions = self.build_power_satisfactions();
-
-        self.services.update_factory_observations(
-            segment_id,
-            segment.factory_arrays(),
-            &power_satisfactions,
-        );
-    }
-
-    /// Returns the cached factory states for a segment (no allocation).
-    ///
-    /// Returns `None` if the segment has no observation cache.
-    pub fn factory_states(
-        &self,
-        segment_id: SegmentId,
-    ) -> Option<&HashMap<FactoryId, ObservedFactoryState>> {
-        self.services.factory_states(segment_id)
-    }
-
-    /// Cleans up stale entries from the observation cache.
+    /// Cleans up stale entries from the factory cache.
     ///
     /// Call periodically (not every frame) to free memory.
-    pub fn cleanup_observations(&mut self, segment_id: SegmentId) {
-        self.services.cleanup_observations(segment_id);
+    pub fn cleanup_factory_cache(&mut self, segment_id: SegmentId) {
+        self.services.cleanup_factory_cache(segment_id);
     }
 
     /// Builds the power satisfaction array from the world's power networks.

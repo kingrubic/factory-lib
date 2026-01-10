@@ -87,7 +87,7 @@ fn listen_server_has_host_services() {
 
     // Host services should be accessible
     assert_eq!(game.host_services().belt_cache_count(), 0);
-    assert_eq!(game.host_services().observation_cache_count(), 0);
+    assert_eq!(game.host_services().factory_cache_count(), 0);
 }
 
 #[cfg(feature = "listen-server")]
