@@ -12,7 +12,6 @@
 //! Output file: `modular_frame_benchmark.json`
 //!
 //! View in Chrome: `chrome://tracing` or https://ui.perfetto.dev
-#![allow(deprecated)]
 
 use std::env;
 use std::time::Instant;
@@ -21,7 +20,7 @@ use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
 use factory_core::power::PowerNetwork;
-use factory_core::utils::builders::FactoryBuilder;
+use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPort};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
 use factory_types::{ItemType, PowerNetworkId, SegmentId, Ticks};
@@ -234,8 +233,6 @@ fn build_segment(
     network_id: PowerNetworkId,
     scale_divisor: usize,
 ) -> Segment {
-    use factory_core::utils::RouterConnectionKind;
-
     // Calculate scaled counts
     let num_miners = scaled(MINERS_PER_SEGMENT, scale_divisor);
     let num_smelters = scaled(SMELTERS_PER_SEGMENT, scale_divisor);
@@ -304,40 +301,40 @@ fn build_segment(
 
     // Connect first batch of smelters to ingot→plates router (Router 0)
     for &smelter_idx in smelters.iter().take(smelters_for_plates) {
-        builder = builder.connect_factory_to_router(
-            smelter_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(smelter_idx),
             router_ingot_to_plates,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect plates router to all plate constructor inputs (3 inputs each)
     for &plate_idx in &plate_constructors {
         for _input_idx in 0..3 {
-            builder = builder.connect_router_to_factory(
+            builder = builder.edge(EdgeSpec::from_router(
                 router_ingot_to_plates,
-                RouterConnectionKind::RrOutput,
-                plate_idx,
-            );
+                RouterPort::RrOutput,
+                Endpoint::factory(plate_idx),
+            ));
         }
     }
 
     // Connect remaining smelters to ingot→rods router (Router 1)
     for &smelter_idx in smelters.iter().skip(smelters_for_plates) {
-        builder = builder.connect_factory_to_router(
-            smelter_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(smelter_idx),
             router_ingot_to_rods,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect rods router to all rod constructor inputs
     for &rod_idx in &rod_constructors {
-        builder = builder.connect_router_to_factory(
+        builder = builder.edge(EdgeSpec::from_router(
             router_ingot_to_rods,
-            RouterConnectionKind::RrOutput,
-            rod_idx,
-        );
+            RouterPort::RrOutput,
+            Endpoint::factory(rod_idx),
+        ));
     }
 
     // === Router 2 & 3: Rod Constructors → Screw Constructors / MF Assemblers ===
@@ -349,104 +346,102 @@ fn build_segment(
 
     // Connect first batch of rod constructors to rod→screws router (Router 2)
     for &rod_idx in rod_constructors.iter().take(rod_const_for_screws) {
-        builder = builder.connect_factory_to_router(
-            rod_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(rod_idx),
             router_rods_to_screws,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect screws router to all screw constructor inputs
     for &screw_idx in &screw_constructors {
-        builder = builder.connect_router_to_factory(
+        builder = builder.edge(EdgeSpec::from_router(
             router_rods_to_screws,
-            RouterConnectionKind::RrOutput,
-            screw_idx,
-        );
+            RouterPort::RrOutput,
+            Endpoint::factory(screw_idx),
+        ));
     }
 
     // Connect remaining rod constructors to rod→MF router (Router 3)
     for &rod_idx in rod_constructors.iter().skip(rod_const_for_screws) {
-        builder = builder.connect_factory_to_router(
-            rod_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(rod_idx),
             router_rods_to_mf,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect MF rod router to MF assembler rod inputs (12 inputs each, indices 3..15)
     for &mf_idx in &mf_assemblers {
         for input_idx in 3..15 {
-            builder = builder.connect_router_to_factory_input(
+            builder = builder.edge(EdgeSpec::from_router(
                 router_rods_to_mf,
-                RouterConnectionKind::RrOutput,
-                mf_idx,
-                input_idx,
-            );
+                RouterPort::RrOutput,
+                Endpoint::factory_port(mf_idx, input_idx),
+            ));
         }
     }
 
     // === Router 4: Plate Constructors → RIP Assemblers ===
     // Connect all plate constructors to plates router
     for &plate_idx in &plate_constructors {
-        builder = builder.connect_factory_to_router(
-            plate_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(plate_idx),
             router_plates_to_rip,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect plates router to RIP assembler plate inputs (3 inputs each, indices 0,1,2)
     for &rip_idx in &rip_assemblers {
         for _input_idx in 0..3 {
-            builder = builder.connect_router_to_factory(
+            builder = builder.edge(EdgeSpec::from_router(
                 router_plates_to_rip,
-                RouterConnectionKind::RrOutput,
-                rip_idx,
-            );
+                RouterPort::RrOutput,
+                Endpoint::factory(rip_idx),
+            ));
         }
     }
 
     // === Router 5: Screw Constructors → RIP Assemblers ===
     // Connect all screw constructors to screws router
     for &screw_idx in &screw_constructors {
-        builder = builder.connect_factory_to_router(
-            screw_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(screw_idx),
             router_screws_to_rip,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect screws router to RIP assembler screw inputs (3 inputs each, indices 3,4,5)
     for &rip_idx in &rip_assemblers {
         for _input_offset in 0..3 {
-            builder = builder.connect_router_to_factory(
+            builder = builder.edge(EdgeSpec::from_router(
                 router_screws_to_rip,
-                RouterConnectionKind::RrOutput,
-                rip_idx,
-            );
+                RouterPort::RrOutput,
+                Endpoint::factory(rip_idx),
+            ));
         }
     }
 
     // === Router 6: RIP Assemblers → MF Assemblers ===
     // Connect all RIP assemblers to RIP router
     for &rip_idx in &rip_assemblers {
-        builder = builder.connect_factory_to_router(
-            rip_idx,
+        builder = builder.edge(EdgeSpec::to_router(
+            Endpoint::factory(rip_idx),
             router_rip_to_mf,
-            RouterConnectionKind::RrInput,
-        );
+            RouterPort::RrInput,
+        ));
     }
 
     // Connect RIP router to MF assembler RIP inputs (3 inputs each, indices 0,1,2)
     for &mf_idx in &mf_assemblers {
         for input_idx in 0..3 {
-            builder = builder.connect_router_to_factory_input(
+            builder = builder.edge(EdgeSpec::from_router(
                 router_rip_to_mf,
-                RouterConnectionKind::RrOutput,
-                mf_idx,
-                input_idx,
-            );
+                RouterPort::RrOutput,
+                Endpoint::factory_port(mf_idx, input_idx),
+            ));
         }
     }
 

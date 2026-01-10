@@ -228,22 +228,6 @@ impl FactoryBuilder {
     }
 }
 
-// =============================================================================
-// NodeSpec - Compact Node Reference (DEPRECATED)
-// =============================================================================
-
-/// Compact node reference for edge specifications.
-///
-/// **Deprecated:** Use `Endpoint` instead, which unifies factory, storage, and
-/// router connections with embedded port information.
-#[deprecated(since = "0.2.0", note = "Use Endpoint instead")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NodeSpec {
-    Factory(usize),
-    Storage(usize),
-    Router(usize),
-}
-
 /// Router port type for edge specifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterPort {
@@ -275,16 +259,6 @@ impl RouterPort {
             RouterPort::RrInput => GraphConnectionKind::RouterRrInput,
             RouterPort::PriorityOutput => GraphConnectionKind::RouterPriorityOutput,
             RouterPort::RrOutput => GraphConnectionKind::RouterRrOutput,
-        }
-    }
-
-    /// Converts to RouterConnectionKind (for backwards compatibility).
-    pub fn to_connection_kind(self) -> RouterConnectionKind {
-        match self {
-            RouterPort::PriorityInput => RouterConnectionKind::PriorityInput,
-            RouterPort::RrInput => RouterConnectionKind::RrInput,
-            RouterPort::PriorityOutput => RouterConnectionKind::PriorityOutput,
-            RouterPort::RrOutput => RouterConnectionKind::RrOutput,
         }
     }
 }
@@ -686,222 +660,11 @@ impl BeltSpec {
 }
 
 // =============================================================================
-// RouterEdgeSpec - Router Connection Description
-// =============================================================================
-
-/// Kind of router connection (input or output, priority or round-robin).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouterConnectionKind {
-    /// Priority input (processed first, in order).
-    PriorityInput,
-    /// Round-robin input.
-    RrInput,
-    /// Priority output (filled first, in order).
-    PriorityOutput,
-    /// Round-robin output.
-    RrOutput,
-}
-
-impl RouterConnectionKind {
-    /// Converts to the corresponding GraphConnectionKind.
-    pub fn to_graph_kind(self) -> GraphConnectionKind {
-        match self {
-            RouterConnectionKind::PriorityInput => GraphConnectionKind::RouterPriorityInput,
-            RouterConnectionKind::RrInput => GraphConnectionKind::RouterRrInput,
-            RouterConnectionKind::PriorityOutput => GraphConnectionKind::RouterPriorityOutput,
-            RouterConnectionKind::RrOutput => GraphConnectionKind::RouterRrOutput,
-        }
-    }
-
-    /// Returns true if this is an input connection.
-    pub fn is_input(self) -> bool {
-        matches!(
-            self,
-            RouterConnectionKind::PriorityInput | RouterConnectionKind::RrInput
-        )
-    }
-
-    /// Converts to the corresponding RouterPort.
-    pub fn to_router_port(self) -> RouterPort {
-        match self {
-            RouterConnectionKind::PriorityInput => RouterPort::PriorityInput,
-            RouterConnectionKind::RrInput => RouterPort::RrInput,
-            RouterConnectionKind::PriorityOutput => RouterPort::PriorityOutput,
-            RouterConnectionKind::RrOutput => RouterPort::RrOutput,
-        }
-    }
-}
-
-/// Specification for a router edge connecting a node to a router or vice versa.
-///
-/// This creates both the belt and the proper graph edge with router semantics.
-///
-/// **Deprecated:** Use `EdgeSpec` with `Endpoint::Router` instead. The unified
-/// `EdgeSpec` type handles all edge types including router connections.
-#[deprecated(since = "0.2.0", note = "Use EdgeSpec with Endpoint::Router instead")]
-#[derive(Debug, Clone)]
-#[allow(deprecated)]
-pub struct RouterEdgeSpec {
-    /// Source: either a node (Factory/Storage) or router index.
-    pub from_node: Option<NodeSpec>,
-    /// Source node output index (for node→router edges). If None, uses 0.
-    pub from_node_output_idx: Option<usize>,
-    /// Source router index (if source is a router).
-    pub from_router: Option<usize>,
-    /// Connection kind for the router endpoint.
-    pub router_connection: RouterConnectionKind,
-    /// Router index that this edge connects to/from.
-    pub router_idx: usize,
-    /// Destination node (if dest is a node).
-    pub to_node: Option<NodeSpec>,
-    /// Destination node input index (for router→node edges). If None, auto-assigns.
-    pub to_node_input_idx: Option<usize>,
-    /// Destination router connection kind (for router-to-router edges).
-    pub to_router_connection: Option<RouterConnectionKind>,
-    /// Belt length.
-    pub belt_length: u32,
-    /// Belt speed.
-    pub belt_speed: u32,
-}
-
-#[allow(deprecated)]
-impl RouterEdgeSpec {
-    /// Creates an edge from a node to a router input.
-    pub fn node_to_router(
-        from: NodeSpec,
-        router_idx: usize,
-        connection: RouterConnectionKind,
-    ) -> Self {
-        assert!(
-            connection.is_input(),
-            "node_to_router requires an input connection kind"
-        );
-        Self {
-            from_node: Some(from),
-            from_node_output_idx: None,
-            from_router: None,
-            router_connection: connection,
-            router_idx,
-            to_node: None,
-            to_node_input_idx: None,
-            to_router_connection: None,
-            belt_length: ITEM_SIZE,
-            belt_speed: ITEM_SIZE,
-        }
-    }
-
-    /// Creates an edge from a router output to a node.
-    /// Input index auto-assigns (increments for each call to same factory).
-    pub fn router_to_node(
-        router_idx: usize,
-        connection: RouterConnectionKind,
-        to: NodeSpec,
-    ) -> Self {
-        assert!(
-            !connection.is_input(),
-            "router_to_node requires an output connection kind"
-        );
-        Self {
-            from_node: None,
-            from_node_output_idx: None,
-            from_router: Some(router_idx),
-            router_connection: connection,
-            router_idx,
-            to_node: Some(to),
-            to_node_input_idx: None, // Auto-assign during build
-            to_router_connection: None,
-            belt_length: ITEM_SIZE,
-            belt_speed: ITEM_SIZE,
-        }
-    }
-
-    /// Creates an edge from a router output to a specific node input index.
-    pub fn router_to_node_input(
-        router_idx: usize,
-        connection: RouterConnectionKind,
-        to: NodeSpec,
-        input_idx: usize,
-    ) -> Self {
-        assert!(
-            !connection.is_input(),
-            "router_to_node_input requires an output connection kind"
-        );
-        Self {
-            from_node: None,
-            from_node_output_idx: None,
-            from_router: Some(router_idx),
-            router_connection: connection,
-            router_idx,
-            to_node: Some(to),
-            to_node_input_idx: Some(input_idx), // Explicit index
-            to_router_connection: None,
-            belt_length: ITEM_SIZE,
-            belt_speed: ITEM_SIZE,
-        }
-    }
-
-    /// Creates an edge from one router's output to another router's input.
-    ///
-    /// This enables router-to-router chains (manifolds) in buffer mode.
-    pub fn router_to_router(
-        from_router_idx: usize,
-        from_connection: RouterConnectionKind,
-        to_router_idx: usize,
-        to_connection: RouterConnectionKind,
-    ) -> Self {
-        assert!(
-            !from_connection.is_input(),
-            "router_to_router from_connection must be an output"
-        );
-        assert!(
-            to_connection.is_input(),
-            "router_to_router to_connection must be an input"
-        );
-        Self {
-            from_node: None,
-            from_node_output_idx: None,
-            from_router: Some(from_router_idx),
-            router_connection: from_connection,
-            router_idx: to_router_idx,
-            to_node: None,
-            to_node_input_idx: None,
-            to_router_connection: Some(to_connection),
-            belt_length: ITEM_SIZE,
-            belt_speed: ITEM_SIZE,
-        }
-    }
-
-    /// Returns true if this is a router-to-router edge.
-    pub fn is_router_to_router(&self) -> bool {
-        self.from_router.is_some() && self.to_router_connection.is_some()
-    }
-
-    /// Returns the destination router index and connection kind for router-to-router edges.
-    pub fn to_router(&self) -> Option<(usize, RouterConnectionKind)> {
-        self.to_router_connection
-            .map(|conn| (self.router_idx, conn))
-    }
-
-    /// Sets belt dimensions.
-    pub fn with_belt(mut self, length: u32, speed: u32) -> Self {
-        self.belt_length = length;
-        self.belt_speed = speed;
-        self
-    }
-
-    /// Creates the Belt for this edge.
-    pub fn create_belt(&self) -> Belt {
-        Belt::new(self.belt_length, self.belt_speed)
-    }
-}
-
-// =============================================================================
 // SegmentBuilder - Fluent Segment Construction
 // =============================================================================
 
 /// Fluent builder for constructing Segments.
 #[derive(Default)]
-#[allow(deprecated)] // Uses deprecated RouterEdgeSpec for backwards compatibility
 pub struct SegmentBuilder {
     segment_id: Option<SegmentId>,
     factories: Vec<FactoryBuilder>,
@@ -909,11 +672,8 @@ pub struct SegmentBuilder {
     edges: Vec<EdgeSpec>,
     explicit_belts: Vec<BeltSpec>,
     routers: Vec<RouterBuilder>,
-    /// Router edge specs for explicit node-router connections (deprecated).
-    router_edges: Vec<RouterEdgeSpec>,
 }
 
-#[allow(deprecated)] // Supports deprecated router_edge() and related methods
 impl SegmentBuilder {
     /// Creates a new empty segment builder.
     pub fn new() -> Self {
@@ -1097,165 +857,6 @@ impl SegmentBuilder {
         self.explicit_belts.len()
     }
 
-    /// Adds a router edge specification.
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::to_router(...))` or `.edge(EdgeSpec::from_router(...))` instead.
-    #[deprecated(
-        since = "0.2.0",
-        note = "Use edge() with EdgeSpec::to_router/from_router"
-    )]
-    #[allow(deprecated)]
-    pub fn router_edge(mut self, spec: RouterEdgeSpec) -> Self {
-        self.router_edges.push(spec);
-        self
-    }
-
-    /// Connects a factory output to a router input.
-    ///
-    /// Creates a belt from the factory's output to the router's input.
-    /// The belt will be created automatically.
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::to_router(Endpoint::factory(idx), router_idx, port))` instead.
-    #[deprecated(
-        since = "0.2.0",
-        note = "Use edge(EdgeSpec::to_router(Endpoint::factory(...), ...))"
-    )]
-    #[allow(deprecated)]
-    pub fn connect_factory_to_router(
-        self,
-        factory_idx: usize,
-        router_idx: usize,
-        connection: RouterConnectionKind,
-    ) -> Self {
-        self.router_edge(RouterEdgeSpec::node_to_router(
-            NodeSpec::Factory(factory_idx),
-            router_idx,
-            connection,
-        ))
-    }
-
-    /// Connects a storage output to a router input.
-    ///
-    /// Creates a belt from the storage's output to the router's input.
-    /// The belt will be created automatically.
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::to_router(Endpoint::storage(idx), router_idx, port))`.
-    #[deprecated(
-        since = "0.2.0",
-        note = "Use edge(EdgeSpec::to_router(Endpoint::storage(...), ...))"
-    )]
-    #[allow(deprecated)]
-    pub fn connect_storage_to_router(
-        self,
-        storage_idx: usize,
-        router_idx: usize,
-        connection: RouterConnectionKind,
-    ) -> Self {
-        self.router_edge(RouterEdgeSpec::node_to_router(
-            NodeSpec::Storage(storage_idx),
-            router_idx,
-            connection,
-        ))
-    }
-
-    /// Connects a router output to a factory input.
-    ///
-    /// Creates a belt from the router's output to the factory's input.
-    /// The belt will be created automatically.
-    /// Input index auto-assigns (increments for each call to the same factory).
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::from_router(router_idx, port, Endpoint::factory(idx)))`.
-    #[deprecated(
-        since = "0.2.0",
-        note = "Use edge(EdgeSpec::from_router(..., Endpoint::factory(...)))"
-    )]
-    #[allow(deprecated)]
-    pub fn connect_router_to_factory(
-        self,
-        router_idx: usize,
-        connection: RouterConnectionKind,
-        factory_idx: usize,
-    ) -> Self {
-        self.router_edge(RouterEdgeSpec::router_to_node(
-            router_idx,
-            connection,
-            NodeSpec::Factory(factory_idx),
-        ))
-    }
-
-    /// Connects a router output to a specific factory input index.
-    ///
-    /// Creates a belt from the router's output to the factory's input.
-    /// Use this when you need explicit control over which input index to connect to.
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::from_router(router_idx, port, Endpoint::factory_port(idx, input_idx)))`.
-    #[deprecated(
-        since = "0.2.0",
-        note = "Use edge(EdgeSpec::from_router(..., Endpoint::factory_port(...)))"
-    )]
-    #[allow(deprecated)]
-    pub fn connect_router_to_factory_input(
-        self,
-        router_idx: usize,
-        connection: RouterConnectionKind,
-        factory_idx: usize,
-        input_idx: usize,
-    ) -> Self {
-        self.router_edge(RouterEdgeSpec::router_to_node_input(
-            router_idx,
-            connection,
-            NodeSpec::Factory(factory_idx),
-            input_idx,
-        ))
-    }
-
-    /// Connects a router output to a storage input.
-    ///
-    /// Creates a belt from the router's output to the storage's input.
-    /// The belt will be created automatically.
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::from_router(router_idx, port, Endpoint::storage(idx)))`.
-    #[deprecated(
-        since = "0.2.0",
-        note = "Use edge(EdgeSpec::from_router(..., Endpoint::storage(...)))"
-    )]
-    #[allow(deprecated)]
-    pub fn connect_router_to_storage(
-        self,
-        router_idx: usize,
-        connection: RouterConnectionKind,
-        storage_idx: usize,
-    ) -> Self {
-        self.router_edge(RouterEdgeSpec::router_to_node(
-            router_idx,
-            connection,
-            NodeSpec::Storage(storage_idx),
-        ))
-    }
-
-    /// Connects one router's output to another router's input.
-    ///
-    /// This enables router-to-router chains (manifolds) where items flow
-    /// from one router's output buffer through a belt to another router's input buffer.
-    ///
-    /// **Deprecated:** Use `.edge(EdgeSpec::router_to_router(from_router, from_port, to_router, to_port))`.
-    #[deprecated(since = "0.2.0", note = "Use edge(EdgeSpec::router_to_router(...))")]
-    #[allow(deprecated)]
-    pub fn connect_routers(
-        self,
-        from_router_idx: usize,
-        from_connection: RouterConnectionKind,
-        to_router_idx: usize,
-        to_connection: RouterConnectionKind,
-    ) -> Self {
-        self.router_edge(RouterEdgeSpec::router_to_router(
-            from_router_idx,
-            from_connection,
-            to_router_idx,
-            to_connection,
-        ))
-    }
-
     // =========================================================================
     // High-Level Router Patterns (using unified EdgeSpec)
     // =========================================================================
@@ -1406,6 +1007,9 @@ impl SegmentBuilder {
             HashMap::new();
         // Track allocated buffer IDs for each factory input connection
         let mut factory_input_buffers: HashMap<(usize, usize), ConnectionBufferId> = HashMap::new();
+        // Track router endpoint buffers for later linking (after routers are created)
+        // Key: (router_idx, port), Value: (buffer_id, is_output_buffer)
+        let mut router_endpoint_buffers: Vec<(usize, RouterPort, ConnectionBufferId)> = Vec::new();
 
         for edge_spec in &self.edges {
             let belt = edge_spec.create_belt();
@@ -1430,9 +1034,10 @@ impl SegmentBuilder {
                         BufferRef::Buffer(id)
                     }
                 }
-                Endpoint::Router(_, _) => {
+                Endpoint::Router(rid, port) => {
                     // Router outputs use passthrough buffers
                     let id = segment.connection_buffers_mut().allocate_output_stack();
+                    router_endpoint_buffers.push((rid, port, id));
                     BufferRef::Buffer(id)
                 }
             };
@@ -1454,9 +1059,10 @@ impl SegmentBuilder {
                         BufferRef::Buffer(id)
                     }
                 }
-                Endpoint::Router(_, _) => {
+                Endpoint::Router(rid, port) => {
                     // Router inputs use passthrough buffers
                     let id = segment.connection_buffers_mut().allocate_input_stack();
+                    router_endpoint_buffers.push((rid, port, id));
                     BufferRef::Buffer(id)
                 }
             };
@@ -1468,81 +1074,25 @@ impl SegmentBuilder {
         // === ROUTER HANDLING ===
         //
         // All routers use buffer mode with connection buffers via GraphEdges.
-        // Legacy belt-borrowing mode has been removed.
 
-        // Determine how many routers we need from both EdgeSpec and RouterEdgeSpec
-        let router_count = {
-            // From router_edges (legacy RouterEdgeSpec)
-            let from_router_idx = self
-                .router_edges
-                .iter()
-                .map(|e| e.router_idx + 1)
-                .max()
-                .unwrap_or(0);
-            let from_source_router = self
-                .router_edges
-                .iter()
-                .filter_map(|e| e.from_router)
-                .map(|idx| idx + 1)
-                .max()
-                .unwrap_or(0);
-
-            // From edges (new unified EdgeSpec with Endpoint::Router)
-            let from_edge_routers = self
-                .edges
-                .iter()
-                .flat_map(|e| [e.from.router_idx(), e.to.router_idx()])
-                .flatten()
-                .map(|idx| idx + 1)
-                .max()
-                .unwrap_or(0);
-
-            from_router_idx
-                .max(from_source_router)
-                .max(from_edge_routers)
-        };
+        // Determine how many routers we need from EdgeSpec
+        let router_count = self
+            .edges
+            .iter()
+            .flat_map(|e| [e.from.router_idx(), e.to.router_idx()])
+            .flatten()
+            .map(|idx| idx + 1)
+            .max()
+            .unwrap_or(0);
 
         if router_count > 0 {
-            // First pass: Count connections per router per port type
+            // Count connections per router per port type
             let mut priority_input_counts: Vec<usize> = vec![0; router_count];
             let mut rr_input_counts: Vec<usize> = vec![0; router_count];
             let mut priority_output_counts: Vec<usize> = vec![0; router_count];
             let mut rr_output_counts: Vec<usize> = vec![0; router_count];
 
-            // Count from legacy RouterEdgeSpec
-            for edge_spec in &self.router_edges {
-                if edge_spec.is_router_to_router() {
-                    // Router-to-router edge:
-                    // - from_router + router_connection = source router's output
-                    // - router_idx + to_router_connection = dest router's input
-                    let from_rid = edge_spec.from_router.unwrap();
-                    match edge_spec.router_connection {
-                        RouterConnectionKind::PriorityOutput => {
-                            priority_output_counts[from_rid] += 1
-                        }
-                        RouterConnectionKind::RrOutput => rr_output_counts[from_rid] += 1,
-                        _ => panic!("router_to_router from_connection must be an output"),
-                    }
-
-                    let to_rid = edge_spec.router_idx;
-                    match edge_spec.to_router_connection.unwrap() {
-                        RouterConnectionKind::PriorityInput => priority_input_counts[to_rid] += 1,
-                        RouterConnectionKind::RrInput => rr_input_counts[to_rid] += 1,
-                        _ => panic!("router_to_router to_connection must be an input"),
-                    }
-                } else {
-                    // Regular node-to-router or router-to-node edge
-                    let rid = edge_spec.router_idx;
-                    match edge_spec.router_connection {
-                        RouterConnectionKind::PriorityInput => priority_input_counts[rid] += 1,
-                        RouterConnectionKind::RrInput => rr_input_counts[rid] += 1,
-                        RouterConnectionKind::PriorityOutput => priority_output_counts[rid] += 1,
-                        RouterConnectionKind::RrOutput => rr_output_counts[rid] += 1,
-                    }
-                }
-            }
-
-            // Count from unified EdgeSpec with Endpoint::Router
+            // Count from EdgeSpec with Endpoint::Router
             for edge_spec in &self.edges {
                 // Count source router endpoint (must be output)
                 if let Endpoint::Router(rid, port) = edge_spec.from {
@@ -1572,276 +1122,48 @@ impl SegmentBuilder {
                 );
             }
 
-            // Track port indices as we assign them
-            let mut priority_input_indices: Vec<usize> = vec![0; router_count];
-            let mut rr_input_indices: Vec<usize> = vec![0; router_count];
-            let mut priority_output_indices: Vec<usize> = vec![0; router_count];
-            let mut rr_output_indices: Vec<usize> = vec![0; router_count];
+            // Track port indices as we assign them (for unified EdgeSpec)
+            let mut edge_priority_input_indices: Vec<usize> = vec![0; router_count];
+            let mut edge_rr_input_indices: Vec<usize> = vec![0; router_count];
+            let mut edge_priority_output_indices: Vec<usize> = vec![0; router_count];
+            let mut edge_rr_output_indices: Vec<usize> = vec![0; router_count];
 
-            // Helper to get and increment port index
-            let get_port_index = |kind: RouterConnectionKind,
-                                  rid: usize,
-                                  priority_in: &mut [usize],
-                                  rr_in: &mut [usize],
-                                  priority_out: &mut [usize],
-                                  rr_out: &mut [usize]|
-             -> usize {
-                match kind {
-                    RouterConnectionKind::PriorityInput => {
-                        let idx = priority_in[rid];
-                        priority_in[rid] += 1;
+            // Link router endpoint buffers from unified EdgeSpec
+            for (rid, port, buffer_id) in router_endpoint_buffers {
+                let router_id = factory_types::RouterId::new(rid as u32, 0);
+                let port_index = match port {
+                    RouterPort::PriorityInput => {
+                        let idx = edge_priority_input_indices[rid];
+                        edge_priority_input_indices[rid] += 1;
                         idx
                     }
-                    RouterConnectionKind::RrInput => {
-                        let idx = rr_in[rid];
-                        rr_in[rid] += 1;
+                    RouterPort::RrInput => {
+                        let idx = edge_rr_input_indices[rid];
+                        edge_rr_input_indices[rid] += 1;
                         idx
                     }
-                    RouterConnectionKind::PriorityOutput => {
-                        let idx = priority_out[rid];
-                        priority_out[rid] += 1;
+                    RouterPort::PriorityOutput => {
+                        let idx = edge_priority_output_indices[rid];
+                        edge_priority_output_indices[rid] += 1;
                         idx
                     }
-                    RouterConnectionKind::RrOutput => {
-                        let idx = rr_out[rid];
-                        rr_out[rid] += 1;
+                    RouterPort::RrOutput => {
+                        let idx = edge_rr_output_indices[rid];
+                        edge_rr_output_indices[rid] += 1;
                         idx
                     }
-                }
-            };
-
-            // Track auto-assigned input indices for each node
-            let mut node_input_counters: HashMap<NodeSpec, usize> = HashMap::new();
-
-            // Second pass: Create belts and proper GraphEdges
-            for edge_spec in &self.router_edges {
-                let belt_id = segment.add_belt(edge_spec.create_belt());
-
-                let (from_handle, to_handle, from_buffer, to_buffer) = if edge_spec
-                    .is_router_to_router()
-                {
-                    // Router → Router edge: both endpoints use passthrough buffers
-                    let from_rid = edge_spec.from_router.unwrap();
-                    let from_router_id = factory_types::RouterId::new(from_rid as u32, 0);
-                    let from_port_index = get_port_index(
-                        edge_spec.router_connection,
-                        from_rid,
-                        &mut priority_input_indices,
-                        &mut rr_input_indices,
-                        &mut priority_output_indices,
-                        &mut rr_output_indices,
-                    );
-
-                    let to_rid = edge_spec.router_idx;
-                    let to_router_id = factory_types::RouterId::new(to_rid as u32, 0);
-                    let to_connection = edge_spec.to_router_connection.unwrap();
-                    let to_port_index = get_port_index(
-                        to_connection,
-                        to_rid,
-                        &mut priority_input_indices,
-                        &mut rr_input_indices,
-                        &mut priority_output_indices,
-                        &mut rr_output_indices,
-                    );
-
-                    let source = GraphConnectionHandle::new(
-                        GraphNode::Router(from_router_id),
-                        edge_spec.router_connection.to_graph_kind(),
-                        from_port_index,
-                    );
-                    let dest = GraphConnectionHandle::new(
-                        GraphNode::Router(to_router_id),
-                        to_connection.to_graph_kind(),
-                        to_port_index,
-                    );
-
-                    // Both routers use passthrough buffers
-                    let from_buffer_id = segment.connection_buffers_mut().allocate_output_stack();
-                    let to_buffer_id = segment.connection_buffers_mut().allocate_input_stack();
-
-                    // Link the buffer IDs back to the router ports
-                    segment.router_arrays_mut().set_port_connection(
-                        from_router_id,
-                        edge_spec.router_connection.to_router_port(),
-                        from_port_index,
-                        from_buffer_id,
-                    );
-                    segment.router_arrays_mut().set_port_connection(
-                        to_router_id,
-                        to_connection.to_router_port(),
-                        to_port_index,
-                        to_buffer_id,
-                    );
-
-                    let from_buf = BufferRef::Buffer(from_buffer_id);
-                    let to_buf = BufferRef::Buffer(to_buffer_id);
-
-                    (source, dest, from_buf, to_buf)
-                } else if edge_spec.router_connection.is_input() {
-                    // Node → Router input
-                    let rid = edge_spec.router_idx;
-                    let router_id = factory_types::RouterId::new(rid as u32, 0);
-                    let port_index = get_port_index(
-                        edge_spec.router_connection,
-                        rid,
-                        &mut priority_input_indices,
-                        &mut rr_input_indices,
-                        &mut priority_output_indices,
-                        &mut rr_output_indices,
-                    );
-
-                    let from_node = edge_spec
-                        .from_node
-                        .expect("RouterEdgeSpec with input connection must have from_node");
-                    let output_idx = edge_spec.from_node_output_idx.unwrap_or(0);
-                    let (source, from_buf) = match from_node {
-                        NodeSpec::Factory(idx) => {
-                            let key = (idx, output_idx);
-                            let buf = if let Some(&id) = factory_output_buffers.get(&key) {
-                                BufferRef::Buffer(id)
-                            } else {
-                                let factory_spec = &self.factories[idx];
-                                let id = segment.connection_buffers_mut().allocate_output_item(
-                                    factory_spec.output_buffer,
-                                    factory_spec.output_stack_size,
-                                    None,
-                                );
-                                factory_output_buffers.insert(key, id);
-                                BufferRef::Buffer(id)
-                            };
-                            (
-                                GraphConnectionHandle::new(
-                                    GraphNode::Factory(FactoryId::new(idx as u32, 0)),
-                                    GraphConnectionKind::Output,
-                                    output_idx,
-                                ),
-                                buf,
-                            )
-                        }
-                        NodeSpec::Storage(idx) => (
-                            GraphConnectionHandle::new(
-                                GraphNode::Storage(StorageId::new(idx as u32, 0)),
-                                GraphConnectionKind::Output,
-                                output_idx,
-                            ),
-                            BufferRef::Storage(StorageId::new(idx as u32, 0)),
-                        ),
-                        NodeSpec::Router(_) => {
-                            panic!("Use router_to_router() for Router source nodes")
-                        }
-                    };
-                    let dest = GraphConnectionHandle::new(
-                        GraphNode::Router(router_id),
-                        edge_spec.router_connection.to_graph_kind(),
-                        port_index,
-                    );
-                    // Router input uses passthrough buffer
-                    let to_buffer_id = segment.connection_buffers_mut().allocate_input_stack();
-
-                    // Link the buffer ID back to the router port
-                    segment.router_arrays_mut().set_port_connection(
-                        router_id,
-                        edge_spec.router_connection.to_router_port(),
-                        port_index,
-                        to_buffer_id,
-                    );
-
-                    let to_buf = BufferRef::Buffer(to_buffer_id);
-
-                    (source, dest, from_buf, to_buf)
-                } else {
-                    // Router output → Node
-                    let rid = edge_spec.router_idx;
-                    let router_id = factory_types::RouterId::new(rid as u32, 0);
-                    let port_index = get_port_index(
-                        edge_spec.router_connection,
-                        rid,
-                        &mut priority_input_indices,
-                        &mut rr_input_indices,
-                        &mut priority_output_indices,
-                        &mut rr_output_indices,
-                    );
-
-                    let to_node = edge_spec
-                        .to_node
-                        .expect("RouterEdgeSpec with output connection must have to_node");
-                    let source = GraphConnectionHandle::new(
-                        GraphNode::Router(router_id),
-                        edge_spec.router_connection.to_graph_kind(),
-                        port_index,
-                    );
-                    // Router output uses passthrough buffer
-                    let from_buffer_id = segment.connection_buffers_mut().allocate_output_stack();
-
-                    // Link the buffer ID back to the router port
-                    segment.router_arrays_mut().set_port_connection(
-                        router_id,
-                        edge_spec.router_connection.to_router_port(),
-                        port_index,
-                        from_buffer_id,
-                    );
-
-                    let from_buf = BufferRef::Buffer(from_buffer_id);
-
-                    // Get input index: explicit or auto-assigned
-                    let input_idx = edge_spec.to_node_input_idx.unwrap_or_else(|| {
-                        let counter = node_input_counters.entry(to_node).or_insert(0);
-                        let idx = *counter;
-                        *counter += 1;
-                        idx
-                    });
-
-                    let (dest, to_buf) = match to_node {
-                        NodeSpec::Factory(idx) => {
-                            let key = (idx, input_idx);
-                            let buf = if let Some(&id) = factory_input_buffers.get(&key) {
-                                BufferRef::Buffer(id)
-                            } else {
-                                let factory_spec = &self.factories[idx];
-                                let id = segment
-                                    .connection_buffers_mut()
-                                    .allocate_input_item(factory_spec.input_buffer, None);
-                                factory_input_buffers.insert(key, id);
-                                BufferRef::Buffer(id)
-                            };
-                            (
-                                GraphConnectionHandle::new(
-                                    GraphNode::Factory(FactoryId::new(idx as u32, 0)),
-                                    GraphConnectionKind::Input,
-                                    input_idx,
-                                ),
-                                buf,
-                            )
-                        }
-                        NodeSpec::Storage(idx) => (
-                            GraphConnectionHandle::new(
-                                GraphNode::Storage(StorageId::new(idx as u32, 0)),
-                                GraphConnectionKind::Input,
-                                input_idx,
-                            ),
-                            BufferRef::Storage(StorageId::new(idx as u32, 0)),
-                        ),
-                        NodeSpec::Router(_) => {
-                            panic!("Use router_to_router() for Router destination nodes")
-                        }
-                    };
-
-                    (source, dest, from_buf, to_buf)
                 };
-
-                // Create and add the GraphEdge
-                let graph_edge =
-                    GraphEdge::new(belt_id, from_handle, to_handle, from_buffer, to_buffer);
-                segment.add_graph_edge(graph_edge);
+                segment
+                    .router_arrays_mut()
+                    .set_port_connection(router_id, port, port_index, buffer_id);
             }
         }
 
-        // Legacy mode has been removed - all routers now use buffer mode.
-        // If you have RouterBuilder specs, migrate them to RouterEdgeSpec.
+        // RouterBuilder is no longer supported - use EdgeSpec with router endpoints.
         if !self.routers.is_empty() {
             panic!(
-                "RouterBuilder (legacy mode) is no longer supported. \
-                 Use RouterEdgeSpec with connect_*_to_router() and connect_router_to_*() methods."
+                "RouterBuilder is no longer supported. \
+                 Use EdgeSpec with Endpoint::Router and high-level patterns like splitter()/merger()."
             );
         }
 
@@ -2596,9 +1918,11 @@ mod tests {
             .storage(100) // Storage 0: source
             .storage(100) // Storage 1: destination 1
             .storage(100) // Storage 2: destination 2
-            .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
-            .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
-            .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+            .splitter(
+                Endpoint::storage(0),
+                0,
+                [Endpoint::storage(1), Endpoint::storage(2)],
+            )
             .build();
 
         // 3 belts (one for each connection) and 1 router
@@ -2629,37 +1953,22 @@ mod tests {
     }
 
     #[test]
-    fn router_edge_spec_node_to_router() {
-        let spec = RouterEdgeSpec::node_to_router(
-            NodeSpec::Factory(0),
-            1,
-            RouterConnectionKind::PriorityInput,
-        );
-        assert!(spec.from_node.is_some());
-        assert!(spec.to_node.is_none());
-        assert_eq!(spec.router_idx, 1);
-        assert_eq!(spec.router_connection, RouterConnectionKind::PriorityInput);
-    }
-
-    #[test]
-    fn router_edge_spec_router_to_node() {
-        let spec =
-            RouterEdgeSpec::router_to_node(0, RouterConnectionKind::RrOutput, NodeSpec::Storage(2));
-        assert!(spec.from_node.is_none());
-        assert!(spec.to_node.is_some());
-        assert_eq!(spec.router_idx, 0);
-        assert_eq!(spec.router_connection, RouterConnectionKind::RrOutput);
-    }
-
-    #[test]
     fn segment_builder_with_router_edges() {
-        // Create a segment using the new router edge methods
+        // Create a segment using the new EdgeSpec API
         // Factory 0 → Router 0 (priority input) → Factory 1
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 1))
             .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 2))
-            .connect_factory_to_router(0, 0, RouterConnectionKind::PriorityInput)
-            .connect_router_to_factory(0, RouterConnectionKind::RrOutput, 1)
+            .edge(EdgeSpec::to_router(
+                Endpoint::factory(0),
+                0,
+                RouterPort::PriorityInput,
+            ))
+            .edge(EdgeSpec::from_router(
+                0,
+                RouterPort::RrOutput,
+                Endpoint::factory(1),
+            ))
             .build();
 
         // Should have 1 router and 2 belts (one for each router edge)
@@ -2670,7 +1979,7 @@ mod tests {
 
     #[test]
     fn segment_builder_multiple_routers() {
-        // Create a chain of 2 routers using router_edge methods
+        // Create a chain of 2 routers using EdgeSpec
         // Factory 0 -> Router 0 -> Storage 0
         // Factory 1 -> Router 1 -> Storage 1
         let segment = SegmentBuilder::new()
@@ -2679,11 +1988,9 @@ mod tests {
             .storage(100)
             .storage(100)
             // Router 0: Factory 0 -> Storage 0
-            .connect_factory_to_router(0, 0, RouterConnectionKind::PriorityInput)
-            .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 0)
+            .splitter(Endpoint::factory(0), 0, [Endpoint::storage(0)])
             // Router 1: Factory 1 -> Storage 1
-            .connect_factory_to_router(1, 1, RouterConnectionKind::RrInput)
-            .connect_router_to_storage(1, RouterConnectionKind::PriorityOutput, 1)
+            .merger([Endpoint::factory(1)], 1, Endpoint::storage(1))
             .build();
 
         // Should have 2 routers and 4 belts (2 per router)
@@ -2705,15 +2012,23 @@ mod tests {
             .storage_with_items(1, 10) // Storage 0: source with 10 items
             .storage(100) // Storage 1: destination
             // Router 0: receives from storage, outputs to router 1
-            .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
-            .connect_routers(
+            .edge(EdgeSpec::to_router(
+                Endpoint::storage(0),
                 0,
-                RouterConnectionKind::RrOutput,
+                RouterPort::PriorityInput,
+            ))
+            .edge(EdgeSpec::router_to_router(
+                0,
+                RouterPort::RrOutput,
                 1,
-                RouterConnectionKind::PriorityInput,
-            )
+                RouterPort::PriorityInput,
+            ))
             // Router 1: receives from router 0, outputs to storage
-            .connect_router_to_storage(1, RouterConnectionKind::RrOutput, 1)
+            .edge(EdgeSpec::from_router(
+                1,
+                RouterPort::RrOutput,
+                Endpoint::storage(1),
+            ))
             .build();
 
         // Should have 2 routers and 3 belts
@@ -2728,24 +2043,6 @@ mod tests {
 
         // Should have 3 graph edges (storage->R0, R0->R1, R1->storage)
         assert_eq!(segment.graph_edges().len(), 3);
-    }
-
-    #[test]
-    fn router_edge_spec_router_to_router() {
-        let spec = RouterEdgeSpec::router_to_router(
-            0,
-            RouterConnectionKind::RrOutput,
-            1,
-            RouterConnectionKind::PriorityInput,
-        );
-        assert!(spec.is_router_to_router());
-        assert_eq!(spec.from_router, Some(0));
-        assert_eq!(spec.router_connection, RouterConnectionKind::RrOutput);
-        assert_eq!(spec.router_idx, 1);
-        assert_eq!(
-            spec.to_router_connection,
-            Some(RouterConnectionKind::PriorityInput)
-        );
     }
 
     // -------------------------------------------------------------------------

@@ -38,22 +38,20 @@
 //!
 //! ## 1:N Splitter
 //! ```
-//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
+//! use factory_core::utils::builders::{Endpoint, SegmentBuilder};
 //!
 //! // Split items from storage 0 to storages 1 and 2 (round-robin)
 //! let segment = SegmentBuilder::new()
 //!     .storage_with_items(1, 100)  // Storage 0: source
 //!     .storage(1000)               // Storage 1: output
 //!     .storage(1000)               // Storage 2: output
-//!     .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
-//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
-//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+//!     .splitter(Endpoint::storage(0), 0, [Endpoint::storage(1), Endpoint::storage(2)])
 //!     .build();
 //! ```
 //!
 //! ## N:1 Merger
 //! ```
-//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
+//! use factory_core::utils::builders::{Endpoint, SegmentBuilder};
 //!
 //! // Merge storages 0, 1, 2 into storage 3
 //! let segment = SegmentBuilder::new()
@@ -61,16 +59,13 @@
 //!     .storage_with_items(2, 100)  // Storage 1
 //!     .storage_with_items(3, 100)  // Storage 2
 //!     .storage(1000)               // Storage 3: output
-//!     .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
-//!     .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
-//!     .connect_storage_to_router(2, 0, RouterConnectionKind::RrInput)
-//!     .connect_router_to_storage(0, RouterConnectionKind::PriorityOutput, 3)
+//!     .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
 //!     .build();
 //! ```
 //!
 //! ## M:N Balancer
 //! ```
-//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
+//! use factory_core::utils::builders::{Endpoint, SegmentBuilder};
 //!
 //! // Balance 2 inputs to 3 outputs
 //! let segment = SegmentBuilder::new()
@@ -79,25 +74,21 @@
 //!     .storage(1000)               // Storage 2
 //!     .storage(1000)               // Storage 3
 //!     .storage(1000)               // Storage 4
-//!     .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
-//!     .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
-//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
-//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 3)
-//!     .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 4)
+//!     .balancer((0..2).map(Endpoint::storage), 0, (2..5).map(Endpoint::storage))
 //!     .build();
 //! ```
 //!
 //! ## Router Chain (Manifold)
 //! ```
-//! use factory_core::utils::builders::{SegmentBuilder, RouterConnectionKind};
+//! use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPort, SegmentBuilder};
 //!
 //! // Chain routers: Storage -> R0 -> R1 -> Storage
 //! let segment = SegmentBuilder::new()
 //!     .storage_with_items(1, 100)  // Storage 0: source
 //!     .storage(1000)               // Storage 1: output
-//!     .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
-//!     .connect_routers(0, RouterConnectionKind::PriorityOutput, 1, RouterConnectionKind::PriorityInput)
-//!     .connect_router_to_storage(1, RouterConnectionKind::PriorityOutput, 1)
+//!     .edge(EdgeSpec::to_router(Endpoint::storage(0), 0, RouterPort::PriorityInput))
+//!     .edge(EdgeSpec::router_to_router(0, RouterPort::PriorityOutput, 1, RouterPort::PriorityInput))
+//!     .edge(EdgeSpec::from_router(1, RouterPort::PriorityOutput, Endpoint::storage(1)))
 //!     .build();
 //! ```
 //!

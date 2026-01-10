@@ -1,8 +1,5 @@
 //! Integration tests for router configurations.
 //!
-//! Note: Uses deprecated router APIs for backwards compatibility testing.
-#![allow(deprecated)]
-//!
 //! Tests various router topologies:
 //! - 1:N split (splitter)
 //! - N:1 merge (merger)
@@ -12,10 +9,11 @@
 //!
 //! # Router Edge Configuration
 //!
-//! Router-connected belts are configured using `RouterEdgeSpec` via the `SegmentBuilder`:
-//! - `connect_storage_to_router()` - creates a belt from storage to router input
-//! - `connect_router_to_storage()` - creates a belt from router output to storage
-//! - `connect_routers()` - creates a belt between two routers (for manifolds)
+//! Router-connected belts are configured using `EdgeSpec` via the `SegmentBuilder`:
+//! - `splitter(source, router, dests)` - 1:N split pattern
+//! - `merger(sources, router, dest)` - N:1 merge pattern
+//! - `balancer(sources, router, dests)` - M:N round-robin pattern
+//! - `edge(EdgeSpec::router_to_router(...))` - router-to-router chains (manifolds)
 //!
 //! The builder automatically:
 //! - Creates belts for each router connection
@@ -24,7 +22,7 @@
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
 use factory_core::logistics::{Belt, Stack, Storage};
-use factory_core::utils::builders::{RouterConnectionKind, SegmentBuilder};
+use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPort, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
 
 // Test item types
@@ -57,9 +55,11 @@ fn test_1_to_n_split() {
         .storage(STORAGE_CAPACITY) // Storage 1: Output 1
         .storage(STORAGE_CAPACITY) // Storage 2: Output 2
         // Router 0: Storage0 -> Router (priority input) -> Storage1, Storage2 (RR outputs)
-        .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
-        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
-        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
+        .splitter(
+            Endpoint::storage(0),
+            0,
+            [Endpoint::storage(1), Endpoint::storage(2)],
+        )
         .build();
 
     // Verify buffer model is being used
@@ -96,10 +96,7 @@ fn test_n_to_1_merge() {
         .storage_with_items(ITEM_C, 12) // Storage 2
         .storage(STORAGE_CAPACITY) // Storage 3: Output
         // Router 0: Storage0,1,2 (RR inputs) -> Storage3 (priority output)
-        .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
-        .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
-        .connect_storage_to_router(2, 0, RouterConnectionKind::RrInput)
-        .connect_router_to_storage(0, RouterConnectionKind::PriorityOutput, 3)
+        .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
         .build();
 
     // Wake the router to start processing
@@ -134,11 +131,11 @@ fn test_m_to_n_round_robin() {
         .storage(STORAGE_CAPACITY) // Storage 3: Output 1
         .storage(STORAGE_CAPACITY) // Storage 4: Output 2
         // Router 0: Storage0,1 (RR inputs) -> Storage2,3,4 (RR outputs)
-        .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
-        .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
-        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 2)
-        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 3)
-        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 4)
+        .balancer(
+            (0..2).map(Endpoint::storage),
+            0,
+            (2..5).map(Endpoint::storage),
+        )
         .build();
 
     // Wake the router to start processing
@@ -186,33 +183,57 @@ fn test_manifold_split() {
         .storage(STORAGE_CAPACITY) // S4
         .storage(STORAGE_CAPACITY) // S5
         // R0: S0 -> (R1, S1) - RR split
-        .connect_storage_to_router(0, 0, RouterConnectionKind::PriorityInput)
-        .connect_router_to_storage(0, RouterConnectionKind::RrOutput, 1)
-        .connect_routers(
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(0),
             0,
-            RouterConnectionKind::RrOutput,
+            RouterPort::PriorityInput,
+        ))
+        .edge(EdgeSpec::from_router(
+            0,
+            RouterPort::RrOutput,
+            Endpoint::storage(1),
+        ))
+        .edge(EdgeSpec::router_to_router(
+            0,
+            RouterPort::RrOutput,
             1,
-            RouterConnectionKind::PriorityInput,
-        )
+            RouterPort::PriorityInput,
+        ))
         // R1: R0 -> (R2, S2) - RR split
-        .connect_router_to_storage(1, RouterConnectionKind::RrOutput, 2)
-        .connect_routers(
+        .edge(EdgeSpec::from_router(
             1,
-            RouterConnectionKind::RrOutput,
+            RouterPort::RrOutput,
+            Endpoint::storage(2),
+        ))
+        .edge(EdgeSpec::router_to_router(
+            1,
+            RouterPort::RrOutput,
             2,
-            RouterConnectionKind::PriorityInput,
-        )
+            RouterPort::PriorityInput,
+        ))
         // R2: R1 -> (R3, S3) - RR split
-        .connect_router_to_storage(2, RouterConnectionKind::RrOutput, 3)
-        .connect_routers(
+        .edge(EdgeSpec::from_router(
             2,
-            RouterConnectionKind::RrOutput,
+            RouterPort::RrOutput,
+            Endpoint::storage(3),
+        ))
+        .edge(EdgeSpec::router_to_router(
+            2,
+            RouterPort::RrOutput,
             3,
-            RouterConnectionKind::PriorityInput,
-        )
+            RouterPort::PriorityInput,
+        ))
         // R3: R2 -> (S4, S5) - RR split
-        .connect_router_to_storage(3, RouterConnectionKind::RrOutput, 4)
-        .connect_router_to_storage(3, RouterConnectionKind::RrOutput, 5)
+        .edge(EdgeSpec::from_router(
+            3,
+            RouterPort::RrOutput,
+            Endpoint::storage(4),
+        ))
+        .edge(EdgeSpec::from_router(
+            3,
+            RouterPort::RrOutput,
+            Endpoint::storage(5),
+        ))
         .build();
 
     // Wake all routers
@@ -264,25 +285,45 @@ fn test_manifold_merge() {
         .storage_with_items(ITEM_B, 10) // S3
         .storage(STORAGE_CAPACITY) // S4: output
         // R0: S0, S1 -> R2
-        .connect_storage_to_router(0, 0, RouterConnectionKind::RrInput)
-        .connect_storage_to_router(1, 0, RouterConnectionKind::RrInput)
-        .connect_routers(
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(0),
             0,
-            RouterConnectionKind::PriorityOutput,
+            RouterPort::RrInput,
+        ))
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(1),
+            0,
+            RouterPort::RrInput,
+        ))
+        .edge(EdgeSpec::router_to_router(
+            0,
+            RouterPort::PriorityOutput,
             2,
-            RouterConnectionKind::RrInput,
-        )
+            RouterPort::RrInput,
+        ))
         // R1: S2, S3 -> R2
-        .connect_storage_to_router(2, 1, RouterConnectionKind::RrInput)
-        .connect_storage_to_router(3, 1, RouterConnectionKind::RrInput)
-        .connect_routers(
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(2),
             1,
-            RouterConnectionKind::PriorityOutput,
+            RouterPort::RrInput,
+        ))
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(3),
+            1,
+            RouterPort::RrInput,
+        ))
+        .edge(EdgeSpec::router_to_router(
+            1,
+            RouterPort::PriorityOutput,
             2,
-            RouterConnectionKind::RrInput,
-        )
+            RouterPort::RrInput,
+        ))
         // R2 -> S4
-        .connect_router_to_storage(2, RouterConnectionKind::PriorityOutput, 4)
+        .edge(EdgeSpec::from_router(
+            2,
+            RouterPort::PriorityOutput,
+            Endpoint::storage(4),
+        ))
         .build();
 
     // Wake all routers

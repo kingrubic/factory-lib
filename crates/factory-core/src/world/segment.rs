@@ -106,10 +106,10 @@ pub struct Segment {
     pub(super) station_slot_output_belts: HashMap<(GlobalStationId, StationSlotId), Vec<BeltId>>,
 
     // === Router Belt Endpoint Overrides ===
-    /// Explicit source nodes for router input belts (from RouterEdgeSpec).
+    /// Explicit source nodes for router input belts (from router EdgeSpecs).
     /// Used when belts don't appear in regular edges.
     router_belt_sources: HashMap<BeltId, GraphNode>,
-    /// Explicit destination nodes for router output belts (from RouterEdgeSpec).
+    /// Explicit destination nodes for router output belts (from router EdgeSpecs).
     /// Used when belts don't appear in regular edges.
     router_belt_destinations: HashMap<BeltId, GraphNode>,
 
@@ -259,7 +259,7 @@ impl Segment {
 
     /// Sets explicit source/destination nodes for router belts.
     ///
-    /// This is used for belts created via RouterEdgeSpec where the non-router
+    /// This is used for belts created via router EdgeSpecs where the non-router
     /// endpoint is known at build time but not discoverable from regular edges.
     /// After setting, triggers a rebuild of graph edges and execution order.
     pub fn set_router_belt_endpoints(
