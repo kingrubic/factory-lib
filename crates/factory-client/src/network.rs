@@ -14,7 +14,7 @@ use std::sync::Arc;
 use factory_protocol::{
     ClientHello, ClientTickAck, DroneFlightSchedule, PROTOCOL_VERSION, ServerWelcome,
 };
-use factory_types::{PowerNetworkId, SegmentId, Ticks};
+use factory_types::{SegmentId, Ticks};
 use quinn::{ClientConfig, Connection, Endpoint};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
@@ -311,16 +311,6 @@ async fn receive_ticks(connection: Connection, tick_tx: mpsc::Sender<TickData>) 
                         {
                             let tick_data = TickData {
                                 tick: archived.tick.to_native(),
-                                power_satisfactions: archived
-                                    .shared_power_satisfactions
-                                    .iter()
-                                    .map(|tuple| {
-                                        (
-                                            PowerNetworkId(tuple.0.0.to_native() as usize),
-                                            tuple.1.to_native(),
-                                        )
-                                    })
-                                    .collect(),
                                 incoming_flights: archived
                                     .incoming_drone_flights
                                     .iter()

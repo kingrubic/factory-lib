@@ -14,7 +14,7 @@ use factory_core::world::World;
 use factory_protocol::{
     ClientHello, ClientTickAck, DroneFlightSchedule, ServerTick, ServerWelcome,
 };
-use factory_types::{PowerNetworkId, SegmentId, Ticks};
+use factory_types::{SegmentId, Ticks};
 use quinn::{Connection, Endpoint, ServerConfig};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -27,8 +27,6 @@ pub(crate) struct ClientState {
     pub connection: Connection,
     /// Segments this client is responsible for simulating.
     pub assigned_segments: Vec<SegmentId>,
-    /// Power networks that are shared with other clients.
-    pub shared_power_networks: Vec<PowerNetworkId>,
     /// Whether the client has acknowledged the current tick.
     pub tick_acked: bool,
 }
@@ -175,9 +173,6 @@ impl ServerServices {
         // Compute the connected segment graph for this client
         let assigned_segments = self.compute_segment_graph(hello.requested_home_segment, world);
 
-        // Identify shared power networks
-        let shared_power_networks = self.compute_shared_power_networks(&assigned_segments, world);
-
         // Send welcome message
         let welcome = ServerWelcome {
             assigned_segments: assigned_segments.clone(),
@@ -191,7 +186,6 @@ impl ServerServices {
             ClientState {
                 connection,
                 assigned_segments,
-                shared_power_networks,
                 tick_acked: true, // Ready for first tick
             },
         );
@@ -252,26 +246,18 @@ impl ServerServices {
         client_id: ClientId,
         client: &ClientState,
         tick: Ticks,
-        world: &World,
+        _world: &World,
     ) -> Result<(), ServerError> {
-        // Gather power satisfactions for shared networks
-        let shared_power_satisfactions: Vec<_> = client
-            .shared_power_networks
-            .iter()
-            .map(|&net_id| (net_id, world.power_satisfaction(net_id)))
-            .collect();
-
         // TODO: Gather cross-segment drone flights
         let incoming_drone_flights: Vec<DroneFlightSchedule> = Vec::new();
 
         let tick_msg = ServerTick {
             tick,
-            shared_power_satisfactions,
             incoming_drone_flights,
         };
 
         self.send_server_tick(&client.connection, &tick_msg).await?;
-        debug!("Sent tick {} to client {:?}", tick, client_id);
+        debug!("Sent tick {} to client {:?}", tick_msg.tick, client_id);
         Ok(())
     }
 
@@ -280,17 +266,6 @@ impl ServerServices {
         // For now, just return the home segment
         // TODO: Use SegmentDependencyGraph to find all connected segments
         vec![home_segment]
-    }
-
-    /// Computes which power networks are shared between client segments.
-    fn compute_shared_power_networks(
-        &self,
-        _segments: &[SegmentId],
-        _world: &World,
-    ) -> Vec<PowerNetworkId> {
-        // TODO: Analyze which power networks have consumers/generators
-        // in segments outside this client's graph
-        Vec::new()
     }
 
     /// Sends a welcome message to a client.

@@ -13,10 +13,10 @@ use factory_types::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
-use tracing::info_span;
+use tracing::{info_span, trace_span};
 
 use super::drone_coord::NetworkOutputs;
-use super::segment::Segment;
+use super::segment::{Segment, WokenEntities};
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
 
@@ -460,7 +460,9 @@ impl World {
     ///    - Segments: drain incoming, run components, generate requests
     ///    - Drone Networks: process pending requests, advance flights
     /// 3. Sync barrier: swap outgoing -> pending queues
-    pub fn run(&mut self) {
+    ///
+    /// Returns the woken entities for each segment, for client cache synchronization.
+    pub fn run(&mut self) -> HashMap<SegmentId, WokenEntities> {
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // =====================================================================
@@ -493,7 +495,8 @@ impl World {
         //   - Station slots are NOT in segment execution_order; drone IPC uses queues
         //
         // =====================================================================
-        let outputs = self.run_phase2_parallel();
+        let results = Arc::new(Mutex::new(HashMap::new()));
+        let outputs = self.run_phase2_parallel(&results);
 
         // =====================================================================
         // PHASE 3: Sync Barrier
@@ -501,6 +504,12 @@ impl World {
         self.sync_drone_queues(outputs);
 
         self.current_tick = self.current_tick.wrapping_add(1);
+
+        let _span = trace_span!("woken_results_extract").entered();
+        Arc::try_unwrap(results)
+            .expect("results should have single owner")
+            .into_inner()
+            .unwrap()
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -518,7 +527,12 @@ impl World {
     /// handled separately: segments drain incoming queues before running, and
     /// generate outgoing requests after running. The actual flight processing
     /// happens in the drone network phase.
-    fn run_phase2_parallel(&mut self) -> NetworkOutputs {
+    ///
+    /// Woken entities from segment execution are collected into `results`.
+    fn run_phase2_parallel(
+        &mut self,
+        results: &Arc<Mutex<HashMap<SegmentId, WokenEntities>>>,
+    ) -> NetworkOutputs {
         let _span = info_span!("phase2_parallel").entered();
 
         // Pre-extract pending messages before parallel execution
@@ -562,7 +576,7 @@ impl World {
         drone_network_span.exit();
 
         // Run segment phase (this uses the pool internally for wave parallelism)
-        self.run_segments_phase_parallel(&satisfactions, &power_delivered);
+        self.run_segments_phase_parallel(&satisfactions, &power_delivered, results);
 
         // Return the drone network results
         Arc::try_unwrap(drone_result)
@@ -574,7 +588,14 @@ impl World {
     }
 
     /// Runs the segment phase with parallel wave execution.
-    fn run_segments_phase_parallel(&mut self, satisfactions: &[u64], power_delivered: &[u64]) {
+    ///
+    /// Results are collected into `results` for each segment that runs.
+    fn run_segments_phase_parallel(
+        &mut self,
+        satisfactions: &[u64],
+        power_delivered: &[u64],
+        results: &Arc<Mutex<HashMap<SegmentId, WokenEntities>>>,
+    ) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
         // 1. Drain incoming messages from drone networks
@@ -597,7 +618,7 @@ impl World {
 
             // Run segments in wave using parallel execution
             if self.is_parallel() && wave.len() > 1 {
-                self.run_wave_with_pool(&wave, satisfactions, power_delivered);
+                self.run_wave_with_pool(&wave, satisfactions, power_delivered, results);
             } else {
                 // Lock all networks for read access during segment execution
                 let network_guards: Vec<_> = self
@@ -611,12 +632,15 @@ impl World {
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id) {
                         let mut segment = segment_arc.lock().unwrap();
-                        Self::prepare_and_run_segment(
+                        let woken = Self::prepare_and_run_segment(
                             &mut segment,
                             satisfactions,
                             power_delivered,
                             &network_refs,
                         );
+                        let _span =
+                            trace_span!("woken_results_insert", segment_id = seg_id.0).entered();
+                        results.lock().unwrap().insert(*seg_id, woken);
                     }
                 }
             }
@@ -638,24 +662,29 @@ impl World {
     /// Each job takes read locks on all power networks for atomic fuel capacity
     /// updates. Since these are read locks, multiple segments can access the
     /// same network concurrently for atomic operations.
+    ///
+    /// Results are collected into `results` for each segment that runs.
     fn run_wave_with_pool(
         &self,
         wave: &[SegmentId],
         satisfactions: &[u64],
         power_delivered: &[u64],
+        results: &Arc<Mutex<HashMap<SegmentId, WokenEntities>>>,
     ) {
-        let satisfactions = satisfactions.to_vec();
-        let power_delivered = power_delivered.to_vec();
+        // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
+        let satisfactions: Arc<[u64]> = satisfactions.into();
+        let power_delivered: Arc<[u64]> = power_delivered.into();
         // Collect network Arcs for parallel access
         let networks: Vec<_> = self.power_networks.values().cloned().collect();
 
         let jobs: Vec<_> = wave
             .iter()
-            .filter_map(|seg_id| self.segments.get(seg_id).cloned())
-            .map(|segment_arc| {
-                let satisfactions = satisfactions.clone();
-                let power_delivered = power_delivered.clone();
+            .filter_map(|seg_id| self.segments.get(seg_id).map(|arc| (*seg_id, arc.clone())))
+            .map(|(seg_id, segment_arc)| {
+                let satisfactions = Arc::clone(&satisfactions);
+                let power_delivered = Arc::clone(&power_delivered);
                 let networks = networks.clone();
+                let results = Arc::clone(results);
                 move || {
                     // Each job takes read locks on all networks
                     let network_guards: Vec<_> =
@@ -664,12 +693,15 @@ impl World {
                         network_guards.iter().map(|g| &**g).collect();
 
                     let mut segment = segment_arc.lock().unwrap();
-                    Self::prepare_and_run_segment(
+                    let woken = Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
                     );
+                    let _span =
+                        trace_span!("woken_results_insert", segment_id = seg_id.0).entered();
+                    results.lock().unwrap().insert(seg_id, woken);
                 }
             })
             .collect();
@@ -691,7 +723,7 @@ impl World {
         satisfactions: &[u64],
         power_delivered: &[u64],
         networks: &[&PowerNetwork],
-    ) {
+    ) -> WokenEntities {
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
 
@@ -703,7 +735,7 @@ impl World {
             segment.wake_station(station_id);
         }
 
-        segment.run(networks);
+        segment.run(networks)
     }
 
     // transfer_cross_segment_items and collect_cross_segment_outputs are in cross_segment.rs

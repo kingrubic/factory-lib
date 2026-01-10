@@ -19,16 +19,11 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Per-tick synchronization message from server to client.
 ///
 /// Contains only data the client cannot compute locally:
-/// - Power satisfaction for shared networks (networks spanning multiple clients)
 /// - Cross-segment drone flights entering the client's segment graph
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick.
     pub tick: Ticks,
-    /// Power satisfaction ratios for shared networks (network_id, satisfaction_scaled).
-    /// Satisfaction is scaled by POWER_SCALE (1 << 16) for fixed-point precision.
-    /// Only includes networks that span multiple client segment graphs.
-    pub shared_power_satisfactions: Vec<(PowerNetworkId, u64)>,
     /// Cross-segment drone flights that will interact with client's segments.
     /// Only includes flights originating from other clients' segments.
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
@@ -172,7 +167,6 @@ mod tests {
     fn server_tick_serialization_roundtrip() {
         let tick = ServerTick {
             tick: 100,
-            shared_power_satisfactions: vec![(PowerNetworkId(0), 65536)],
             incoming_drone_flights: vec![],
         };
 
@@ -180,7 +174,7 @@ mod tests {
         let archived = rkyv::access::<ArchivedServerTick, rkyv::rancor::Error>(&bytes).unwrap();
 
         assert_eq!(archived.tick, 100);
-        assert_eq!(archived.shared_power_satisfactions.len(), 1);
+        assert!(archived.incoming_drone_flights.is_empty());
     }
 
     #[test]
