@@ -769,9 +769,15 @@ impl Segment {
                         // Deposit items directly to storage using push()
                         // push() returns overflow count (items that didn't fit)
                         let storage = &mut self.storages[output.storage.idx()];
-                        let _overflow = storage.push(output.item_type, output.quantity as u16);
-                        // If storage overflows, items are lost in compiled mode
-                        // TODO: Consider triggering decompile on overflow
+                        let overflow = storage.push(output.item_type, output.quantity as u16);
+                        if overflow > 0 {
+                            // Storage is full - decompile to allow proper backpressure handling
+                            return Err(super::compiled_state::DecompileReason::StorageOverflow {
+                                factory: fid,
+                                storage: output.storage,
+                                item_type: output.item_type,
+                            });
+                        }
                     }
                 }
 

@@ -171,6 +171,16 @@ pub enum DecompileReason {
 
     /// User or API explicitly requested decompilation.
     UserRequested,
+
+    /// Storage overflowed when trying to deposit factory output.
+    StorageOverflow {
+        /// The factory that produced the items.
+        factory: FactoryId,
+        /// The storage that overflowed.
+        storage: StorageId,
+        /// The item type that couldn't be stored.
+        item_type: ItemType,
+    },
 }
 
 impl std::fmt::Display for DecompileReason {
@@ -193,6 +203,17 @@ impl std::fmt::Display for DecompileReason {
             DecompileReason::NoPower => write!(f, "Power network satisfaction dropped to zero"),
             DecompileReason::TopologyChanged => write!(f, "Segment topology changed"),
             DecompileReason::UserRequested => write!(f, "Decompilation requested by user"),
+            DecompileReason::StorageOverflow {
+                factory,
+                storage,
+                item_type,
+            } => {
+                write!(
+                    f,
+                    "Storage {:?} overflowed for factory {:?} output item type {}",
+                    storage, factory, item_type
+                )
+            }
         }
     }
 }
