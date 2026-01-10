@@ -1,4 +1,4 @@
-//! Diamond Pipeline Example
+//! Simple Pipeline Example
 //!
 //! Demonstrates a factory network with:
 //! - Source → Splitter Router → 4 Transformers → Merger Router → Sink
@@ -6,7 +6,7 @@
 //! - Configurable client refresh rate using RenderTick interpolation
 //! - Variable belt speeds to maintain 1-slot gaps everywhere
 //!
-//! Run with: `cargo run --example diamond_pipeline`
+//! Run with: `cargo run --example simple_pipeline`
 
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ const ITEM_B: u16 = 2; // Processed output
 // Note: Using default belt lengths (ITEM_SIZE) via splitter/merger patterns.
 // For custom belt speeds, use EdgeSpec::to_router/from_router with .with_belt().
 
-/// Builds the diamond pipeline segment.
+/// Builds the simple pipeline segment. Currently a single stage fan-out/fan-in.
 ///
 /// Layout:
 /// ```text
@@ -92,7 +92,7 @@ fn main() {
     let mut last_stats = start;
     let mut tick_count: u64 = 0;
 
-    println!("Diamond Pipeline Example");
+    println!("Single stage fan out fan in pipeline example");
     println!("========================");
     println!("Tick rate: {} Hz", TICK_RATE);
     println!("Source: 1 item A per second");
