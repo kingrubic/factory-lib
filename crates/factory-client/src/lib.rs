@@ -28,7 +28,6 @@
 mod belt_cache;
 mod entity_cache;
 mod factory_cache;
-mod modes;
 mod network;
 mod render_tick;
 mod services;
@@ -36,7 +35,6 @@ mod services;
 pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
 pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
-pub use modes::SinglePlayerGame;
 pub use network::NetworkConnection;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
@@ -223,9 +221,24 @@ impl Client {
         network.wait_for_tick().await
     }
 
-    /// Runs local simulation for one tick.
+    /// Runs one tick in offline mode.
+    ///
+    /// Use this for single-player/offline gameplay. Synthesizes TickData internally.
+    /// For networked mode, use the `run_tick()`/`wait_for_tick()` protocol instead.
+    ///
+    /// Belt and factory caches are automatically synced for woken entities.
+    pub fn tick(&mut self) -> HashMap<SegmentId, WokenEntities> {
+        let tick_data = TickData {
+            tick: self.world.current_tick(),
+            incoming_flights: vec![],
+        };
+        self.run_tick(&tick_data).unwrap_or_default()
+    }
+
+    /// Runs local simulation for one tick with server-provided tick data.
     ///
     /// Advances all segments via `world.run()` and returns woken entities for cache sync.
+    /// Use this in networked mode after receiving tick data from `wait_for_tick()`.
     ///
     /// Belt and factory caches are automatically synced for woken entities.
     pub fn run_tick(
@@ -383,6 +396,21 @@ impl std::error::Error for ClientError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::production::FactoryArrays;
+    use factory_core::world::segment::Segment;
+
+    /// Creates an empty segment for testing.
+    fn empty_segment() -> Segment {
+        Segment::new(
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![],
+            ConnectionBufferArrays::new(),
+            vec![],
+        )
+    }
 
     #[test]
     fn client_creation() {
@@ -409,5 +437,32 @@ mod tests {
 
         assert_eq!(tick_data.tick, 100);
         assert!(tick_data.incoming_flights.is_empty());
+    }
+
+    #[test]
+    fn offline_client_creation() {
+        let client = Client::new_offline();
+        assert_eq!(client.current_tick(), 0);
+    }
+
+    #[test]
+    fn offline_client_add_segment_and_tick() {
+        let mut client = Client::new_offline();
+        let segment = empty_segment();
+        let segment_id = SegmentId(0);
+
+        client.add_segment(segment_id, segment);
+
+        // Run a tick
+        let woken = client.tick();
+        assert_eq!(woken.len(), 1);
+        assert!(woken.contains_key(&segment_id));
+    }
+
+    #[test]
+    fn offline_client_services_accessible() {
+        let client = Client::new_offline();
+        assert_eq!(client.services().belt_cache_count(), 0);
+        assert_eq!(client.services().factory_cache_count(), 0);
     }
 }

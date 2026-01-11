@@ -1,6 +1,6 @@
-//! Integration tests for game modes.
+//! Integration tests for offline client mode.
 
-use factory_client::{RenderTick, SinglePlayerGame};
+use factory_client::{Client, RenderTick};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -20,87 +20,88 @@ fn empty_segment() -> Segment {
 }
 
 #[test]
-fn single_player_runs_offline() {
-    let mut game = SinglePlayerGame::empty();
+fn offline_client_runs_ticks() {
+    let mut client = Client::new_offline();
 
     // Add a segment
-    game.add_segment(SegmentId(0), empty_segment());
+    client.add_segment(SegmentId(0), empty_segment());
 
     // Run 100 ticks without any networking
     for i in 0..100 {
-        let woken = game.tick();
+        let woken = client.tick();
 
         // Should have one segment's woken entities
         assert_eq!(woken.len(), 1);
-        assert_eq!(woken[0].0, SegmentId(0));
+        assert!(woken.contains_key(&SegmentId(0)));
 
         // Verify tick progression via segment
-        let segment = game.segment(SegmentId(0)).unwrap();
+        let segment = client.segment(SegmentId(0)).unwrap();
         let segment_lock = segment.lock().unwrap();
         assert_eq!(segment_lock.current_tick(), i + 1);
     }
 }
 
 #[test]
-fn single_player_multiple_segments() {
-    let mut game = SinglePlayerGame::empty();
+fn offline_client_multiple_segments() {
+    let mut client = Client::new_offline();
 
     // Add multiple segments
-    game.add_segment(SegmentId(0), empty_segment());
-    game.add_segment(SegmentId(1), empty_segment());
-    game.add_segment(SegmentId(2), empty_segment());
+    client.add_segment(SegmentId(0), empty_segment());
+    client.add_segment(SegmentId(1), empty_segment());
+    client.add_segment(SegmentId(2), empty_segment());
 
-    assert_eq!(game.segment_ids().len(), 3);
+    assert_eq!(client.world().segment_count(), 3);
 
     // Run a tick
-    let woken = game.tick();
+    let woken = client.tick();
 
     // Should have woken entities for all segments
     assert_eq!(woken.len(), 3);
 }
 
 #[test]
-fn single_player_services_integration() {
-    let mut game = SinglePlayerGame::empty();
+fn offline_client_services_integration() {
+    let mut client = Client::new_offline();
 
     // Add a segment
     let segment_id = SegmentId(42);
-    game.add_segment(segment_id, empty_segment());
+    client.add_segment(segment_id, empty_segment());
 
     // Initially no caches
-    assert_eq!(game.services().belt_cache_count(), 0);
-    assert_eq!(game.services().factory_cache_count(), 0);
+    assert_eq!(client.services().belt_cache_count(), 0);
+    assert_eq!(client.services().factory_cache_count(), 0);
 
-    // Run a tick - belt cache is created during sync_woken_belts
-    game.tick();
+    // Run a tick - belt cache is created during sync_woken
+    client.tick();
 
     // Belt cache now exists (created during tick even if empty)
-    assert_eq!(game.services().belt_cache_count(), 1);
-    assert!(game.services().belt_cache(segment_id).is_some());
+    assert_eq!(client.services().belt_cache_count(), 1);
+    assert!(client.services().belt_cache(segment_id).is_some());
 
     // Manually create factory cache
-    game.services_mut().set_observed_factories(segment_id, &[]);
-    assert_eq!(game.services().factory_cache_count(), 1);
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[]);
+    assert_eq!(client.services().factory_cache_count(), 1);
 }
 
 #[test]
-fn single_player_world_access() {
-    let mut game = SinglePlayerGame::empty();
+fn offline_client_world_access() {
+    let mut client = Client::new_offline();
 
-    // Add segment via game
-    game.add_segment(SegmentId(0), empty_segment());
+    // Add segment via client
+    client.add_segment(SegmentId(0), empty_segment());
 
     // Access world directly
-    assert_eq!(game.world().segment_count(), 1);
+    assert_eq!(client.world().segment_count(), 1);
 
     // Mutate world directly
-    game.world_mut()
+    client
+        .world_mut()
         .insert_segment(SegmentId(1), empty_segment())
         .unwrap();
 
-    // Note: segment_ids() was populated at creation time, so new segment
-    // added via world_mut() won't be tracked by the game's segment_ids
-    assert_eq!(game.world().segment_count(), 2);
+    assert_eq!(client.world().segment_count(), 2);
 }
 
 /// Tests that items produced by a factory appear on the belt and can be observed
@@ -145,15 +146,15 @@ fn belt_observation_sees_items_moving() {
     assert_eq!(segment.belts().len(), 1, "should have 1 belt");
     assert_eq!(segment.storages().len(), 1, "should have 1 storage");
 
-    let mut game = SinglePlayerGame::empty();
+    let mut client = Client::new_offline();
     let segment_id = SegmentId(0);
-    game.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment);
 
     let belt_id = BeltId::new(0, 0);
 
     // Helper to get current belt display (interpolated cache state)
-    let get_display = |game: &mut SinglePlayerGame, tick: u64| -> String {
-        let belt_cache = game.services_mut().belt_cache_mut(segment_id).unwrap();
+    let get_display = |client: &mut Client, tick: u64| -> String {
+        let belt_cache = client.services_mut().belt_cache_mut(segment_id).unwrap();
         let state = belt_cache.get_mut(belt_id).unwrap();
         state.distances(RenderTick::at_tick(tick));
         state.to_string()
@@ -161,9 +162,9 @@ fn belt_observation_sees_items_moving() {
 
     // Tick 1-4: Factory is producing, belt is empty
     for tick in 1..=4 {
-        game.tick();
+        client.tick();
         assert_eq!(
-            get_display(&mut game, tick),
+            get_display(&mut client, tick),
             "F<[ _ _ _ _ _ ]",
             "tick {}: belt should be empty while factory produces first item",
             tick
@@ -171,65 +172,65 @@ fn belt_observation_sees_items_moving() {
     }
 
     // Tick 5: First item enters belt at the BACK (rightmost slot)
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 5),
+        get_display(&mut client, 5),
         "F<[ _ _ _ _ + ]",
         "tick 5: first item should enter at BACK of belt"
     );
 
     // Tick 6-7: Item moves toward front (interpolated by cache)
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 6),
+        get_display(&mut client, 6),
         "F<[ _ _ _ + _ ]",
         "tick 6: item should move toward front (interpolated)"
     );
 
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 7),
+        get_display(&mut client, 7),
         "F<[ _ _ + _ _ ]",
         "tick 7: item continues toward front (interpolated)"
     );
 
     // Tick 8: Belt wakes (new item arriving), second item enters at back
     // First item has advanced to slot 1, second enters at slot 4 (back)
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 8),
+        get_display(&mut client, 8),
         "F<[ _ + _ _ + ]",
         "tick 8: first at slot 1, second enters at back"
     );
 
     // Tick 9: First item reaches front and is immediately delivered to storage
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 9),
+        get_display(&mut client, 9),
         "F<[ _ _ _ + _ ]",
         "tick 9: first delivered, second at slot 3"
     );
 
     // Tick 10: Second item advances toward front
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 10),
+        get_display(&mut client, 10),
         "F<[ _ _ + _ _ ]",
         "tick 10: second at slot 2"
     );
 
     // Tick 11: Second item continues toward front, third item enters at back
     // Factory produced at ticks 3, 6, 9, so item 3 enters now
-    game.tick();
+    client.tick();
     assert_eq!(
-        get_display(&mut game, 11),
+        get_display(&mut client, 11),
         "F<[ _ + _ _ + ]",
         "tick 11: second at slot 1, third enters at back"
     );
 
     // Verify storage received first item (second still on belt at slot 1)
     let storage_count = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
@@ -241,13 +242,13 @@ fn belt_observation_sees_items_moving() {
 
     // Run more ticks to see the cycle repeat
     for tick in 12..=20 {
-        game.tick();
-        let _display = get_display(&mut game, tick);
+        client.tick();
+        let _display = get_display(&mut client, tick);
     }
 
     // Verify more items delivered
     let final_storage_count = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
@@ -289,9 +290,9 @@ fn belt_observation_shows_backup_when_full() {
         )
         .build();
 
-    let mut game = SinglePlayerGame::empty();
+    let mut client = Client::new_offline();
     let segment_id = SegmentId(0);
-    game.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment);
 
     let belt_id = BeltId::new(0, 0);
 
@@ -300,12 +301,12 @@ fn belt_observation_shows_backup_when_full() {
     // Storage holds 2, belt holds 5, so items back up
     let ticks_to_run = 40;
     for _ in 0..ticks_to_run {
-        game.tick();
+        client.tick();
     }
 
     // Verify storage filled up
     let storage_count = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -313,7 +314,7 @@ fn belt_observation_shows_backup_when_full() {
 
     // Check belt directly for backup
     let (belt_item_count, empty_space_front) = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         let belt = &segment.belts()[0];
         (belt.item_count(), belt.empty_space_front())
@@ -334,7 +335,7 @@ fn belt_observation_shows_backup_when_full() {
 
     // Check belt cache reflects the backup using new SoA API
     // Items with multiplicity > 1 are expanded into individual entries
-    let belt_cache = game
+    let belt_cache = client
         .services_mut()
         .belt_cache_mut(segment_id)
         .expect("belt cache exists");
@@ -434,9 +435,9 @@ fn factory_stalls_when_belt_backed_up() {
         )
         .build();
 
-    let mut game = SinglePlayerGame::empty();
+    let mut client = Client::new_offline();
     let segment_id = SegmentId(0);
-    game.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment);
 
     let belt_id = BeltId::new(0, 0);
 
@@ -444,12 +445,12 @@ fn factory_stalls_when_belt_backed_up() {
     // Storage: 1 item, Belt: 3 items, so after 4+ items produced, should back up
     let ticks_to_run = 20;
     for _ in 0..ticks_to_run {
-        game.tick();
+        client.tick();
     }
 
     // Verify storage is full
     let storage_count = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -457,7 +458,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Verify belt is backed up (has item at front)
     let (belt_item_count, belt_backed_up) = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         let belt = &segment.belts()[0];
         (belt.item_count(), belt.empty_space_front() == 0)
@@ -467,7 +468,7 @@ fn factory_stalls_when_belt_backed_up() {
     // Belt should be full (3 slots = 3 items)
     // Items are type 1 and will merge, so we check total item count using new SoA API
     // Items with multiplicity > 1 are expanded into individual entries
-    let belt_cache = game
+    let belt_cache = client
         .services_mut()
         .belt_cache_mut(segment_id)
         .expect("cache exists");
@@ -519,17 +520,17 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Run 10 more ticks
     for _ in 0..10 {
-        game.tick();
+        client.tick();
     }
 
     // Re-check counts
     let final_storage_count = {
-        let segment_arc = game.segment(segment_id).unwrap();
+        let segment_arc = client.segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
 
-    let belt_cache = game
+    let belt_cache = client
         .services_mut()
         .belt_cache_mut(segment_id)
         .expect("cache exists");

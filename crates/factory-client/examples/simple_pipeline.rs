@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use factory_client::{RenderTick, SinglePlayerGame};
+use factory_client::{Client, RenderTick};
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::SegmentId;
@@ -80,8 +80,8 @@ fn main() {
     let segment = build_segment();
     let segment_id = SegmentId(0);
 
-    let mut game = SinglePlayerGame::empty();
-    game.add_segment(segment_id, segment);
+    let mut client = Client::new_offline();
+    client.add_segment(segment_id, segment);
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);
@@ -105,7 +105,7 @@ fn main() {
 
         // Run simulation at 60 Hz
         while now >= next_tick {
-            game.tick();
+            client.tick();
             tick_count += 1;
             next_tick += tick_duration;
         }
@@ -127,7 +127,7 @@ fn main() {
 
         // Periodic stats output
         if now.duration_since(last_stats) >= stats_interval {
-            print_stats(&game, segment_id, tick_count);
+            print_stats(&client, segment_id, tick_count);
             last_stats = now;
 
             // Run for 10 seconds then exit
@@ -146,8 +146,8 @@ fn main() {
 }
 
 /// Prints statistics about the current state of the pipeline.
-fn print_stats(game: &SinglePlayerGame, segment_id: SegmentId, tick: u64) {
-    let segment_arc = game.segment(segment_id).unwrap();
+fn print_stats(client: &Client, segment_id: SegmentId, tick: u64) {
+    let segment_arc = client.segment(segment_id).unwrap();
     let segment = segment_arc.lock().unwrap();
 
     // Count items on belts and show per-belt details
