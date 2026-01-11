@@ -310,11 +310,11 @@ fn build_segment(
 
     // Connect plates router to all plate constructor inputs (3 inputs each)
     for &plate_idx in &plate_constructors {
-        for _input_idx in 0..3 {
+        for input_idx in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_ingot_to_plates,
                 RouterPort::RrOutput,
-                Endpoint::factory(plate_idx),
+                Endpoint::factory_port(plate_idx, input_idx),
             ));
         }
     }
@@ -394,11 +394,11 @@ fn build_segment(
 
     // Connect plates router to RIP assembler plate inputs (3 inputs each, indices 0,1,2)
     for &rip_idx in &rip_assemblers {
-        for _input_idx in 0..3 {
+        for input_idx in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_plates_to_rip,
                 RouterPort::RrOutput,
-                Endpoint::factory(rip_idx),
+                Endpoint::factory_port(rip_idx, input_idx),
             ));
         }
     }
@@ -415,11 +415,11 @@ fn build_segment(
 
     // Connect screws router to RIP assembler screw inputs (3 inputs each, indices 3,4,5)
     for &rip_idx in &rip_assemblers {
-        for _input_offset in 0..3 {
+        for input_offset in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_screws_to_rip,
                 RouterPort::RrOutput,
-                Endpoint::factory(rip_idx),
+                Endpoint::factory_port(rip_idx, 3 + input_offset),
             ));
         }
     }
