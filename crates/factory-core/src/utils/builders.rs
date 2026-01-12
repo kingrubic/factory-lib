@@ -216,6 +216,7 @@ impl FactoryBuilder {
             output_products,
             energy_per_tick: self.power.map(|p| p.energy_per_tick).unwrap_or(0),
             network_id: self.power.map(|p| p.network_id),
+            power_node_id: None,
             power_output_per_tick: self.power_output,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),

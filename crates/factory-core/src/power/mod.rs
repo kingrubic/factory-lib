@@ -14,6 +14,8 @@
 
 pub mod buffers;
 pub mod network;
+pub mod node_graph;
 
 pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
+pub use node_graph::{ConnectionResult, DisconnectionResult, PowerNodeError, PowerNodeGraph};

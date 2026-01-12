@@ -629,6 +629,28 @@ impl FactoryArrays {
         self.configs.get(id.idx())
     }
 
+    /// Updates the power network assignment for all factories currently on the old network.
+    /// Used when power networks merge or split.
+    pub fn remap_power_network(
+        &mut self,
+        old_network: PowerNetworkId,
+        new_network: PowerNetworkId,
+    ) {
+        for config in &mut self.configs {
+            if config.network_id == Some(old_network) {
+                config.network_id = Some(new_network);
+            }
+        }
+    }
+
+    /// Sets the power network for a specific factory.
+    /// Used when attaching/detaching factories from power nodes.
+    pub fn set_factory_network(&mut self, id: FactoryId, network: Option<PowerNetworkId>) {
+        if let Some(config) = self.configs.get_mut(id.idx()) {
+            config.network_id = network;
+        }
+    }
+
     // === State Accessors (for rendering) ===
 
     /// Returns a combined view of factory state for rendering.

@@ -5,11 +5,14 @@
 
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
-use crate::power::PowerNetwork;
+use crate::power::{
+    ConnectionResult, DisconnectionResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
+};
 #[cfg(test)]
 use factory_types::TICK_NEVER;
 use factory_types::{
-    CrossSegmentEdgeId, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, SegmentId, Ticks,
+    CrossSegmentEdgeId, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, PowerNodeId,
+    PoweredEntityId, SegmentId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -50,6 +53,7 @@ impl<T: std::fmt::Debug> std::error::Error for InsertError<T> {}
 pub struct World {
     pub(super) segments: HashMap<SegmentId, Arc<Mutex<Segment>>>,
     pub(super) power_networks: HashMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+    pub(super) power_node_graph: PowerNodeGraph,
 
     // Drone logistics
     pub(super) drone_networks: HashMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
@@ -83,6 +87,7 @@ impl World {
         Self {
             segments: HashMap::new(),
             power_networks: HashMap::new(),
+            power_node_graph: PowerNodeGraph::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
             next_segment_id: 0,
@@ -206,6 +211,142 @@ impl World {
     /// Returns the number of power networks in the world.
     pub fn power_network_count(&self) -> usize {
         self.power_networks.len()
+    }
+
+    // === Power Node Graph APIs ===
+
+    /// Add a new power node. Returns the node ID.
+    /// The node is created in its own singleton network.
+    pub fn add_power_node(&mut self) -> PowerNodeId {
+        self.power_node_graph.add_node()
+    }
+
+    /// Remove a power node and all its connections.
+    /// Attached entities become unpowered. May cause network splits.
+    pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
+        self.power_node_graph.remove_node(node_id)
+    }
+
+    /// Connect two power nodes. If they were in different networks, the networks merge.
+    /// Automatically updates all factory configs to reflect the merged network.
+    pub fn connect_power_nodes(
+        &mut self,
+        a: PowerNodeId,
+        b: PowerNodeId,
+    ) -> Result<ConnectionResult, PowerNodeError> {
+        let result = self.power_node_graph.connect_nodes(a, b)?;
+
+        // If networks merged, sync all factories from old network to new network
+        if let Some(absorbed_network) = result.absorbed_network {
+            self.sync_network_merge(absorbed_network, result.resulting_network);
+        }
+
+        Ok(result)
+    }
+
+    /// Disconnect two power nodes. May cause network to split.
+    /// Automatically updates factory configs if networks split.
+    pub fn disconnect_power_nodes(
+        &mut self,
+        a: PowerNodeId,
+        b: PowerNodeId,
+    ) -> Result<DisconnectionResult, PowerNodeError> {
+        let result = self.power_node_graph.disconnect_nodes(a, b)?;
+
+        // If networks split, sync factories that moved to the new network
+        if result.did_split() {
+            // Get all entities that are now on network_b (the new network)
+            let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
+            for node_id in nodes_in_new_network {
+                let entities = self.power_node_graph.entities_on_node(node_id);
+                for entity in entities {
+                    if let PoweredEntityId::Factory(factory_id) = entity {
+                        self.sync_factory_network(factory_id, Some(result.network_b));
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    /// Attach a powered entity (factory, fuel generator) to a power node.
+    /// Entity joins whatever network the node belongs to.
+    /// Automatically updates the factory config to reflect the new network.
+    pub fn attach_to_power_node(
+        &mut self,
+        entity: PoweredEntityId,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        self.power_node_graph.attach_entity(entity, node)?;
+
+        // Sync factory config to the node's network
+        if let PoweredEntityId::Factory(factory_id) = entity {
+            let network = self.power_node_graph.network_for_node(node);
+            self.sync_factory_network(factory_id, network);
+        }
+
+        Ok(())
+    }
+
+    /// Detach entity from power. Entity becomes unpowered.
+    /// Automatically updates the factory config to remove network assignment.
+    pub fn detach_from_power(&mut self, entity: PoweredEntityId) -> Result<(), PowerNodeError> {
+        self.power_node_graph.detach_entity(entity)?;
+
+        // Sync factory config to unpowered
+        if let PoweredEntityId::Factory(factory_id) = entity {
+            self.sync_factory_network(factory_id, None);
+        }
+
+        Ok(())
+    }
+
+    /// Get which network a node currently belongs to.
+    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
+        self.power_node_graph.network_for_node(node)
+    }
+
+    /// Get which network an entity is currently on.
+    pub fn network_for_entity(&self, entity: PoweredEntityId) -> Option<PowerNetworkId> {
+        self.power_node_graph.network_for_entity(entity)
+    }
+
+    /// Get all nodes in a network.
+    pub fn nodes_in_network(&self, network: PowerNetworkId) -> Vec<PowerNodeId> {
+        self.power_node_graph.nodes_in_network(network)
+    }
+
+    /// Get all entities attached to a node.
+    pub fn entities_on_node(&self, node: PowerNodeId) -> Vec<PoweredEntityId> {
+        self.power_node_graph.entities_on_node(node)
+    }
+
+    // === Internal Sync Helpers ===
+
+    /// Sync factory network assignments after a network merge.
+    /// Updates all factories on old_network to point to new_network.
+    fn sync_network_merge(&mut self, old_network: PowerNetworkId, new_network: PowerNetworkId) {
+        for segment in self.segments.values() {
+            let mut seg = segment.lock().unwrap();
+            seg.factory_arrays_mut()
+                .remap_power_network(old_network, new_network);
+        }
+    }
+
+    /// Sync a single factory's network assignment.
+    /// Used when attaching/detaching from power nodes.
+    fn sync_factory_network(&mut self, factory_id: FactoryId, network: Option<PowerNetworkId>) {
+        // Find which segment contains this factory
+        for segment in self.segments.values() {
+            let mut seg = segment.lock().unwrap();
+            // Check if this segment has this factory
+            if seg.factory_arrays().is_valid(factory_id) {
+                seg.factory_arrays_mut()
+                    .set_factory_network(factory_id, network);
+                return;
+            }
+        }
     }
 
     /// Returns an iterator over all segment IDs.

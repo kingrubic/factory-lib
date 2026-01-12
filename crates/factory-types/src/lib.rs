@@ -298,6 +298,23 @@ pub enum NodeId {
 )]
 pub struct PowerNetworkId(pub usize);
 
+/// Unique identifier for a power node (abstract connection point in power graph).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct PowerNodeId(pub usize);
+
 /// Unique identifier for a power consumer within a segment.
 #[derive(
     Debug,
@@ -348,6 +365,25 @@ pub struct ConstantGeneratorId(pub usize);
     RkyvSerialize,
 )]
 pub struct FuelGeneratorId(pub usize);
+
+/// Reference to a powered entity that can be attached to a power node.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub enum PoweredEntityId {
+    Factory(FactoryId),
+    FuelGenerator(FuelGeneratorId),
+}
 
 // =============================================================================
 // Drone Logistics IDs

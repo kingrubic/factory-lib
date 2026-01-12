@@ -34,8 +34,8 @@ use crate::production::FactoryConfig;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
-    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, RouterId,
-    StorageId, Ticks,
+    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId,
+    RouterId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -331,8 +331,11 @@ pub struct FactorySpec {
     pub output_products: Vec<ItemBatch>,
     /// Energy required per tick of operation (Joules).
     pub energy_per_tick: Energy,
-    /// Power network this factory belongs to.
+    /// Power network this factory belongs to (deprecated: use power_node_id instead).
     pub network_id: Option<PowerNetworkId>,
+    /// Power node this factory attaches to (preferred over network_id).
+    /// If both are set, power_node_id takes precedence.
+    pub power_node_id: Option<PowerNodeId>,
     /// Power capacity contributed to network while running (Watts per tick).
     /// If Some, this factory generates power while mid-cycle.
     pub power_output_per_tick: Option<Power>,
@@ -359,6 +362,7 @@ impl Default for FactorySpec {
             output_products: vec![],
             energy_per_tick: 0,
             network_id: None,
+            power_node_id: None,
             power_output_per_tick: None,
             ticks_per_cycle: 1,
             num_inputs: 0,
