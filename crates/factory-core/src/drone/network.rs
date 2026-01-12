@@ -18,8 +18,8 @@ use crate::drone::messages::{
 };
 use crate::drone::transport::{TripParams, determine_transport_mode, trip_cost_for_mode};
 use factory_types::{
-    DroneNetworkId, Energy, GlobalStationId, RequestId, SegmentId, StationSlotId, Ticks,
-    TransportMode,
+    DroneNetworkId, Energy, EnergyCostFn, GlobalStationId, RequestId, SegmentId, StationSlotId,
+    Ticks, TimeCostFn, TransportMode, default_energy_cost, default_time_cost,
 };
 
 // Re-export matching types and functions for convenience.
@@ -65,6 +65,10 @@ pub struct DroneNetwork {
     /// Tracks demands that were dispatched but not yet confirmed delivered.
     /// On dispatch failure, moved back to pending_demands for re-scheduling.
     pending_dispatches: HashMap<RequestId, DemandRequest>,
+    /// Energy cost function for computing flight costs.
+    energy_cost_fn: EnergyCostFn,
+    /// Time cost function for computing flight duration.
+    time_cost_fn: TimeCostFn,
 }
 
 impl DroneNetwork {
@@ -77,6 +81,8 @@ impl DroneNetwork {
             flight_arrays: FlightArrays::new(),
             pending_demands: HashMap::new(),
             pending_dispatches: HashMap::new(),
+            energy_cost_fn: default_energy_cost,
+            time_cost_fn: default_time_cost,
         }
     }
 
@@ -543,6 +549,28 @@ impl DroneNetwork {
         }
 
         (cargo_deliveries, drone_returns)
+    }
+
+    // === Cost Function Configuration ===
+
+    /// Sets the energy cost function for this network.
+    pub fn set_energy_cost_fn(&mut self, cost_fn: EnergyCostFn) {
+        self.energy_cost_fn = cost_fn;
+    }
+
+    /// Sets the time cost function for this network.
+    pub fn set_time_cost_fn(&mut self, time_fn: TimeCostFn) {
+        self.time_cost_fn = time_fn;
+    }
+
+    /// Gets the configured energy cost function.
+    pub fn energy_cost_fn(&self) -> EnergyCostFn {
+        self.energy_cost_fn
+    }
+
+    /// Gets the configured time cost function.
+    pub fn time_cost_fn(&self) -> TimeCostFn {
+        self.time_cost_fn
     }
 }
 

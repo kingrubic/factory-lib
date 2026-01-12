@@ -572,11 +572,10 @@ pub struct CrossSegmentEdgeId(pub usize);
 // Spatial Types
 // =============================================================================
 
-/// 2D coordinates with dimension identifier for station positioning and distance calculation.
+/// 3D coordinates within a specific dimension.
 ///
-/// Coordinates represent a position in a 2D plane within a specific dimension.
 /// Regular drones can only travel within the same dimension, while Warp drones
-/// can cross dimensions.
+/// can cross dimensions via explicit warp links.
 #[derive(
     Debug,
     Clone,
@@ -592,19 +591,45 @@ pub struct CrossSegmentEdgeId(pub usize);
 pub struct Coordinates {
     pub x: f32,
     pub y: f32,
+    pub z: f32,
     /// Dimension identifier. 0 = default/home dimension.
     pub dimension: u16,
 }
 
 impl Coordinates {
-    /// Creates new coordinates at the given position in the default dimension.
+    /// Creates new 2D coordinates at the given position in the default dimension (z=0).
     pub fn new(x: f32, y: f32) -> Self {
-        Self { x, y, dimension: 0 }
+        Self {
+            x,
+            y,
+            z: 0.0,
+            dimension: 0,
+        }
     }
 
-    /// Creates new coordinates at the given position in a specific dimension.
+    /// Creates new 3D coordinates at the given position in the default dimension.
+    pub fn new_3d(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            dimension: 0,
+        }
+    }
+
+    /// Creates new 2D coordinates at the given position in a specific dimension (z=0).
     pub fn with_dimension(x: f32, y: f32, dimension: u16) -> Self {
-        Self { x, y, dimension }
+        Self {
+            x,
+            y,
+            z: 0.0,
+            dimension,
+        }
+    }
+
+    /// Creates new 3D coordinates at the given position in a specific dimension.
+    pub fn with_dimension_3d(x: f32, y: f32, z: f32, dimension: u16) -> Self {
+        Self { x, y, z, dimension }
     }
 
     /// Returns true if both coordinates are in the same dimension.
@@ -612,7 +637,7 @@ impl Coordinates {
         self.dimension == other.dimension
     }
 
-    /// Calculates Euclidean distance to another point.
+    /// Calculates Euclidean distance to another point within the same dimension.
     ///
     /// Returns `None` if the coordinates are in different dimensions,
     /// since regular distance is undefined across dimensions.
@@ -622,7 +647,72 @@ impl Coordinates {
         }
         let dx = self.x - other.x;
         let dy = self.y - other.y;
-        Some((dx * dx + dy * dy).sqrt())
+        let dz = self.z - other.z;
+        Some((dx * dx + dy * dy + dz * dz).sqrt())
+    }
+
+    /// Calculates linear (Manhattan) distance to another point within the same dimension.
+    ///
+    /// Returns `None` if the coordinates are in different dimensions,
+    /// since regular distance is undefined across dimensions.
+    pub fn linear_distance_to(&self, other: &Coordinates) -> Option<f32> {
+        if !self.same_dimension(other) {
+            return None;
+        }
+        let dx = (self.x - other.x).abs();
+        let dy = (self.y - other.y).abs();
+        let dz = (self.z - other.z).abs();
+        Some(dx + dy + dz)
+    }
+}
+
+// =============================================================================
+// Cost Functions
+// =============================================================================
+
+/// Energy cost calculation for drone flights.
+///
+/// Takes source and destination coordinates and whether the flight uses a warp link.
+/// Returns energy cost in joules.
+pub type EnergyCostFn = fn(from: &Coordinates, to: &Coordinates, is_warp: bool) -> Energy;
+
+/// Time cost calculation for drone flights (in ticks).
+///
+/// Takes source and destination coordinates and whether the flight uses a warp link.
+/// Returns flight duration in ticks.
+pub type TimeCostFn = fn(from: &Coordinates, to: &Coordinates, is_warp: bool) -> u32;
+
+/// Default energy cost function: linear distance-based.
+///
+/// - Warp flights: Fixed cost of 1000 energy
+/// - Regular flights: Linear distance * 100 energy per unit
+/// - Cross-dimension regular flights: Impossible (returns Energy::MAX)
+pub fn default_energy_cost(from: &Coordinates, to: &Coordinates, is_warp: bool) -> Energy {
+    if is_warp {
+        1000 // Fixed warp cost
+    } else if !from.same_dimension(to) {
+        Energy::MAX // Impossible without warp
+    } else {
+        // Use linear_distance_to, default to 0 if None (shouldn't happen in same dimension)
+        let distance = from.linear_distance_to(to).unwrap_or(0.0);
+        (distance * 100.0) as Energy
+    }
+}
+
+/// Default time cost function: euclidean distance-based.
+///
+/// - Warp flights: Fixed duration of 10 ticks (not instant)
+/// - Regular flights: Euclidean distance / 10 (10 units per tick drone speed)
+/// - Cross-dimension regular flights: Impossible (returns u32::MAX)
+pub fn default_time_cost(from: &Coordinates, to: &Coordinates, is_warp: bool) -> u32 {
+    if is_warp {
+        10 // Warp takes 10 ticks (not instant)
+    } else if !from.same_dimension(to) {
+        u32::MAX // Impossible without warp
+    } else {
+        // Use distance_to, default to 0 if None (shouldn't happen in same dimension)
+        let distance = from.distance_to(to).unwrap_or(0.0);
+        (distance / 10.0).ceil() as u32 // 10 units per tick speed
     }
 }
 

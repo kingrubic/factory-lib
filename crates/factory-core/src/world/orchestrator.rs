@@ -11,8 +11,8 @@ use crate::power::{
 #[cfg(test)]
 use factory_types::TICK_NEVER;
 use factory_types::{
-    CrossSegmentEdgeId, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, PowerNodeId,
-    PoweredEntityId, SegmentId, Ticks,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, GlobalStationId,
+    ItemType, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -439,6 +439,95 @@ impl World {
     /// Returns the number of drone networks.
     pub fn drone_network_count(&self) -> usize {
         self.drone_networks.len()
+    }
+
+    // === Cost Function Configuration ===
+
+    /// Sets the energy cost function for a specific drone network.
+    pub fn set_energy_cost_fn(&mut self, network: DroneNetworkId, cost_fn: EnergyCostFn) {
+        if let Some(net) = self.drone_networks.get(&network) {
+            net.lock().unwrap().set_energy_cost_fn(cost_fn);
+        }
+    }
+
+    /// Sets the time cost function for a specific drone network.
+    pub fn set_time_cost_fn(&mut self, network: DroneNetworkId, time_fn: TimeCostFn) {
+        if let Some(net) = self.drone_networks.get(&network) {
+            net.lock().unwrap().set_time_cost_fn(time_fn);
+        }
+    }
+
+    /// Gets the energy cost function for a specific drone network.
+    pub fn energy_cost_fn(&self, network: DroneNetworkId) -> Option<EnergyCostFn> {
+        self.drone_networks
+            .get(&network)
+            .map(|net| net.lock().unwrap().energy_cost_fn())
+    }
+
+    /// Gets the time cost function for a specific drone network.
+    pub fn time_cost_fn(&self, network: DroneNetworkId) -> Option<TimeCostFn> {
+        self.drone_networks
+            .get(&network)
+            .map(|net| net.lock().unwrap().time_cost_fn())
+    }
+
+    /// Computes flight energy cost between two stations using configured cost function.
+    ///
+    /// Cross-dimension trips use warp mode, same-dimension trips use regular mode.
+    /// Returns None if the network is not found or station coordinates are missing.
+    pub fn flight_energy_cost(
+        &self,
+        network: DroneNetworkId,
+        from: GlobalStationId,
+        to: GlobalStationId,
+    ) -> Option<u64> {
+        let cost_fn = self.energy_cost_fn(network)?;
+        let from_coords = self.station_coords(from)?;
+        let to_coords = self.station_coords(to)?;
+        let is_warp = !from_coords.same_dimension(&to_coords);
+        Some(cost_fn(&from_coords, &to_coords, is_warp))
+    }
+
+    /// Computes flight time cost between two stations using configured time function.
+    ///
+    /// Cross-dimension trips use warp mode, same-dimension trips use regular mode.
+    /// Returns None if the network is not found or station coordinates are missing.
+    pub fn flight_time_cost(
+        &self,
+        network: DroneNetworkId,
+        from: GlobalStationId,
+        to: GlobalStationId,
+    ) -> Option<u32> {
+        let time_fn = self.time_cost_fn(network)?;
+        let from_coords = self.station_coords(from)?;
+        let to_coords = self.station_coords(to)?;
+        let is_warp = !from_coords.same_dimension(&to_coords);
+        Some(time_fn(&from_coords, &to_coords, is_warp))
+    }
+
+    // === Station Coordinates ===
+
+    /// Sets the coordinates for a drone station.
+    ///
+    /// This is a convenience wrapper that delegates to the segment containing the station.
+    pub fn set_station_coords(&mut self, station: GlobalStationId, coords: Coordinates) {
+        if let Some(segment) = self.segments.get(&station.segment_id) {
+            segment
+                .lock()
+                .unwrap()
+                .set_station_coords(station.local_id, coords);
+        }
+    }
+
+    /// Gets the coordinates of a drone station.
+    ///
+    /// Returns None if the segment or station doesn't exist.
+    pub fn station_coords(&self, station: GlobalStationId) -> Option<Coordinates> {
+        self.segments
+            .get(&station.segment_id)?
+            .lock()
+            .unwrap()
+            .station_coords(station.local_id)
     }
 
     /// Returns the current world tick.

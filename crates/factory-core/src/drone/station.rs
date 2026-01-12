@@ -1887,6 +1887,14 @@ impl SegmentStationArrays {
             .unwrap_or_default()
     }
 
+    /// Sets the coordinates for a station.
+    #[inline]
+    pub fn set_coordinates(&mut self, id: SegmentLocalStationId, coords: Coordinates) {
+        if let Some(c) = self.coordinates.get_mut(id.0 as usize) {
+            *c = coords;
+        }
+    }
+
     /// Returns the drone network ID for a station.
     #[inline]
     pub fn network_id(&self, id: SegmentLocalStationId) -> DroneNetworkId {

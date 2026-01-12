@@ -875,6 +875,24 @@ impl Segment {
         self.drone_state.station_arrays_mut().wake(station_id);
     }
 
+    /// Sets the coordinates for a station in this segment.
+    pub fn set_station_coords(&mut self, station_id: SegmentLocalStationId, coords: Coordinates) {
+        self.drone_state
+            .station_arrays_mut()
+            .set_coordinates(station_id, coords);
+    }
+
+    /// Gets the coordinates of a station in this segment.
+    ///
+    /// Returns None if the station does not exist.
+    pub fn station_coords(&self, station_id: SegmentLocalStationId) -> Option<Coordinates> {
+        if (station_id.0 as usize) < self.drone_state.station_arrays().len() {
+            Some(self.drone_state.station_arrays().coordinates(station_id))
+        } else {
+            None
+        }
+    }
+
     /// Wakes all factories on a given power network for next tick.
     ///
     /// Called when a power network's satisfaction transitions from 0 to >0.

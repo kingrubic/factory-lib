@@ -4,5 +4,6 @@
 mod common;
 
 mod drone {
+    mod drone_coordinates;
     mod inter_segment;
 }
