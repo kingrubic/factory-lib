@@ -12,7 +12,7 @@ use crate::power::{
 use factory_types::TICK_NEVER;
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, GlobalStationId,
-    ItemType, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, Ticks, TimeCostFn,
+    ItemType, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -365,6 +365,57 @@ impl World {
             .get(&network_id)
             .map(|n| n.read().unwrap().satisfaction())
             .unwrap_or(crate::power::POWER_SCALE)
+    }
+
+    /// Returns the current power production for a network (constant + online fuel).
+    pub fn production(&self, network_id: PowerNetworkId) -> Option<Power> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.read().unwrap().total_production())
+    }
+
+    /// Returns the total power consumption for a network.
+    pub fn consumption(&self, network_id: PowerNetworkId) -> Option<Power> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.read().unwrap().total_consumption())
+    }
+
+    /// Returns the theoretical maximum capacity for a network (constant + theoretical fuel).
+    pub fn capacity(&self, network_id: PowerNetworkId) -> Option<Power> {
+        self.power_networks.get(&network_id).map(|n| {
+            let network = n.read().unwrap();
+            network.total_constant_production() + network.theoretical_fuel_capacity()
+        })
+    }
+
+    /// Adds a constant generator to a power network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn add_constant_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        output_per_tick: Power,
+    ) -> Option<()> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().add_constant_generator(output_per_tick))
+    }
+
+    /// Removes a constant generator from a power network.
+    ///
+    /// Returns `None` if the network doesn't exist, or `Some(false)` if no
+    /// generator exists at this capacity tier.
+    pub fn remove_constant_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        output_per_tick: Power,
+    ) -> Option<bool> {
+        self.power_networks.get(&network_id).map(|n| {
+            n.write()
+                .unwrap()
+                .remove_constant_generator(output_per_tick)
+        })
     }
 
     /// Returns the total item count in a storage.
@@ -3156,5 +3207,96 @@ mod tests {
             final_b < initial_b,
             "Storage B should have items consumed (sent to seg 0)"
         );
+    }
+
+    #[test]
+    fn world_power_network_query_methods() {
+        let mut world = World::new();
+
+        // Create a power network with generators
+        let mut network = PowerNetwork::new();
+        network.add_constant_generator(100);
+        network.add_constant_generator(200);
+        let network_id = world.add_power_network(network);
+
+        // Test query methods
+        assert_eq!(world.production(network_id), Some(300));
+        assert_eq!(world.consumption(network_id), Some(0));
+        assert_eq!(world.capacity(network_id), Some(300));
+        assert_eq!(
+            world.power_satisfaction(network_id),
+            crate::power::POWER_SCALE
+        );
+    }
+
+    #[test]
+    fn world_add_remove_constant_generator() {
+        let mut world = World::new();
+
+        // Create empty power network
+        let network = PowerNetwork::new();
+        let network_id = world.add_power_network(network);
+
+        assert_eq!(world.production(network_id), Some(0));
+
+        // Add a generator via World method
+        world.add_constant_generator(network_id, 500);
+        assert_eq!(world.production(network_id), Some(500));
+
+        // Add another
+        world.add_constant_generator(network_id, 500);
+        assert_eq!(world.production(network_id), Some(1000));
+
+        // Remove one
+        assert_eq!(world.remove_constant_generator(network_id, 500), Some(true));
+        assert_eq!(world.production(network_id), Some(500));
+
+        // Try to remove non-existent
+        assert_eq!(
+            world.remove_constant_generator(network_id, 999),
+            Some(false)
+        );
+
+        // Try on non-existent network
+        let fake_network = PowerNetworkId(9999);
+        assert_eq!(world.add_constant_generator(fake_network, 100), None);
+    }
+
+    #[test]
+    fn factory_builder_with_power_node() {
+        use crate::utils::builders::FactoryBuilder;
+
+        let node_id = PowerNodeId(42);
+        let builder =
+            FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10).with_power_node(50, node_id);
+
+        // Check builder fields
+        assert_eq!(builder.power_node_id, Some(node_id));
+        assert_eq!(builder.energy_per_tick, 50);
+
+        // Check that to_mutation_spec includes power_node_id
+        let spec = builder.to_mutation_spec();
+        assert_eq!(spec.power_node_id, Some(node_id));
+        assert_eq!(spec.energy_per_tick, 50);
+        assert_eq!(spec.network_id, None);
+    }
+
+    #[test]
+    fn factory_builder_power_node_overrides_legacy_power() {
+        use crate::utils::builders::FactoryBuilder;
+
+        let network_id = PowerNetworkId(10);
+        let node_id = PowerNodeId(42);
+
+        // Use both with_power (legacy) and with_power_node (new)
+        let builder = FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10)
+            .with_power(30, network_id)
+            .with_power_node(50, node_id);
+
+        // power_node_id should take precedence
+        let spec = builder.to_mutation_spec();
+        assert_eq!(spec.power_node_id, Some(node_id));
+        assert_eq!(spec.energy_per_tick, 50); // from power_node, not power
+        assert_eq!(spec.network_id, Some(network_id)); // legacy field still set
     }
 }

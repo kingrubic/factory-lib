@@ -14,8 +14,8 @@ use crate::production::factory::FactoryConfig;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::Segment;
 use factory_types::{
-    BeltId, Energy, FactoryId, ITEM_SIZE, ItemBatch, ItemType, PowerNetworkId, SegmentId,
-    StorageId, Ticks,
+    BeltId, Energy, FactoryId, ITEM_SIZE, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
+    SegmentId, StorageId, Ticks,
 };
 
 // =============================================================================
@@ -35,7 +35,7 @@ pub struct FactoryPowerSpec {
 pub struct FactoryBuilder {
     /// Items consumed per cycle: `Vec<(item_type, quantity)>`
     pub inputs: Vec<(ItemType, u32)>,
-    /// Items produced per cycle: `Vec<(item_type, quantity)>`
+    /// Items produced per cycle: `Vec<(item_type, u32)>`
     pub outputs: Vec<(ItemType, u32)>,
     /// Ticks per production cycle
     pub cycle_ticks: Ticks,
@@ -47,8 +47,12 @@ pub struct FactoryBuilder {
     pub output_stack_size: u16,
     /// Number of output connections (default: 1 if has outputs, 0 otherwise)
     pub output_connection_count: Option<usize>,
-    /// Optional power requirements
+    /// Optional power requirements (deprecated: use power_node_id instead)
     pub power: Option<FactoryPowerSpec>,
+    /// Optional power node ID (preferred over power)
+    pub power_node_id: Option<PowerNodeId>,
+    /// Energy consumption per tick (used with power_node_id)
+    pub energy_per_tick: Energy,
     /// Optional power output (for fuel generators that produce power)
     pub power_output: Option<Energy>,
 }
@@ -65,6 +69,8 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power: None,
+            power_node_id: None,
+            energy_per_tick: 0,
             power_output: None,
         }
     }
@@ -84,6 +90,8 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power: None,
+            power_node_id: None,
+            energy_per_tick: 0,
             power_output: None,
         }
     }
@@ -99,6 +107,8 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power: None,
+            power_node_id: None,
+            energy_per_tick: 0,
             power_output: None,
         }
     }
@@ -109,6 +119,17 @@ impl FactoryBuilder {
             energy_per_tick,
             network_id,
         });
+        self
+    }
+
+    /// Adds power requirements to this factory via a power node.
+    ///
+    /// This is the preferred method for spatial power grids. The factory will
+    /// attach to the specified power node and consume energy from whatever
+    /// network the node belongs to.
+    pub fn with_power_node(mut self, energy_per_tick: Energy, node_id: PowerNodeId) -> Self {
+        self.power_node_id = Some(node_id);
+        self.energy_per_tick = energy_per_tick;
         self
     }
 
@@ -166,7 +187,12 @@ impl FactoryBuilder {
         FactoryConfig {
             input_requirements,
             output_products,
-            energy_per_tick: self.power.map(|p| p.energy_per_tick).unwrap_or(0),
+            // Prefer power_node_id energy, fall back to legacy power spec
+            energy_per_tick: if self.power_node_id.is_some() {
+                self.energy_per_tick
+            } else {
+                self.power.map(|p| p.energy_per_tick).unwrap_or(0)
+            },
             network_id: self.power.map(|p| p.network_id),
             power_output_per_tick: self.power_output,
         }
@@ -214,9 +240,14 @@ impl FactoryBuilder {
         MutationFactorySpec {
             input_requirements,
             output_products,
-            energy_per_tick: self.power.map(|p| p.energy_per_tick).unwrap_or(0),
+            // Prefer power_node_id energy, fall back to legacy power spec
+            energy_per_tick: if self.power_node_id.is_some() {
+                self.energy_per_tick
+            } else {
+                self.power.map(|p| p.energy_per_tick).unwrap_or(0)
+            },
             network_id: self.power.map(|p| p.network_id),
-            power_node_id: None,
+            power_node_id: self.power_node_id,
             power_output_per_tick: self.power_output,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
