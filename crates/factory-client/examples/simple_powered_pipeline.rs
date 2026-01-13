@@ -13,10 +13,9 @@
 use std::time::{Duration, Instant};
 
 use factory_client::Client;
-use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{PowerNetworkId, SegmentId};
+use factory_types::{PowerNetworkId, PowerNodeId, SegmentId};
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u64 = 60;
@@ -51,7 +50,7 @@ const GENERATOR_OUTPUT: u64 = TOTAL_POWER_NEEDED; // Exactly match consumption
 ///                    │
 ///             Constant Generator (200 J/tick)
 /// ```
-fn build_segment(power_network_id: PowerNetworkId) -> Segment {
+fn build_segment(power_node_id: PowerNodeId) -> Segment {
     SegmentBuilder::new()
         // Factory 0: Source (produces 1 item A every 60 ticks = 1/sec)
         .factory(FactoryBuilder::source(ITEM_A, 1, TICK_RATE))
@@ -59,19 +58,19 @@ fn build_segment(power_network_id: PowerNetworkId) -> Segment {
         // Each requires 50 J/tick from the power network
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power(POWER_PER_TRANSFORMER, power_network_id),
+                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
         )
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power(POWER_PER_TRANSFORMER, power_network_id),
+                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
         )
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power(POWER_PER_TRANSFORMER, power_network_id),
+                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
         )
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power(POWER_PER_TRANSFORMER, power_network_id),
+                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
         )
         // Factory 5: Sink (consumes 1 item B every 60 ticks = 1/sec)
         .factory(FactoryBuilder::sink(vec![(ITEM_B, 1)], TICK_RATE))
@@ -86,16 +85,23 @@ fn main() {
     // Create the client
     let mut client = Client::new_offline();
 
-    // Create a power network with a constant generator
+    // Create a power node and get its network
+    // The power node creates its own network automatically
+    let power_node_id = client.world_mut().add_power_node();
+    let power_network_id = client
+        .world()
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Add a constant generator to the network
     // This generator produces 200 J/tick, matching the total consumption of 4 transformers
-    let mut power_network = PowerNetwork::new();
-    power_network.add_constant_generator(GENERATOR_OUTPUT);
+    client
+        .world_mut()
+        .add_constant_generator(power_network_id, GENERATOR_OUTPUT)
+        .expect("network should exist");
 
-    // Add the power network to the world and get its ID
-    let power_network_id = client.world_mut().add_power_network(power_network);
-
-    // Build the segment with powered factories
-    let segment = build_segment(power_network_id);
+    // Build the segment with powered factories attached to the power node
+    let segment = build_segment(power_node_id);
     let segment_id = SegmentId(0);
 
     client.add_segment(segment_id, segment);

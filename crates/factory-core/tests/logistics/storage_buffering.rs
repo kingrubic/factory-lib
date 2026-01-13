@@ -4,7 +4,6 @@
 //! This was a bug where belts connected to storage outputs were not woken
 //! when items arrived in storage.
 
-use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::ItemType;
@@ -17,15 +16,19 @@ const ITEM_A: ItemType = 1;
 fn storage_to_factory_flow() {
     let mut world = World::new();
 
-    // Add power network
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(1000);
-    let network_id = world.add_power_network(network);
+    // Add power node and network
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 1000)
+        .expect("network should exist");
 
     // Build segment: source -> storage -> sink
     let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power(100, network_id))
-        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power_node(100, power_node_id))
         .storage(100)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
@@ -76,20 +79,24 @@ fn storage_to_factory_flow() {
 fn storage_buffers_between_factories() {
     let mut world = World::new();
 
-    // Add power network
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(1000);
-    let network_id = world.add_power_network(network);
+    // Add power node and network
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 1000)
+        .expect("network should exist");
 
     // Build segment: fast source -> storage -> slow sink
     let segment = SegmentBuilder::new()
         .factory(
             FactoryBuilder::source(ITEM_A, 2, 5) // Produces 2 items every 5 ticks
-                .with_power(100, network_id),
+                .with_power_node(100, power_node_id),
         )
         .factory(
             FactoryBuilder::sink(vec![(ITEM_A, 1)], 10) // Consumes 1 item every 10 ticks
-                .with_power(100, network_id),
+                .with_power_node(100, power_node_id),
         )
         .storage(1000) // Large buffer
         .connect_factory_to_storage(0, 0)

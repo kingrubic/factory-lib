@@ -19,11 +19,10 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPort};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, PowerNetworkId, SegmentId, Ticks};
+use factory_types::{ItemType, PowerNodeId, SegmentId, Ticks};
 
 // === Item Types ===
 
@@ -143,19 +142,19 @@ fn print_help() {
 
 // === Factory Specifications ===
 
-fn miner_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn miner_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::source(IRON_ORE, 1, CYCLE_TICKS)
-        .with_power(ENERGY_PER_TICK, network_id)
+        .with_power_node(ENERGY_PER_TICK, power_node_id)
         .with_buffers(50, 50)
 }
 
-fn smelter_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn smelter_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_ORE, 1)], vec![(IRON_INGOT, 1)], CYCLE_TICKS)
-        .with_power(ENERGY_PER_TICK, network_id)
+        .with_power_node(ENERGY_PER_TICK, power_node_id)
         .with_buffers(50, 50)
 }
 
-fn plate_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn plate_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     // 3 input connections, each receiving 1 ingot from a different smelter
     // Total: 3 ingots → 2 plates
     FactoryBuilder::processor(
@@ -163,23 +162,23 @@ fn plate_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
         vec![(IRON_PLATE, 2)],
         CYCLE_TICKS,
     )
-    .with_power(ENERGY_PER_TICK, network_id)
+    .with_power_node(ENERGY_PER_TICK, power_node_id)
     .with_buffers(50, 50)
 }
 
-fn rod_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn rod_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_INGOT, 1)], vec![(IRON_ROD, 1)], CYCLE_TICKS)
-        .with_power(ENERGY_PER_TICK, network_id)
+        .with_power_node(ENERGY_PER_TICK, power_node_id)
         .with_buffers(50, 50)
 }
 
-fn screw_constructor_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn screw_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_ROD, 1)], vec![(SCREW, 4)], CYCLE_TICKS)
-        .with_power(ENERGY_PER_TICK, network_id)
+        .with_power_node(ENERGY_PER_TICK, power_node_id)
         .with_buffers(50, 50)
 }
 
-fn rip_assembler_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     // 3 plate inputs (2 plates each from 3 plate constructors = 6 plates)
     // 3 screw inputs (4 screws each from 3 screw constructors = 12 screws)
     // Total: 6 plates + 12 screws → 1 RIP
@@ -195,11 +194,11 @@ fn rip_assembler_spec(network_id: PowerNetworkId) -> FactoryBuilder {
         vec![(REINFORCED_IRON_PLATE, 1)],
         CYCLE_TICKS,
     )
-    .with_power(ENERGY_PER_TICK * 2, network_id)
+    .with_power_node(ENERGY_PER_TICK * 2, power_node_id)
     .with_buffers(50, 50)
 }
 
-fn mf_assembler_spec(network_id: PowerNetworkId) -> FactoryBuilder {
+fn mf_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     // 3 RIP inputs (1 RIP each from 3 RIP assemblers = 3 RIP)
     // 12 rod inputs (1 rod each from 12 rod constructors = 12 rods)
     // Total: 3 RIP + 12 rods → 2 MF
@@ -207,7 +206,7 @@ fn mf_assembler_spec(network_id: PowerNetworkId) -> FactoryBuilder {
     inputs.extend(vec![(IRON_ROD, 1); 12]);
 
     FactoryBuilder::processor(inputs, vec![(MODULAR_FRAME, 2)], CYCLE_TICKS)
-        .with_power(ENERGY_PER_TICK * 2, network_id)
+        .with_power_node(ENERGY_PER_TICK * 2, power_node_id)
         .with_buffers(50, 50)
 }
 
@@ -230,7 +229,7 @@ fn scaled(base: usize, divisor: usize) -> usize {
 /// - Router 6: RIP Assemblers → MF Assemblers (RIP distribution)
 fn build_segment(
     segment_id: SegmentId,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
     scale_divisor: usize,
 ) -> Segment {
     // Calculate scaled counts
@@ -246,18 +245,18 @@ fn build_segment(
     let mut builder = SegmentBuilder::new()
         .with_id(segment_id)
         // Stage 1: Miners (indices 0..num_miners)
-        .factories(num_miners, miner_spec(network_id))
+        .factories(num_miners, miner_spec(power_node_id))
         // Stage 2: Smelters (indices num_miners..num_miners+num_smelters)
-        .factories(num_smelters, smelter_spec(network_id))
+        .factories(num_smelters, smelter_spec(power_node_id))
         // Stage 3: Plate and Rod Constructors
-        .factories(num_plate_const, plate_constructor_spec(network_id))
-        .factories(num_rod_const, rod_constructor_spec(network_id))
+        .factories(num_plate_const, plate_constructor_spec(power_node_id))
+        .factories(num_rod_const, rod_constructor_spec(power_node_id))
         // Stage 4: Screw Constructors
-        .factories(num_screw_const, screw_constructor_spec(network_id))
+        .factories(num_screw_const, screw_constructor_spec(power_node_id))
         // Stage 5: RIP Assemblers
-        .factories(num_rip_assemblers, rip_assembler_spec(network_id))
+        .factories(num_rip_assemblers, rip_assembler_spec(power_node_id))
         // Stage 6: MF Assemblers
-        .factories(num_mf_assemblers, mf_assembler_spec(network_id))
+        .factories(num_mf_assemblers, mf_assembler_spec(power_node_id))
         // Stage 7: Storage
         .storage(100000);
 
@@ -453,18 +452,6 @@ fn build_segment(
     builder.build()
 }
 
-// === Power Network ===
-
-fn create_power_network(total_factories: usize) -> PowerNetwork {
-    let mut network = PowerNetwork::new();
-    // Assume average 1.5x energy per factory (some are 2x for assemblers)
-    let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
-    let with_headroom = (required_power as f64 * 1.2) as u64;
-
-    network.add_constant_generator(with_headroom);
-    network
-}
-
 // === Statistics ===
 
 struct BenchmarkStats {
@@ -560,14 +547,24 @@ fn main() {
     // Create world
     let mut world = World::new_with_threads(config.thread_count);
 
-    // Create power network
-    let network_id = world.add_power_network(create_power_network(total_factories));
+    // Create power node and generator
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Assume average 1.5x energy per factory (some are 2x for assemblers)
+    let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
+    let with_headroom = (required_power as f64 * 1.2) as u64;
+    world
+        .add_constant_generator(network_id, with_headroom)
+        .expect("network should exist");
 
     // Build and add segments
     let mut segment_ids = Vec::new();
 
     for i in 0..NUM_SEGMENTS {
-        let segment = build_segment(SegmentId(i), network_id, config.scale_divisor);
+        let segment = build_segment(SegmentId(i), power_node_id, config.scale_divisor);
         let seg_id = world.add_segment(segment);
         segment_ids.push(seg_id);
     }

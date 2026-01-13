@@ -3,7 +3,7 @@
 //! These tests verify that fuel generators can bootstrap a power network
 //! from zero satisfaction when fuel arrives.
 
-use factory_core::power::{POWER_SCALE, PowerNetwork};
+use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::ItemType;
@@ -37,9 +37,11 @@ const CONSUMER_CYCLE_TICKS: u64 = 5;
 fn fuel_generator_enables_powered_factories() {
     let mut world = World::new();
 
-    // Create power network with NO constant generators
-    let network = PowerNetwork::new();
-    let network_id = world.add_power_network(network);
+    // Create power node and network with NO constant generators
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
 
     // Build segment:
     // Storage0(fuel) → FuelGenerator → Network ← Consumer → Storage1
@@ -49,13 +51,13 @@ fn fuel_generator_enables_powered_factories() {
         // Factory 0: fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
-                .with_power(0, network_id) // 0 energy consumption (runs on fuel)
+                .with_power_node(0, power_node_id) // 0 energy consumption (runs on fuel)
                 .with_power_output(GENERATOR_POWER_OUTPUT),
         )
         // Factory 1: consumer - produces items, needs power
         .factory(
             FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
-                .with_power(CONSUMER_ENERGY_PER_TICK, network_id),
+                .with_power_node(CONSUMER_ENERGY_PER_TICK, power_node_id),
         )
         // Storage 1: output collection
         .storage(1000)
@@ -127,9 +129,11 @@ fn fuel_generator_enables_powered_factories() {
 fn no_power_without_fuel() {
     let mut world = World::new();
 
-    // Create power network with NO constant generators
-    let network = PowerNetwork::new();
-    let network_id = world.add_power_network(network);
+    // Create power node and network with NO constant generators
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
 
     // Build segment same as above but with EMPTY fuel storage
     let segment = SegmentBuilder::new()
@@ -138,13 +142,13 @@ fn no_power_without_fuel() {
         // Factory 0: fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
-                .with_power(0, network_id)
+                .with_power_node(0, power_node_id)
                 .with_power_output(GENERATOR_POWER_OUTPUT),
         )
         // Factory 1: consumer - produces items, needs power
         .factory(
             FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
-                .with_power(CONSUMER_ENERGY_PER_TICK, network_id),
+                .with_power_node(CONSUMER_ENERGY_PER_TICK, power_node_id),
         )
         // Storage 1: output collection
         .storage(1000)

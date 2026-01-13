@@ -9,7 +9,6 @@
 
 use super::super::common::build_dual_source_dual_processor_segment;
 use factory_core::power::POWER_SCALE;
-use factory_core::utils::create_power_network;
 use factory_core::world::World;
 use factory_types::ItemType;
 
@@ -26,8 +25,14 @@ const ENERGY_PER_TICK: u64 = 100;
 fn production_chain_produces_items() {
     let mut world = World::new();
 
-    // Add power network (4 factories at 100 energy each)
-    let network_id = world.add_power_network(create_power_network(ENERGY_PER_TICK, 4));
+    // Create a power node (4 factories at 100 energy each = 400 J/tick)
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, ENERGY_PER_TICK * 4)
+        .expect("network should exist");
 
     // Build and add segment
     let segment = build_dual_source_dual_processor_segment(
@@ -36,7 +41,7 @@ fn production_chain_produces_items() {
         ITEM_C,
         CYCLE_TICKS,
         ENERGY_PER_TICK,
-        network_id,
+        power_node_id,
     );
     let segment_id = world.add_segment(segment);
 

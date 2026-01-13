@@ -9,7 +9,7 @@
 
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
-use factory_core::power::{POWER_SCALE, PowerNetwork};
+use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
@@ -18,8 +18,8 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId, SegmentId,
-    SegmentLocalStationId, StationSlotId, StorageId, Ticks,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId,
+    PowerNodeId, SegmentId, SegmentLocalStationId, StationSlotId, StorageId, Ticks,
 };
 
 // Item type constants
@@ -41,10 +41,10 @@ fn add_source_factory(
     quantity: u32,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
 ) -> FactoryId {
     let config = FactoryBuilder::source(output_type, quantity, cycle_ticks)
-        .with_power(energy_per_tick, network_id)
+        .with_power_node(energy_per_tick, power_node_id)
         .to_config();
     arrays.add_from_config(config, cycle_ticks)
 }
@@ -57,23 +57,29 @@ fn add_processor_factory(
     output_type: ItemType,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
 ) -> FactoryId {
     let config = FactoryBuilder::processor(
         vec![(input1_type, 1), (input2_type, 1)],
         vec![(output_type, 1)],
         cycle_ticks,
     )
-    .with_power(energy_per_tick, network_id)
+    .with_power_node(energy_per_tick, power_node_id)
     .to_config();
     arrays.add_from_config(config, cycle_ticks)
 }
 
-/// Creates a power network for a single segment's factories and drones.
-fn create_segment_power_network() -> PowerNetwork {
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(500);
-    network
+/// Creates a power node and network for a single segment's factories and drones.
+/// Returns (PowerNodeId, PowerNetworkId).
+fn create_segment_power_network(world: &mut World) -> (PowerNodeId, PowerNetworkId) {
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 500)
+        .expect("network should exist");
+    (power_node_id, network_id)
 }
 
 /// Builds a producer segment with a supplier drone station: SourceA + SourceB → Processor → Storage + Supplier.
@@ -82,6 +88,7 @@ fn build_producer_segment_with_supplier(
     input1: ItemType,
     input2: ItemType,
     output: ItemType,
+    power_node_id: PowerNodeId,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u32,
@@ -95,7 +102,7 @@ fn build_producer_segment_with_supplier(
         1,
         CYCLE_TICKS,
         ENERGY_PER_TICK,
-        network_id,
+        power_node_id,
     );
 
     // Factory 1: Source for input2
@@ -105,7 +112,7 @@ fn build_producer_segment_with_supplier(
         1,
         CYCLE_TICKS,
         ENERGY_PER_TICK,
-        network_id,
+        power_node_id,
     );
 
     // Factory 2: Processor
@@ -116,7 +123,7 @@ fn build_producer_segment_with_supplier(
         output,
         CYCLE_TICKS,
         ENERGY_PER_TICK,
-        network_id,
+        power_node_id,
     );
 
     // Create belts
@@ -273,8 +280,8 @@ fn drone_transfers_items_between_segments() {
     let mut world = World::new();
 
     // Create separate power networks for each segment
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
 
     // Create drone network
     let _drone_network_id = world.add_drone_network();
@@ -285,6 +292,7 @@ fn drone_transfers_items_between_segments() {
         ITEM_A,
         ITEM_B,
         ITEM_C,
+        power_node_0,
         power_net_0,
         Coordinates::new(0.0, 0.0),
         20, // Start with 20 items in supplier
@@ -351,9 +359,9 @@ fn multi_segment_production_chain() {
     let mut world = World::new();
 
     // Create power networks (one per segment)
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
-    let power_net_2 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
+    let (power_node_2, power_net_2) = create_segment_power_network(&mut world);
 
     // Create drone network
     let _drone_network_id = world.add_drone_network();
@@ -364,6 +372,7 @@ fn multi_segment_production_chain() {
         ITEM_A,
         ITEM_B,
         ITEM_C,
+        power_node_0,
         power_net_0,
         Coordinates::new(0.0, 0.0),
         15, // Start with 15 items
@@ -376,6 +385,7 @@ fn multi_segment_production_chain() {
         ITEM_D,
         ITEM_E,
         ITEM_F,
+        power_node_1,
         power_net_1,
         Coordinates::new(100.0, 0.0),
         15, // Start with 15 items
@@ -595,8 +605,8 @@ fn get_station_available_drones(world: &World, segment_id: SegmentId, station_id
 fn pull_mode_multi_segment_transfer() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with items (push_enabled doesn't affect segment-level scheduling)
@@ -652,8 +662,8 @@ fn pull_mode_multi_segment_transfer() {
 fn flight_timing_verification() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier at origin with items
@@ -724,8 +734,8 @@ fn flight_timing_verification() {
 fn bidirectional_transfers_between_segments() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplies ITEM_A, demands ITEM_B
@@ -844,9 +854,9 @@ fn bidirectional_transfers_between_segments() {
 fn distance_based_routing_across_segments() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
-    let power_net_2 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
+    let (power_node_2, power_net_2) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier CLOSE at (10, 0) - distance 10 from demander
@@ -921,10 +931,10 @@ fn distance_based_routing_across_segments() {
 fn multiple_drone_networks_isolation() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
-    let power_net_2 = world.add_power_network(create_segment_power_network());
-    let power_net_3 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
+    let (power_node_2, power_net_2) = create_segment_power_network(&mut world);
+    let (power_node_3, power_net_3) = create_segment_power_network(&mut world);
 
     // Create two separate drone networks
     let _drone_net_0 = world.add_drone_network();
@@ -1018,8 +1028,8 @@ fn multiple_drone_networks_isolation() {
 fn drone_fleet_exhaustion_and_recovery() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with only 2 drones but lots of items
@@ -1095,11 +1105,15 @@ fn energy_depletion_mid_operation() {
     let mut world = World::new();
 
     // Create a low-power network (limited generation)
-    let mut low_power_network = PowerNetwork::new();
-    low_power_network.add_constant_generator(150); // Just enough for ~1-2 trips
-    let power_net_0 = world.add_power_network(low_power_network);
+    let power_node_0 = world.add_power_node();
+    let power_net_0 = world
+        .network_for_node(power_node_0)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(power_net_0, 150)
+        .expect("network should exist"); // Just enough for ~1-2 trips
 
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with limited energy capacity
@@ -1171,8 +1185,8 @@ fn energy_depletion_mid_operation() {
 fn demander_capacity_saturation() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with lots of items
@@ -1235,8 +1249,8 @@ fn demander_capacity_saturation() {
 fn min_batch_size_threshold() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with few items (below threshold)
@@ -1323,8 +1337,8 @@ fn min_batch_size_threshold() {
 fn multi_slot_station_transfers() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Station with multiple supply slots
@@ -1434,8 +1448,8 @@ fn multi_slot_station_transfers() {
 fn production_to_drone_to_consumption_chain() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Factory producing item C → Storage, with supplier station
@@ -1445,6 +1459,7 @@ fn production_to_drone_to_consumption_chain() {
         ITEM_A,
         ITEM_B,
         ITEM_C,
+        power_node_0,
         power_net_0,
         Coordinates::new(0.0, 0.0),
         0, // Start with NO items - must be produced
@@ -1523,11 +1538,15 @@ fn power_satisfaction_impact_on_drone_operations() {
     let mut world = World::new();
 
     // Create a power network with higher consumption than generation (50% satisfaction)
-    let mut partial_power_network = PowerNetwork::new();
-    partial_power_network.add_constant_generator(250); // Lower generation
-    let power_net_0 = world.add_power_network(partial_power_network);
+    let power_node_0 = world.add_power_node();
+    let power_net_0 = world
+        .network_for_node(power_node_0)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(power_net_0, 250)
+        .expect("network should exist"); // Lower generation
 
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with moderate energy requirements
@@ -1694,8 +1713,8 @@ fn build_warp_demander_segment(
 fn cross_dimension_transfer_requires_warp() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier in dimension 0 with warp drones
@@ -1758,8 +1777,8 @@ fn cross_dimension_transfer_requires_warp() {
 fn cross_dimension_transfer_fails_without_warp() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier in dimension 0 with ONLY regular drones
@@ -1823,8 +1842,8 @@ fn cross_dimension_transfer_fails_without_warp() {
 fn same_dimension_prefers_regular_over_warp() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier in dimension 0 with both drone types
@@ -1900,10 +1919,14 @@ fn warp_fallback_when_regular_energy_insufficient() {
     let mut world = World::new();
 
     // Create a low-power network
-    let mut low_power = PowerNetwork::new();
-    low_power.add_constant_generator(100); // very low power
-    let power_net_0 = world.add_power_network(low_power);
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let power_node_0 = world.add_power_node();
+    let power_net_0 = world
+        .network_for_node(power_node_0)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(power_net_0, 100)
+        .expect("network should exist"); // very low power
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with both drone types
@@ -1984,9 +2007,9 @@ fn warp_fallback_when_regular_energy_insufficient() {
 fn mixed_fleet_cross_and_same_dimension() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
-    let power_net_2 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
+    let (power_node_2, power_net_2) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier in dimension 0 with both drone types
@@ -2079,8 +2102,8 @@ fn mixed_fleet_cross_and_same_dimension() {
 fn warp_fixed_travel_time() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier in dimension 0 with warp drones only
@@ -2146,8 +2169,8 @@ fn warp_fixed_travel_time() {
 fn warp_drone_returns_to_warp_pool() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with ONLY warp drones
@@ -2323,8 +2346,8 @@ fn build_no_drone_demander_segment(
 fn cross_dimension_push_with_warp_drones() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Push-enabled supplier in dimension 0 with warp drones
@@ -2379,8 +2402,8 @@ fn cross_dimension_push_with_warp_drones() {
 fn cross_dimension_push_fails_without_warp_drones() {
     let mut world = World::new();
 
-    let power_net_0 = world.add_power_network(create_segment_power_network());
-    let power_net_1 = world.add_power_network(create_segment_power_network());
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Push-enabled supplier with ONLY regular drones (no warp)

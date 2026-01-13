@@ -218,7 +218,18 @@ impl World {
     /// Add a new power node. Returns the node ID.
     /// The node is created in its own singleton network.
     pub fn add_power_node(&mut self) -> PowerNodeId {
-        self.power_node_graph.add_node()
+        let node_id = self.power_node_graph.add_node();
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node_id)
+            .expect("newly created node should have network");
+
+        // Initialize the PowerNetwork object in the HashMap
+        self.power_networks
+            .entry(network_id)
+            .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+
+        node_id
     }
 
     /// Remove a power node and all its connections.

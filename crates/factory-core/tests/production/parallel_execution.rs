@@ -8,9 +8,8 @@
 
 use super::super::common::build_dual_source_dual_processor_segment;
 use factory_core::power::POWER_SCALE;
-use factory_core::utils::create_power_network;
 use factory_core::world::World;
-use factory_types::{ItemType, PowerNetworkId};
+use factory_types::{ItemType, PowerNodeId};
 
 // Item type constants
 const ITEM_A: ItemType = 1;
@@ -22,14 +21,14 @@ const CYCLE_TICKS: u64 = 5;
 const ENERGY_PER_TICK: u64 = 100;
 
 /// Helper to build the production segment with shared constants.
-fn build_production_segment(network_id: PowerNetworkId) -> factory_core::world::segment::Segment {
+fn build_production_segment(power_node_id: PowerNodeId) -> factory_core::world::segment::Segment {
     build_dual_source_dual_processor_segment(
         ITEM_A,
         ITEM_B,
         ITEM_C,
         CYCLE_TICKS,
         ENERGY_PER_TICK,
-        network_id,
+        power_node_id,
     )
 }
 
@@ -37,12 +36,18 @@ fn build_production_segment(network_id: PowerNetworkId) -> factory_core::world::
 fn parallel_segments_produce_identical_results_per_tick() {
     let mut world = World::new_with_threads(2);
 
-    // Create shared power network with 2x capacity (8 factories total across 2 segments)
-    let network_id = world.add_power_network(create_power_network(ENERGY_PER_TICK, 8));
+    // Create shared power node (8 factories total across 2 segments at 100 energy each = 800 J/tick)
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, ENERGY_PER_TICK * 8)
+        .expect("network should exist");
 
     // Create two identical segments
-    let segment_0 = build_production_segment(network_id);
-    let segment_1 = build_production_segment(network_id);
+    let segment_0 = build_production_segment(power_node_id);
+    let segment_1 = build_production_segment(power_node_id);
 
     let seg_0_id = world.add_segment(segment_0);
     let seg_1_id = world.add_segment(segment_1);
@@ -91,9 +96,15 @@ fn parallel_execution_matches_sequential() {
 
     // Sequential run
     let mut world_seq = World::new_sequential();
-    let network_id_seq = world_seq.add_power_network(create_power_network(ENERGY_PER_TICK, 8));
-    let seg_0_id_seq = world_seq.add_segment(build_production_segment(network_id_seq));
-    let seg_1_id_seq = world_seq.add_segment(build_production_segment(network_id_seq));
+    let power_node_seq = world_seq.add_power_node();
+    let network_id_seq = world_seq
+        .network_for_node(power_node_seq)
+        .expect("power node should have network");
+    world_seq
+        .add_constant_generator(network_id_seq, ENERGY_PER_TICK * 8)
+        .expect("network should exist");
+    let seg_0_id_seq = world_seq.add_segment(build_production_segment(power_node_seq));
+    let seg_1_id_seq = world_seq.add_segment(build_production_segment(power_node_seq));
 
     for _ in 0..100 {
         world_seq.run();
@@ -104,9 +115,15 @@ fn parallel_execution_matches_sequential() {
 
     // Parallel run
     let mut world_par = World::new_with_threads(2);
-    let network_id_par = world_par.add_power_network(create_power_network(ENERGY_PER_TICK, 8));
-    let seg_0_id_par = world_par.add_segment(build_production_segment(network_id_par));
-    let seg_1_id_par = world_par.add_segment(build_production_segment(network_id_par));
+    let power_node_par = world_par.add_power_node();
+    let network_id_par = world_par
+        .network_for_node(power_node_par)
+        .expect("power node should have network");
+    world_par
+        .add_constant_generator(network_id_par, ENERGY_PER_TICK * 8)
+        .expect("network should exist");
+    let seg_0_id_par = world_par.add_segment(build_production_segment(power_node_par));
+    let seg_1_id_par = world_par.add_segment(build_production_segment(power_node_par));
 
     for _ in 0..100 {
         world_par.run();

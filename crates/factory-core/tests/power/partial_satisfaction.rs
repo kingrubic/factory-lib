@@ -5,7 +5,7 @@
 //! 2. Fuel generators can add capacity to improve satisfaction
 //! 3. Power accumulation works correctly over time
 
-use factory_core::power::{POWER_SCALE, PowerNetwork};
+use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::{FactoryId, ItemType};
@@ -28,15 +28,19 @@ const ITEM_A: ItemType = 1;
 fn factory_produces_at_partial_satisfaction() {
     let mut world = World::new();
 
-    // Create power network with weak constant generator
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(50); // Only 50% of what consumer needs
-    let network_id = world.add_power_network(network);
+    // Create power node and network with weak constant generator
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 50)
+        .expect("network should exist"); // Only 50% of what consumer needs
 
     // Build segment with a consumer that needs 100 power
     let segment = SegmentBuilder::new()
         // Factory 0: consumer - needs 100 power, 5-tick cycle
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
         // Storage 0: output
         .storage(1000)
         // Connect: Consumer → Storage
@@ -94,20 +98,24 @@ fn factory_produces_at_partial_satisfaction() {
 fn partial_power_bootstraps_to_full_power() {
     let mut world = World::new();
 
-    // Create power network with weak constant generator
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(50); // Only 50% of what coal producer needs
-    let network_id = world.add_power_network(network);
+    // Create power node and network with weak constant generator
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 50)
+        .expect("network should exist"); // Only 50% of what coal producer needs
 
     // Build segment:
     // CoalProducer(needs 100) → FuelGenerator(produces 200)
     let segment = SegmentBuilder::new()
         // Factory 0: coal producer - needs 100 power, produces coal
-        .factory(FactoryBuilder::source(COAL, 1, 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(COAL, 1, 5).with_power_node(100, power_node_id))
         // Factory 1: fuel generator - consumes coal, produces 200 power
         .factory(
             FactoryBuilder::sink(vec![(COAL, 1)], 5)
-                .with_power(0, network_id)
+                .with_power_node(0, power_node_id)
                 .with_power_output(200),
         )
         // Connect: CoalProducer output 0 → FuelGenerator input 0
@@ -178,10 +186,14 @@ fn partial_power_bootstraps_to_full_power() {
 fn fuel_generator_adds_capacity() {
     let mut world = World::new();
 
-    // Create power network with constant generator
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(100); // Constant 100
-    let network_id = world.add_power_network(network);
+    // Create power node and network with constant generator
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 100)
+        .expect("network should exist"); // Constant 100
 
     // Build segment:
     // Storage(coal) → FuelGenerator(produces 200 power) + Consumer(needs 100)
@@ -191,11 +203,11 @@ fn fuel_generator_adds_capacity() {
         // Factory 0: fuel generator - consumes coal, produces 200 power
         .factory(
             FactoryBuilder::sink(vec![(COAL, 1)], 5)
-                .with_power(0, network_id)
+                .with_power_node(0, power_node_id)
                 .with_power_output(200),
         )
         // Factory 1: consumer - needs 100 power
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
         // Storage 1: output for consumer
         .storage(1000)
         // Connect: Storage0 → FuelGenerator
@@ -261,10 +273,14 @@ fn fuel_generator_adds_capacity() {
 fn fuel_generator_increases_capacity_headroom() {
     let mut world = World::new();
 
-    // Create power network with constant generator providing exactly enough
-    let mut network = PowerNetwork::new();
-    network.add_constant_generator(200); // Covers 2 consumers exactly
-    let network_id = world.add_power_network(network);
+    // Create power node and network with constant generator providing exactly enough
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network_id, 200)
+        .expect("network should exist"); // Covers 2 consumers exactly
 
     // Build segment with consumers and a fuel generator
     let segment = SegmentBuilder::new()
@@ -273,13 +289,13 @@ fn fuel_generator_increases_capacity_headroom() {
         // Factory 0: fuel generator
         .factory(
             FactoryBuilder::sink(vec![(COAL, 1)], 5)
-                .with_power(0, network_id)
+                .with_power_node(0, power_node_id)
                 .with_power_output(150),
         )
         // Factory 1: consumer 1
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
         // Factory 2: consumer 2
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power(100, network_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
         // Storage 1: output
         .storage(1000)
         // Connect: Storage0 → FuelGenerator

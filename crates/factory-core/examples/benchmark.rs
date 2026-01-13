@@ -19,11 +19,10 @@ use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
 use factory_core::execution::BufferedNodeId;
-use factory_core::power::PowerNetwork;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{FactoryId, ItemType, PowerNetworkId, SegmentId, Ticks};
+use factory_types::{FactoryId, ItemType, PowerNodeId, SegmentId, Ticks};
 
 // === Configuration ===
 
@@ -115,9 +114,9 @@ fn print_help() {
 
 // === Factory Specifications ===
 
-fn producer_spec(output_type: ItemType, network_id: PowerNetworkId) -> FactoryBuilder {
+fn producer_spec(output_type: ItemType, power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
-        .with_power(ENERGY_PER_TICK, network_id)
+        .with_power_node(ENERGY_PER_TICK, power_node_id)
         .with_buffers(50, 50)
 }
 
@@ -125,10 +124,10 @@ fn linear_processor_spec(
     input_type: ItemType,
     output_type: ItemType,
     cycle_ticks: Ticks,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
 ) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
-        .with_power(ENERGY_PER_TICK, network_id)
+        .with_power_node(ENERGY_PER_TICK, power_node_id)
         .with_buffers(50, 50)
 }
 
@@ -138,7 +137,7 @@ fn multi_input_processor_spec(
     output_type: ItemType,
     output_quantity: u32,
     cycle_ticks: Ticks,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
 ) -> FactoryBuilder {
     let inputs: Vec<(ItemType, u32)> = input_types
         .iter()
@@ -147,7 +146,7 @@ fn multi_input_processor_spec(
         .collect();
 
     FactoryBuilder::processor(inputs, vec![(output_type, output_quantity)], cycle_ticks)
-        .with_power(ENERGY_PER_TICK * 2, network_id)
+        .with_power_node(ENERGY_PER_TICK * 2, power_node_id)
         .with_buffers(100, 50)
 }
 
@@ -156,7 +155,7 @@ fn multi_input_processor_spec(
 fn build_linear_pipeline_segment(
     segment_id: SegmentId,
     item_type_offset: ItemType,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
     num_producers: usize,
     num_layers: usize,
 ) -> Segment {
@@ -167,7 +166,7 @@ fn build_linear_pipeline_segment(
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
 
         // Layer 0: Producer
-        builder = builder.factory(producer_spec(layer0_item, network_id));
+        builder = builder.factory(producer_spec(layer0_item, power_node_id));
 
         // Layers 1-N: Processors in a linear chain
         for layer in 1..=num_layers {
@@ -177,7 +176,7 @@ fn build_linear_pipeline_segment(
                 input_item,
                 output_item,
                 PROCESSOR_CYCLE_TICKS,
-                network_id,
+                power_node_id,
             ));
         }
     }
@@ -208,7 +207,7 @@ fn build_linear_pipeline_segment(
 
 fn build_merging_segment(
     segment_id: SegmentId,
-    network_id: PowerNetworkId,
+    power_node_id: PowerNodeId,
     num_producers: usize,
     num_layers: usize,
 ) -> Segment {
@@ -225,7 +224,7 @@ fn build_merging_segment(
             merger_item_base + i as ItemType,
             1,
             PROCESSOR_CYCLE_TICKS,
-            network_id,
+            power_node_id,
         ));
     }
 
@@ -245,7 +244,7 @@ fn build_merging_segment(
             reduction_item_base + i as ItemType,
             1,
             ENDGAME_CYCLE_TICKS,
-            network_id,
+            power_node_id,
         ));
     }
 
@@ -261,7 +260,7 @@ fn build_merging_segment(
         final_output,
         1,
         ENDGAME_CYCLE_TICKS,
-        network_id,
+        power_node_id,
     ));
 
     // Add storage
@@ -290,15 +289,6 @@ fn build_merging_segment(
     builder = builder.connect_factory_to_storage(final_factory_idx, storage_idx);
 
     builder.build()
-}
-
-fn create_segment_power_network(num_factories: usize) -> PowerNetwork {
-    let mut network = PowerNetwork::new();
-    let required_power = (num_factories as u64) * ENERGY_PER_TICK;
-    let with_headroom = (required_power as f64 * 1.2) as u64;
-
-    network.add_constant_generator(with_headroom);
-    network
 }
 
 // === Statistics ===
@@ -460,22 +450,42 @@ fn main() {
     // Build world
     let mut world = World::new_with_threads(config.thread_count);
 
-    // Create power networks
-    let power_net_1 = world.add_power_network(create_segment_power_network(seg1_factories));
-    let power_net_2 = world.add_power_network(create_segment_power_network(seg2_factories));
+    // Create power nodes and generators
+    let power_node_1 = world.add_power_node();
+    let network_1 = world
+        .network_for_node(power_node_1)
+        .expect("power node should have network");
+    let seg1_power_requirement = (seg1_factories as u64) * ENERGY_PER_TICK;
+    let seg1_power_with_headroom = (seg1_power_requirement as f64 * 1.2) as u64;
+    world
+        .add_constant_generator(network_1, seg1_power_with_headroom)
+        .expect("network should exist");
 
-    // Segment 3 uses 2x power per factory (multi-input processors)
+    let power_node_2 = world.add_power_node();
+    let network_2 = world
+        .network_for_node(power_node_2)
+        .expect("power node should have network");
+    let seg2_power_requirement = (seg2_factories as u64) * ENERGY_PER_TICK;
+    let seg2_power_with_headroom = (seg2_power_requirement as f64 * 1.2) as u64;
+    world
+        .add_constant_generator(network_2, seg2_power_with_headroom)
+        .expect("network should exist");
+
+    let power_node_3 = world.add_power_node();
+    let network_3 = world
+        .network_for_node(power_node_3)
+        .expect("power node should have network");
     let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
     let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
-    let mut power_net_3_network = PowerNetwork::new();
-    power_net_3_network.add_constant_generator(seg3_power_with_headroom);
-    let power_net_3 = world.add_power_network(power_net_3_network);
+    world
+        .add_constant_generator(network_3, seg3_power_with_headroom)
+        .expect("network should exist");
 
     // Build segments
     let segment_1 = build_linear_pipeline_segment(
         SegmentId(0),
         10000,
-        power_net_1,
+        power_node_1,
         config.num_producers,
         config.num_layers,
     );
@@ -484,7 +494,7 @@ fn main() {
     let segment_2 = build_linear_pipeline_segment(
         SegmentId(1),
         20000,
-        power_net_2,
+        power_node_2,
         config.num_producers,
         config.num_layers,
     );
@@ -492,7 +502,7 @@ fn main() {
 
     let segment_3 = build_merging_segment(
         SegmentId(2),
-        power_net_3,
+        power_node_3,
         config.num_producers,
         config.num_layers,
     );
