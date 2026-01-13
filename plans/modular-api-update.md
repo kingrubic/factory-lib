@@ -12,13 +12,42 @@ Keep factory-core as a pure graph/dataflow engine that works for any spatial int
 
 ---
 
+## Status: Completed Work
+
+### Phase 1: Power Node API ✅
+**Status**: Implemented (commit 30d0f89)
+
+Power networks use an abstract graph API where PowerNodes are connection points and PowerNetworks are computed as connected components:
+- Added `PowerNodeId` and `PoweredEntityId` types
+- PowerNodeGraph with BFS-based connected component algorithm
+- World APIs for `add_power_node()`, `connect_power_nodes()`, `disconnect_power_nodes()`, `attach_to_power_node()`, `detach_from_power()`
+- Auto-sync: Factory configs automatically update on topology changes (network merges/splits)
+- Query APIs: `network_for_node()`, `network_for_entity()`, `nodes_in_network()`, `entities_on_node()`
+- 13 comprehensive tests covering all scenarios
+
+### Phase 2: Drone Coordinate System ✅
+**Status**: Implemented (commit c5693f8)
+
+Extended coordinates to 4D `(x, y, z, dimension)` with configurable cost functions:
+- Added `distance_to()`, `linear_distance_to()`, `same_dimension()` to Coordinates
+- Added `EnergyCostFn` and `TimeCostFn` types with default implementations
+- DroneNetwork stores per-station coordinates and cost functions
+- World APIs for `set_station_coords()`, `flight_energy_cost()`, `flight_time_cost()`
+- Cross-dimension travel automatically uses warp mode
+- Warp link tracking removed (unnecessary - dimension check is sufficient)
+
+---
+
+## Reference: Detailed Specifications
+
+The sections below provide complete API specifications for both completed and planned features.
+
+---
+
 ## Power Network: Abstract Graph API
+**Status**: ✅ Implemented (Phase 1, commit 30d0f89)
 
-### Current State
-
-Power networks exist but factories declare their network at creation time via `FactoryPowerParams`. There's no dynamic topology.
-
-### New Model
+### Implemented Model
 
 Power is modeled as a graph of **PowerNodes**. Core computes **PowerNetworks** as connected components of this graph. Entities attach to nodes, not networks directly.
 
@@ -166,12 +195,9 @@ For local client (priority 0): Just query `network_for_node()` after mutations.
 ---
 
 ## Drone Networks: Coordinate-Based Flight Costs
+**Status**: ✅ Implemented (Phase 2, commit c5693f8)
 
-### Current State
-
-Drone stations have 3D positions `(x, y, z)`, and flight costs are computed from euclidean distance. This works for single-dimension scenarios but doesn't support multi-dimensional worlds or custom cost functions.
-
-### New Model
+### Implemented Model
 
 Extend coordinates to **4D** `(x, y, z, d)` where `d` is the dimension ID. Core provides configurable **cost functions** and **time functions** for computing flight costs from coordinates.
 
@@ -496,26 +522,10 @@ The mutation operation types are the same - only the transport changes.
 
 ---
 
-## Migration Path
-
-### Phase 1: Power Node API
-1. Add `PowerNodeId` type to factory-types
-2. Add power node graph storage to `World`
-3. Implement `add_power_node`, `connect_power_nodes`, etc.
-4. Implement connected component computation for network assignment
-5. Update `FactorySpec` to optionally take `PowerNodeId` instead of `PowerNetworkId`
-6. Deprecate direct `PowerNetworkId` assignment in factory creation
-
-### Phase 2: Drone Coordinate System
-1. Extend `Coordinates` in factory-types to include `d: u16` (dimension)
-2. Add distance calculation methods (`distance_to`, `linear_distance_to`, `same_dimension`)
-3. Add `EnergyCostFn` and `TimeCostFn` types to factory-types
-4. Implement default cost functions (`default_energy_cost`, `default_time_cost`)
-5. Add cost function configuration to `DroneNetwork`
-6. Implement World-level APIs for coordinates and cost queries
-7. Update drone scheduling to use configurable cost functions
+## Next Steps
 
 ### Phase 3: Protocol Integration (Future)
+When adding client-server support:
 1. Add power/drone mutation ops to protocol
 2. Add `power_network_changes` to `MutationApplied`
 3. Add power node graph to `SegmentSnapshot` / initial sync
@@ -524,10 +534,14 @@ The mutation operation types are the same - only the transport changes.
 
 ## Open Questions
 
-1. **Power node persistence**: Should power nodes survive if all attached entities are removed? (Probably yes - poles exist independently)
+### Future Improvements
 
-2. **Bulk operations**: Should there be `connect_power_nodes_batch` for efficiency when placing multiple poles at once?
+1. **Bulk operations**: Should there be `connect_power_nodes_batch` for efficiency when placing multiple poles at once? (Not currently implemented)
 
-3. **Network ID stability**: When networks merge/split, which ID survives? (Suggest: lower ID survives merges, splits create new higher IDs)
+### Resolved
 
-4. **Cost function storage**: Should cost functions be stored as function pointers, or should we use an enum of predefined cost strategies? (Suggest: function pointers for maximum flexibility, with default implementations provided)
+2. **Power node persistence** ✅: Yes, power nodes survive when all attached entities are removed. Only removed via explicit `remove_power_node()` call. (Resolved in Phase 1)
+
+3. **Network ID stability** ✅: On merge, lower ID survives. On split, one component keeps original ID, other gets new higher ID. (Resolved in Phase 1)
+
+4. **Cost function storage** ✅: Uses function pointers (`EnergyCostFn`, `TimeCostFn`) for maximum flexibility with default implementations provided. (Resolved in Phase 2)
