@@ -81,7 +81,7 @@ fn main() {
     let segment_id = SegmentId(0);
 
     let mut client = Client::new_offline();
-    client.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment).unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);

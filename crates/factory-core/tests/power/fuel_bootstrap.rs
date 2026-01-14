@@ -67,7 +67,7 @@ fn fuel_generator_enables_powered_factories() {
         .connect_factory_to_storage(1, 1)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Track intermediate states
     let mut saw_zero_satisfaction = false;
@@ -158,7 +158,7 @@ fn no_power_without_fuel() {
         .connect_factory_to_storage(1, 1)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Run simulation
     for _ in 0..50 {

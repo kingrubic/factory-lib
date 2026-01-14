@@ -24,7 +24,7 @@ fn offline_client_runs_ticks() {
     let mut client = Client::new_offline();
 
     // Add a segment
-    client.add_segment(SegmentId(0), empty_segment());
+    client.add_segment(SegmentId(0), empty_segment()).unwrap();
 
     // Run 100 ticks without any networking
     for i in 0..100 {
@@ -46,9 +46,9 @@ fn offline_client_multiple_segments() {
     let mut client = Client::new_offline();
 
     // Add multiple segments
-    client.add_segment(SegmentId(0), empty_segment());
-    client.add_segment(SegmentId(1), empty_segment());
-    client.add_segment(SegmentId(2), empty_segment());
+    client.add_segment(SegmentId(0), empty_segment()).unwrap();
+    client.add_segment(SegmentId(1), empty_segment()).unwrap();
+    client.add_segment(SegmentId(2), empty_segment()).unwrap();
 
     assert_eq!(client.world().segment_count(), 3);
 
@@ -65,7 +65,7 @@ fn offline_client_services_integration() {
 
     // Add a segment
     let segment_id = SegmentId(42);
-    client.add_segment(segment_id, empty_segment());
+    client.add_segment(segment_id, empty_segment()).unwrap();
 
     // Initially no caches
     assert_eq!(client.services().belt_cache_count(), 0);
@@ -90,7 +90,7 @@ fn offline_client_world_access() {
     let mut client = Client::new_offline();
 
     // Add segment via client
-    client.add_segment(SegmentId(0), empty_segment());
+    client.add_segment(SegmentId(0), empty_segment()).unwrap();
 
     // Access world directly
     assert_eq!(client.world().segment_count(), 1);
@@ -148,7 +148,7 @@ fn belt_observation_sees_items_moving() {
 
     let mut client = Client::new_offline();
     let segment_id = SegmentId(0);
-    client.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 
@@ -292,7 +292,7 @@ fn belt_observation_shows_backup_when_full() {
 
     let mut client = Client::new_offline();
     let segment_id = SegmentId(0);
-    client.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 
@@ -437,7 +437,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     let mut client = Client::new_offline();
     let segment_id = SegmentId(0);
-    client.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 

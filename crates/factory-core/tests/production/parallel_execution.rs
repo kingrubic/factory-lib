@@ -49,8 +49,8 @@ fn parallel_segments_produce_identical_results_per_tick() {
     let segment_0 = build_production_segment(power_node_id);
     let segment_1 = build_production_segment(power_node_id);
 
-    let seg_0_id = world.add_segment(segment_0);
-    let seg_1_id = world.add_segment(segment_1);
+    let seg_0_id = world.add_segment(segment_0).unwrap();
+    let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Verify wave count - independent segments should be in wave 0
     assert_eq!(
@@ -103,8 +103,12 @@ fn parallel_execution_matches_sequential() {
     world_seq
         .add_constant_generator(network_id_seq, ENERGY_PER_TICK * 8)
         .expect("network should exist");
-    let seg_0_id_seq = world_seq.add_segment(build_production_segment(power_node_seq));
-    let seg_1_id_seq = world_seq.add_segment(build_production_segment(power_node_seq));
+    let seg_0_id_seq = world_seq
+        .add_segment(build_production_segment(power_node_seq))
+        .unwrap();
+    let seg_1_id_seq = world_seq
+        .add_segment(build_production_segment(power_node_seq))
+        .unwrap();
 
     for _ in 0..100 {
         world_seq.run();
@@ -122,8 +126,12 @@ fn parallel_execution_matches_sequential() {
     world_par
         .add_constant_generator(network_id_par, ENERGY_PER_TICK * 8)
         .expect("network should exist");
-    let seg_0_id_par = world_par.add_segment(build_production_segment(power_node_par));
-    let seg_1_id_par = world_par.add_segment(build_production_segment(power_node_par));
+    let seg_0_id_par = world_par
+        .add_segment(build_production_segment(power_node_par))
+        .unwrap();
+    let seg_1_id_par = world_par
+        .add_segment(build_production_segment(power_node_par))
+        .unwrap();
 
     for _ in 0..100 {
         world_par.run();

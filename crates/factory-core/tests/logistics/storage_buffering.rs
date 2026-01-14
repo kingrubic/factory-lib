@@ -34,7 +34,7 @@ fn storage_to_factory_flow() {
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Run for enough ticks for items to flow through the system
     // Source produces every 5 ticks, items need to:
@@ -103,7 +103,7 @@ fn storage_buffers_between_factories() {
         .connect_storage_to_factory(0, 1, 0)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Run simulation
     for _ in 0..200 {

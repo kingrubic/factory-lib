@@ -43,7 +43,7 @@ fn production_chain_produces_items() {
         ENERGY_PER_TICK,
         power_node_id,
     );
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Run for 100 ticks
     for _ in 0..100 {

@@ -331,10 +331,9 @@ pub struct FactorySpec {
     pub output_products: Vec<ItemBatch>,
     /// Energy required per tick of operation (Joules).
     pub energy_per_tick: Energy,
-    /// Power network this factory belongs to (deprecated: use power_node_id instead).
-    pub network_id: Option<PowerNetworkId>,
-    /// Power node this factory attaches to (preferred over network_id).
-    /// If both are set, power_node_id takes precedence.
+    /// Power node this factory attaches to.
+    /// When the segment is added to the World, the factory is automatically
+    /// attached to this power node.
     pub power_node_id: Option<PowerNodeId>,
     /// Power capacity contributed to network while running (Watts per tick).
     /// If Some, this factory generates power while mid-cycle.
@@ -361,7 +360,6 @@ impl Default for FactorySpec {
             input_requirements: vec![],
             output_products: vec![],
             energy_per_tick: 0,
-            network_id: None,
             power_node_id: None,
             power_output_per_tick: None,
             ticks_per_cycle: 1,
@@ -425,12 +423,15 @@ impl FactorySpec {
     }
 
     /// Converts to FactoryConfig for internal use.
+    /// Note: `network_id` is set to `None` here; the World sets it when attaching
+    /// the factory to its power node.
     pub(crate) fn to_config(&self) -> FactoryConfig {
         FactoryConfig {
             input_requirements: self.input_requirements.clone(),
             output_products: self.output_products.clone(),
             energy_per_tick: self.energy_per_tick,
-            network_id: self.network_id,
+            power_node_id: self.power_node_id,
+            network_id: None, // Set by World during power node attachment
             power_output_per_tick: self.power_output_per_tick,
         }
     }

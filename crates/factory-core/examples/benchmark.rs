@@ -489,7 +489,7 @@ fn main() {
         config.num_producers,
         config.num_layers,
     );
-    let seg_1_id = world.add_segment(segment_1);
+    let seg_1_id = world.add_segment(segment_1).unwrap();
 
     let segment_2 = build_linear_pipeline_segment(
         SegmentId(1),
@@ -498,7 +498,7 @@ fn main() {
         config.num_producers,
         config.num_layers,
     );
-    let seg_2_id = world.add_segment(segment_2);
+    let seg_2_id = world.add_segment(segment_2).unwrap();
 
     let segment_3 = build_merging_segment(
         SegmentId(2),
@@ -506,7 +506,7 @@ fn main() {
         config.num_producers,
         config.num_layers,
     );
-    let seg_3_id = world.add_segment(segment_3);
+    let seg_3_id = world.add_segment(segment_3).unwrap();
 
     // Add cross-segment edges
     for pipeline_idx in 0..config.num_producers {

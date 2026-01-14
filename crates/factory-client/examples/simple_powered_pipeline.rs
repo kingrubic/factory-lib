@@ -104,7 +104,7 @@ fn main() {
     let segment = build_segment(power_node_id);
     let segment_id = SegmentId(0);
 
-    client.add_segment(segment_id, segment);
+    client.add_segment(segment_id, segment).unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);

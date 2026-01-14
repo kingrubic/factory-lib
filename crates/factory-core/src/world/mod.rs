@@ -23,7 +23,7 @@ pub use mutation::{
     PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingRouterId, PendingStorageId,
     RouterSpec, SegmentMutation, StorageSpec,
 };
-pub use orchestrator::World;
+pub use orchestrator::{AddSegmentError, World};
 pub use segment::{Segment, WokenEntities};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,

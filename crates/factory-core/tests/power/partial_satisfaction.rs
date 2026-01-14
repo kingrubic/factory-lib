@@ -47,7 +47,7 @@ fn factory_produces_at_partial_satisfaction() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Verify initial satisfaction is 50%
     world.run();
@@ -122,7 +122,7 @@ fn partial_power_bootstraps_to_full_power() {
         .connect_factories(0, 0, 1, 0)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Track satisfaction progression
     let mut saw_partial_satisfaction = false;
@@ -216,7 +216,7 @@ fn fuel_generator_adds_capacity() {
         .connect_factory_to_storage(1, 1)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Track states
     let mut saw_fuel_generator_online = false;
@@ -304,7 +304,7 @@ fn fuel_generator_increases_capacity_headroom() {
         .connect_factory_to_storage(1, 1)
         .build();
 
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Initial satisfaction should be 100% (200/200)
     world.run();

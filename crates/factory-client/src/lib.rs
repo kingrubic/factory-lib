@@ -39,8 +39,8 @@ pub use network::NetworkConnection;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
-// Re-export WokenEntities from factory-core for convenience
-pub use factory_core::world::WokenEntities;
+// Re-export types from factory-core for convenience
+pub use factory_core::world::{AddSegmentError, WokenEntities};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -188,10 +188,14 @@ impl Client {
     ///
     /// Call this after receiving the welcome message to populate segments
     /// with server-assigned IDs.
-    pub fn add_segment(&mut self, id: SegmentId, segment: Segment) {
-        self.world
-            .insert_segment(id, segment)
-            .expect("duplicate segment ID");
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The segment ID already exists
+    /// - A factory references a power node that doesn't exist
+    pub fn add_segment(&mut self, id: SegmentId, segment: Segment) -> Result<(), AddSegmentError> {
+        self.world.insert_segment(id, segment)
     }
 
     /// Adds a power network to the client's local state with a specific ID.
@@ -451,7 +455,7 @@ mod tests {
         let segment = empty_segment();
         let segment_id = SegmentId(0);
 
-        client.add_segment(segment_id, segment);
+        client.add_segment(segment_id, segment).unwrap();
 
         // Run a tick
         let woken = client.tick();

@@ -85,7 +85,7 @@
 //!     input_requirements: vec![ItemBatch { item_type: 1, quantity: 1 }],  // 1 ore
 //!     output_products: vec![ItemBatch { item_type: 2, quantity: 1 }],     // 1 ingot
 //!     energy_per_tick: 0,  // Unpowered
-//!     network_id: None,
+//!     power_node_id: None,
 //! };
 //!
 //! let factory_id = factory_arrays.add(config, 100);
@@ -128,7 +128,7 @@
 //!         ItemBatch { item_type: 3, quantity: 1 },  // Circuit
 //!     ],
 //!     energy_per_tick: 0,
-//!     network_id: None,
+//!     power_node_id: None,
 //! };
 //!
 //! let factory_id = factory_arrays.add(config, 60);
@@ -204,7 +204,7 @@ use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use factory_types::{
-    Energy, FactoryId, ItemBatch, ItemType, Power, PowerNetworkId, TICK_NEVER, Ticks,
+    Energy, FactoryId, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, TICK_NEVER, Ticks,
 };
 
 /// Immutable configuration data for a factory.
@@ -217,11 +217,16 @@ pub struct FactoryConfig {
     pub output_products: Vec<ItemBatch>,
     /// Energy required per tick of operation (Joules).
     pub energy_per_tick: Energy,
+    /// Power node this factory attaches to.
+    /// When the segment is added to the World, the factory is automatically
+    /// attached to this power node.
+    pub power_node_id: Option<PowerNodeId>,
     /// Power network this factory belongs to.
+    /// This is an internal field set by the World when the factory is attached
+    /// to a power node. Used for runtime satisfaction lookup.
     pub network_id: Option<PowerNetworkId>,
     /// Power capacity contributed to network while running (Watts per tick).
     /// If Some, this factory generates power while mid-cycle.
-    /// Uses the same network_id as power consumption.
     pub power_output_per_tick: Option<Power>,
 }
 
@@ -1209,7 +1214,7 @@ impl FactoryArrays {
     ///     input_requirements: vec![ItemBatch { item_type: 1, quantity: 2 }],
     ///     output_products: vec![ItemBatch { item_type: 2, quantity: 3 }],
     ///     energy_per_tick: 0,
-    ///     network_id: None,
+    ///     power_node_id: None,
     ///     power_output_per_tick: None,
     /// };
     /// let id = factory_arrays.add_from_config(config, 10);
@@ -1795,6 +1800,7 @@ mod tests {
                 quantity: 3,
             }],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         };
@@ -1843,6 +1849,7 @@ mod tests {
                     quantity: 3,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2106,6 +2113,7 @@ mod tests {
             input_requirements: vec![],
             output_products: vec![],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         };
@@ -2135,6 +2143,7 @@ mod tests {
             input_requirements: vec![],
             output_products: vec![],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         };
@@ -2588,6 +2597,7 @@ mod tests {
                 input_requirements: vec![], // No inputs required
                 output_products: vec![],    // No outputs either (just testing timing)
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },

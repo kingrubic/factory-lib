@@ -37,6 +37,40 @@ impl<T: std::fmt::Debug> std::fmt::Display for InsertError<T> {
 
 impl<T: std::fmt::Debug> std::error::Error for InsertError<T> {}
 
+/// Error returned when adding a segment fails.
+#[derive(Debug, Clone)]
+pub enum AddSegmentError {
+    /// Segment ID already exists (for insert_segment only).
+    DuplicateId(SegmentId),
+    /// A factory failed to attach to its power node.
+    PowerNodeNotFound {
+        factory_id: FactoryId,
+        power_node_id: PowerNodeId,
+    },
+}
+
+impl std::fmt::Display for AddSegmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddSegmentError::DuplicateId(id) => {
+                write!(f, "segment with ID {:?} already exists", id)
+            }
+            AddSegmentError::PowerNodeNotFound {
+                factory_id,
+                power_node_id,
+            } => {
+                write!(
+                    f,
+                    "factory {:?} references non-existent power node {:?}",
+                    factory_id, power_node_id
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AddSegmentError {}
+
 /// The world contains all segments, power networks, and drone logistics.
 ///
 /// Execution order per tick:
@@ -121,52 +155,124 @@ impl World {
     /// Adds a segment to the world with an auto-generated ID and returns it.
     ///
     /// For server use where IDs are generated sequentially.
-    pub fn add_segment(&mut self, segment: Segment) -> SegmentId {
+    ///
+    /// # Errors
+    ///
+    /// Returns `AddSegmentError::PowerNodeNotFound` if any factory references
+    /// a power node that doesn't exist in the world.
+    pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
         let id = SegmentId(self.next_segment_id);
         self.next_segment_id += 1;
-        self.insert_segment_internal(id, segment);
-        id
+        self.insert_segment_internal(id, segment)?;
+        Ok(id)
     }
 
     /// Inserts a segment with a specific ID (for client sync with server-assigned IDs).
     ///
-    /// Returns `Err` if a segment with that ID already exists.
+    /// # Errors
+    ///
+    /// Returns `AddSegmentError::DuplicateId` if a segment with that ID already exists.
+    /// Returns `AddSegmentError::PowerNodeNotFound` if any factory references
+    /// a power node that doesn't exist in the world.
     pub fn insert_segment(
         &mut self,
         id: SegmentId,
         segment: Segment,
-    ) -> Result<(), InsertError<SegmentId>> {
+    ) -> Result<(), AddSegmentError> {
         if self.segments.contains_key(&id) {
-            return Err(InsertError { id });
+            return Err(AddSegmentError::DuplicateId(id));
         }
         // Update next_segment_id to avoid future collisions
         self.next_segment_id = self.next_segment_id.max(id.0 + 1);
-        self.insert_segment_internal(id, segment);
-        Ok(())
+        self.insert_segment_internal(id, segment)
     }
 
     /// Internal helper to insert a segment (shared by add_segment and insert_segment).
-    fn insert_segment_internal(&mut self, id: SegmentId, mut segment: Segment) {
+    fn insert_segment_internal(
+        &mut self,
+        id: SegmentId,
+        mut segment: Segment,
+    ) -> Result<(), AddSegmentError> {
         // Ensure the segment's internal ID matches the HashMap key
         segment.set_id(id);
 
-        // Register factory power consumption with networks
+        // Collect power node attachments and network registrations BEFORE inserting.
+        // We use index-only factory IDs (generation 0) since these factories are freshly created.
+        let mut to_attach = Vec::new();
+        let mut to_register = Vec::new();
         for i in 0..segment.factory_arrays().len() {
+            // Use generation 0 since factories are created with generation 0
             let factory_id = FactoryId::new(i as u32, 0);
-            if let Some(config) = segment.factory_arrays().config(factory_id)
-                && config.energy_per_tick > 0
-                && let Some(network_id) = config.network_id
+            if let Some(config) = segment.factory_arrays().config(factory_id) {
+                // If factory uses power_node_id, collect for attachment
+                if let Some(node_id) = config.power_node_id {
+                    to_attach.push((i, node_id, config.energy_per_tick));
+                }
+                // If factory uses network_id directly (legacy path), register as consumer
+                else if config.energy_per_tick > 0
+                    && let Some(network_id) = config.network_id
+                {
+                    to_register.push((network_id, config.energy_per_tick));
+                }
+            }
+        }
+
+        // Register power consumers for factories using legacy network_id
+        for (network_id, energy_per_tick) in to_register {
+            if let Some(network_arc) = self.power_networks.get(&network_id) {
+                network_arc
+                    .write()
+                    .unwrap()
+                    .register_consumer(energy_per_tick);
+            }
+        }
+
+        // For factories using power_node_id:
+        // 1. Set network_id directly on segment (before inserting, while we have mutable access)
+        // 2. Register as power consumers
+        // 3. Verify power nodes exist
+        for (idx, node_id, energy_per_tick) in &to_attach {
+            // Verify power node exists
+            let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
+                return Err(AddSegmentError::PowerNodeNotFound {
+                    factory_id: FactoryId::new(*idx as u32, 0),
+                    power_node_id: *node_id,
+                });
+            };
+
+            // Set network_id directly on segment's factory config
+            let factory_id = FactoryId::new(*idx as u32, 0);
+            segment
+                .factory_arrays_mut()
+                .set_factory_network(factory_id, Some(network_id));
+
+            // Register as power consumer
+            if *energy_per_tick > 0
                 && let Some(network_arc) = self.power_networks.get(&network_id)
             {
                 network_arc
                     .write()
                     .unwrap()
-                    .register_consumer(config.energy_per_tick);
+                    .register_consumer(*energy_per_tick);
             }
         }
 
+        // Insert segment
         self.segments.insert(id, Arc::new(Mutex::new(segment)));
         self.dependency_graph.invalidate();
+
+        // Register factories in power node graph (for later detach/query operations)
+        // Use the segment's FactoryId (includes segment ID for global uniqueness in node graph)
+        for (idx, node_id, _) in to_attach {
+            let global_factory_id = FactoryId::new(idx as u32, id.0 as u32);
+            // attach_entity just registers the entity-to-node mapping, no sync needed
+            // since we already set network_id above
+            let _ = self
+                .power_node_graph
+                .attach_entity(PoweredEntityId::Factory(global_factory_id), node_id);
+        }
+
+        Ok(())
     }
 
     /// Adds a power network to the world with an auto-generated ID and returns it.
@@ -1101,7 +1207,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
 
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Start cycle, remaining = 1
         // Tick 1: Complete cycle, emit output
@@ -1137,7 +1243,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
 
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Generate power, start cycle, remaining = 1
@@ -1182,7 +1288,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
 
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // Run for 1 tick - no power, factory should stall
         world.run();
@@ -1227,6 +1333,7 @@ mod tests {
                     quantity: 2,
                 }],
                 energy_per_tick: 100,
+                power_node_id: None,
                 network_id: Some(power_network_id),
                 power_output_per_tick: None,
             },
@@ -1246,7 +1353,7 @@ mod tests {
             vec![],
         );
 
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // Run for 1 tick - no power, factory should stall (satisfaction = 0)
         world.run();
@@ -1348,7 +1455,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // Create supplier station at origin with items (using segment-local API)
         let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)])
@@ -1489,7 +1596,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         let segment_1 = Segment::with_id(
             SegmentId(1),
@@ -1500,7 +1607,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Add a supplier station to segment 0 using segment-local API
         let item_type = 42;
@@ -1612,6 +1719,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -1627,7 +1735,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Storage to receive items
         let storage = Storage::new(100, u16::MAX);
@@ -1639,7 +1747,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect factory output (segment 0) to storage input (segment 1)
         let _edge_id = world
@@ -1728,6 +1836,7 @@ mod tests {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -1743,6 +1852,7 @@ mod tests {
                     quantity: 2,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -1766,8 +1876,8 @@ mod tests {
             vec![],
         );
 
-        world.add_segment(segment_0);
-        world.add_segment(segment_1);
+        world.add_segment(segment_0).unwrap();
+        world.add_segment(segment_1).unwrap();
 
         // No cross-segment connections, should be one wave
         assert_eq!(
@@ -1791,7 +1901,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // Initially empty
         assert_eq!(
@@ -1853,7 +1963,7 @@ mod tests {
         source_factory(&mut factory_arrays, 1, 2, 1);
 
         let segment = factories_only_segment(factory_arrays);
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // Verify factory exists
         assert_eq!(
@@ -1903,6 +2013,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -1918,7 +2029,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Storage to receive items
         let storage = Storage::new(100, u16::MAX);
@@ -1930,7 +2041,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect factory output (segment 0) to storage input (segment 1)
         world
@@ -1972,7 +2083,7 @@ mod tests {
         powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
 
         let segment = factories_only_segment(factory_arrays);
-        let segment_id = world.add_segment(segment);
+        let segment_id = world.add_segment(segment).unwrap();
 
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Start cycle, remaining = 1
@@ -2022,6 +2133,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2037,7 +2149,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Processor factory (consumes type 1, produces type 2)
         let mut factory_arrays_1 = FactoryArrays::new();
@@ -2056,6 +2168,7 @@ mod tests {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2072,7 +2185,7 @@ mod tests {
             buffers_1,
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect source factory output to processor factory input
         world
@@ -2139,7 +2252,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Sink factory that consumes type 1
         let mut factory_arrays_1 = FactoryArrays::new();
@@ -2154,6 +2267,7 @@ mod tests {
                 }],
                 output_products: vec![],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2169,7 +2283,7 @@ mod tests {
             buffers_1,
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect storage output to sink factory input
         world
@@ -2236,7 +2350,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Destination storage (empty)
         let dest_storage = Storage::new(100, u16::MAX);
@@ -2249,7 +2363,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect storage to storage
         world
@@ -2323,6 +2437,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2338,7 +2453,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Local source (type 2) + dual-input processor (needs types 1 AND 2)
         let mut factory_arrays_1 = FactoryArrays::new();
@@ -2354,6 +2469,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2382,6 +2498,7 @@ mod tests {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2398,7 +2515,7 @@ mod tests {
             buffers_1,
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect cross-segment: source (seg 0) output -> processor (seg 1) input 0
         world
@@ -2470,6 +2587,7 @@ mod tests {
                     },
                 ],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2485,7 +2603,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Storage receiving type 1
         let storage_1 = Storage::new(100, u16::MAX);
@@ -2497,7 +2615,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Segment 2: Storage receiving type 2
         let storage_2 = Storage::new(100, u16::MAX);
@@ -2509,7 +2627,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_2_id = world.add_segment(segment_2);
+        let segment_2_id = world.add_segment(segment_2).unwrap();
 
         // Segment 3: Sink storage receiving from both segment 1 and 2
         let storage_3 = Storage::new(100, u16::MAX);
@@ -2521,7 +2639,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_3_id = world.add_segment(segment_3);
+        let segment_3_id = world.add_segment(segment_3).unwrap();
 
         // Connect: seg 0 output 0 -> seg 1 storage
         world
@@ -2611,6 +2729,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2626,7 +2745,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Processor factory (type 1 -> type 2)
         let mut factory_arrays_1 = FactoryArrays::new();
@@ -2645,6 +2764,7 @@ mod tests {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2661,7 +2781,7 @@ mod tests {
             buffers_1,
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Segment 2: Destination storage
         let storage = Storage::new(100, u16::MAX);
@@ -2673,7 +2793,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_2_id = world.add_segment(segment_2);
+        let segment_2_id = world.add_segment(segment_2).unwrap();
 
         // Connect: seg 0 -> seg 1
         world
@@ -2746,6 +2866,7 @@ mod tests {
                     },
                 ],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2761,7 +2882,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Storage receiving output 0 (type 1)
         let storage_1 = Storage::new(100, u16::MAX);
@@ -2773,7 +2894,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Segment 2: Storage receiving output 1 (type 2)
         let storage_2 = Storage::new(100, u16::MAX);
@@ -2785,7 +2906,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_2_id = world.add_segment(segment_2);
+        let segment_2_id = world.add_segment(segment_2).unwrap();
 
         // Connect: seg 0 output 0 -> seg 1 storage
         world
@@ -2866,6 +2987,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 100, // Requires power
+                power_node_id: None,
                 network_id: Some(power_network_id),
                 power_output_per_tick: None,
             },
@@ -2881,7 +3003,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Storage to receive items
         let storage = Storage::new(100, u16::MAX);
@@ -2893,7 +3015,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect factory output to storage
         world
@@ -2947,6 +3069,7 @@ mod tests {
                     quantity: 5,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2962,7 +3085,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Processor factory waiting for input
         let mut factory_arrays_1 = FactoryArrays::new();
@@ -2981,6 +3104,7 @@ mod tests {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -2997,7 +3121,7 @@ mod tests {
             buffers_1,
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect source to processor
         world
@@ -3089,6 +3213,7 @@ mod tests {
                 }],
                 output_products: vec![],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -3104,7 +3229,7 @@ mod tests {
             buffers_0,
             vec![],
         );
-        let segment_0_id = world.add_segment(segment_0);
+        let segment_0_id = world.add_segment(segment_0).unwrap();
 
         // Segment 1: Storage with type 2, sink for type 1
         let mut storage_b = Storage::new(100, u16::MAX);
@@ -3122,6 +3247,7 @@ mod tests {
                 }],
                 output_products: vec![],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -3137,7 +3263,7 @@ mod tests {
             buffers_1,
             vec![],
         );
-        let segment_1_id = world.add_segment(segment_1);
+        let segment_1_id = world.add_segment(segment_1).unwrap();
 
         // Connect: Storage A (seg 0) -> Sink factory (seg 1)
         world
@@ -3289,25 +3415,5 @@ mod tests {
         let spec = builder.to_mutation_spec();
         assert_eq!(spec.power_node_id, Some(node_id));
         assert_eq!(spec.energy_per_tick, 50);
-        assert_eq!(spec.network_id, None);
-    }
-
-    #[test]
-    fn factory_builder_power_node_overrides_legacy_power() {
-        use crate::utils::builders::FactoryBuilder;
-
-        let network_id = PowerNetworkId(10);
-        let node_id = PowerNodeId(42);
-
-        // Use both with_power (legacy) and with_power_node (new)
-        let builder = FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10)
-            .with_power(30, network_id)
-            .with_power_node(50, node_id);
-
-        // power_node_id should take precedence
-        let spec = builder.to_mutation_spec();
-        assert_eq!(spec.power_node_id, Some(node_id));
-        assert_eq!(spec.energy_per_tick, 50); // from power_node, not power
-        assert_eq!(spec.network_id, Some(network_id)); // legacy field still set
     }
 }

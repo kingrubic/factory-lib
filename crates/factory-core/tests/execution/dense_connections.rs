@@ -31,7 +31,7 @@ fn dense_connection_50_inputs() {
 
     // Build segment (no power network needed - factories run freely)
     let segment = build_dense_segment();
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Run for many ticks to trigger potential bugs
     for _ in 0..SIMULATION_TICKS {
@@ -64,7 +64,7 @@ fn dense_connection_various_belt_speeds() {
 
     // Build segment with various belt speeds (no power network)
     let segment = build_dense_segment_with_speeds();
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Run for many ticks
     for _ in 0..SIMULATION_TICKS {
@@ -117,6 +117,7 @@ fn build_dense_segment() -> Segment {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -143,6 +144,7 @@ fn build_dense_segment() -> Segment {
                 quantity: 1,
             }],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },
@@ -248,6 +250,7 @@ fn build_dense_segment_with_speeds() -> Segment {
                     quantity: 1,
                 }],
                 energy_per_tick: 0,
+                power_node_id: None,
                 network_id: None,
                 power_output_per_tick: None,
             },
@@ -274,6 +277,7 @@ fn build_dense_segment_with_speeds() -> Segment {
                 quantity: 1,
             }],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },

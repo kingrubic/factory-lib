@@ -22,13 +22,6 @@ use factory_types::{
 // FactoryBuilder - Compact Factory Description
 // =============================================================================
 
-/// Power requirements for a factory.
-#[derive(Debug, Clone, Copy)]
-pub struct FactoryPowerSpec {
-    pub energy_per_tick: Energy,
-    pub network_id: PowerNetworkId,
-}
-
 /// Compact specification for a factory.
 /// Converts to `FactoryConfig` with sensible defaults.
 #[derive(Debug, Clone)]
@@ -47,9 +40,7 @@ pub struct FactoryBuilder {
     pub output_stack_size: u16,
     /// Number of output connections (default: 1 if has outputs, 0 otherwise)
     pub output_connection_count: Option<usize>,
-    /// Optional power requirements (deprecated: use power_node_id instead)
-    pub power: Option<FactoryPowerSpec>,
-    /// Optional power node ID (preferred over power)
+    /// Power node this factory attaches to
     pub power_node_id: Option<PowerNodeId>,
     /// Energy consumption per tick (used with power_node_id)
     pub energy_per_tick: Energy,
@@ -68,7 +59,6 @@ impl FactoryBuilder {
             output_buffer: 10,
             output_stack_size: 1,
             output_connection_count: None,
-            power: None,
             power_node_id: None,
             energy_per_tick: 0,
             power_output: None,
@@ -89,7 +79,6 @@ impl FactoryBuilder {
             output_buffer: 10,
             output_stack_size: 1,
             output_connection_count: None,
-            power: None,
             power_node_id: None,
             energy_per_tick: 0,
             power_output: None,
@@ -106,20 +95,10 @@ impl FactoryBuilder {
             output_buffer: 10,
             output_stack_size: 1,
             output_connection_count: None,
-            power: None,
             power_node_id: None,
             energy_per_tick: 0,
             power_output: None,
         }
-    }
-
-    /// Adds power requirements to this factory.
-    pub fn with_power(mut self, energy_per_tick: Energy, network_id: PowerNetworkId) -> Self {
-        self.power = Some(FactoryPowerSpec {
-            energy_per_tick,
-            network_id,
-        });
-        self
     }
 
     /// Adds power requirements to this factory via a power node.
@@ -187,13 +166,9 @@ impl FactoryBuilder {
         FactoryConfig {
             input_requirements,
             output_products,
-            // Prefer power_node_id energy, fall back to legacy power spec
-            energy_per_tick: if self.power_node_id.is_some() {
-                self.energy_per_tick
-            } else {
-                self.power.map(|p| p.energy_per_tick).unwrap_or(0)
-            },
-            network_id: self.power.map(|p| p.network_id),
+            energy_per_tick: self.energy_per_tick,
+            power_node_id: self.power_node_id,
+            network_id: None, // Set by World during power node attachment
             power_output_per_tick: self.power_output,
         }
     }
@@ -240,13 +215,7 @@ impl FactoryBuilder {
         MutationFactorySpec {
             input_requirements,
             output_products,
-            // Prefer power_node_id energy, fall back to legacy power spec
-            energy_per_tick: if self.power_node_id.is_some() {
-                self.energy_per_tick
-            } else {
-                self.power.map(|p| p.energy_per_tick).unwrap_or(0)
-            },
-            network_id: self.power.map(|p| p.network_id),
+            energy_per_tick: self.energy_per_tick,
             power_node_id: self.power_node_id,
             power_output_per_tick: self.power_output,
             ticks_per_cycle: self.cycle_ticks,
@@ -1280,6 +1249,7 @@ pub fn source_factory(
                 quantity,
             }],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },
@@ -1302,6 +1272,7 @@ pub fn sink_factory(
             }],
             output_products: vec![],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },
@@ -1329,6 +1300,7 @@ pub fn processor_factory(
                 quantity: output_qty,
             }],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },
@@ -1365,6 +1337,7 @@ pub fn dual_input_processor_factory(
                 quantity: output_qty,
             }],
             energy_per_tick: 0,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },
@@ -1389,6 +1362,7 @@ pub fn powered_source_factory(
                 quantity,
             }],
             energy_per_tick,
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: None,
         },
@@ -1419,6 +1393,7 @@ pub fn powered_processor_factory(
                 quantity: output_qty,
             }],
             energy_per_tick,
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: None,
         },
@@ -1443,6 +1418,7 @@ pub fn powered_sink_factory(
             }],
             output_products: vec![],
             energy_per_tick,
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: None,
         },
@@ -1481,6 +1457,7 @@ pub fn powered_dual_input_processor_factory(
                 quantity: output_qty,
             }],
             energy_per_tick,
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: None,
         },
@@ -1507,6 +1484,7 @@ pub fn source_factory_dual_output(
                 quantity,
             }],
             energy_per_tick,
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: None,
         },
@@ -1543,6 +1521,7 @@ pub fn processor_factory_dual_input(
                 quantity: 1,
             }],
             energy_per_tick,
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: None,
         },
@@ -1573,6 +1552,7 @@ pub fn fuel_generator(
             }],
             output_products: vec![], // No item outputs - just power
             energy_per_tick: 0,      // Doesn't consume power
+            power_node_id: None,
             network_id: Some(network_id),
             power_output_per_tick: Some(power_output),
         },

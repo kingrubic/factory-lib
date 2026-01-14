@@ -13,6 +13,7 @@ fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, energy_per_tick: u6
             input_requirements: vec![],
             output_products: vec![],
             energy_per_tick,
+            power_node_id: None,
             network_id: None,
             power_output_per_tick: None,
         },
@@ -247,7 +248,7 @@ fn network_merge_syncs_factory_configs() {
     powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, network_b);
 
     let segment = factories_only_segment(factory_arrays);
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     // Verify initial state
     {
@@ -311,7 +312,7 @@ fn network_split_syncs_factory_configs() {
     powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, network_before);
 
     let segment = factories_only_segment(factory_arrays);
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
 
     let factory_1 = FactoryId::new(0, 0);
     let factory_2 = FactoryId::new(1, 0);
@@ -358,7 +359,7 @@ fn attach_detach_syncs_factory_config() {
     unpowered_factory_with_energy(&mut factory_arrays, 100);
 
     let segment = factories_only_segment(factory_arrays);
-    let segment_id = world.add_segment(segment);
+    let segment_id = world.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0, 0);
 
     // Verify initial unpowered state
