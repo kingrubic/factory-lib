@@ -115,8 +115,8 @@ fn segment_determinism_with_power_and_routers() {
         .expect("power node should have network");
 
     // Build two identical segments
-    let mut segment_a = build_complex_segment(SegmentId(0), power_node_id);
-    let mut segment_b = build_complex_segment(SegmentId(1), power_node_id);
+    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id);
+    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id);
 
     // Verify initial state is identical
     assert!(segment_a == segment_b, "Initial segment states differ");
@@ -129,7 +129,9 @@ fn segment_determinism_with_power_and_routers() {
         segment_b.set_network_satisfactions(&[1024]);
 
         // Get power network reference
-        let network_arc = world.power_network(network_id).expect("network should exist");
+        let network_arc = world
+            .power_network(network_id)
+            .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
 
@@ -189,8 +191,8 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .build()
     };
 
-    let mut segment_a = build_segment(SegmentId(0));
-    let mut segment_b = build_segment(SegmentId(1));
+    let mut segment_a = build_segment(SegmentId::new(0, 0));
+    let mut segment_b = build_segment(SegmentId::new(1, 0));
 
     // Verify initial state
     assert!(segment_a == segment_b, "Initial segment states differ");
@@ -200,7 +202,9 @@ fn segment_determinism_simple_fuel_bootstrap() {
         segment_a.set_network_satisfactions(&[1024]);
         segment_b.set_network_satisfactions(&[1024]);
 
-        let network_arc = world.power_network(network_id).expect("network should exist");
+        let network_arc = world
+            .power_network(network_id)
+            .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment_a.run(&[network_ref]);
@@ -254,8 +258,8 @@ fn segment_determinism_router_distribution() {
             .build()
     };
 
-    let mut segment_a = build_segment(SegmentId(0));
-    let mut segment_b = build_segment(SegmentId(1));
+    let mut segment_a = build_segment(SegmentId::new(0, 0));
+    let mut segment_b = build_segment(SegmentId::new(1, 0));
 
     assert!(segment_a == segment_b, "Initial segment states differ");
 
@@ -264,7 +268,9 @@ fn segment_determinism_router_distribution() {
         segment_a.set_network_satisfactions(&[1024]);
         segment_b.set_network_satisfactions(&[1024]);
 
-        let network_arc = world.power_network(network_id).expect("network should exist");
+        let network_arc = world
+            .power_network(network_id)
+            .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment_a.run(&[network_ref]);

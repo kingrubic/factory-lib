@@ -67,7 +67,7 @@ impl Default for ClientSettings {
     fn default() -> Self {
         Self {
             server_addr: "127.0.0.1:4433".parse().unwrap(),
-            home_segment: SegmentId(0),
+            home_segment: SegmentId::new(0, 0),
             skip_cert_verification: true,
         }
     }
@@ -428,7 +428,7 @@ mod tests {
     fn client_settings_default() {
         let settings = ClientSettings::default();
 
-        assert_eq!(settings.home_segment, SegmentId(0));
+        assert_eq!(settings.home_segment, SegmentId::new(0, 0));
         assert!(settings.skip_cert_verification);
     }
 
@@ -453,7 +453,7 @@ mod tests {
     fn offline_client_add_segment_and_tick() {
         let mut client = Client::new_offline();
         let segment = empty_segment();
-        let segment_id = SegmentId(0);
+        let segment_id = SegmentId::new(0, 0);
 
         client.add_segment(segment_id, segment).unwrap();
 

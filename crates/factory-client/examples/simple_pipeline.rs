@@ -78,7 +78,7 @@ fn build_segment() -> Segment {
 
 fn main() {
     let segment = build_segment();
-    let segment_id = SegmentId(0);
+    let segment_id = SegmentId::new(0, 0);
 
     let mut client = Client::new_offline();
     client.add_segment(segment_id, segment).unwrap();

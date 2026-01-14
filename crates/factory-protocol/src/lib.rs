@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn client_hello_serialization_roundtrip() {
         let hello = ClientHello {
-            requested_home_segment: SegmentId(42),
+            requested_home_segment: SegmentId::new(42, 0),
             protocol_version: PROTOCOL_VERSION,
         };
 
@@ -188,7 +188,7 @@ mod tests {
         let archived = rkyv::access::<ArchivedClientHello, rkyv::rancor::Error>(&bytes).unwrap();
 
         // Access the inner value of the archived SegmentId
-        assert_eq!(archived.requested_home_segment.0, 42);
+        assert_eq!(archived.requested_home_segment.index, 42);
         assert_eq!(archived.protocol_version, PROTOCOL_VERSION);
     }
 }

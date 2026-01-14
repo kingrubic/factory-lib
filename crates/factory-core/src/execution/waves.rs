@@ -317,7 +317,7 @@ impl SegmentDependencyGraph {
             .map(|(&id, _)| id)
             .collect();
         // Sort for deterministic ordering
-        current_wave.sort_by_key(|id| id.0);
+        current_wave.sort_by_key(|id| id.index);
 
         let mut wave_idx = 0;
         let mut processed = 0;
@@ -345,7 +345,7 @@ impl SegmentDependencyGraph {
                 }
             }
             // Sort for deterministic ordering
-            next_wave.sort_by_key(|id| id.0);
+            next_wave.sort_by_key(|id| id.index);
 
             current_wave = next_wave;
             wave_idx += 1;
@@ -360,7 +360,7 @@ impl SegmentDependencyGraph {
                 .filter(|id| !self.wave_assignments.contains_key(id))
                 .copied()
                 .collect();
-            remaining.sort_by_key(|id| id.0);
+            remaining.sort_by_key(|id| id.index);
             if !remaining.is_empty() {
                 for &seg_id in &remaining {
                     self.wave_assignments.insert(seg_id, wave_idx);
@@ -383,8 +383,8 @@ mod tests {
 
     fn make_edge(from: usize, to: usize) -> CrossSegmentEdge {
         CrossSegmentEdge::new(
-            SegmentId(from),
-            SegmentId(to),
+            SegmentId::new(from as u16, 0),
+            SegmentId::new(to as u16, 0),
             BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
             BufferedNodeId::Factory(FactoryId::new(0, 0)),
@@ -394,7 +394,7 @@ mod tests {
 
     /// Helper to create a HashSet of segment IDs from 0..n.
     fn segment_ids(n: usize) -> HashSet<SegmentId> {
-        (0..n).map(SegmentId).collect()
+        (0..n).map(|i| SegmentId::new(i as u16, 0)).collect()
     }
 
     #[test]
@@ -404,9 +404,9 @@ mod tests {
 
         assert_eq!(graph.wave_count(), 1);
         assert_eq!(graph.waves()[0].len(), 3);
-        assert_eq!(graph.wave_of(SegmentId(0)), Some(0));
-        assert_eq!(graph.wave_of(SegmentId(1)), Some(0));
-        assert_eq!(graph.wave_of(SegmentId(2)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(0, 0)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(1, 0)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(2, 0)), Some(0));
     }
 
     #[test]
@@ -418,9 +418,9 @@ mod tests {
         graph.ensure_computed(&segment_ids(3));
 
         assert_eq!(graph.wave_count(), 3);
-        assert_eq!(graph.wave_of(SegmentId(0)), Some(0));
-        assert_eq!(graph.wave_of(SegmentId(1)), Some(1));
-        assert_eq!(graph.wave_of(SegmentId(2)), Some(2));
+        assert_eq!(graph.wave_of(SegmentId::new(0, 0)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(1, 0)), Some(1));
+        assert_eq!(graph.wave_of(SegmentId::new(2, 0)), Some(2));
     }
 
     #[test]
@@ -437,12 +437,12 @@ mod tests {
         graph.add_edge(make_edge(2, 3));
         graph.ensure_computed(&segment_ids(4));
 
-        assert_eq!(graph.wave_of(SegmentId(0)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(0, 0)), Some(0));
         // 1 and 2 are in the same wave (both depend only on 0)
-        assert_eq!(graph.wave_of(SegmentId(1)), Some(1));
-        assert_eq!(graph.wave_of(SegmentId(2)), Some(1));
+        assert_eq!(graph.wave_of(SegmentId::new(1, 0)), Some(1));
+        assert_eq!(graph.wave_of(SegmentId::new(2, 0)), Some(1));
         // 3 depends on both 1 and 2
-        assert_eq!(graph.wave_of(SegmentId(3)), Some(2));
+        assert_eq!(graph.wave_of(SegmentId::new(3, 0)), Some(2));
     }
 
     #[test]
@@ -465,9 +465,9 @@ mod tests {
         // Wave 0: segments 0 and 1 (no incoming edges)
         // Wave 1: segment 2 (depends on 0)
         assert_eq!(graph.wave_count(), 2);
-        assert!(graph.waves()[0].contains(&SegmentId(0)));
-        assert!(graph.waves()[0].contains(&SegmentId(1)));
-        assert!(graph.waves()[1].contains(&SegmentId(2)));
+        assert!(graph.waves()[0].contains(&SegmentId::new(0, 0)));
+        assert!(graph.waves()[0].contains(&SegmentId::new(1, 0)));
+        assert!(graph.waves()[1].contains(&SegmentId::new(2, 0)));
     }
 
     #[test]
@@ -492,23 +492,23 @@ mod tests {
         let mut graph = SegmentDependencyGraph::new();
         // Edge from segment 10 to segment 50
         graph.add_edge(CrossSegmentEdge::new(
-            SegmentId(10),
-            SegmentId(50),
+            SegmentId::new(10, 0),
+            SegmentId::new(50, 0),
             BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
             BufferedNodeId::Factory(FactoryId::new(0, 0)),
             0,
         ));
 
-        let ids: HashSet<SegmentId> = [10, 20, 50].iter().map(|&i| SegmentId(i)).collect();
+        let ids: HashSet<SegmentId> = [10, 20, 50].iter().map(|&i| SegmentId::new(i, 0)).collect();
         graph.ensure_computed(&ids);
 
         // Wave 0: segments 10 and 20 (no incoming edges)
         // Wave 1: segment 50 (depends on 10)
         assert_eq!(graph.wave_count(), 2);
-        assert_eq!(graph.wave_of(SegmentId(10)), Some(0));
-        assert_eq!(graph.wave_of(SegmentId(20)), Some(0));
-        assert_eq!(graph.wave_of(SegmentId(50)), Some(1));
+        assert_eq!(graph.wave_of(SegmentId::new(10, 0)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(20, 0)), Some(0));
+        assert_eq!(graph.wave_of(SegmentId::new(50, 0)), Some(1));
     }
 
     #[test]

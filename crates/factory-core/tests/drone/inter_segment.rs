@@ -289,7 +289,7 @@ fn drone_transfers_items_between_segments() {
 
     // Create segment 0: produces item C (from A + B), has supplier with initial items
     let segment_0 = build_producer_segment_with_supplier(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         ITEM_B,
         ITEM_C,
@@ -302,7 +302,7 @@ fn drone_transfers_items_between_segments() {
 
     // Create segment 1: demander for item C
     let segment_1 = build_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_C, Coordinates::new(50.0, 0.0))],
     );
@@ -369,7 +369,7 @@ fn multi_segment_production_chain() {
 
     // Segment 0: A + B → C with supplier station
     let segment_0 = build_producer_segment_with_supplier(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         ITEM_B,
         ITEM_C,
@@ -382,7 +382,7 @@ fn multi_segment_production_chain() {
 
     // Segment 1: D + E → F with supplier station
     let segment_1 = build_producer_segment_with_supplier(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_D,
         ITEM_E,
         ITEM_F,
@@ -395,7 +395,7 @@ fn multi_segment_production_chain() {
 
     // Segment 2: Demander for both C and F
     let segment_2 = build_demander_segment(
-        SegmentId(2),
+        SegmentId::new(2, 0),
         power_net_2,
         &[
             (ITEM_C, Coordinates::new(50.0, 100.0)),
@@ -612,7 +612,7 @@ fn pull_mode_multi_segment_transfer() {
 
     // Segment 0: Supplier with items (push_enabled doesn't affect segment-level scheduling)
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(0.0, 0.0),
@@ -624,7 +624,7 @@ fn pull_mode_multi_segment_transfer() {
 
     // Segment 1: Demander with drones (pulls from supplier)
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_A, Coordinates::new(50.0, 0.0))],
         2, // Demander has drones to pull
@@ -669,7 +669,7 @@ fn flight_timing_verification() {
 
     // Segment 0: Supplier at origin with items
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(0.0, 0.0),
@@ -681,7 +681,7 @@ fn flight_timing_verification() {
 
     // Segment 1: Demander at distance 50 (5 ticks at speed 10)
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_A, Coordinates::new(50.0, 0.0))],
         2,
@@ -741,7 +741,7 @@ fn bidirectional_transfers_between_segments() {
 
     // Segment 0: Supplies ITEM_A, demands ITEM_B
     let mut segment_0 = Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -783,7 +783,7 @@ fn bidirectional_transfers_between_segments() {
 
     // Segment 1: Supplies ITEM_B, demands ITEM_A
     let mut segment_1 = Segment::with_id(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -862,7 +862,7 @@ fn distance_based_routing_across_segments() {
 
     // Segment 0: Supplier CLOSE at (10, 0) - distance 10 from demander
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(10.0, 0.0),
@@ -874,7 +874,7 @@ fn distance_based_routing_across_segments() {
 
     // Segment 1: Supplier FAR at (150, 0) - distance 150 from demander
     let segment_1 = build_push_supplier_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::new(150.0, 0.0),
@@ -886,7 +886,7 @@ fn distance_based_routing_across_segments() {
 
     // Segment 2: Demander at origin (0, 0) - has LIMITED drones to control test
     let segment_2 = build_demander_segment_with_drones(
-        SegmentId(2),
+        SegmentId::new(2, 0),
         power_net_2,
         &[(ITEM_A, Coordinates::new(0.0, 0.0))],
         1, // Only 1 drone - one trip at a time
@@ -943,7 +943,7 @@ fn multiple_drone_networks_isolation() {
 
     // Network 0: Supplier for ITEM_A → Demander for ITEM_A
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(0.0, 0.0),
@@ -954,7 +954,7 @@ fn multiple_drone_networks_isolation() {
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_A, Coordinates::new(50.0, 0.0))],
         2,
@@ -964,7 +964,7 @@ fn multiple_drone_networks_isolation() {
 
     // Network 1: Supplier for ITEM_B → Demander for ITEM_B
     let segment_2 = build_push_supplier_segment(
-        SegmentId(2),
+        SegmentId::new(2, 0),
         ITEM_B,
         power_net_2,
         Coordinates::new(0.0, 100.0),
@@ -975,7 +975,7 @@ fn multiple_drone_networks_isolation() {
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
     let segment_3 = build_demander_segment_with_drones(
-        SegmentId(3),
+        SegmentId::new(3, 0),
         power_net_3,
         &[(ITEM_B, Coordinates::new(50.0, 100.0))],
         2,
@@ -1035,7 +1035,7 @@ fn drone_fleet_exhaustion_and_recovery() {
 
     // Segment 0: Supplier with only 2 drones but lots of items
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(0.0, 0.0),
@@ -1047,7 +1047,7 @@ fn drone_fleet_exhaustion_and_recovery() {
 
     // Segment 1: Demander with lots of capacity and drones
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_A, Coordinates::new(100.0, 0.0))], // distance 100 = 10 ticks travel
         5,                                         // plenty of drones
@@ -1119,7 +1119,7 @@ fn energy_depletion_mid_operation() {
 
     // Segment 0: Supplier with limited energy capacity
     let mut segment_0 = Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -1149,7 +1149,7 @@ fn energy_depletion_mid_operation() {
 
     // Segment 1: Demander at distance 50 (energy cost = 50 * 2 * 10 = 1000 round trip)
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_A, Coordinates::new(50.0, 0.0))],
         5,
@@ -1192,7 +1192,7 @@ fn demander_capacity_saturation() {
 
     // Segment 0: Supplier with lots of items
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(0.0, 0.0),
@@ -1205,7 +1205,7 @@ fn demander_capacity_saturation() {
     // Segment 1: Demander with LIMITED capacity (only 50 items)
     // Note: Capacity is per-slot, not total station capacity
     let segment_1 = build_demander_segment_with_capacity(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         ITEM_A,
         Coordinates::new(50.0, 0.0),
@@ -1256,7 +1256,7 @@ fn min_batch_size_threshold() {
 
     // Segment 0: Supplier with few items (below threshold)
     let segment_0 = build_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::new(0.0, 0.0),
@@ -1268,7 +1268,7 @@ fn min_batch_size_threshold() {
 
     // Segment 1: Demander with min_batch_size = 10
     let mut segment_1 = Segment::with_id(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -1344,7 +1344,7 @@ fn multi_slot_station_transfers() {
 
     // Segment 0: Station with multiple supply slots
     let mut segment_0 = Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -1380,7 +1380,7 @@ fn multi_slot_station_transfers() {
 
     // Segment 1: Station with multiple demand slots
     let mut segment_1 = Segment::with_id(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -1456,7 +1456,7 @@ fn production_to_drone_to_consumption_chain() {
     // Segment 0: Factory producing item C → Storage, with supplier station
     // Use the existing helper which creates production chain
     let segment_0 = build_producer_segment_with_supplier(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         ITEM_B,
         ITEM_C,
@@ -1469,7 +1469,7 @@ fn production_to_drone_to_consumption_chain() {
 
     // Segment 1: Demander for item C
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_C, Coordinates::new(50.0, 0.0))],
         2,
@@ -1552,7 +1552,7 @@ fn power_satisfaction_impact_on_drone_operations() {
 
     // Segment 0: Supplier with moderate energy requirements
     let mut segment_0 = Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -1580,7 +1580,7 @@ fn power_satisfaction_impact_on_drone_operations() {
 
     // Segment 1: Demander with full power
     let segment_1 = build_demander_segment_with_drones(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_A, Coordinates::new(30.0, 0.0))],
         3,
@@ -1720,7 +1720,7 @@ fn cross_dimension_transfer_requires_warp() {
 
     // Segment 0: Supplier in dimension 0 with warp drones
     let segment_0 = build_warp_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
@@ -1735,7 +1735,7 @@ fn cross_dimension_transfer_requires_warp() {
 
     // Segment 1: Demander in dimension 1 (different dimension!) with warp drones
     let segment_1 = build_warp_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1
@@ -1784,7 +1784,7 @@ fn cross_dimension_transfer_fails_without_warp() {
 
     // Segment 0: Supplier in dimension 0 with ONLY regular drones
     let segment_0 = build_warp_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
@@ -1799,7 +1799,7 @@ fn cross_dimension_transfer_fails_without_warp() {
 
     // Segment 1: Demander in dimension 1 with ONLY regular drones
     let segment_1 = build_warp_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1
@@ -1849,7 +1849,7 @@ fn same_dimension_prefers_regular_over_warp() {
 
     // Segment 0: Supplier in dimension 0 with both drone types
     let segment_0 = build_warp_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
@@ -1864,7 +1864,7 @@ fn same_dimension_prefers_regular_over_warp() {
 
     // Segment 1: Demander in SAME dimension with both drone types
     let segment_1 = build_warp_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0 (same!)
@@ -1934,7 +1934,7 @@ fn warp_fallback_when_regular_energy_insufficient() {
     // Regular: energy_per_distance = 10, distance 100 = 2000 energy round trip (too expensive)
     // Warp: fixed cost = 50 energy round trip (affordable)
     let mut segment_0 = Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -1963,7 +1963,7 @@ fn warp_fallback_when_regular_energy_insufficient() {
 
     // Segment 1: Demander at distance 100 with same config
     let mut segment_1 = Segment::with_id(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
@@ -2016,7 +2016,7 @@ fn mixed_fleet_cross_and_same_dimension() {
     // Segment 0: Supplier in dimension 0 with both drone types
     // Use 100 items so both demanders can receive some (they compete for the same supplier)
     let segment_0 = build_warp_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0),
@@ -2031,7 +2031,7 @@ fn mixed_fleet_cross_and_same_dimension() {
 
     // Segment 1: Demander in SAME dimension (should use regular)
     let segment_1 = build_warp_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0 (same)
@@ -2045,7 +2045,7 @@ fn mixed_fleet_cross_and_same_dimension() {
 
     // Segment 2: Demander in DIFFERENT dimension (must use warp)
     let segment_2 = build_warp_demander_segment(
-        SegmentId(2),
+        SegmentId::new(2, 0),
         ITEM_A,
         power_net_2,
         Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different)
@@ -2109,7 +2109,7 @@ fn warp_fixed_travel_time() {
 
     // Segment 0: Supplier in dimension 0 with warp drones only
     let segment_0 = build_warp_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0),
@@ -2125,7 +2125,7 @@ fn warp_fixed_travel_time() {
     // Segment 1: Demander in dimension 1 (cross-dimension)
     // Even at distance 1000, warp should still take only 5 ticks one way
     let segment_1 = build_warp_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(1000.0, 0.0, 1), // far away!
@@ -2176,7 +2176,7 @@ fn warp_drone_returns_to_warp_pool() {
 
     // Segment 0: Supplier with ONLY warp drones
     let segment_0 = build_warp_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0),
@@ -2191,7 +2191,7 @@ fn warp_drone_returns_to_warp_pool() {
 
     // Segment 1: Demander in different dimension
     let segment_1 = build_warp_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1
@@ -2353,7 +2353,7 @@ fn cross_dimension_push_with_warp_drones() {
 
     // Segment 0: Push-enabled supplier in dimension 0 with warp drones
     let segment_0 = build_warp_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
@@ -2368,7 +2368,7 @@ fn cross_dimension_push_with_warp_drones() {
 
     // Segment 1: Demander in dimension 1 with NO drones (must use PUSH)
     let segment_1 = build_no_drone_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different!)
@@ -2409,7 +2409,7 @@ fn cross_dimension_push_fails_without_warp_drones() {
 
     // Segment 0: Push-enabled supplier with ONLY regular drones (no warp)
     let segment_0 = build_warp_push_supplier_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
@@ -2424,7 +2424,7 @@ fn cross_dimension_push_fails_without_warp_drones() {
 
     // Segment 1: Demander in dimension 1 with NO drones
     let segment_1 = build_no_drone_demander_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
         Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different!)

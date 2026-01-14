@@ -58,6 +58,13 @@ pub struct ItemBatch {
 // =============================================================================
 
 /// Unique identifier for a segment within the world.
+///
+/// Uses generational indexing for stale segment detection:
+/// - `index`: Slot index (0-65535)
+/// - `generation`: Incremented on slot reuse to detect stale IDs
+///
+/// This allows segment IDs to be reused after deletion while still detecting
+/// stale references.
 #[derive(
     Debug,
     Clone,
@@ -72,7 +79,26 @@ pub struct ItemBatch {
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct SegmentId(pub usize);
+pub struct SegmentId {
+    /// Slot index for segment storage.
+    pub index: u16,
+    /// Generation counter for stale ID detection.
+    pub generation: u16,
+}
+
+impl SegmentId {
+    /// Creates a new segment ID with the given index and generation.
+    #[inline]
+    pub const fn new(index: u16, generation: u16) -> Self {
+        Self { index, generation }
+    }
+
+    /// Returns the slot index as usize for array/map indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.index as usize
+    }
+}
 
 // =============================================================================
 // Logistics IDs
@@ -245,6 +271,122 @@ impl FactoryId {
     #[inline]
     pub const fn idx(&self) -> usize {
         self.index as usize
+    }
+}
+
+// =============================================================================
+// Cross-Segment Reference Types
+// =============================================================================
+
+/// Reference to a factory in a specific segment.
+///
+/// Used by world-level systems (power networks, drone networks) that need to
+/// reference entities across segment boundaries. Segment-internal code uses
+/// the simpler `FactoryId` directly.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct FactoryRef {
+    pub segment: SegmentId,
+    pub local: FactoryId,
+}
+
+impl FactoryRef {
+    /// Creates a new factory reference.
+    #[inline]
+    pub const fn new(segment: SegmentId, local: FactoryId) -> Self {
+        Self { segment, local }
+    }
+}
+
+/// Reference to a storage in a specific segment.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct StorageRef {
+    pub segment: SegmentId,
+    pub local: StorageId,
+}
+
+impl StorageRef {
+    /// Creates a new storage reference.
+    #[inline]
+    pub const fn new(segment: SegmentId, local: StorageId) -> Self {
+        Self { segment, local }
+    }
+}
+
+/// Reference to a belt in a specific segment.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct BeltRef {
+    pub segment: SegmentId,
+    pub local: BeltId,
+}
+
+impl BeltRef {
+    /// Creates a new belt reference.
+    #[inline]
+    pub const fn new(segment: SegmentId, local: BeltId) -> Self {
+        Self { segment, local }
+    }
+}
+
+/// Reference to a router in a specific segment.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct RouterRef {
+    pub segment: SegmentId,
+    pub local: RouterId,
+}
+
+impl RouterRef {
+    /// Creates a new router reference.
+    #[inline]
+    pub const fn new(segment: SegmentId, local: RouterId) -> Self {
+        Self { segment, local }
     }
 }
 

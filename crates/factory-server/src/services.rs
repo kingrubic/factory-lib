@@ -379,8 +379,9 @@ async fn handle_connection(
                     ) {
                         Ok(archived) => {
                             let hello = ClientHello {
-                                requested_home_segment: SegmentId(
-                                    archived.requested_home_segment.0.to_native() as usize,
+                                requested_home_segment: SegmentId::new(
+                                    archived.requested_home_segment.index.to_native(),
+                                    archived.requested_home_segment.generation.to_native(),
                                 ),
                                 protocol_version: archived.protocol_version.to_native(),
                             };

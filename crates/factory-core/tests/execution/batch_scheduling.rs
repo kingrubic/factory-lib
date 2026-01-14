@@ -104,7 +104,7 @@ fn create_linear_chain() -> Segment {
     ];
 
     Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         belts,
         factory_arrays,
         RouterArrays::new(),
@@ -191,7 +191,7 @@ fn create_parallel_chains() -> Segment {
     ];
 
     Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         belts,
         factory_arrays,
         RouterArrays::new(),
@@ -279,7 +279,7 @@ fn create_independent_belts() -> Segment {
     ];
 
     Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         belts,
         factory_arrays,
         RouterArrays::new(),
@@ -431,7 +431,7 @@ fn test_layer_steps_preserve_order() {
 #[test]
 fn test_empty_segment_has_empty_schedule() {
     let segment = Segment::with_id(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),

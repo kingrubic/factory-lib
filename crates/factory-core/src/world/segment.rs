@@ -247,7 +247,7 @@ impl Segment {
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
         Self::with_id(
-            SegmentId(0),
+            SegmentId::new(0, 0),
             belts,
             factory_arrays,
             router_arrays,
@@ -677,7 +677,7 @@ impl Segment {
     /// only for entities that changed. This is particularly useful for belt position
     /// caching - sync `LocalBeltCache` for the returned belt IDs.
     pub fn run(&mut self, networks: &[&PowerNetwork]) -> WokenEntities {
-        let _span = trace_span!("segment_run", segment_id = self.id.0).entered();
+        let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
         if self.compiled_state.is_some() {
             // Run in compiled mode
@@ -1446,7 +1446,7 @@ impl Segment {
                 ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
                 ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_idx)) => {
                     // Deterministic tie-breaker: combine segment, local station, and slot
-                    let key = ((station_id.segment_id.0 as u64) << 48)
+                    let key = ((station_id.segment_id.idx() as u64) << 48)
                         | ((station_id.local_id.0 as u64) << 32)
                         | (slot_idx.0 as u64);
                     (4, 0, key)
@@ -1480,7 +1480,7 @@ impl Segment {
             }
             ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
             ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_idx)) => {
-                let key = ((station_id.segment_id.0 as u64) << 48)
+                let key = ((station_id.segment_id.idx() as u64) << 48)
                     | ((station_id.local_id.0 as u64) << 32)
                     | (slot_idx.0 as u64);
                 (4, 0, key)

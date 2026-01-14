@@ -650,7 +650,7 @@ mod tests {
 
         // Set up a supplier with items
         let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(1),
         };
 
@@ -666,7 +666,7 @@ mod tests {
 
         // Create a demand request from a demander WITH drones (PULL mode)
         let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -690,7 +690,7 @@ mod tests {
         // In PULL mode, demander should be the dispatcher
         assert_eq!(dispatches.len(), 1);
         let (segment_id, dispatch) = &dispatches[0];
-        assert_eq!(segment_id.0, 0); // Demander's segment
+        assert_eq!(segment_id.index, 0); // Demander's segment
         assert_eq!(dispatch.dispatcher, demander); // Demander dispatches
         assert_eq!(dispatch.supplier, supplier);
         assert_eq!(dispatch.demander, demander);
@@ -715,7 +715,7 @@ mod tests {
 
         // Set up a push-enabled supplier with drones and energy
         let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId(1),
+            segment_id: factory_types::SegmentId::new(1, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -737,7 +737,7 @@ mod tests {
 
         // Create a demand request from a demander WITHOUT drones (PUSH mode)
         let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -759,7 +759,7 @@ mod tests {
         // In PUSH mode, supplier should be the dispatcher
         assert_eq!(dispatches.len(), 1);
         let (segment_id, dispatch) = &dispatches[0];
-        assert_eq!(segment_id.0, 1); // Supplier's segment
+        assert_eq!(segment_id.index, 1); // Supplier's segment
         assert_eq!(dispatch.dispatcher, supplier); // Supplier dispatches
         assert_eq!(dispatch.supplier, supplier);
         assert_eq!(dispatch.demander, demander);
@@ -781,7 +781,7 @@ mod tests {
 
         // Set up a push-enabled supplier with drones
         let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId(2),
+            segment_id: factory_types::SegmentId::new(2, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -802,13 +802,13 @@ mod tests {
 
         // Demander 1: HAS drones (PULL mode)
         let demander1 = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(0),
         };
 
         // Demander 2: NO drones (PUSH mode)
         let demander2 = GlobalStationId {
-            segment_id: factory_types::SegmentId(1),
+            segment_id: factory_types::SegmentId::new(1, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -877,7 +877,7 @@ mod tests {
 
         // Set up a supplier WITHOUT push_enabled
         let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId(1),
+            segment_id: factory_types::SegmentId::new(1, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -893,7 +893,7 @@ mod tests {
 
         // Create a demand request from a demander WITHOUT drones
         let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(0),
         };
 
@@ -928,7 +928,7 @@ mod tests {
 
         // Set up a supplier at distance 50 from demander
         let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(1),
         };
 
@@ -944,7 +944,7 @@ mod tests {
 
         // Demander with energy_per_distance = 2
         let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId(0),
+            segment_id: factory_types::SegmentId::new(0, 0),
             local_id: SegmentLocalStationId(0),
         };
 

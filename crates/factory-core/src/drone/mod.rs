@@ -214,7 +214,7 @@ impl SegmentDroneState {
     pub fn next_request_id(&self, segment_id: SegmentId) -> RequestId {
         // Use segment_id in high 16 bits, counter in low 48 bits
         let counter = self.pending_requests.len() as u64;
-        let id = ((segment_id.0 as u64) << 48) | (counter & 0xFFFF_FFFF_FFFF);
+        let id = ((segment_id.idx() as u64) << 48) | (counter & 0xFFFF_FFFF_FFFF);
         RequestId(id)
     }
 

@@ -236,7 +236,7 @@ mod tests {
     fn capacity_update_creation() {
         let update = CapacityUpdate {
             supplier: GlobalStationId {
-                segment_id: SegmentId(0),
+                segment_id: SegmentId::new(0, 0),
                 local_id: SegmentLocalStationId(1),
             },
             slot_id: StationSlotId(0),

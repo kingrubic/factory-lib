@@ -483,7 +483,7 @@ fn main() {
 
     // Build segments
     let segment_1 = build_linear_pipeline_segment(
-        SegmentId(0),
+        SegmentId::new(0, 0),
         10000,
         power_node_1,
         config.num_producers,
@@ -492,7 +492,7 @@ fn main() {
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     let segment_2 = build_linear_pipeline_segment(
-        SegmentId(1),
+        SegmentId::new(1, 0),
         20000,
         power_node_2,
         config.num_producers,
@@ -501,7 +501,7 @@ fn main() {
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
     let segment_3 = build_merging_segment(
-        SegmentId(2),
+        SegmentId::new(2, 0),
         power_node_3,
         config.num_producers,
         config.num_layers,

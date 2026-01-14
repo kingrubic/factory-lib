@@ -499,7 +499,7 @@ mod tests {
     /// Helper to create a GlobalStationId for tests.
     fn station(segment: usize, local: u32) -> GlobalStationId {
         GlobalStationId {
-            segment_id: SegmentId(segment),
+            segment_id: SegmentId::new(segment as u16, 0),
             local_id: SegmentLocalStationId(local),
         }
     }

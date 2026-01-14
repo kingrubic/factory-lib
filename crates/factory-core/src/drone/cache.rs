@@ -369,7 +369,7 @@ mod tests {
 
     fn make_station(segment: usize, local: u32) -> GlobalStationId {
         GlobalStationId {
-            segment_id: SegmentId(segment),
+            segment_id: SegmentId::new(segment as u16, 0),
             local_id: SegmentLocalStationId(local),
         }
     }

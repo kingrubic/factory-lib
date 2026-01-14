@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn ensure_factory_cache_creates_on_demand() {
         let mut services = ClientServices::new();
-        let segment_id = SegmentId(42);
+        let segment_id = SegmentId::new(42, 0);
 
         assert!(services.factory_cache(segment_id).is_none());
 
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn ensure_belt_cache_creates_on_demand() {
         let mut services = ClientServices::new();
-        let segment_id = SegmentId(42);
+        let segment_id = SegmentId::new(42, 0);
 
         assert!(services.belt_cache(segment_id).is_none());
 
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn remove_segment_clears_both_caches() {
         let mut services = ClientServices::new();
-        let segment_id = SegmentId(42);
+        let segment_id = SegmentId::new(42, 0);
 
         services.ensure_factory_cache(segment_id);
         services.ensure_belt_cache(segment_id);
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn set_observed_factories_creates_cache() {
         let mut services = ClientServices::new();
-        let segment_id = SegmentId(0);
+        let segment_id = SegmentId::new(0, 0);
         let factory_id = FactoryId::new(0, 0);
 
         services.set_observed_factories(segment_id, &[factory_id]);
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn observe_unobserve_factory() {
         let mut services = ClientServices::new();
-        let segment_id = SegmentId(0);
+        let segment_id = SegmentId::new(0, 0);
         let factory_id = FactoryId::new(1, 0);
 
         services.observe_factory(segment_id, factory_id);

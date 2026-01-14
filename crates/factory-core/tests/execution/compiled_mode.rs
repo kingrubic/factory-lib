@@ -21,7 +21,7 @@ const PROCESSOR_CYCLE_TICKS: u64 = 5;
 /// Tests that an empty segment can be compiled (no factories to execute).
 #[test]
 fn empty_segment_can_compile() {
-    let mut segment = SegmentBuilder::new().with_id(SegmentId(0)).build();
+    let mut segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
 
     // Empty segment should be compilable (no constraints to violate)
     assert!(!segment.is_compiled());
@@ -40,7 +40,7 @@ fn single_source_factory_can_compile() {
         .expect("power node should have network");
 
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         // Factory 0: Power generator (source - no inputs needed from internal)
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
@@ -83,7 +83,7 @@ fn multiple_networks_prevents_compilation() {
 
     // Use source factories that don't need storage input (to avoid ProductionDeficit errors)
     let segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         // Factory on network A (source - no inputs)
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
@@ -100,8 +100,8 @@ fn multiple_networks_prevents_compilation() {
         .build();
 
     // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId(0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId(0)).unwrap();
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
     let result = segment.compile();
@@ -132,7 +132,7 @@ fn decompile_on_no_power() {
 
     // Use a simple source factory that can compile
     let segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -143,8 +143,8 @@ fn decompile_on_no_power() {
         .build();
 
     // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId(0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId(0)).unwrap();
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
     // Compile the segment
@@ -191,7 +191,7 @@ fn decompile_restores_state() {
 
     // Use a simple source factory that can compile
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -251,7 +251,7 @@ fn compiled_advances_tick_counter() {
         .expect("power node should have network");
 
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -305,7 +305,7 @@ fn factory_classification() {
     // Build a balanced factory chain where all production rates match:
     // Source(1 product/5 ticks) -> Sink(1 product/5 ticks)
     let segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         // Factory 0: Power generator and source
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
@@ -321,8 +321,8 @@ fn factory_classification() {
         .build();
 
     // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId(0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId(0)).unwrap();
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
     let network_arc = world
@@ -373,7 +373,7 @@ fn compilation_captures_factory_state() {
 
     // Use a balanced source -> sink chain
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -429,7 +429,7 @@ fn can_compile_reports_errors() {
 
     // Use source factories on different networks
     let segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_a),
@@ -444,8 +444,8 @@ fn can_compile_reports_errors() {
         .build();
 
     // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId(0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId(0)).unwrap();
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
     let segment = segment_arc.lock().unwrap();
 
     // can_compile should report the same errors as compile
@@ -469,7 +469,7 @@ fn compile_idempotent() {
         .expect("power node should have network");
 
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -498,7 +498,7 @@ fn decompile_reason_topology_changed() {
         .expect("power node should have network");
 
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -576,7 +576,7 @@ fn balanced_chain_compiles() {
     // Sink consumes 1 PRODUCT every 5 ticks
     // This is balanced throughput
     let mut segment = SegmentBuilder::new()
-        .with_id(SegmentId(0))
+        .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_node(0, power_node_id)
@@ -656,8 +656,8 @@ fn compiled_vs_interpreted_output_equivalence() {
         .expect("network should exist");
 
     // Create two identical segments
-    let mut interpreted = build_segment(SegmentId(0));
-    let mut compiled = build_segment(SegmentId(1));
+    let mut interpreted = build_segment(SegmentId::new(0, 0));
+    let mut compiled = build_segment(SegmentId::new(1, 0));
 
     // Run both for initial ticks in interpreted mode to prime
     let prime_ticks = 10;
@@ -756,8 +756,8 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         .power_network(network_id)
         .expect("network should exist");
 
-    let mut interpreted = build_segment(SegmentId(0));
-    let mut compiled = build_segment(SegmentId(1));
+    let mut interpreted = build_segment(SegmentId::new(0, 0));
+    let mut compiled = build_segment(SegmentId::new(1, 0));
 
     // Prime both segments
     let prime_ticks = 30;

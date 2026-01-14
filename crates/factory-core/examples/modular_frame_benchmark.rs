@@ -564,7 +564,11 @@ fn main() {
     let mut segment_ids = Vec::new();
 
     for i in 0..NUM_SEGMENTS {
-        let segment = build_segment(SegmentId(i), power_node_id, config.scale_divisor);
+        let segment = build_segment(
+            SegmentId::new(i as u16, 0),
+            power_node_id,
+            config.scale_divisor,
+        );
         let seg_id = world.add_segment(segment).unwrap();
         segment_ids.push(seg_id);
     }

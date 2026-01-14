@@ -476,13 +476,13 @@ fn stress_test_dense_world() {
         .expect("network should exist");
 
     // Build segments
-    let segment_1 = build_linear_pipeline_segment(SegmentId(0), 10000, power_node_1);
+    let segment_1 = build_linear_pipeline_segment(SegmentId::new(0, 0), 10000, power_node_1);
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    let segment_2 = build_linear_pipeline_segment(SegmentId(1), 20000, power_node_2);
+    let segment_2 = build_linear_pipeline_segment(SegmentId::new(1, 0), 20000, power_node_2);
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
-    let segment_3 = build_merging_segment(SegmentId(2), power_node_3);
+    let segment_3 = build_merging_segment(SegmentId::new(2, 0), power_node_3);
     let seg_3_id = world.add_segment(segment_3).unwrap();
 
     // Add cross-segment edges from segments 1 and 2 storages to segment 3 mergers
@@ -670,7 +670,7 @@ fn stress_test_large_factory_count() {
         .expect("network should exist");
 
     // Build single segment with parallel linear pipelines
-    let mut builder = SegmentBuilder::new().with_id(SegmentId(0));
+    let mut builder = SegmentBuilder::new().with_id(SegmentId::new(0, 0));
 
     // Item types: each pipeline has unique item types
     // Pipeline i uses item types (i*100 + stage) for stage 0..10

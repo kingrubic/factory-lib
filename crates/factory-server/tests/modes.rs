@@ -27,8 +27,12 @@ fn empty_segment() -> Segment {
 /// Creates a world with test segments.
 fn test_world() -> World {
     let mut world = World::new();
-    world.insert_segment(SegmentId(0), empty_segment()).unwrap();
-    world.insert_segment(SegmentId(1), empty_segment()).unwrap();
+    world
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .unwrap();
+    world
+        .insert_segment(SegmentId::new(1, 0), empty_segment())
+        .unwrap();
     world
 }
 
@@ -105,11 +109,13 @@ fn listen_server_has_server_services() {
 #[test]
 fn listen_server_segment_access() {
     let mut world = World::new();
-    world.insert_segment(SegmentId(0), empty_segment()).unwrap();
+    world
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .unwrap();
     let game = ListenServerGame::with_world(world);
 
     // Should be able to access segments directly
-    let segment_arc = game.segment(SegmentId(0)).unwrap();
+    let segment_arc = game.segment(SegmentId::new(0, 0)).unwrap();
     let segment = segment_arc.lock().unwrap();
     assert_eq!(segment.current_tick(), 0);
 }
@@ -124,8 +130,8 @@ fn listen_server_add_segment() {
     assert!(game.segment_ids().is_empty());
 
     // Add a segment
-    game.add_segment(SegmentId(42), empty_segment());
+    game.add_segment(SegmentId::new(42, 0), empty_segment());
 
     assert_eq!(game.segment_ids().len(), 1);
-    assert!(game.segment(SegmentId(42)).is_some());
+    assert!(game.segment(SegmentId::new(42, 0)).is_some());
 }

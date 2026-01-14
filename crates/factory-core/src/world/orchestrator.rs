@@ -161,7 +161,7 @@ impl World {
     /// Returns `AddSegmentError::PowerNodeNotFound` if any factory references
     /// a power node that doesn't exist in the world.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        let id = SegmentId(self.next_segment_id);
+        let id = SegmentId::new(self.next_segment_id as u16, 0);
         self.next_segment_id += 1;
         self.insert_segment_internal(id, segment)?;
         Ok(id)
@@ -183,7 +183,7 @@ impl World {
             return Err(AddSegmentError::DuplicateId(id));
         }
         // Update next_segment_id to avoid future collisions
-        self.next_segment_id = self.next_segment_id.max(id.0 + 1);
+        self.next_segment_id = self.next_segment_id.max(id.idx() + 1);
         self.insert_segment_internal(id, segment)
     }
 
@@ -264,7 +264,7 @@ impl World {
         // Register factories in power node graph (for later detach/query operations)
         // Use the segment's FactoryId (includes segment ID for global uniqueness in node graph)
         for (idx, node_id, _) in to_attach {
-            let global_factory_id = FactoryId::new(idx as u32, id.0 as u32);
+            let global_factory_id = FactoryId::new(idx as u32, id.index as u32);
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
             let _ = self
@@ -1036,8 +1036,8 @@ impl World {
                             power_delivered,
                             &network_refs,
                         );
-                        let _span =
-                            trace_span!("woken_results_insert", segment_id = seg_id.0).entered();
+                        let _span = trace_span!("woken_results_insert", segment_id = seg_id.idx())
+                            .entered();
                         results.lock().unwrap().insert(*seg_id, woken);
                     }
                 }
@@ -1098,7 +1098,7 @@ impl World {
                         &network_refs,
                     );
                     let _span =
-                        trace_span!("woken_results_insert", segment_id = seg_id.0).entered();
+                        trace_span!("woken_results_insert", segment_id = seg_id.idx()).entered();
                     results.lock().unwrap().insert(seg_id, woken);
                 }
             })
@@ -1447,7 +1447,7 @@ mod tests {
 
         // Create segment with ID 0
         let segment = Segment::with_id(
-            SegmentId(0),
+            SegmentId::new(0, 0),
             vec![],
             FactoryArrays::new(),
             RouterArrays::new(),
@@ -1588,7 +1588,7 @@ mod tests {
 
         // Create two segments (simulating parallel segments)
         let segment_0 = Segment::with_id(
-            SegmentId(0),
+            SegmentId::new(0, 0),
             vec![],
             FactoryArrays::new(),
             RouterArrays::new(),
@@ -1599,7 +1599,7 @@ mod tests {
         let segment_0_id = world.add_segment(segment_0).unwrap();
 
         let segment_1 = Segment::with_id(
-            SegmentId(1),
+            SegmentId::new(1, 0),
             vec![],
             FactoryArrays::new(),
             RouterArrays::new(),
@@ -1683,7 +1683,7 @@ mod tests {
         let (found_station, found_slot, capacity) = found.unwrap();
         assert_eq!(
             found_station.segment_id,
-            SegmentId(0),
+            SegmentId::new(0, 0),
             "Supplier should be from segment 0"
         );
         assert_eq!(
@@ -1950,7 +1950,7 @@ mod tests {
         let mut world = World::new();
 
         // Try to mutate a non-existent segment
-        let result = world.mutate_segment(SegmentId(999), |_mutation| {});
+        let result = world.mutate_segment(SegmentId::new(999, 0), |_mutation| {});
 
         assert!(result.is_none());
     }
@@ -1990,7 +1990,7 @@ mod tests {
     fn remove_segment_invalid_id_returns_none() {
         let mut world = World::new();
 
-        let result = world.remove_segment(SegmentId(999));
+        let result = world.remove_segment(SegmentId::new(999, 0));
         assert!(result.is_none());
     }
 

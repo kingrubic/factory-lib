@@ -102,7 +102,7 @@ fn main() {
 
     // Build the segment with powered factories attached to the power node
     let segment = build_segment(power_node_id);
-    let segment_id = SegmentId(0);
+    let segment_id = SegmentId::new(0, 0);
 
     client.add_segment(segment_id, segment).unwrap();
 
