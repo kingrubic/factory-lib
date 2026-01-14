@@ -158,8 +158,9 @@ struct StationRef {
 
 ### Phase 5: Update Drone Network
 
-1. Replace `GlobalStationId` with `StationRef`
-2. Update drone routing to use explicit segment references
+**Already Complete**: `GlobalStationId` already has the `(SegmentId, LocalId)` structure that
+`StationRef` would have. The drone network already uses explicit cross-segment references.
+No changes needed - renaming would be pure cosmetic churn.
 
 ### Phase 6: Update World Mutation APIs
 
