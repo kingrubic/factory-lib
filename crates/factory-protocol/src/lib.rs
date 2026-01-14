@@ -8,7 +8,7 @@
 //! Uses rkyv for zero-copy deserialization.
 
 use factory_types::{
-    FlightId, GlobalStationId, ItemType, PowerNetworkId, SegmentId, StationId, StationSlotId, Ticks,
+    FlightId, ItemType, PowerNetworkId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -38,9 +38,9 @@ pub struct DroneFlightSchedule {
     /// Unique flight identifier for tracking.
     pub flight_id: FlightId,
     /// Origin station (in another client's segment graph).
-    pub origin_station: GlobalStationId,
+    pub origin_station: StationRef,
     /// Destination station (in this client's segment graph).
-    pub destination_station: GlobalStationId,
+    pub destination_station: StationRef,
     /// Item type being transported.
     pub cargo_item: ItemType,
     /// Quantity of items being transported.
@@ -98,7 +98,7 @@ pub struct ClientTickAck {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct SegmentSnapshot {
     /// Segment identifier.
-    pub segment_id: SegmentId,
+    pub segment: SegmentId,
     /// Serialized segment state (using factory-core's serde format).
     /// This is the YAML representation for now, will optimize later.
     pub state_yaml: String,
@@ -130,7 +130,7 @@ pub struct StationSnapshot {
     /// Global station identifier.
     pub station_id: StationId,
     /// Segment containing this station.
-    pub segment_id: SegmentId,
+    pub segment: SegmentId,
     /// Slot configurations and current state.
     pub slots: Vec<StationSlotSnapshot>,
     /// Number of drones available at this station.

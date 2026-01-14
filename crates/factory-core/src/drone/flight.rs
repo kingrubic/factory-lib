@@ -3,7 +3,7 @@
 //! Tracks drones currently in transit between stations, including their cargo.
 
 use factory_types::{
-    DroneNetworkId, FlightId, GlobalStationId, ItemType, StationSlotId, Ticks, TransportMode,
+    DroneNetworkId, FlightId, ItemType, StationRef, StationSlotId, Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -52,9 +52,9 @@ pub struct ObservedFlightState {
     /// Current flight state.
     pub state: DroneFlightState,
     /// Origin station (from_station for Outbound, to_station for Returning).
-    pub origin: GlobalStationId,
+    pub origin: StationRef,
     /// Destination station (to_station for Outbound, owner_station for Returning).
-    pub destination: GlobalStationId,
+    pub destination: StationRef,
     /// Item type being carried.
     pub item_type: ItemType,
     /// Quantity being carried.
@@ -67,11 +67,11 @@ pub struct CompletedFlight {
     /// Flight ID.
     pub flight_id: FlightId,
     /// Station that owns the drone.
-    pub owner_station: GlobalStationId,
+    pub owner_station: StationRef,
     /// Source station of the trip.
-    pub from_station: GlobalStationId,
+    pub from_station: StationRef,
     /// Destination station of the trip.
-    pub to_station: GlobalStationId,
+    pub to_station: StationRef,
     /// Item type delivered.
     pub item_type: ItemType,
     /// Quantity delivered.
@@ -104,11 +104,11 @@ pub struct FlightArrays {
     /// One-way travel time in ticks (for return journey calculation).
     travel_ticks: Vec<Ticks>,
     /// Station that owns the drone (where it returns to).
-    owner_stations: Vec<GlobalStationId>,
+    owner_stations: Vec<StationRef>,
     /// Source station (where cargo was picked up).
-    from_stations: Vec<GlobalStationId>,
+    from_stations: Vec<StationRef>,
     /// Destination station (where cargo is being delivered).
-    to_stations: Vec<GlobalStationId>,
+    to_stations: Vec<StationRef>,
     /// Item type being carried.
     item_types: Vec<ItemType>,
     /// Quantity being carried.
@@ -150,9 +150,9 @@ impl FlightArrays {
     #[allow(clippy::too_many_arguments)]
     pub fn start_flight(
         &mut self,
-        owner_station: GlobalStationId,
-        from_station: GlobalStationId,
-        to_station: GlobalStationId,
+        owner_station: StationRef,
+        from_station: StationRef,
+        to_station: StationRef,
         item_type: ItemType,
         quantity: u32,
         source_slot: StationSlotId,
@@ -180,9 +180,9 @@ impl FlightArrays {
     #[allow(clippy::too_many_arguments)]
     pub fn start_flight_with_mode(
         &mut self,
-        owner_station: GlobalStationId,
-        from_station: GlobalStationId,
-        to_station: GlobalStationId,
+        owner_station: StationRef,
+        from_station: StationRef,
+        to_station: StationRef,
         item_type: ItemType,
         quantity: u32,
         source_slot: StationSlotId,
@@ -273,7 +273,7 @@ impl FlightArrays {
     }
 
     /// Returns the owner station for a flight.
-    pub fn owner_station(&self, id: FlightId) -> Option<GlobalStationId> {
+    pub fn owner_station(&self, id: FlightId) -> Option<StationRef> {
         if !self.is_active(id) {
             return None;
         }
@@ -281,7 +281,7 @@ impl FlightArrays {
     }
 
     /// Returns the destination station for a flight.
-    pub fn to_station(&self, id: FlightId) -> Option<GlobalStationId> {
+    pub fn to_station(&self, id: FlightId) -> Option<StationRef> {
         if !self.is_active(id) {
             return None;
         }
@@ -496,11 +496,11 @@ mod tests {
     use super::*;
     use factory_types::{SegmentId, SegmentLocalStationId};
 
-    /// Helper to create a GlobalStationId for tests.
-    fn station(segment: usize, local: u32) -> GlobalStationId {
-        GlobalStationId {
-            segment_id: SegmentId::new(segment as u16, 0),
-            local_id: SegmentLocalStationId(local),
+    /// Helper to create a StationRef for tests.
+    fn station(segment: usize, local: u32) -> StationRef {
+        StationRef {
+            segment: SegmentId::new(segment as u16, 0),
+            local: SegmentLocalStationId(local),
         }
     }
 

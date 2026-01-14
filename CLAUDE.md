@@ -148,7 +148,7 @@ Sleep conditions:
   - `batch_schedule: BatchSchedule` (pre-computed batch groups for layer-based execution)
   - Factory-to-belt indices for O(1) lookup: `factory_to_upstream_belts`, `factory_to_downstream_belts`
 
-- **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(GlobalStationId, StationSlotId)`, or `Router(RouterId)`
+- **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(StationRef, StationSlotId)`, or `Router(RouterId)`
 - **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
 
 ## Key Type Aliases

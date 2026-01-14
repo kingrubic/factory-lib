@@ -104,8 +104,8 @@ use std::collections::HashMap;
 
 use crate::power::StationPowerBuffers;
 use factory_types::{
-    DroneNetworkId, GlobalStationId, ItemType, PowerConsumerId, RequestId, SegmentId,
-    SegmentLocalStationId, StationSlotId, Ticks, TransportMode,
+    DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, SegmentLocalStationId,
+    StationRef, StationSlotId, Ticks, TransportMode,
 };
 use station::StationConfig;
 
@@ -195,26 +195,26 @@ impl SegmentDroneState {
     /// 2. Adds the station to segment-local station arrays
     /// 3. Returns the SegmentLocalStationId
     ///
-    /// The caller (Segment) is responsible for constructing the GlobalStationId.
+    /// The caller (Segment) is responsible for constructing the StationRef.
     pub fn add_station(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         config: StationConfig,
         coordinates: factory_types::Coordinates,
         network_id: DroneNetworkId,
         consumer_id: PowerConsumerId,
     ) -> SegmentLocalStationId {
         self.station_arrays
-            .add(segment_id, config, coordinates, network_id, consumer_id)
+            .add(segment, config, coordinates, network_id, consumer_id)
     }
 
     /// Generates a new unique request ID.
     ///
     /// Uses segment ID in high bits to ensure uniqueness across segments.
-    pub fn next_request_id(&self, segment_id: SegmentId) -> RequestId {
-        // Use segment_id in high 16 bits, counter in low 48 bits
+    pub fn next_request_id(&self, segment: SegmentId) -> RequestId {
+        // Use segment in high 16 bits, counter in low 48 bits
         let counter = self.pending_requests.len() as u64;
-        let id = ((segment_id.idx() as u64) << 48) | (counter & 0xFFFF_FFFF_FFFF);
+        let id = ((segment.idx() as u64) << 48) | (counter & 0xFFFF_FFFF_FFFF);
         RequestId(id)
     }
 
@@ -226,14 +226,14 @@ impl SegmentDroneState {
     ///
     /// Called at the start of each tick to receive items from completed drone trips.
     /// Wakes the station when items arrive.
-    pub fn drain_incoming_cargo(&mut self, segment_id: SegmentId) {
+    pub fn drain_incoming_cargo(&mut self, segment: SegmentId) {
         for cargo in self.drone_queues.drain_incoming_cargo() {
             // Only process cargo destined for this segment
-            if cargo.dest_station.segment_id != segment_id {
+            if cargo.dest_station.segment != segment {
                 continue;
             }
 
-            let local_id = cargo.dest_station.local_id;
+            let local_id = cargo.dest_station.local;
             self.station_arrays
                 .add_items(local_id, cargo.dest_slot, cargo.quantity);
 
@@ -249,7 +249,7 @@ impl SegmentDroneState {
     /// immediately broadcasts updated capacity to prevent stale cache issues.
     pub fn drain_incoming_pickups(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         current_tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
@@ -258,11 +258,11 @@ impl SegmentDroneState {
 
         for pickup in pickups {
             // Only process pickups for this segment
-            if pickup.supplier.segment_id != segment_id {
+            if pickup.supplier.segment != segment {
                 continue;
             }
 
-            let local_id = pickup.supplier.local_id;
+            let local_id = pickup.supplier.local;
             self.station_arrays
                 .remove_items(local_id, pickup.slot_id, pickup.quantity);
 
@@ -271,7 +271,7 @@ impl SegmentDroneState {
                 local_id,
                 pickup.slot_id,
                 pickup.item_type,
-                segment_id,
+                segment,
                 current_tick,
                 power_buffers,
             );
@@ -286,7 +286,7 @@ impl SegmentDroneState {
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
         item_type: ItemType,
-        segment_id: SegmentId,
+        segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
@@ -318,9 +318,9 @@ impl SegmentDroneState {
             .available_drones_for_mode(station_id, TransportMode::Warp);
 
         let update = CapacityUpdate {
-            supplier: GlobalStationId {
-                segment_id,
-                local_id: station_id,
+            supplier: StationRef {
+                segment,
+                local: station_id,
             },
             slot_id,
             item_type,
@@ -347,14 +347,14 @@ impl SegmentDroneState {
     /// Called at the start of each tick to return drones to their owner stations.
     /// Returns the correct drone type (Regular or Warp) based on transport_mode.
     /// Wakes the station when a drone becomes available.
-    pub fn drain_drone_returns(&mut self, segment_id: SegmentId) {
+    pub fn drain_drone_returns(&mut self, segment: SegmentId) {
         for ret in self.drone_queues.drain_incoming_drone_returns() {
             // Only process returns for this segment
-            if ret.owner_station.segment_id != segment_id {
+            if ret.owner_station.segment != segment {
                 continue;
             }
 
-            let local_id = ret.owner_station.local_id;
+            let local_id = ret.owner_station.local;
             self.station_arrays
                 .return_drone_for_mode(local_id, ret.transport_mode);
 
@@ -378,7 +378,7 @@ impl SegmentDroneState {
     /// 3. Submits DemandRequest to network
     pub fn generate_demand_requests(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         current_tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
@@ -389,12 +389,7 @@ impl SegmentDroneState {
                 continue;
             }
 
-            self.process_station_demand_requests(
-                station_id,
-                segment_id,
-                current_tick,
-                power_buffers,
-            );
+            self.process_station_demand_requests(station_id, segment, current_tick, power_buffers);
         }
     }
 
@@ -402,7 +397,7 @@ impl SegmentDroneState {
     fn process_station_demand_requests(
         &mut self,
         station_id: SegmentLocalStationId,
-        segment_id: SegmentId,
+        segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
@@ -447,14 +442,14 @@ impl SegmentDroneState {
             }
 
             // Create demand request (NO drone dispatch, NO energy deduction)
-            let request_id = self.next_request_id(segment_id);
+            let request_id = self.next_request_id(segment);
 
             let request = DemandRequest {
                 request_id,
                 network_id,
-                demander: GlobalStationId {
-                    segment_id,
-                    local_id: station_id,
+                demander: StationRef {
+                    segment,
+                    local: station_id,
                 },
                 demander_slot: slot_id,
                 demander_coords,
@@ -526,7 +521,7 @@ impl SegmentDroneState {
     /// - On failure: send DispatchFailure back to network
     pub fn drain_incoming_dispatches(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         power_buffers: &mut StationPowerBuffers,
     ) {
         // Collect dispatches to process (to avoid borrow issues)
@@ -534,11 +529,11 @@ impl SegmentDroneState {
 
         for dispatch in dispatches {
             // Only process dispatches for this segment
-            if dispatch.dispatcher.segment_id != segment_id {
+            if dispatch.dispatcher.segment != segment {
                 continue;
             }
 
-            let station_id = dispatch.dispatcher.local_id;
+            let station_id = dispatch.dispatcher.local;
             let consumer_id = self.station_arrays.power_consumer_id(station_id);
 
             // Try to dispatch drone - fail immediately if can't
@@ -586,7 +581,7 @@ impl SegmentDroneState {
             }
 
             // Dispatch successful - clear pending request tracking if demander is in this segment
-            if dispatch.demander.segment_id == segment_id {
+            if dispatch.demander.segment == segment {
                 self.pending_requests.remove(&dispatch.request_id);
             }
         }
@@ -601,7 +596,7 @@ impl SegmentDroneState {
     /// Suppliers advertise their available capacity so demanders can cache it locally.
     pub fn maybe_broadcast_capacity_updates(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         current_tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
@@ -615,7 +610,7 @@ impl SegmentDroneState {
 
         for station_idx in 0..self.station_arrays.len() {
             let station_id = SegmentLocalStationId(station_idx as u32);
-            self.broadcast_station_capacity(station_id, segment_id, current_tick, power_buffers);
+            self.broadcast_station_capacity(station_id, segment, current_tick, power_buffers);
         }
     }
 
@@ -623,7 +618,7 @@ impl SegmentDroneState {
     pub fn broadcast_station_capacity(
         &mut self,
         station_id: SegmentLocalStationId,
-        segment_id: SegmentId,
+        segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
@@ -664,9 +659,9 @@ impl SegmentDroneState {
                 .unwrap_or(0);
 
             let update = CapacityUpdate {
-                supplier: GlobalStationId {
-                    segment_id,
-                    local_id: station_id,
+                supplier: StationRef {
+                    segment,
+                    local: station_id,
                 },
                 slot_id,
                 item_type,

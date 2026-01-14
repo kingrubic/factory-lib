@@ -667,7 +667,7 @@ impl BeltSpec {
 /// Fluent builder for constructing Segments.
 #[derive(Default)]
 pub struct SegmentBuilder {
-    segment_id: Option<SegmentId>,
+    segment: Option<SegmentId>,
     factories: Vec<FactoryBuilder>,
     storages: Vec<Storage>,
     edges: Vec<EdgeSpec>,
@@ -682,8 +682,8 @@ impl SegmentBuilder {
     }
 
     /// Sets the segment ID for this segment.
-    pub fn with_id(mut self, segment_id: SegmentId) -> Self {
-        self.segment_id = Some(segment_id);
+    pub fn with_id(mut self, segment: SegmentId) -> Self {
+        self.segment = Some(segment);
         self
     }
 
@@ -949,7 +949,7 @@ impl SegmentBuilder {
         use crate::world::mutation::StorageSpec;
 
         // Create empty segment to mutate
-        let mut segment = match self.segment_id {
+        let mut segment = match self.segment {
             Some(id) => Segment::with_id(
                 id,
                 vec![],

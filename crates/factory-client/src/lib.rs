@@ -291,13 +291,13 @@ impl Client {
     /// Returns a reference to the belt cache for a segment.
     ///
     /// Use this for per-frame position queries with cheap interpolation.
-    pub fn belt_cache(&self, segment_id: SegmentId) -> Option<&LocalBeltCache> {
-        self.services.belt_cache(segment_id)
+    pub fn belt_cache(&self, segment: SegmentId) -> Option<&LocalBeltCache> {
+        self.services.belt_cache(segment)
     }
 
     /// Returns a mutable reference to the belt cache for a segment.
-    pub fn belt_cache_mut(&mut self, segment_id: SegmentId) -> Option<&mut LocalBeltCache> {
-        self.services.belt_cache_mut(segment_id)
+    pub fn belt_cache_mut(&mut self, segment: SegmentId) -> Option<&mut LocalBeltCache> {
+        self.services.belt_cache_mut(segment)
     }
 
     // === Factory Cache APIs ===
@@ -307,47 +307,47 @@ impl Client {
     /// Use this to query cached factory states with [`RenderTick`] for interpolation.
     pub fn factory_cache(
         &self,
-        segment_id: SegmentId,
+        segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
-        self.services.factory_cache(segment_id)
+        self.services.factory_cache(segment)
     }
 
     /// Returns a mutable reference to the factory cache for a segment.
     pub fn factory_cache_mut(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
     ) -> Option<&mut EntityCache<FactoryId, FactoryCacheEntry>> {
-        self.services.factory_cache_mut(segment_id)
+        self.services.factory_cache_mut(segment)
     }
 
     /// Sets the factories to observe for a segment (replaces current set).
     ///
     /// Use this after camera frustum culling to set which factories are visible.
     /// Factories will be synced automatically when they wake.
-    pub fn set_observed_factories(&mut self, segment_id: SegmentId, ids: &[FactoryId]) {
-        self.services.set_observed_factories(segment_id, ids);
+    pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
+        self.services.set_observed_factories(segment, ids);
     }
 
     /// Adds a factory to the observation set.
-    pub fn observe_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
-        self.services.observe_factory(segment_id, id);
+    pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
+        self.services.observe_factory(segment, id);
     }
 
     /// Removes a factory from the observation set.
-    pub fn unobserve_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
-        self.services.unobserve_factory(segment_id, id);
+    pub fn unobserve_factory(&mut self, segment: SegmentId, id: FactoryId) {
+        self.services.unobserve_factory(segment, id);
     }
 
     /// Returns observed factory IDs for a segment.
-    pub fn observed_factories(&self, segment_id: SegmentId) -> Option<&[FactoryId]> {
-        self.services.observed_factories(segment_id)
+    pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
+        self.services.observed_factories(segment)
     }
 
     /// Cleans up stale entries from the factory cache.
     ///
     /// Call periodically (not every frame) to free memory.
-    pub fn cleanup_factory_cache(&mut self, segment_id: SegmentId) {
-        self.services.cleanup_factory_cache(segment_id);
+    pub fn cleanup_factory_cache(&mut self, segment: SegmentId) {
+        self.services.cleanup_factory_cache(segment);
     }
 
     /// Builds the power satisfaction array from the world's power networks.

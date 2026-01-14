@@ -298,7 +298,7 @@ pub struct DroneNetwork {
     // ... existing fields ...
 
     /// Coordinates for each station in this network.
-    station_coords: HashMap<GlobalStationId, Coordinates>,
+    station_coords: HashMap<StationRef, Coordinates>,
 
     /// Configurable cost functions.
     energy_cost_fn: EnergyCostFn,
@@ -315,27 +315,27 @@ impl World {
     /// Set the coordinates for a drone station.
     pub fn set_station_coords(
         &mut self,
-        station: GlobalStationId,
+        station: StationRef,
         coords: Coordinates,
     );
 
     /// Get station coordinates.
-    pub fn station_coords(&self, station: GlobalStationId) -> Option<Coordinates>;
+    pub fn station_coords(&self, station: StationRef) -> Option<Coordinates>;
 
     // === Flight Cost Queries ===
 
     /// Compute flight energy cost using configured cost function.
     pub fn flight_energy_cost(
         &self,
-        from: GlobalStationId,
-        to: GlobalStationId,
+        from: StationRef,
+        to: StationRef,
     ) -> Option<Energy>;
 
     /// Compute flight time cost using configured time function.
     pub fn flight_time_cost(
         &self,
-        from: GlobalStationId,
-        to: GlobalStationId,
+        from: StationRef,
+        to: StationRef,
     ) -> Option<u32>;
 }
 ```
@@ -344,7 +344,7 @@ impl World {
 
 ```rust
 // Place stations with coordinates
-fn place_station(game: &mut Game, position: Vec3, dimension: u16) -> GlobalStationId {
+fn place_station(game: &mut Game, position: Vec3, dimension: u16) -> StationRef {
     let station_id = game.world.add_station(...);
     let coords = Coordinates {
         x: position.x as i32,
@@ -377,14 +377,14 @@ impl World {
     /// Returns None if no path exists.
     pub fn find_flight_path(
         &self,
-        from: GlobalStationId,
-        to: GlobalStationId,
+        from: StationRef,
+        to: StationRef,
         cost_fn: impl Fn(Energy, u32) -> u64,  // Combine energy+time into single cost
     ) -> Option<FlightPath>;
 }
 
 pub struct FlightPath {
-    pub hops: Vec<GlobalStationId>,
+    pub hops: Vec<StationRef>,
     pub total_ticks: u32,
     pub total_energy: Energy,
     pub uses_warp: bool,
@@ -421,7 +421,7 @@ pub enum MutationOp {
 
     // === Drone Coordinates (new) ===
     SetStationCoords {
-        station: GlobalStationId,
+        station: StationRef,
         coords: Coordinates,
     },
 }

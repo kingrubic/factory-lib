@@ -6,9 +6,7 @@
 //! routers as first-class citizens.
 
 use crate::logistics::buffer::BufferRef;
-use factory_types::{
-    BeltId, FactoryId, GlobalStationId, NodeId, RouterId, StationSlotId, StorageId,
-};
+use factory_types::{BeltId, FactoryId, NodeId, RouterId, StationRef, StationSlotId, StorageId};
 
 /// A node in the segment's graph topology.
 ///
@@ -22,7 +20,7 @@ pub enum GraphNode {
     /// A storage node (buffers items).
     Storage(StorageId),
     /// A station slot for drone logistics.
-    StationSlot(GlobalStationId, StationSlotId),
+    StationSlot(StationRef, StationSlotId),
     /// A router node (redistributes items between belts).
     Router(RouterId),
 }

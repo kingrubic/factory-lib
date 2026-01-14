@@ -5,9 +5,8 @@
 
 use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, GlobalStationId, ItemType, PowerConsumerId,
-    PowerNetworkId, SegmentId, SegmentLocalStationId, StationId, StationSlotId, TICK_NEVER, Ticks,
-    TransportMode,
+    Coordinates, DroneNetworkId, Energy, ItemType, PowerConsumerId, PowerNetworkId, SegmentId,
+    SegmentLocalStationId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -722,9 +721,9 @@ impl StationArrays {
     }
 
     /// Binds a station to a segment for belt integration.
-    pub fn bind_to_segment(&mut self, id: StationId, segment_id: SegmentId) {
+    pub fn bind_to_segment(&mut self, id: StationId, segment: SegmentId) {
         if let Some(slot) = self.segment_ids.get_mut(id.0) {
-            *slot = Some(segment_id);
+            *slot = Some(segment);
         }
     }
 
@@ -966,7 +965,7 @@ impl StationArrays {
     }
 
     /// Returns the bound segment ID for a station.
-    pub fn segment_id(&self, id: StationId) -> Option<SegmentId> {
+    pub fn segment(&self, id: StationId) -> Option<SegmentId> {
         self.segment_ids.get(id.0).copied().flatten()
     }
 
@@ -1694,8 +1693,8 @@ pub struct SegmentStationArrays {
     // === COLD PATH (configuration) ===
     /// Station configurations.
     configs: Vec<StationConfig>,
-    /// Maps to global identity (segment_id + local_id).
-    global_ids: Vec<GlobalStationId>,
+    /// Maps to global identity (segment + local_id).
+    global_ids: Vec<StationRef>,
 }
 
 impl SegmentStationArrays {
@@ -1717,13 +1716,13 @@ impl SegmentStationArrays {
     /// Adds a station and returns its segment-local ID.
     pub fn add(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         config: StationConfig,
         coordinates: Coordinates,
         network_id: DroneNetworkId,
         power_consumer_id: PowerConsumerId,
     ) -> SegmentLocalStationId {
-        let local_id = SegmentLocalStationId(self.is_awake.len() as u32);
+        let local = SegmentLocalStationId(self.is_awake.len() as u32);
 
         let regular_drones = config.regular_drones.drone_count;
         let warp_drones = config.warp_drones.drone_count;
@@ -1740,12 +1739,9 @@ impl SegmentStationArrays {
         self.network_ids.push(network_id);
         self.power_consumer_ids.push(power_consumer_id);
         self.configs.push(config);
-        self.global_ids.push(GlobalStationId {
-            segment_id,
-            local_id,
-        });
+        self.global_ids.push(StationRef { segment, local });
 
-        local_id
+        local
     }
 
     /// Returns whether a station is awake.
@@ -1915,7 +1911,7 @@ impl SegmentStationArrays {
 
     /// Returns the global station ID.
     #[inline]
-    pub fn global_id(&self, id: SegmentLocalStationId) -> Option<GlobalStationId> {
+    pub fn global_id(&self, id: SegmentLocalStationId) -> Option<StationRef> {
         self.global_ids.get(id.0 as usize).copied()
     }
 

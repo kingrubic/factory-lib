@@ -12,8 +12,8 @@ use crate::production::FactoryArrays;
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, GlobalStationId, PowerNetworkId, RouterId,
-    SegmentId, SegmentLocalStationId, StationSlotId, StorageId, Ticks,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, PowerNetworkId, RouterId, SegmentId,
+    SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
@@ -40,7 +40,7 @@ use graph_algorithms::{SccAnalysis, analyze_scc_dag, tarjan_scc};
 
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
-    /// This segment's ID (for GlobalStationId construction).
+    /// This segment's ID (for StationRef construction).
     id: SegmentId,
     /// Belts in this segment. Belts are AoS since it's a factorio-style implementation.
     pub(super) belts: Vec<Belt>,
@@ -99,11 +99,11 @@ pub struct Segment {
     /// Maps belt ID to graph edge index for O(1) lookup.
     pub(super) belt_to_graph_edge: HashMap<BeltId, usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
-    pub(super) station_slot_to_order_index: HashMap<(GlobalStationId, StationSlotId), usize>,
+    pub(super) station_slot_to_order_index: HashMap<(StationRef, StationSlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
-    pub(super) station_slot_input_belts: HashMap<(GlobalStationId, StationSlotId), Vec<BeltId>>,
+    pub(super) station_slot_input_belts: HashMap<(StationRef, StationSlotId), Vec<BeltId>>,
     /// Precomputed output belts for each station slot (belts that slot feeds into).
-    pub(super) station_slot_output_belts: HashMap<(GlobalStationId, StationSlotId), Vec<BeltId>>,
+    pub(super) station_slot_output_belts: HashMap<(StationRef, StationSlotId), Vec<BeltId>>,
 
     // === Router Belt Endpoint Overrides ===
     /// Explicit source nodes for router input belts (from router EdgeSpecs).
@@ -167,9 +167,9 @@ impl Segment {
     /// Factories and routers must be created with their respective arrays before calling this.
     /// The factory_arrays and router_arrays parameters should contain the execution state.
     ///
-    /// The segment_id is used for constructing GlobalStationId when adding stations.
+    /// The segment_id is used for constructing StationRef when adding stations.
     pub fn with_id(
-        segment_id: SegmentId,
+        segment: SegmentId,
         belts: Vec<Belt>,
         factory_arrays: FactoryArrays,
         router_arrays: RouterArrays,
@@ -193,7 +193,7 @@ impl Segment {
         }
 
         let mut segment = Self {
-            id: segment_id,
+            id: segment,
             belts,
             storages,
             router_arrays,
@@ -237,7 +237,7 @@ impl Segment {
 
     /// Creates a new segment with a default ID of 0.
     ///
-    /// For explicit segment IDs (needed for GlobalStationId construction), use `with_id`.
+    /// For explicit segment IDs (needed for StationRef construction), use `with_id`.
     pub fn new(
         belts: Vec<Belt>,
         factory_arrays: FactoryArrays,
@@ -590,14 +590,14 @@ impl Segment {
     /// This method:
     /// 1. Registers a power consumer for the station with segment power buffers
     /// 2. Adds the station to segment-local station arrays
-    /// 3. Returns the GlobalStationId for network communication
+    /// 3. Returns the StationRef for network communication
     pub fn add_station(
         &mut self,
         config: StationConfig,
         coordinates: Coordinates,
         network_id: DroneNetworkId,
         power_network_id: Option<PowerNetworkId>,
-    ) -> GlobalStationId {
+    ) -> StationRef {
         // Register station as power consumer using the segment-local index
         let local_idx = self.drone_state.station_arrays().len() as u32;
         let consumer_id = self.power_buffers.add_station_consumer(
@@ -606,14 +606,14 @@ impl Segment {
             SegmentLocalStationId(local_idx),
         );
 
-        // Add to station arrays with segment ID for GlobalStationId construction
-        let local_id =
+        // Add to station arrays with segment ID for StationRef construction
+        let local =
             self.drone_state
                 .add_station(self.id, config, coordinates, network_id, consumer_id);
 
-        GlobalStationId {
-            segment_id: self.id,
-            local_id,
+        StationRef {
+            segment: self.id,
+            local,
         }
     }
 
@@ -1446,8 +1446,8 @@ impl Segment {
                 ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
                 ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_idx)) => {
                     // Deterministic tie-breaker: combine segment, local station, and slot
-                    let key = ((station_id.segment_id.idx() as u64) << 48)
-                        | ((station_id.local_id.0 as u64) << 32)
+                    let key = ((station_id.segment.idx() as u64) << 48)
+                        | ((station_id.local.0 as u64) << 32)
                         | (slot_idx.0 as u64);
                     (4, 0, key)
                 }
@@ -1480,8 +1480,8 @@ impl Segment {
             }
             ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
             ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_idx)) => {
-                let key = ((station_id.segment_id.idx() as u64) << 48)
-                    | ((station_id.local_id.0 as u64) << 32)
+                let key = ((station_id.segment.idx() as u64) << 48)
+                    | ((station_id.local.0 as u64) << 32)
                     | (slot_idx.0 as u64);
                 (4, 0, key)
             }

@@ -318,25 +318,25 @@ async fn receive_ticks(connection: Connection, tick_tx: mpsc::Sender<TickData>) 
                                         flight_id: factory_types::FlightId(
                                             f.flight_id.0.to_native() as usize,
                                         ),
-                                        origin_station: factory_types::GlobalStationId {
-                                            segment_id: SegmentId::new(
-                                                f.origin_station.segment_id.index.to_native(),
-                                                f.origin_station.segment_id.generation.to_native(),
+                                        origin_station: factory_types::StationRef {
+                                            segment: SegmentId::new(
+                                                f.origin_station.segment.index.to_native(),
+                                                f.origin_station.segment.generation.to_native(),
                                             ),
-                                            local_id: factory_types::SegmentLocalStationId(
-                                                f.origin_station.local_id.0.to_native(),
+                                            local: factory_types::SegmentLocalStationId(
+                                                f.origin_station.local.0.to_native(),
                                             ),
                                         },
-                                        destination_station: factory_types::GlobalStationId {
-                                            segment_id: SegmentId::new(
-                                                f.destination_station.segment_id.index.to_native(),
+                                        destination_station: factory_types::StationRef {
+                                            segment: SegmentId::new(
+                                                f.destination_station.segment.index.to_native(),
                                                 f.destination_station
-                                                    .segment_id
+                                                    .segment
                                                     .generation
                                                     .to_native(),
                                             ),
-                                            local_id: factory_types::SegmentLocalStationId(
-                                                f.destination_station.local_id.0.to_native(),
+                                            local: factory_types::SegmentLocalStationId(
+                                                f.destination_station.local.0.to_native(),
                                             ),
                                         },
                                         cargo_item: f.cargo_item.to_native(),

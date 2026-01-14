@@ -11,9 +11,8 @@ use crate::power::{
 #[cfg(test)]
 use factory_types::TICK_NEVER;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef,
-    GlobalStationId, ItemType, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId,
-    Ticks, TimeCostFn,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
+    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, StationRef, Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -95,7 +94,7 @@ pub struct World {
     pub(super) current_tick: Ticks,
 
     // ID generation for auto-assignment (server use)
-    next_segment_id: usize,
+    next_segment: usize,
     next_power_network_id: usize,
     next_drone_network_id: usize,
 
@@ -125,7 +124,7 @@ impl World {
             power_node_graph: PowerNodeGraph::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
-            next_segment_id: 0,
+            next_segment: 0,
             next_power_network_id: 0,
             next_drone_network_id: 0,
             dependency_graph: SegmentDependencyGraph::new(),
@@ -162,8 +161,8 @@ impl World {
     /// Returns `AddSegmentError::PowerNodeNotFound` if any factory references
     /// a power node that doesn't exist in the world.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        let id = SegmentId::new(self.next_segment_id as u16, 0);
-        self.next_segment_id += 1;
+        let id = SegmentId::new(self.next_segment as u16, 0);
+        self.next_segment += 1;
         self.insert_segment_internal(id, segment)?;
         Ok(id)
     }
@@ -183,8 +182,8 @@ impl World {
         if self.segments.contains_key(&id) {
             return Err(AddSegmentError::DuplicateId(id));
         }
-        // Update next_segment_id to avoid future collisions
-        self.next_segment_id = self.next_segment_id.max(id.idx() + 1);
+        // Update next_segment to avoid future collisions
+        self.next_segment = self.next_segment.max(id.idx() + 1);
         self.insert_segment_internal(id, segment)
     }
 
@@ -537,8 +536,8 @@ impl World {
     /// Returns the total item count in a storage.
     ///
     /// Convenience method to avoid verbose lock chains in tests.
-    pub fn storage_item_count(&self, segment_id: SegmentId, storage_idx: usize) -> Option<u32> {
-        self.segment(segment_id)?
+    pub fn storage_item_count(&self, segment: SegmentId, storage_idx: usize) -> Option<u32> {
+        self.segment(segment)?
             .lock()
             .ok()?
             .storages()
@@ -551,11 +550,11 @@ impl World {
     /// Convenience method to avoid verbose lock chains in tests.
     pub fn storage_item_count_by_type(
         &self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         storage_idx: usize,
         item_type: ItemType,
     ) -> Option<u32> {
-        self.segment(segment_id)?
+        self.segment(segment)?
             .lock()
             .ok()?
             .storages()
@@ -645,8 +644,8 @@ impl World {
     pub fn flight_energy_cost(
         &self,
         network: DroneNetworkId,
-        from: GlobalStationId,
-        to: GlobalStationId,
+        from: StationRef,
+        to: StationRef,
     ) -> Option<u64> {
         let cost_fn = self.energy_cost_fn(network)?;
         let from_coords = self.station_coords(from)?;
@@ -662,8 +661,8 @@ impl World {
     pub fn flight_time_cost(
         &self,
         network: DroneNetworkId,
-        from: GlobalStationId,
-        to: GlobalStationId,
+        from: StationRef,
+        to: StationRef,
     ) -> Option<u32> {
         let time_fn = self.time_cost_fn(network)?;
         let from_coords = self.station_coords(from)?;
@@ -677,24 +676,24 @@ impl World {
     /// Sets the coordinates for a drone station.
     ///
     /// This is a convenience wrapper that delegates to the segment containing the station.
-    pub fn set_station_coords(&mut self, station: GlobalStationId, coords: Coordinates) {
-        if let Some(segment) = self.segments.get(&station.segment_id) {
+    pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
+        if let Some(segment) = self.segments.get(&station.segment) {
             segment
                 .lock()
                 .unwrap()
-                .set_station_coords(station.local_id, coords);
+                .set_station_coords(station.local, coords);
         }
     }
 
     /// Gets the coordinates of a drone station.
     ///
     /// Returns None if the segment or station doesn't exist.
-    pub fn station_coords(&self, station: GlobalStationId) -> Option<Coordinates> {
+    pub fn station_coords(&self, station: StationRef) -> Option<Coordinates> {
         self.segments
-            .get(&station.segment_id)?
+            .get(&station.segment)?
             .lock()
             .unwrap()
-            .station_coords(station.local_id)
+            .station_coords(station.local)
     }
 
     /// Returns the current world tick.
@@ -721,7 +720,7 @@ impl World {
     ///
     /// # Example
     /// ```ignore
-    /// let result = world.mutate_segment(segment_id, |mutation| {
+    /// let result = world.mutate_segment(segment, |mutation| {
     ///     let factory = mutation.add_factory(FactorySpec::simple(...));
     ///     let storage = mutation.add_storage(StorageSpec::new(100, 10));
     ///     mutation.add_edge(PendingEdgeSpec { ... });
@@ -729,13 +728,13 @@ impl World {
     /// ```
     pub fn mutate_segment<F>(
         &mut self,
-        segment_id: SegmentId,
+        segment: SegmentId,
         f: F,
     ) -> Option<Result<super::mutation::CommitResult, super::mutation::MutationError>>
     where
         F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
     {
-        let segment_arc = self.segments.get(&segment_id)?.clone();
+        let segment_arc = self.segments.get(&segment)?.clone();
         let mut segment = segment_arc.lock().unwrap();
         let mut mutation = segment.begin_mutation();
         f(&mut mutation);
@@ -766,11 +765,8 @@ impl World {
     /// # Returns
     /// - `Some(items_lost)` containing any items that were in transit on removed edges
     /// - `None` if the segment ID is invalid
-    pub fn remove_segment(
-        &mut self,
-        segment_id: SegmentId,
-    ) -> Option<Vec<crate::logistics::Stack>> {
-        if !self.segments.contains_key(&segment_id) {
+    pub fn remove_segment(&mut self, segment: SegmentId) -> Option<Vec<crate::logistics::Stack>> {
+        if !self.segments.contains_key(&segment) {
             return None;
         }
 
@@ -779,7 +775,7 @@ impl World {
         let mut edges_to_remove = Vec::new();
 
         for (idx, edge) in self.dependency_graph.edges().enumerate() {
-            if edge.from_segment == segment_id || edge.to_segment == segment_id {
+            if edge.from_segment == segment || edge.to_segment == segment {
                 edges_to_remove.push(CrossSegmentEdgeId(idx));
             }
         }
@@ -794,7 +790,7 @@ impl World {
 
         // Unregister power consumers and report generators offline
         {
-            let segment_arc = self.segments.get(&segment_id).unwrap();
+            let segment_arc = self.segments.get(&segment).unwrap();
             let segment = segment_arc.lock().unwrap();
             for i in 0..segment.factory_arrays().len() {
                 let factory_id = FactoryId::new(i as u32, 0);
@@ -825,7 +821,7 @@ impl World {
         }
 
         // Remove the segment from HashMap
-        self.segments.remove(&segment_id);
+        self.segments.remove(&segment);
 
         // Invalidate dependency graph (will be recomputed on next access)
         self.dependency_graph.invalidate();
@@ -1035,8 +1031,8 @@ impl World {
                             power_delivered,
                             &network_refs,
                         );
-                        let _span = trace_span!("woken_results_insert", segment_id = seg_id.idx())
-                            .entered();
+                        let _span =
+                            trace_span!("woken_results_insert", segment = seg_id.idx()).entered();
                         results.lock().unwrap().insert(*seg_id, woken);
                     }
                 }
@@ -1097,7 +1093,7 @@ impl World {
                         &network_refs,
                     );
                     let _span =
-                        trace_span!("woken_results_insert", segment_id = seg_id.idx()).entered();
+                        trace_span!("woken_results_insert", segment = seg_id.idx()).entered();
                     results.lock().unwrap().insert(seg_id, woken);
                 }
             })
@@ -1206,7 +1202,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Start cycle, remaining = 1
         // Tick 1: Complete cycle, emit output
@@ -1214,7 +1210,7 @@ mod tests {
         world.run();
 
         // Check connection buffer for factory output
-        let segment_lock = world.segment(segment_id).unwrap();
+        let segment_lock = world.segment(segment).unwrap();
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
@@ -1242,7 +1238,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Generate power, start cycle, remaining = 1
@@ -1253,7 +1249,7 @@ mod tests {
         // Factory should have produced output (satisfaction = 100%)
         // Check connection buffer for factory output
         {
-            let segment_lock = world.segment(segment_id).unwrap();
+            let segment_lock = world.segment(segment).unwrap();
             let segment = segment_lock.lock().unwrap();
             let fid = FactoryId::new(0, 0);
             let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
@@ -1287,7 +1283,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // Run for 1 tick - no power, factory should stall
         world.run();
@@ -1295,7 +1291,7 @@ mod tests {
         // Factory should NOT have produced output (stalled due to no power)
         // Check connection buffer for factory output
         {
-            let segment_lock = world.segment(segment_id).unwrap();
+            let segment_lock = world.segment(segment).unwrap();
             let segment = segment_lock.lock().unwrap();
             let fid = FactoryId::new(0, 0);
             let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
@@ -1352,14 +1348,14 @@ mod tests {
             vec![],
         );
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // Run for 1 tick - no power, factory should stall (satisfaction = 0)
         world.run();
 
         // Helper to get output buffer item count
         let get_output_count = |world: &World| -> u16 {
-            let seg = world.segment(segment_id).unwrap();
+            let seg = world.segment(segment).unwrap();
             let guard = seg.lock().unwrap();
             let buffer_ids = guard.factory_arrays().output_buffer_ids(fid);
             if let Some(&buf_id) = buffer_ids.first() {
@@ -1380,7 +1376,7 @@ mod tests {
         // Factory should be sleeping (no scheduled wake, waiting for power)
         assert!(
             world
-                .segment(segment_id)
+                .segment(segment)
                 .unwrap()
                 .lock()
                 .unwrap()
@@ -1454,7 +1450,7 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // Create supplier station at origin with items (using segment-local API)
         let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)])
@@ -1464,7 +1460,7 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let supplier_global_id = world
             .segments
-            .get(&segment_id)
+            .get(&segment)
             .unwrap()
             .lock()
             .unwrap()
@@ -1478,13 +1474,13 @@ mod tests {
         // Add items to supplier
         world
             .segments
-            .get(&segment_id)
+            .get(&segment)
             .unwrap()
             .lock()
             .unwrap()
             .drone_state_mut()
             .station_arrays_mut()
-            .add_items(supplier_global_id.local_id, StationSlotId(0), 50);
+            .add_items(supplier_global_id.local, StationSlotId(0), 50);
 
         // Create demander station at (30, 40) - distance 50
         let demander_config = StationConfig::new(vec![StationSlotConfig::demand(1, 100)])
@@ -1494,7 +1490,7 @@ mod tests {
             .with_energy_buffer_capacity(1000);
         let demander_global_id = world
             .segments
-            .get(&segment_id)
+            .get(&segment)
             .unwrap()
             .lock()
             .unwrap()
@@ -1509,14 +1505,14 @@ mod tests {
         assert_eq!(
             world
                 .segments
-                .get(&segment_id)
+                .get(&segment)
                 .unwrap()
                 .lock()
                 .unwrap()
                 .drone_state()
                 .station_arrays()
                 .slot_states()
-                .item_count(demander_global_id.local_id.0 as usize, 0)
+                .item_count(demander_global_id.local.0 as usize, 0)
                 .unwrap(),
             0
         );
@@ -1533,14 +1529,14 @@ mod tests {
         // Demander should have received items
         let demander_items = world
             .segments
-            .get(&segment_id)
+            .get(&segment)
             .unwrap()
             .lock()
             .unwrap()
             .drone_state()
             .station_arrays()
             .slot_states()
-            .item_count(demander_global_id.local_id.0 as usize, 0)
+            .item_count(demander_global_id.local.0 as usize, 0)
             .unwrap();
         assert!(
             demander_items > 0,
@@ -1551,14 +1547,14 @@ mod tests {
         // Supplier should have fewer items
         let supplier_items = world
             .segments
-            .get(&segment_id)
+            .get(&segment)
             .unwrap()
             .lock()
             .unwrap()
             .drone_state()
             .station_arrays()
             .slot_states()
-            .item_count(supplier_global_id.local_id.0 as usize, 0)
+            .item_count(supplier_global_id.local.0 as usize, 0)
             .unwrap();
         assert!(
             supplier_items < 50,
@@ -1638,7 +1634,7 @@ mod tests {
             .drone_state_mut()
             .station_arrays_mut()
             .add_items(
-                supplier_global_id.local_id,
+                supplier_global_id.local,
                 factory_types::StationSlotId(0),
                 50,
             );
@@ -1681,12 +1677,12 @@ mod tests {
 
         let (found_station, found_slot, capacity) = found.unwrap();
         assert_eq!(
-            found_station.segment_id,
+            found_station.segment,
             SegmentId::new(0, 0),
             "Supplier should be from segment 0"
         );
         assert_eq!(
-            found_station.local_id, supplier_global_id.local_id,
+            found_station.local, supplier_global_id.local,
             "Should find the correct supplier"
         );
         assert_eq!(found_slot, factory_types::StationSlotId(0));
@@ -1900,12 +1896,12 @@ mod tests {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // Initially empty
         assert_eq!(
             world
-                .segment(segment_id)
+                .segment(segment)
                 .unwrap()
                 .lock()
                 .unwrap()
@@ -1915,7 +1911,7 @@ mod tests {
         );
 
         // Add a factory via mutation API (source factory: no inputs, produces item_type 1, quantity 2)
-        let result = world.mutate_segment(segment_id, |mutation| {
+        let result = world.mutate_segment(segment, |mutation| {
             mutation.add_factory(FactorySpec::simple(
                 vec![],
                 vec![ItemBatch {
@@ -1934,7 +1930,7 @@ mod tests {
         // Now has one factory
         assert_eq!(
             world
-                .segment(segment_id)
+                .segment(segment)
                 .unwrap()
                 .lock()
                 .unwrap()
@@ -1962,12 +1958,12 @@ mod tests {
         source_factory(&mut factory_arrays, 1, 2, 1);
 
         let segment = factories_only_segment(factory_arrays);
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // Verify factory exists
         assert_eq!(
             world
-                .segment(segment_id)
+                .segment(segment)
                 .unwrap()
                 .lock()
                 .unwrap()
@@ -1977,12 +1973,12 @@ mod tests {
         );
 
         // Remove segment
-        let lost_items = world.remove_segment(segment_id);
+        let lost_items = world.remove_segment(segment);
         assert!(lost_items.is_some());
 
         // Segment should no longer exist
-        assert!(world.segment(segment_id).is_none());
-        assert!(!world.has_segment(segment_id));
+        assert!(world.segment(segment).is_none());
+        assert!(!world.has_segment(segment));
     }
 
     #[test]
@@ -2082,7 +2078,7 @@ mod tests {
         powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
 
         let segment = factories_only_segment(factory_arrays);
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment = world.add_segment(segment).unwrap();
 
         // With atomic emit+start, a 1-tick cycle needs 2 ticks:
         // Tick 0: Start cycle, remaining = 1
@@ -2093,7 +2089,7 @@ mod tests {
         // Factory should have produced (power available)
         // Check connection buffer for factory output
         {
-            let segment_lock = world.segment(segment_id).unwrap();
+            let segment_lock = world.segment(segment).unwrap();
             let segment = segment_lock.lock().unwrap();
             let fid = FactoryId::new(0, 0);
             let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
@@ -2107,7 +2103,7 @@ mod tests {
         }
 
         // Remove segment
-        world.remove_segment(segment_id);
+        world.remove_segment(segment);
 
         // World should still run without crashing
         world.run();

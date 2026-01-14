@@ -177,7 +177,7 @@ pub struct SegmentDependencyGraph {
     edges: Vec<CrossSegmentEdge>,
     /// waves[i] = segments that can run in parallel at wave i.
     waves: Vec<Vec<SegmentId>>,
-    /// segment_id -> wave index (supports sparse/non-contiguous IDs).
+    /// segment -> wave index (supports sparse/non-contiguous IDs).
     wave_assignments: HashMap<SegmentId, usize>,
     /// The set of segment IDs used in the last computation.
     last_segment_ids: HashSet<SegmentId>,
@@ -230,22 +230,18 @@ impl SegmentDependencyGraph {
     }
 
     /// Returns edges incoming to a specific segment.
-    pub fn incoming_edges(&self, segment_id: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge> {
-        self.edges
-            .iter()
-            .filter(move |e| e.to_segment == segment_id)
+    pub fn incoming_edges(&self, segment: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge> {
+        self.edges.iter().filter(move |e| e.to_segment == segment)
     }
 
     /// Returns edges outgoing from a specific segment.
-    pub fn outgoing_edges(&self, segment_id: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge> {
-        self.edges
-            .iter()
-            .filter(move |e| e.from_segment == segment_id)
+    pub fn outgoing_edges(&self, segment: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge> {
+        self.edges.iter().filter(move |e| e.from_segment == segment)
     }
 
     /// Returns the wave assignment for a segment.
-    pub fn wave_of(&self, segment_id: SegmentId) -> Option<usize> {
-        self.wave_assignments.get(&segment_id).copied()
+    pub fn wave_of(&self, segment: SegmentId) -> Option<usize> {
+        self.wave_assignments.get(&segment).copied()
     }
 
     /// Returns all waves (each wave is a list of segments that can run in parallel).

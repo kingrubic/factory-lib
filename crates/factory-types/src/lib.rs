@@ -413,8 +413,8 @@ pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
     /// Station slot for drone logistics.
-    /// Uses GlobalStationId (segment_id + local_id) so segments can handle belt transfers locally.
-    StationSlot(GlobalStationId, StationSlotId),
+    /// Uses StationRef (segment + local) so segments can handle belt transfers locally.
+    StationSlot(StationRef, StationSlotId),
     /// Router for item distribution between belts.
     Router(RouterId),
 }
@@ -568,7 +568,11 @@ pub struct StationId(pub usize);
 )]
 pub struct SegmentLocalStationId(pub u32);
 
-/// Globally unique station identifier combining segment and local ID.
+/// Reference to a station in a specific segment.
+///
+/// Used by world-level systems (drone networks) that need to reference
+/// stations across segment boundaries. Segment-internal code uses
+/// `SegmentLocalStationId` directly.
 #[derive(
     Debug,
     Clone,
@@ -582,9 +586,17 @@ pub struct SegmentLocalStationId(pub u32);
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct GlobalStationId {
-    pub segment_id: SegmentId,
-    pub local_id: SegmentLocalStationId,
+pub struct StationRef {
+    pub segment: SegmentId,
+    pub local: SegmentLocalStationId,
+}
+
+impl StationRef {
+    /// Creates a new station reference.
+    #[inline]
+    pub const fn new(segment: SegmentId, local: SegmentLocalStationId) -> Self {
+        Self { segment, local }
+    }
 }
 
 /// Request identifier for tracking pending logistics requests.

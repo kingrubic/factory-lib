@@ -4,8 +4,8 @@
 //! by decoupling communication through MPMC queues.
 
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, FlightId, GlobalStationId, ItemType, RequestId,
-    StationSlotId, Ticks, TransportMode,
+    Coordinates, DroneNetworkId, Energy, FlightId, ItemType, RequestId, StationRef, StationSlotId,
+    Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -21,7 +21,7 @@ use factory_types::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapacityUpdate {
     /// The supplier station broadcasting this capacity.
-    pub supplier: GlobalStationId,
+    pub supplier: StationRef,
     /// Which slot at the station has this capacity.
     pub slot_id: StationSlotId,
     /// The type of item available.
@@ -74,7 +74,7 @@ pub struct DemandRequest {
     /// Which drone network this request targets.
     pub network_id: DroneNetworkId,
     /// The demanding station.
-    pub demander: GlobalStationId,
+    pub demander: StationRef,
     /// Which slot at the demander needs items.
     pub demander_slot: StationSlotId,
     /// Demander station's coordinates (for distance calculation).
@@ -118,15 +118,15 @@ pub struct DispatchNotification {
     /// The request this dispatch fulfills.
     pub request_id: RequestId,
     /// Which station should dispatch the drone.
-    pub dispatcher: GlobalStationId,
+    pub dispatcher: StationRef,
     /// Exact energy cost for the round trip.
     pub energy_cost: Energy,
     /// The supplier station (pickup location).
-    pub supplier: GlobalStationId,
+    pub supplier: StationRef,
     /// Which slot to pick up from.
     pub supplier_slot: StationSlotId,
     /// The demander station (delivery location).
-    pub demander: GlobalStationId,
+    pub demander: StationRef,
     /// Which slot to deliver to.
     pub demander_slot: StationSlotId,
     /// Type of item being transported.
@@ -140,7 +140,7 @@ pub struct DispatchNotification {
     /// Drone speed for this trip.
     pub drone_speed: f32,
     /// Where the drone returns after delivery.
-    pub drone_owner: GlobalStationId,
+    pub drone_owner: StationRef,
     /// Transport mode for this trip (Regular or Warp).
     pub transport_mode: TransportMode,
 }
@@ -181,7 +181,7 @@ pub enum DispatchFailureReason {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CargoPickup {
     /// The supplier station to pick up from.
-    pub supplier: GlobalStationId,
+    pub supplier: StationRef,
     /// Which slot to pick up from.
     pub slot_id: StationSlotId,
     /// Type of item being picked up.
@@ -202,7 +202,7 @@ pub struct CargoPickup {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CargoDelivery {
     /// The destination station receiving cargo.
-    pub dest_station: GlobalStationId,
+    pub dest_station: StationRef,
     /// Which slot receives the items.
     pub dest_slot: StationSlotId,
     /// Type of item being delivered.
@@ -222,7 +222,7 @@ pub struct CargoDelivery {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DroneReturn {
     /// The station that owns this drone.
-    pub owner_station: GlobalStationId,
+    pub owner_station: StationRef,
     /// Transport mode of the returning drone (Regular or Warp).
     pub transport_mode: TransportMode,
 }
@@ -235,9 +235,9 @@ mod tests {
     #[test]
     fn capacity_update_creation() {
         let update = CapacityUpdate {
-            supplier: GlobalStationId {
-                segment_id: SegmentId::new(0, 0),
-                local_id: SegmentLocalStationId(1),
+            supplier: StationRef {
+                segment: SegmentId::new(0, 0),
+                local: SegmentLocalStationId(1),
             },
             slot_id: StationSlotId(0),
             item_type: 42,

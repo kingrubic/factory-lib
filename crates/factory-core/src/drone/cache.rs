@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use crate::drone::messages::CapacityUpdate;
-use factory_types::{Coordinates, Energy, GlobalStationId, ItemType, StationSlotId, Ticks};
+use factory_types::{Coordinates, Energy, ItemType, StationRef, StationSlotId, Ticks};
 
 /// Cached capacity information for a supplier slot.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,9 +48,9 @@ pub struct CachedCapacity {
 /// to the closest suppliers with sufficient capacity.
 #[derive(Debug, Default, PartialEq)]
 pub struct SupplierCache {
-    /// Map: (ItemType, GlobalStationId, SlotId) → CachedCapacity
+    /// Map: (ItemType, StationRef, SlotId) → CachedCapacity
     /// Key includes slot_id to distinguish multiple supply slots for same item type.
-    entries: HashMap<(ItemType, GlobalStationId, StationSlotId), CachedCapacity>,
+    entries: HashMap<(ItemType, StationRef, StationSlotId), CachedCapacity>,
 }
 
 impl SupplierCache {
@@ -75,8 +75,8 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u32,
         demander_coords: Coordinates,
-    ) -> Option<(GlobalStationId, StationSlotId, &CachedCapacity)> {
-        let mut best: Option<(GlobalStationId, StationSlotId, &CachedCapacity, f32)> = None;
+    ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
+        let mut best: Option<(StationRef, StationSlotId, &CachedCapacity, f32)> = None;
 
         for ((cached_item_type, station_id, slot_id), capacity) in &self.entries {
             // Filter by item type and minimum quantity
@@ -122,14 +122,14 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u32,
         demander_coords: Coordinates,
-    ) -> Option<(GlobalStationId, StationSlotId, &CachedCapacity)> {
+    ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
         // First, try same-dimension suppliers (prefer regular transport)
         if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords) {
             return Some(result);
         }
 
         // No same-dimension supplier found, look for cross-dimension suppliers
-        let mut best: Option<(GlobalStationId, StationSlotId, &CachedCapacity)> = None;
+        let mut best: Option<(StationRef, StationSlotId, &CachedCapacity)> = None;
 
         for ((cached_item_type, station_id, slot_id), capacity) in &self.entries {
             if *cached_item_type != item_type {
@@ -162,7 +162,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u32,
         demander_coords: Coordinates,
-    ) -> Vec<(GlobalStationId, StationSlotId, CachedCapacity, f32)> {
+    ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         let mut results: Vec<_> = self
             .entries
             .iter()
@@ -196,7 +196,7 @@ impl SupplierCache {
         min_qty: u32,
         demander_coords: Coordinates,
         min_energy_needed: impl Fn(f32, Energy) -> Energy, // (distance, energy_per_distance) -> energy
-    ) -> Vec<(GlobalStationId, StationSlotId, CachedCapacity, f32)> {
+    ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         let mut results: Vec<_> = self
             .entries
             .iter()
@@ -245,7 +245,7 @@ impl SupplierCache {
         min_qty: u32,
         demander_coords: Coordinates,
         min_energy_needed: impl Fn(f32, Energy) -> Energy, // (distance, energy_per_distance) -> energy
-    ) -> Vec<(GlobalStationId, StationSlotId, CachedCapacity, f32)> {
+    ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         // First, get same-dimension suppliers (existing behavior)
         let mut results =
             self.find_push_suppliers(item_type, min_qty, demander_coords, &min_energy_needed);
@@ -325,7 +325,7 @@ impl SupplierCache {
     pub fn decrement_capacity(
         &mut self,
         item_type: ItemType,
-        supplier: GlobalStationId,
+        supplier: StationRef,
         slot_id: StationSlotId,
         quantity: u32,
     ) {
@@ -367,16 +367,16 @@ mod tests {
     use super::*;
     use factory_types::{DroneNetworkId, SegmentId, SegmentLocalStationId};
 
-    fn make_station(segment: usize, local: u32) -> GlobalStationId {
-        GlobalStationId {
-            segment_id: SegmentId::new(segment as u16, 0),
-            local_id: SegmentLocalStationId(local),
+    fn make_station(segment: usize, local: u32) -> StationRef {
+        StationRef {
+            segment: SegmentId::new(segment as u16, 0),
+            local: SegmentLocalStationId(local),
         }
     }
 
     /// Creates a CapacityUpdate for testing with default push-related fields.
     fn make_capacity_update(
-        supplier: GlobalStationId,
+        supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
         available: u32,
@@ -665,7 +665,7 @@ mod tests {
 
     /// Creates a CapacityUpdate with custom warp drone settings.
     fn make_capacity_update_with_warp(
-        supplier: GlobalStationId,
+        supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
         available: u32,
@@ -824,7 +824,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn make_push_capacity_update_with_warp(
-        station: GlobalStationId,
+        station: StationRef,
         slot: StationSlotId,
         item_type: ItemType,
         available: u32,

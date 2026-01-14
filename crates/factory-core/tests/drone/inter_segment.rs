@@ -233,7 +233,7 @@ fn build_producer_segment_with_supplier(
     // Add initial items to supplier station
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local_id,
+            supplier_id.local,
             StationSlotId(0),
             initial_items,
         );
@@ -494,7 +494,7 @@ fn build_push_supplier_segment(
     // Add initial items to supplier station
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local_id,
+            supplier_id.local,
             StationSlotId(0),
             initial_items,
         );
@@ -762,7 +762,7 @@ fn bidirectional_transfers_between_segments() {
         Some(power_net_0),
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_a_id.local_id,
+        supplier_a_id.local,
         StationSlotId(0),
         30,
     );
@@ -804,7 +804,7 @@ fn bidirectional_transfers_between_segments() {
         Some(power_net_1),
     );
     segment_1.drone_state_mut().station_arrays_mut().add_items(
-        supplier_b_id.local_id,
+        supplier_b_id.local,
         StationSlotId(0),
         30,
     );
@@ -1141,7 +1141,7 @@ fn energy_depletion_mid_operation() {
         Some(power_net_0),
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local_id,
+        supplier_id.local,
         StationSlotId(0),
         100,
     );
@@ -1367,12 +1367,12 @@ fn multi_slot_station_transfers() {
         Some(power_net_0),
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local_id,
+        supplier_id.local,
         StationSlotId(0),
         30,
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local_id,
+        supplier_id.local,
         StationSlotId(1),
         30,
     );
@@ -1572,7 +1572,7 @@ fn power_satisfaction_impact_on_drone_operations() {
         Some(power_net_0),
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local_id,
+        supplier_id.local,
         StationSlotId(0),
         50,
     );
@@ -1656,7 +1656,7 @@ fn build_warp_supplier_segment(
 
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local_id,
+            supplier_id.local,
             StationSlotId(0),
             initial_items,
         );
@@ -1955,7 +1955,7 @@ fn warp_fallback_when_regular_energy_insufficient() {
         Some(power_net_0),
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local_id,
+        supplier_id.local,
         StationSlotId(0),
         50,
     );
@@ -2300,7 +2300,7 @@ fn build_warp_push_supplier_segment(
 
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local_id,
+            supplier_id.local,
             StationSlotId(0),
             initial_items,
         );

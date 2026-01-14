@@ -158,9 +158,7 @@ struct StationRef {
 
 ### Phase 5: Update Drone Network
 
-**Already Complete**: `GlobalStationId` already has the `(SegmentId, LocalId)` structure that
-`StationRef` would have. The drone network already uses explicit cross-segment references.
-No changes needed - renaming would be pure cosmetic churn.
+**Complete**: Renamed `GlobalStationId` to `StationRef` for naming consistency with `FactoryRef`.
 
 ### Phase 6: Update World Mutation APIs
 
@@ -222,7 +220,7 @@ The key is that **only world-level systems hold cross-segment refs**, so they're
 | factory-types | `src/lib.rs` - Add `SegmentId` generation, add `*Ref` types |
 | factory-core | `src/world/orchestrator.rs` - Segment generation tracking |
 | factory-core | `src/power/*.rs` - Use `FactoryRef` |
-| factory-core | `src/drone/*.rs` - Use `StationRef`, replace `GlobalStationId` |
+| factory-core | `src/drone/*.rs` - Use `StationRef` (done) |
 | factory-core | `src/world/mutation.rs` - Return `*Ref` from creation APIs |
 | factory-client | TBD - May need per-segment caches or use `*Ref` |
 | factory-protocol | TBD - Wire format for `*Ref` types |

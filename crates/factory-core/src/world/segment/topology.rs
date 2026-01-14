@@ -5,7 +5,7 @@
 
 use crate::execution::ExecutionStep;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, GlobalStationId, RouterId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, RouterId, StationRef, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::Segment;
@@ -61,7 +61,7 @@ impl Segment {
         }
 
         // Add station slots discovered from graph_edges (they're sparse, so scan edges)
-        let mut seen_station_slots: HashSet<(GlobalStationId, StationSlotId)> = HashSet::new();
+        let mut seen_station_slots: HashSet<(StationRef, StationSlotId)> = HashSet::new();
         for edge in &self.graph_edges {
             if let GraphNode::StationSlot(g, s) = edge.from.node
                 && seen_station_slots.insert((g, s))

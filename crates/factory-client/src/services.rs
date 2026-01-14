@@ -21,16 +21,16 @@ use crate::factory_cache::FactoryCacheEntry;
 /// Client-side rendering and observation services.
 ///
 /// Works with any World/Segment source - does not own simulation state.
-/// Manages per-segment caches for factories and belts with:
+/// Manages per-segment_id caches for factories and belts with:
 ///
 /// - **Sync-on-wake**: Only sync entities that executed this tick
 /// - **Observation tracking**: Only cache entities the client is observing
 /// - **Lazy interpolation**: Compute render values on query with fractional tick support
 #[derive(Debug, Default)]
 pub struct ClientServices {
-    /// Per-segment factory caches with observation tracking.
+    /// Per-segment_id factory caches with observation tracking.
     factory_caches: HashMap<SegmentId, EntityCache<FactoryId, FactoryCacheEntry>>,
-    /// Per-segment belt position caches.
+    /// Per-segment_id belt position caches.
     belt_caches: HashMap<SegmentId, LocalBeltCache>,
 }
 
@@ -42,7 +42,7 @@ impl ClientServices {
 
     // === Factory Cache Operations ===
 
-    /// Returns a reference to the factory cache for a segment.
+    /// Returns a reference to the factory cache for a segment_id.
     pub fn factory_cache(
         &self,
         segment_id: SegmentId,
@@ -50,7 +50,7 @@ impl ClientServices {
         self.factory_caches.get(&segment_id)
     }
 
-    /// Returns a mutable reference to the factory cache for a segment.
+    /// Returns a mutable reference to the factory cache for a segment_id.
     pub fn factory_cache_mut(
         &mut self,
         segment_id: SegmentId,
@@ -66,7 +66,7 @@ impl ClientServices {
         self.factory_caches.entry(segment_id).or_default()
     }
 
-    /// Sets the factories to observe for a segment (replaces current set).
+    /// Sets the factories to observe for a segment_id (replaces current set).
     ///
     /// Use this after camera frustum culling to set which factories are visible.
     /// Factories will be synced automatically when they wake.
@@ -92,7 +92,7 @@ impl ClientServices {
         }
     }
 
-    /// Returns observed factory IDs for a segment.
+    /// Returns observed factory IDs for a segment_id.
     pub fn observed_factories(&self, segment_id: SegmentId) -> Option<&[FactoryId]> {
         self.factory_caches.get(&segment_id).map(|c| c.observed())
     }
@@ -100,7 +100,7 @@ impl ClientServices {
     /// Syncs factory caches for woken factories after a tick runs.
     ///
     /// Only syncs factories that are both woken AND observed.
-    /// Call this after `segment.run()` to update factory caches.
+    /// Call this after `segment_id.run()` to update factory caches.
     pub fn sync_woken_factories(
         &mut self,
         segment_id: SegmentId,
@@ -124,14 +124,14 @@ impl ClientServices {
 
     // === Belt Cache Operations ===
 
-    /// Returns a reference to the belt cache for a segment.
+    /// Returns a reference to the belt cache for a segment_id.
     ///
     /// Use this for per-frame position queries with cheap interpolation.
     pub fn belt_cache(&self, segment_id: SegmentId) -> Option<&LocalBeltCache> {
         self.belt_caches.get(&segment_id)
     }
 
-    /// Returns a mutable reference to the belt cache for a segment.
+    /// Returns a mutable reference to the belt cache for a segment_id.
     pub fn belt_cache_mut(&mut self, segment_id: SegmentId) -> Option<&mut LocalBeltCache> {
         self.belt_caches.get_mut(&segment_id)
     }
@@ -143,7 +143,7 @@ impl ClientServices {
 
     /// Syncs belt caches for woken belts after a tick runs.
     ///
-    /// Call this after `segment.run()` to update belt caches with the latest
+    /// Call this after `segment_id.run()` to update belt caches with the latest
     /// positions for belts that changed this tick.
     pub fn sync_woken_belts(
         &mut self,
@@ -160,7 +160,7 @@ impl ClientServices {
 
     /// Syncs all caches for woken entities after a tick runs.
     ///
-    /// Call this after `segment.run()` to update all caches in one call.
+    /// Call this after `segment_id.run()` to update all caches in one call.
     pub fn sync_woken(
         &mut self,
         segment_id: SegmentId,
@@ -196,7 +196,7 @@ impl ClientServices {
         }
     }
 
-    /// Removes all caches for a segment.
+    /// Removes all caches for a segment_id.
     pub fn remove_segment(&mut self, segment_id: SegmentId) {
         self.factory_caches.remove(&segment_id);
         self.belt_caches.remove(&segment_id);

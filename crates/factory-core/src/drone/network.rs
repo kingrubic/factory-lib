@@ -18,8 +18,8 @@ use crate::drone::messages::{
 };
 use crate::drone::transport::{TripParams, determine_transport_mode, trip_cost_for_mode};
 use factory_types::{
-    DroneNetworkId, Energy, EnergyCostFn, GlobalStationId, RequestId, SegmentId, StationSlotId,
-    Ticks, TimeCostFn, TransportMode, default_energy_cost, default_time_cost,
+    DroneNetworkId, Energy, EnergyCostFn, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
+    TimeCostFn, TransportMode, default_energy_cost, default_time_cost,
 };
 
 // Re-export matching types and functions for convenience.
@@ -60,7 +60,7 @@ pub struct DroneNetwork {
     flight_arrays: FlightArrays,
     /// Pending demand requests awaiting scheduling.
     /// Key: (demander, slot_id) prevents duplicates for same demander/slot.
-    pending_demands: HashMap<(GlobalStationId, StationSlotId), DemandRequest>,
+    pending_demands: HashMap<(StationRef, StationSlotId), DemandRequest>,
     /// Dispatched demands awaiting confirmation or failure.
     /// Tracks demands that were dispatched but not yet confirmed delivered.
     /// On dispatch failure, moved back to pending_demands for re-scheduling.
@@ -270,7 +270,7 @@ impl DroneNetwork {
 
             // Create dispatch notification for demander
             dispatches.push((
-                request.demander.segment_id,
+                request.demander.segment,
                 DispatchNotification {
                     request_id: request.request_id,
                     dispatcher: request.demander, // Demander dispatches in PULL mode
@@ -291,7 +291,7 @@ impl DroneNetwork {
 
             // Create pickup notification for supplier
             pickups.push((
-                supplier_id.segment_id,
+                supplier_id.segment,
                 CargoPickup {
                     supplier: supplier_id,
                     slot_id: supplier_slot,
@@ -414,7 +414,7 @@ impl DroneNetwork {
 
                 // Create dispatch notification for supplier (PUSH mode)
                 dispatches.push((
-                    supplier_id.segment_id,
+                    supplier_id.segment,
                     DispatchNotification {
                         request_id: request.request_id,
                         dispatcher: supplier_id, // Supplier dispatches in PUSH mode
@@ -435,7 +435,7 @@ impl DroneNetwork {
 
                 // Create pickup notification
                 pickups.push((
-                    supplier_id.segment_id,
+                    supplier_id.segment,
                     CargoPickup {
                         supplier: supplier_id,
                         slot_id: supplier_slot,
@@ -512,7 +512,7 @@ impl DroneNetwork {
 
             // Create cargo delivery for destination segment
             cargo_deliveries.push((
-                dest_station.segment_id,
+                dest_station.segment,
                 CargoDelivery {
                     dest_station,
                     dest_slot,
@@ -537,7 +537,7 @@ impl DroneNetwork {
         for flight in completed {
             // Create drone return notification for owner segment
             drone_returns.push((
-                flight.owner_station.segment_id,
+                flight.owner_station.segment,
                 DroneReturn {
                     owner_station: flight.owner_station,
                     transport_mode: flight.transport_mode,
@@ -578,11 +578,11 @@ impl DroneNetwork {
 mod tests {
     use super::*;
     use crate::drone::messages::CapacityUpdate;
-    use factory_types::{Coordinates, GlobalStationId, ItemType};
+    use factory_types::{Coordinates, ItemType, StationRef};
 
     /// Creates a CapacityUpdate for testing with default push-related fields.
     fn make_capacity_update(
-        supplier: GlobalStationId,
+        supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
         available: u32,
@@ -613,7 +613,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn make_demand_request(
         request_id: factory_types::RequestId,
-        demander: GlobalStationId,
+        demander: StationRef,
         demander_slot: StationSlotId,
         demander_coords: Coordinates,
         item_type: ItemType,
@@ -649,9 +649,9 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0));
 
         // Set up a supplier with items
-        let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(1),
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(1),
         };
 
         let updates = vec![make_capacity_update(
@@ -665,9 +665,9 @@ mod tests {
         network.ingest_capacity_updates(&updates);
 
         // Create a demand request from a demander WITH drones (PULL mode)
-        let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(0),
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let demand = make_demand_request(
@@ -714,9 +714,9 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0));
 
         // Set up a push-enabled supplier with drones and energy
-        let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(1, 0),
-            local_id: SegmentLocalStationId(0),
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let mut capacity_update = make_capacity_update(
@@ -736,9 +736,9 @@ mod tests {
         network.ingest_capacity_updates(&[capacity_update]);
 
         // Create a demand request from a demander WITHOUT drones (PUSH mode)
-        let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(0),
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let demand = make_demand_request(
@@ -780,9 +780,9 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0));
 
         // Set up a push-enabled supplier with drones
-        let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(2, 0),
-            local_id: SegmentLocalStationId(0),
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(2, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let mut capacity_update = make_capacity_update(
@@ -801,15 +801,15 @@ mod tests {
         network.ingest_capacity_updates(&[capacity_update]);
 
         // Demander 1: HAS drones (PULL mode)
-        let demander1 = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(0),
+        let demander1 = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
         };
 
         // Demander 2: NO drones (PUSH mode)
-        let demander2 = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(1, 0),
-            local_id: SegmentLocalStationId(0),
+        let demander2 = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let demands = vec![
@@ -876,9 +876,9 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0));
 
         // Set up a supplier WITHOUT push_enabled
-        let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(1, 0),
-            local_id: SegmentLocalStationId(0),
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let capacity_update = make_capacity_update(
@@ -892,9 +892,9 @@ mod tests {
         network.ingest_capacity_updates(&[capacity_update]);
 
         // Create a demand request from a demander WITHOUT drones
-        let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(0),
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let demand = make_demand_request(
@@ -927,9 +927,9 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0));
 
         // Set up a supplier at distance 50 from demander
-        let supplier = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(1),
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(1),
         };
 
         let updates = vec![make_capacity_update(
@@ -943,9 +943,9 @@ mod tests {
         network.ingest_capacity_updates(&updates);
 
         // Demander with energy_per_distance = 2
-        let demander = GlobalStationId {
-            segment_id: factory_types::SegmentId::new(0, 0),
-            local_id: SegmentLocalStationId(0),
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
         };
 
         let mut demand = make_demand_request(
