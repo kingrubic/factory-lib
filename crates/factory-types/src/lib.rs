@@ -509,6 +509,9 @@ pub struct ConstantGeneratorId(pub usize);
 pub struct FuelGeneratorId(pub usize);
 
 /// Reference to a powered entity that can be attached to a power node.
+///
+/// Uses cross-segment references (`FactoryRef`) so that the segment containing
+/// the entity is known, enabling O(1) lookup instead of iterating all segments.
 #[derive(
     Debug,
     Clone,
@@ -523,7 +526,7 @@ pub struct FuelGeneratorId(pub usize);
     RkyvSerialize,
 )]
 pub enum PoweredEntityId {
-    Factory(FactoryId),
+    Factory(FactoryRef),
     FuelGenerator(FuelGeneratorId),
 }
 

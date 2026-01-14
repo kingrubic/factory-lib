@@ -4,7 +4,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::production::factory::FactoryConfig;
 use factory_core::utils::{factories_only_segment, powered_source_factory};
 use factory_core::world::World;
-use factory_types::{FactoryId, PoweredEntityId};
+use factory_types::{FactoryId, FactoryRef, PoweredEntityId, SegmentId};
 
 /// Helper to create an unpowered factory with energy requirements.
 fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, energy_per_tick: u64) -> FactoryId {
@@ -110,8 +110,9 @@ fn power_node_attach_entity() {
     let mut world = World::new();
 
     let node = world.add_power_node();
-    let factory_id = FactoryId::new(0, 0);
-    let entity = PoweredEntityId::Factory(factory_id);
+    let seg = SegmentId::new(0, 0);
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let entity = PoweredEntityId::Factory(factory_ref);
 
     world.attach_to_power_node(entity, node).unwrap();
 
@@ -128,8 +129,9 @@ fn power_node_detach_entity() {
     let mut world = World::new();
 
     let node = world.add_power_node();
-    let factory_id = FactoryId::new(0, 0);
-    let entity = PoweredEntityId::Factory(factory_id);
+    let seg = SegmentId::new(0, 0);
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let entity = PoweredEntityId::Factory(factory_ref);
 
     world.attach_to_power_node(entity, node).unwrap();
     world.detach_from_power(entity).unwrap();
@@ -143,8 +145,9 @@ fn power_node_remove_detaches_entities() {
     let mut world = World::new();
 
     let node = world.add_power_node();
-    let factory_id = FactoryId::new(0, 0);
-    let entity = PoweredEntityId::Factory(factory_id);
+    let seg = SegmentId::new(0, 0);
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let entity = PoweredEntityId::Factory(factory_ref);
 
     world.attach_to_power_node(entity, node).unwrap();
     world.remove_power_node(node).unwrap();
@@ -207,8 +210,9 @@ fn power_node_entity_follows_network_merge() {
     let node_a = world.add_power_node();
     let node_b = world.add_power_node();
 
-    let factory_id = FactoryId::new(0, 0);
-    let entity = PoweredEntityId::Factory(factory_id);
+    let seg = SegmentId::new(0, 0);
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let entity = PoweredEntityId::Factory(factory_ref);
 
     // Attach entity to node A
     world.attach_to_power_node(entity, node_a).unwrap();
@@ -316,13 +320,15 @@ fn network_split_syncs_factory_configs() {
 
     let factory_1 = FactoryId::new(0, 0);
     let factory_2 = FactoryId::new(1, 0);
+    let factory_ref_1 = FactoryRef::new(segment_id, factory_1);
+    let factory_ref_2 = FactoryRef::new(segment_id, factory_2);
 
     // Attach factories to nodes
     world
-        .attach_to_power_node(PoweredEntityId::Factory(factory_1), node_a)
+        .attach_to_power_node(PoweredEntityId::Factory(factory_ref_1), node_a)
         .unwrap();
     world
-        .attach_to_power_node(PoweredEntityId::Factory(factory_2), node_c)
+        .attach_to_power_node(PoweredEntityId::Factory(factory_ref_2), node_c)
         .unwrap();
 
     // Disconnect A-B, splitting the network
@@ -361,6 +367,7 @@ fn attach_detach_syncs_factory_config() {
     let segment = factories_only_segment(factory_arrays);
     let segment_id = world.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0, 0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     // Verify initial unpowered state
     {
@@ -372,7 +379,7 @@ fn attach_detach_syncs_factory_config() {
 
     // Attach to power node
     world
-        .attach_to_power_node(PoweredEntityId::Factory(factory_id), node)
+        .attach_to_power_node(PoweredEntityId::Factory(factory_ref), node)
         .unwrap();
 
     // Verify factory config was synced
@@ -385,7 +392,7 @@ fn attach_detach_syncs_factory_config() {
 
     // Detach from power
     world
-        .detach_from_power(PoweredEntityId::Factory(factory_id))
+        .detach_from_power(PoweredEntityId::Factory(factory_ref))
         .unwrap();
 
     // Verify factory config was synced back to None

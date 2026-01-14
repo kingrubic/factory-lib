@@ -11,8 +11,9 @@ use crate::power::{
 #[cfg(test)]
 use factory_types::TICK_NEVER;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, GlobalStationId,
-    ItemType, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, Ticks, TimeCostFn,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef,
+    GlobalStationId, ItemType, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId,
+    Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -262,14 +263,14 @@ impl World {
         self.dependency_graph.invalidate();
 
         // Register factories in power node graph (for later detach/query operations)
-        // Use the segment's FactoryId (includes segment ID for global uniqueness in node graph)
+        // Use FactoryRef for O(1) segment lookup when syncing power network changes
         for (idx, node_id, _) in to_attach {
-            let global_factory_id = FactoryId::new(idx as u32, id.index as u32);
+            let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u32, 0));
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
             let _ = self
                 .power_node_graph
-                .attach_entity(PoweredEntityId::Factory(global_factory_id), node_id);
+                .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
         }
 
         Ok(())
@@ -377,8 +378,8 @@ impl World {
             for node_id in nodes_in_new_network {
                 let entities = self.power_node_graph.entities_on_node(node_id);
                 for entity in entities {
-                    if let PoweredEntityId::Factory(factory_id) = entity {
-                        self.sync_factory_network(factory_id, Some(result.network_b));
+                    if let PoweredEntityId::Factory(factory_ref) = entity {
+                        self.sync_factory_network(factory_ref, Some(result.network_b));
                     }
                 }
             }
@@ -398,9 +399,9 @@ impl World {
         self.power_node_graph.attach_entity(entity, node)?;
 
         // Sync factory config to the node's network
-        if let PoweredEntityId::Factory(factory_id) = entity {
+        if let PoweredEntityId::Factory(factory_ref) = entity {
             let network = self.power_node_graph.network_for_node(node);
-            self.sync_factory_network(factory_id, network);
+            self.sync_factory_network(factory_ref, network);
         }
 
         Ok(())
@@ -412,8 +413,8 @@ impl World {
         self.power_node_graph.detach_entity(entity)?;
 
         // Sync factory config to unpowered
-        if let PoweredEntityId::Factory(factory_id) = entity {
-            self.sync_factory_network(factory_id, None);
+        if let PoweredEntityId::Factory(factory_ref) = entity {
+            self.sync_factory_network(factory_ref, None);
         }
 
         Ok(())
@@ -453,16 +454,14 @@ impl World {
 
     /// Sync a single factory's network assignment.
     /// Used when attaching/detaching from power nodes.
-    fn sync_factory_network(&mut self, factory_id: FactoryId, network: Option<PowerNetworkId>) {
-        // Find which segment contains this factory
-        for segment in self.segments.values() {
-            let mut seg = segment.lock().unwrap();
-            // Check if this segment has this factory
-            if seg.factory_arrays().is_valid(factory_id) {
-                seg.factory_arrays_mut()
-                    .set_factory_network(factory_id, network);
-                return;
-            }
+    fn sync_factory_network(&mut self, factory_ref: FactoryRef, network: Option<PowerNetworkId>) {
+        // Direct O(1) lookup using the segment ID from the FactoryRef
+        if let Some(segment) = self.segments.get(&factory_ref.segment) {
+            segment
+                .lock()
+                .unwrap()
+                .factory_arrays_mut()
+                .set_factory_network(factory_ref.local, network);
         }
     }
 

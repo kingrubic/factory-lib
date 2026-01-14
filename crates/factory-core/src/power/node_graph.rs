@@ -413,7 +413,7 @@ impl Default for PowerNodeGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::FactoryId;
+    use factory_types::{FactoryId, FactoryRef, SegmentId};
 
     #[test]
     fn test_add_node_creates_singleton_network() {
@@ -490,7 +490,8 @@ mod tests {
     fn test_attach_entity() {
         let mut graph = PowerNodeGraph::new();
         let node = graph.add_node();
-        let entity = PoweredEntityId::Factory(FactoryId::new(0, 0));
+        let seg = SegmentId::new(0, 0);
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
 
         graph.attach_entity(entity, node).unwrap();
 
@@ -506,7 +507,8 @@ mod tests {
     fn test_detach_entity() {
         let mut graph = PowerNodeGraph::new();
         let node = graph.add_node();
-        let entity = PoweredEntityId::Factory(FactoryId::new(0, 0));
+        let seg = SegmentId::new(0, 0);
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
 
         graph.attach_entity(entity, node).unwrap();
         graph.detach_entity(entity).unwrap();
@@ -519,7 +521,8 @@ mod tests {
     fn test_remove_node_detaches_entities() {
         let mut graph = PowerNodeGraph::new();
         let node = graph.add_node();
-        let entity = PoweredEntityId::Factory(FactoryId::new(0, 0));
+        let seg = SegmentId::new(0, 0);
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
 
         graph.attach_entity(entity, node).unwrap();
         graph.remove_node(node).unwrap();
