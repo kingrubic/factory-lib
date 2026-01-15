@@ -86,6 +86,96 @@ pub enum PoweredEntityId {
 }
 ```
 
+### Factory Recipe Change API
+
+Runtime recipe changes with displaced item handling and buffer management.
+
+**Types**:
+```rust
+/// Result of changing a factory's recipe.
+pub struct RecipeChangeResult {
+    pub displaced_inputs: Vec<DisplacedStack>,
+    pub displaced_outputs: Vec<DisplacedStack>,
+    pub removed_inputs: Vec<ConnectionBufferId>,
+    pub removed_outputs: Vec<ConnectionBufferId>,
+    pub new_inputs: Vec<ConnectionBufferId>,
+    pub new_outputs: Vec<ConnectionBufferId>,
+}
+
+pub struct DisplacedStack {
+    pub item_type: ItemType,
+    pub count: u32,
+    pub buffer_id: ConnectionBufferId,
+}
+
+pub struct BufferParams {
+    pub item_limit: u16,
+    pub output_stack_size: u16,
+}
+
+/// Segment-level result (no buffer IDs exposed).
+pub struct DisplacedItems {
+    pub inputs: Vec<DisplacedStack>,
+    pub outputs: Vec<DisplacedStack>,
+}
+```
+
+**FactoryArrays API** (low-level, returns buffer changes):
+```rust
+impl FactoryArrays {
+    pub fn change_recipe(
+        &mut self,
+        id: FactoryId,
+        new_config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        buffers: &mut ConnectionBufferArrays,
+        buffer_params: BufferParams,
+    ) -> Result<RecipeChangeResult, RecipeChangeError>;
+}
+```
+
+**Segment API** (high-level, handles buffer management internally):
+```rust
+impl Segment {
+    pub fn change_factory_recipe(
+        &mut self,
+        id: FactoryId,
+        new_config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        buffer_params: BufferParams,
+    ) -> Result<DisplacedItems, RecipeChangeError>;
+}
+```
+
+**Key behaviors**:
+- **Position-stable**: Buffer at slot N stays at slot N until removed
+- **Same-type preservation**: Items stay if buffer type unchanged between recipes
+- **Type change displaces**: Items returned to caller when buffer type changes
+- **Resize when empty**: Buffer capacity updated only when empty
+- **Cycle reset**: Factory cycle progress reset on recipe change
+
+**Example usage**:
+```rust
+// Change a smelter from iron->plate to copper->wire
+let new_config = FactoryConfig {
+    input_requirements: vec![ItemBatch { item_type: COPPER, quantity: 1 }],
+    output_products: vec![ItemBatch { item_type: WIRE, quantity: 1 }],
+    ..Default::default()
+};
+
+let displaced = segment.change_factory_recipe(
+    factory_id,
+    new_config,
+    100, // ticks per cycle
+    BufferParams::default(),
+)?;
+
+// Handle displaced items (return to player inventory, drop, etc.)
+for stack in displaced.inputs.iter().chain(&displaced.outputs) {
+    player_inventory.add(stack.item_type, stack.count);
+}
+```
+
 ### Drone Coordinate System
 
 4D coordinates `(x, y, z, dimension)` with configurable cost functions.
