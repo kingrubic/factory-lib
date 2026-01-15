@@ -5,6 +5,7 @@ mod common;
 
 mod production {
     mod parallel_execution;
+    mod recipe_change;
     mod simple_chain;
     mod stress_test;
 }

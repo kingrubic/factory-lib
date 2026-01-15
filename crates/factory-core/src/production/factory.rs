@@ -241,6 +241,64 @@ pub struct FastForwardResult {
 }
 
 // ============================================================================
+// Recipe Change Types
+// ============================================================================
+
+/// Result of changing a factory's recipe (FactoryArrays level).
+///
+/// Contains displaced items and buffer changes for the caller to handle.
+#[derive(Debug, Clone, Default)]
+pub struct RecipeChangeResult {
+    /// Items displaced from input buffers (incompatible with new recipe).
+    pub displaced_inputs: Vec<DisplacedStack>,
+    /// Items displaced from output buffers (incompatible with new recipe).
+    pub displaced_outputs: Vec<DisplacedStack>,
+    /// Buffer IDs that were removed (excess buffers beyond new recipe needs).
+    /// Caller should disconnect belts from these.
+    pub removed_inputs: Vec<ConnectionBufferId>,
+    pub removed_outputs: Vec<ConnectionBufferId>,
+    /// New buffer IDs allocated. Caller should connect belts to these.
+    pub new_inputs: Vec<ConnectionBufferId>,
+    pub new_outputs: Vec<ConnectionBufferId>,
+}
+
+/// A stack of items displaced from a buffer during recipe change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplacedStack {
+    /// The type of items that were displaced.
+    pub item_type: ItemType,
+    /// The number of items displaced.
+    pub count: u32,
+    /// The buffer ID this came from.
+    pub buffer_id: ConnectionBufferId,
+}
+
+/// Error returned when changing a factory's recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeChangeError {
+    /// The factory ID is invalid (wrong generation or out of range).
+    InvalidFactory,
+}
+
+/// Parameters for creating new buffers when a recipe needs more slots.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferParams {
+    /// Maximum item count for input buffers.
+    pub item_limit: u16,
+    /// Output stack size for output buffers.
+    pub output_stack_size: u16,
+}
+
+impl Default for BufferParams {
+    fn default() -> Self {
+        Self {
+            item_limit: 20,
+            output_stack_size: 1,
+        }
+    }
+}
+
+// ============================================================================
 // Factory State (for rendering)
 // ============================================================================
 
@@ -1224,6 +1282,252 @@ impl FactoryArrays {
     pub fn add_from_config(&mut self, config: FactoryConfig, ticks_per_cycle: Ticks) -> FactoryId {
         self.add(config, ticks_per_cycle)
     }
+
+    /// Changes a factory's recipe, returning displaced items and buffer changes.
+    ///
+    /// This method:
+    /// 1. Processes existing buffers (displaces items if type changed, updates filter)
+    /// 2. Removes excess buffers if new recipe has fewer slots
+    /// 3. Adds new buffers if new recipe has more slots
+    /// 4. Resets factory state (remaining ticks, power, etc.)
+    ///
+    /// # Position Stability
+    /// Buffer at slot N stays at slot N until removed. Removal happens from the end.
+    /// New buffers are appended to the end.
+    ///
+    /// # Returns
+    /// - `Ok(RecipeChangeResult)` containing displaced items and buffer changes
+    /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
+    ///
+    /// # Caller Responsibilities
+    /// - Disconnect GraphEdges from removed buffers (`removed_inputs`/`removed_outputs`)
+    /// - Connect GraphEdges to new buffers (`new_inputs`/`new_outputs`)
+    /// - Handle displaced items (return to player inventory, etc.)
+    pub fn change_recipe(
+        &mut self,
+        id: FactoryId,
+        new_config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        buffers: &mut ConnectionBufferArrays,
+        buffer_params: BufferParams,
+    ) -> Result<RecipeChangeResult, RecipeChangeError> {
+        if !self.is_valid(id) {
+            return Err(RecipeChangeError::InvalidFactory);
+        }
+        let idx = id.idx();
+
+        // Process input buffers
+        let input_result = process_input_buffers(
+            &mut self.input_buffer_ids[idx],
+            &new_config.input_requirements,
+            buffers,
+            buffer_params,
+        );
+
+        // Process output buffers
+        let output_result = process_output_buffers(
+            &mut self.output_buffer_ids[idx],
+            &new_config.output_products,
+            buffers,
+            buffer_params,
+        );
+
+        // Update factory state - full reset
+        self.configs[idx] = new_config;
+        self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
+        self.remaining_ticks_in_cycle[idx] = 0;
+        self.last_computed_tick[idx] = 0;
+        self.last_observed_power[idx] = 0;
+        if self.is_online[idx] {
+            self.is_online[idx] = false;
+        }
+
+        Ok(RecipeChangeResult {
+            displaced_inputs: input_result.displaced,
+            displaced_outputs: output_result.displaced,
+            removed_inputs: input_result.removed,
+            removed_outputs: output_result.removed,
+            new_inputs: input_result.new_buffers,
+            new_outputs: output_result.new_buffers,
+        })
+    }
+}
+
+// ============================================================================
+// Buffer Processing Helpers (for recipe change)
+// ============================================================================
+
+/// Internal result from processing buffers during recipe change.
+#[derive(Default)]
+struct BufferProcessResult {
+    displaced: Vec<DisplacedStack>,
+    removed: Vec<ConnectionBufferId>,
+    new_buffers: Vec<ConnectionBufferId>,
+}
+
+/// Process input buffers for recipe change.
+fn process_input_buffers(
+    buffer_ids: &mut Vec<ConnectionBufferId>,
+    new_requirements: &[ItemBatch],
+    buffers: &mut ConnectionBufferArrays,
+    buffer_params: BufferParams,
+) -> BufferProcessResult {
+    let mut result = BufferProcessResult::default();
+    let old_count = buffer_ids.len();
+    let new_count = new_requirements.len();
+
+    // Step 1: Process slots that exist in both old and new
+    for slot_idx in 0..old_count.min(new_count) {
+        let buffer_id = buffer_ids[slot_idx];
+        let new_type = new_requirements[slot_idx].item_type;
+        let buf = buffers
+            .get_mut(buffer_id)
+            .expect("valid buffer id")
+            .as_input_item_mut()
+            .expect("input buffer");
+
+        // Displace items if type changed (same type preserves items in place)
+        if let Some(current_type) = buf.current_item_type()
+            && current_type != new_type
+        {
+            let count = buf.buffered_item_count();
+            if count > 0 {
+                result.displaced.push(DisplacedStack {
+                    item_type: current_type,
+                    count: count as u32,
+                    buffer_id,
+                });
+                buf.dec_item_count(count);
+            }
+        }
+
+        // Update filter
+        buf.set_item_filter(Some(vec![new_type]));
+
+        // Resize only if buffer is empty (items were displaced or never existed)
+        if buf.current_item_type().is_none() {
+            buf.resize(buffer_params.item_limit);
+        }
+    }
+
+    // Step 2: Remove excess buffers (shrinking)
+    while buffer_ids.len() > new_count {
+        let buffer_id = buffer_ids.pop().unwrap();
+        let buf = buffers
+            .get_mut(buffer_id)
+            .expect("valid buffer id")
+            .as_input_item_mut()
+            .expect("input buffer");
+
+        // Displace any items
+        if let Some(item_type) = buf.current_item_type() {
+            let count = buf.buffered_item_count();
+            if count > 0 {
+                result.displaced.push(DisplacedStack {
+                    item_type,
+                    count: count as u32,
+                    buffer_id,
+                });
+            }
+        }
+
+        buffers.remove(buffer_id);
+        result.removed.push(buffer_id);
+    }
+
+    // Step 3: Add new buffers (expanding)
+    for req in new_requirements.iter().skip(old_count) {
+        let new_id =
+            buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type]));
+        buffer_ids.push(new_id);
+        result.new_buffers.push(new_id);
+    }
+
+    result
+}
+
+/// Process output buffers for recipe change.
+fn process_output_buffers(
+    buffer_ids: &mut Vec<ConnectionBufferId>,
+    new_products: &[ItemBatch],
+    buffers: &mut ConnectionBufferArrays,
+    buffer_params: BufferParams,
+) -> BufferProcessResult {
+    let mut result = BufferProcessResult::default();
+    let old_count = buffer_ids.len();
+    let new_count = new_products.len();
+
+    // Step 1: Process slots that exist in both old and new
+    for slot_idx in 0..old_count.min(new_count) {
+        let buffer_id = buffer_ids[slot_idx];
+        let new_type = new_products[slot_idx].item_type;
+        let buf = buffers
+            .get_mut(buffer_id)
+            .expect("valid buffer id")
+            .as_output_item_mut()
+            .expect("output buffer");
+
+        // Displace items if type changed (same type preserves items in place)
+        if let Some(current_type) = buf.current_item_type()
+            && current_type != new_type
+        {
+            let count = buf.buffered_item_count();
+            if count > 0 {
+                result.displaced.push(DisplacedStack {
+                    item_type: current_type,
+                    count: count as u32,
+                    buffer_id,
+                });
+                buf.dec_item_count(count);
+            }
+        }
+
+        // Update filter
+        buf.set_item_filter(Some(vec![new_type]));
+
+        // Resize only if buffer is empty (items were displaced or never existed)
+        if buf.current_item_type().is_none() {
+            buf.resize(buffer_params.item_limit, buffer_params.output_stack_size);
+        }
+    }
+
+    // Step 2: Remove excess buffers (shrinking)
+    while buffer_ids.len() > new_count {
+        let buffer_id = buffer_ids.pop().unwrap();
+        let buf = buffers
+            .get_mut(buffer_id)
+            .expect("valid buffer id")
+            .as_output_item_mut()
+            .expect("output buffer");
+
+        // Displace any items
+        if let Some(item_type) = buf.current_item_type() {
+            let count = buf.buffered_item_count();
+            if count > 0 {
+                result.displaced.push(DisplacedStack {
+                    item_type,
+                    count: count as u32,
+                    buffer_id,
+                });
+            }
+        }
+
+        buffers.remove(buffer_id);
+        result.removed.push(buffer_id);
+    }
+
+    // Step 3: Add new buffers (expanding)
+    for prod in new_products.iter().skip(old_count) {
+        let new_id = buffers.allocate_output_item(
+            buffer_params.item_limit,
+            buffer_params.output_stack_size,
+            Some(vec![prod.item_type]),
+        );
+        buffer_ids.push(new_id);
+        result.new_buffers.push(new_id);
+    }
+
+    result
 }
 
 // ============================================================================

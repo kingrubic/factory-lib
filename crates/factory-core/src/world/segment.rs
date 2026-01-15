@@ -9,6 +9,7 @@ use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays};
 use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Storage};
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
+use crate::production::factory::{BufferParams, FactoryConfig, RecipeChangeError};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
@@ -30,6 +31,21 @@ pub struct WokenEntities {
     pub factories: Vec<FactoryId>,
     /// Router IDs that were executed this tick.
     pub routers: Vec<RouterId>,
+}
+
+// Re-export DisplacedStack for use in DisplacedItems
+pub use crate::production::factory::DisplacedStack;
+
+/// Displaced items from a factory recipe change.
+///
+/// This is the segment-level result, containing only displaced items.
+/// Buffer IDs are not exposed since the segment handles buffer management internally.
+#[derive(Debug, Clone, Default)]
+pub struct DisplacedItems {
+    /// Items displaced from input buffers.
+    pub inputs: Vec<DisplacedStack>,
+    /// Items displaced from output buffers.
+    pub outputs: Vec<DisplacedStack>,
 }
 
 mod batch_exec;
@@ -1017,6 +1033,44 @@ impl Segment {
     /// Returns a mutable reference to the segment's factory arrays.
     pub fn factory_arrays_mut(&mut self) -> &mut FactoryArrays {
         &mut self.factory_arrays
+    }
+
+    /// Changes a factory's recipe, returning displaced items.
+    ///
+    /// This method:
+    /// 1. Updates the factory's configuration and cycle timing
+    /// 2. Adjusts input/output buffers to match the new recipe
+    /// 3. Displaces items from buffers that change type
+    /// 4. Wakes the factory for the next tick
+    ///
+    /// Buffer management is handled internally. The caller is responsible for:
+    /// - Handling displaced items (returning to player inventory, dropping, etc.)
+    /// - Updating any external references if buffer count changes
+    ///
+    /// # Errors
+    /// Returns `RecipeChangeError::InvalidFactory` if the factory ID is invalid.
+    pub fn change_factory_recipe(
+        &mut self,
+        id: FactoryId,
+        new_config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        buffer_params: BufferParams,
+    ) -> Result<DisplacedItems, RecipeChangeError> {
+        let result = self.factory_arrays.change_recipe(
+            id,
+            new_config,
+            ticks_per_cycle,
+            &mut self.connection_buffers,
+            buffer_params,
+        )?;
+
+        // Wake factory for next tick
+        self.factory_arrays.wake(id, self.current_tick + 1);
+
+        Ok(DisplacedItems {
+            inputs: result.displaced_inputs,
+            outputs: result.displaced_outputs,
+        })
     }
 
     /// Returns a reference to the segment's belt sleep arrays (SoA execution state).

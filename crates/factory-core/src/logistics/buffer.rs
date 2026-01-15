@@ -548,6 +548,18 @@ impl InputItemBuffer {
     pub fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
         self.state.max_acceptable_multistacks(stack)
     }
+
+    /// Resizes the buffer capacity. Buffer must be empty.
+    ///
+    /// # Panics
+    /// Debug-asserts if the buffer contains items.
+    pub fn resize(&mut self, new_limit: u16) {
+        debug_assert!(
+            self.state.buffer.is_none(),
+            "Cannot resize non-empty buffer"
+        );
+        self.state.item_limit = new_limit;
+    }
 }
 
 impl Buffer for InputItemBuffer {
@@ -836,6 +848,19 @@ impl OutputItemBuffer {
     /// Returns the maximum number of multi-stacks that can be accepted.
     pub fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
         self.state.max_acceptable_multistacks(stack)
+    }
+
+    /// Resizes the buffer capacity and output stack size. Buffer must be empty.
+    ///
+    /// # Panics
+    /// Debug-asserts if the buffer contains items.
+    pub fn resize(&mut self, new_limit: u16, new_stack_size: u16) {
+        debug_assert!(
+            self.state.buffer.is_none(),
+            "Cannot resize non-empty buffer"
+        );
+        self.state.item_limit = new_limit;
+        self.output_stack_size = new_stack_size;
     }
 }
 
