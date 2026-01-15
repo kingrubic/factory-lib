@@ -1120,10 +1120,6 @@ impl FactoryArrays {
                     }
                 }
             }
-
-            // NOTE: In interpreted mode, inputs are validated before calling.
-            // In compiled mode during warmup, inputs may not be fully available.
-            // This is expected - the factory will just not consume enough inputs.
         }
     }
 
@@ -1694,10 +1690,6 @@ impl FactoryArrays {
                 failed_ids.push(fid);
                 continue;
             };
-
-            // NOTE: In interpreted mode, classify_batch verified inputs are available.
-            // In compiled mode, idle factories during warmup may not have inputs yet.
-            // consume_inputs handles this gracefully (just doesn't consume anything).
 
             // Consume inputs from buffers
             self.consume_inputs(fid, &config.input_requirements, buffers);
