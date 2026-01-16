@@ -826,9 +826,7 @@ fn slow_belt_backup_maintains_invariants() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_TYPE, 1, 60)) // 1 item every 60 ticks
         .factory(FactoryBuilder::sink(vec![(ITEM_TYPE, 1)], 90)) // 1 item every 90 ticks
-        .edge(
-            EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(BELT_LENGTH, BELT_SPEED),
-        )
+        .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(BELT_LENGTH, BELT_SPEED))
         .build();
 
     let mut client = Client::new_offline();

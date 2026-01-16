@@ -107,8 +107,6 @@ fn same_types_preserves_items() {
     assert!(result.displaced_outputs.is_empty());
     assert!(result.removed_inputs.is_empty());
     assert!(result.removed_outputs.is_empty());
-    assert!(result.new_inputs.is_empty());
-    assert!(result.new_outputs.is_empty());
 
     // Items still in buffer
     let buf = buffers.get(input_buffer_id).unwrap();
@@ -160,8 +158,6 @@ fn type_change_displaces_items() {
     // Buffer IDs unchanged
     assert!(result.removed_inputs.is_empty());
     assert!(result.removed_outputs.is_empty());
-    assert!(result.new_inputs.is_empty());
-    assert!(result.new_outputs.is_empty());
 
     // Buffers now empty with new filter
     let buf = buffers.get(input_buffer_id).unwrap();
@@ -220,9 +216,10 @@ fn shrinking_removes_buffers() {
 }
 
 #[test]
-fn expanding_adds_buffers() {
+fn expanding_recipe_does_not_add_buffers() {
     // Recipe: [copper] -> [wire], change to [iron, coal] -> [steel]
-    // Should add a new coal input buffer
+    // Buffers are per-belt-connection, not per-recipe-slot.
+    // Recipe change never adds buffers - belt connections create buffers.
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
@@ -248,15 +245,14 @@ fn expanding_adds_buffers() {
     assert_eq!(result.displaced_inputs[0].item_type, COPPER);
     assert_eq!(result.displaced_inputs[0].count, 5);
 
-    // New buffer added
-    assert_eq!(result.new_inputs.len(), 1);
+    // No buffers removed (we still have our 1 connected belt)
     assert!(result.removed_inputs.is_empty());
 
-    // Factory now has 2 input buffers
+    // Factory still has only 1 input buffer (the one from the connected belt)
+    // Recipe needs 2 inputs but we only have 1 belt connected
     let new_ids = factory_arrays.input_buffer_ids(factory_id);
-    assert_eq!(new_ids.len(), 2);
+    assert_eq!(new_ids.len(), 1);
     assert_eq!(new_ids[0], original_input_id); // Original buffer kept
-    assert_eq!(new_ids[1], result.new_inputs[0]); // New buffer added
 }
 
 #[test]
@@ -366,5 +362,4 @@ fn position_stable_partial_match() {
 
     // Buffer count unchanged
     assert!(result.removed_inputs.is_empty());
-    assert!(result.new_inputs.is_empty());
 }

@@ -170,6 +170,16 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 - **Safe borrowing**: Use `split_at_mut` for multiple mutable references, never `unsafe`
 - **Data-oriented design**: Keep systems modular; `World` orchestrates phases but doesn't absorb all storage
 
+## Buffer Design
+
+**Buffers are per-belt-connection, not per-recipe-slot:**
+- A `ConnectionBufferId` is allocated only when a belt connects to a factory slot
+- Factory `input_buffer_ids` / `output_buffer_ids` are unordered lists of connected buffer IDs
+- Position in the list has no semantic meaning
+- Item type matching happens at runtime via iteration (see `can_start_cycle`, `emit_outputs`)
+- `change_recipe` updates filters on existing buffers but never creates new buffers
+- Belt connection = buffer allocation; recipe change = filter update only
+
 ## Breaking Changes Policy
 
 **Breaking changes are acceptable.** This library is in active development and API stability is not a priority. When refactoring:

@@ -781,10 +781,10 @@ impl<'a> SegmentMutation<'a> {
 
         // Step 3: Add edges (belts)
         // Track factory buffer allocations for later population
-        let mut factory_output_buffers: HashMap<FactoryId, Vec<(usize, ConnectionBufferId)>> =
+        // Note: Buffers are per-belt-connection, not per-recipe-slot. Position has no meaning.
+        let mut factory_output_buffers: HashMap<FactoryId, Vec<ConnectionBufferId>> =
             HashMap::new();
-        let mut factory_input_buffers: HashMap<FactoryId, Vec<(usize, ConnectionBufferId)>> =
-            HashMap::new();
+        let mut factory_input_buffers: HashMap<FactoryId, Vec<ConnectionBufferId>> = HashMap::new();
 
         for (pending_id, spec) in edge_adds {
             // Resolve node refs to actual NodeIds
@@ -805,10 +805,7 @@ impl<'a> SegmentMutation<'a> {
                         None,
                     );
                     // Track this buffer for later population
-                    factory_output_buffers
-                        .entry(fid)
-                        .or_default()
-                        .push((spec.from_index, id));
+                    factory_output_buffers.entry(fid).or_default().push(id);
                     BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
@@ -833,10 +830,7 @@ impl<'a> SegmentMutation<'a> {
                         .connection_buffers_mut()
                         .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
                     // Track this buffer for later population
-                    factory_input_buffers
-                        .entry(fid)
-                        .or_default()
-                        .push((spec.to_index, id));
+                    factory_input_buffers.entry(fid).or_default().push(id);
                     BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
@@ -875,17 +869,16 @@ impl<'a> SegmentMutation<'a> {
         }
 
         // Populate factory buffer IDs from the allocated buffers
-        for (fid, mut buffers) in factory_output_buffers {
-            // Sort by connection index to maintain order
-            buffers.sort_by_key(|(idx, _)| *idx);
-            let ids: Vec<ConnectionBufferId> = buffers.into_iter().map(|(_, id)| id).collect();
-            segment.factory_arrays_mut().set_output_buffer_ids(fid, ids);
+        // Note: Order doesn't matter - item matching happens by type at runtime
+        for (fid, buffers) in factory_output_buffers {
+            segment
+                .factory_arrays_mut()
+                .set_output_buffer_ids(fid, buffers);
         }
-        for (fid, mut buffers) in factory_input_buffers {
-            // Sort by connection index to maintain order
-            buffers.sort_by_key(|(idx, _)| *idx);
-            let ids: Vec<ConnectionBufferId> = buffers.into_iter().map(|(_, id)| id).collect();
-            segment.factory_arrays_mut().set_input_buffer_ids(fid, ids);
+        for (fid, buffers) in factory_input_buffers {
+            segment
+                .factory_arrays_mut()
+                .set_input_buffer_ids(fid, buffers);
         }
 
         // Step 4: Add routers

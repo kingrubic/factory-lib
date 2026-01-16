@@ -247,19 +247,18 @@ pub struct FastForwardResult {
 /// Result of changing a factory's recipe (FactoryArrays level).
 ///
 /// Contains displaced items and buffer changes for the caller to handle.
+/// Note: Buffers are per-belt-connection, not per-recipe-slot. Recipe changes
+/// never allocate new buffers - belt connections create buffers.
 #[derive(Debug, Clone, Default)]
 pub struct RecipeChangeResult {
     /// Items displaced from input buffers (incompatible with new recipe).
     pub displaced_inputs: Vec<DisplacedStack>,
     /// Items displaced from output buffers (incompatible with new recipe).
     pub displaced_outputs: Vec<DisplacedStack>,
-    /// Buffer IDs that were removed (excess buffers beyond new recipe needs).
+    /// Buffer IDs that were removed (excess buffers beyond connected belts).
     /// Caller should disconnect belts from these.
     pub removed_inputs: Vec<ConnectionBufferId>,
     pub removed_outputs: Vec<ConnectionBufferId>,
-    /// New buffer IDs allocated. Caller should connect belts to these.
-    pub new_inputs: Vec<ConnectionBufferId>,
-    pub new_outputs: Vec<ConnectionBufferId>,
 }
 
 /// A stack of items displaced from a buffer during recipe change.
@@ -1287,13 +1286,12 @@ impl FactoryArrays {
     ///
     /// This method:
     /// 1. Processes existing buffers (displaces items if type changed, updates filter)
-    /// 2. Removes excess buffers if new recipe has fewer slots
-    /// 3. Adds new buffers if new recipe has more slots
-    /// 4. Resets factory state (remaining ticks, power, etc.)
+    /// 2. Removes excess buffers if new recipe has fewer requirements than connected belts
+    /// 3. Resets factory state (remaining ticks, power, etc.)
     ///
-    /// # Position Stability
-    /// Buffer at slot N stays at slot N until removed. Removal happens from the end.
-    /// New buffers are appended to the end.
+    /// Note: Buffers are per-belt-connection, not per-recipe-slot. This method never
+    /// allocates new buffers - belt connections create buffers. If the new recipe has
+    /// more requirements than connected belts, the factory simply has fewer buffers.
     ///
     /// # Returns
     /// - `Ok(RecipeChangeResult)` containing displaced items and buffer changes
@@ -1301,7 +1299,6 @@ impl FactoryArrays {
     ///
     /// # Caller Responsibilities
     /// - Disconnect GraphEdges from removed buffers (`removed_inputs`/`removed_outputs`)
-    /// - Connect GraphEdges to new buffers (`new_inputs`/`new_outputs`)
     /// - Handle displaced items (return to player inventory, etc.)
     pub fn change_recipe(
         &mut self,
@@ -1347,8 +1344,6 @@ impl FactoryArrays {
             displaced_outputs: output_result.displaced,
             removed_inputs: input_result.removed,
             removed_outputs: output_result.removed,
-            new_inputs: input_result.new_buffers,
-            new_outputs: output_result.new_buffers,
         })
     }
 }
@@ -1358,11 +1353,11 @@ impl FactoryArrays {
 // ============================================================================
 
 /// Internal result from processing buffers during recipe change.
+/// Note: Buffers are per-belt-connection, so we never allocate new buffers here.
 #[derive(Default)]
 struct BufferProcessResult {
     displaced: Vec<DisplacedStack>,
     removed: Vec<ConnectionBufferId>,
-    new_buffers: Vec<ConnectionBufferId>,
 }
 
 /// Process input buffers for recipe change.
@@ -1435,13 +1430,9 @@ fn process_input_buffers(
         result.removed.push(buffer_id);
     }
 
-    // Step 3: Add new buffers (expanding)
-    for req in new_requirements.iter().skip(old_count) {
-        let new_id =
-            buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type]));
-        buffer_ids.push(new_id);
-        result.new_buffers.push(new_id);
-    }
+    // Note: We never add new buffers here - belt connections create buffers.
+    // If new recipe has more requirements than connected belts, the factory
+    // simply has fewer input buffers than recipe slots.
 
     result
 }
@@ -1516,16 +1507,9 @@ fn process_output_buffers(
         result.removed.push(buffer_id);
     }
 
-    // Step 3: Add new buffers (expanding)
-    for prod in new_products.iter().skip(old_count) {
-        let new_id = buffers.allocate_output_item(
-            buffer_params.item_limit,
-            buffer_params.output_stack_size,
-            Some(vec![prod.item_type]),
-        );
-        buffer_ids.push(new_id);
-        result.new_buffers.push(new_id);
-    }
+    // Note: We never add new buffers here - belt connections create buffers.
+    // If new recipe has more products than connected belts, the factory
+    // simply has fewer output buffers than recipe slots.
 
     result
 }
