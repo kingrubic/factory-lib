@@ -1316,10 +1316,17 @@ impl Belt {
             cur_pos += item.stack.multiplicity * ITEM_SIZE;
             if let Some(distance) = item.next_item_dist {
                 cur_pos += distance;
-            } else {
+            }
+            // Check this BEFORE the subtraction below to avoid overflow
+            debug_assert!(
+                cur_pos <= self.length,
+                "Belt item extends beyond belt length: cur_pos={}, length={}",
+                cur_pos,
+                self.length
+            );
+            if item.next_item_dist.is_none() {
                 debug_assert_eq!(self.length - cur_pos, self.empty_space_back);
             }
-            debug_assert!(cur_pos <= self.length);
         }
 
         debug_assert_eq!(cur_pos + self.empty_space_back, self.length);
@@ -2985,6 +2992,29 @@ mod tests {
             "back space should be remaining unoccupied space"
         );
 
+        belt.sanity_check();
+    }
+
+    /// Verify that sanity_check catches when multiplicity extends beyond belt length.
+    ///
+    /// This tests that the `cur_pos <= self.length` invariant is enforced.
+    #[test]
+    #[cfg(feature = "sanity-check")]
+    #[should_panic(expected = "Belt item extends beyond belt length")]
+    fn sanity_check_catches_multiplicity_overflow() {
+        // Create an INVALID belt state where multiplicity extends beyond belt length.
+        // Belt: 5 slots (640 length), empty_space_front=256 (2 slots)
+        // Item at distance 256 with multiplicity 4 would span [256, 768) - exceeds belt!
+        let belt = Belt::with_state(
+            slot_distance(5), // 5 slots = 640
+            ITEM_SIZE,
+            slot_distance(2), // empty_space_front = 256
+            0,                // empty_space_back = 0 (invalid!)
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+        );
+
+        // This should panic because:
+        // cur_pos = 256 + 4*128 = 768 > 640 = belt.length
         belt.sanity_check();
     }
 }

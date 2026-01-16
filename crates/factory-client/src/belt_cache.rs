@@ -131,11 +131,20 @@ impl BeltCacheEntry {
         self.item_types.clear();
         self.item_counts.clear();
 
-        // Populate from belt's current state, expanding multiplicity
+        // Populate from belt's current state, expanding multiplicity.
         for pos in belt.item_positions() {
             for m in 0..pos.multiplicity {
-                self.base_distances
-                    .push(pos.distance_from_front + m * ITEM_SIZE);
+                let distance = pos.distance_from_front + m * ITEM_SIZE;
+                debug_assert!(
+                    distance < self.length,
+                    "Belt item position {} exceeds belt length {} (distance_from_front={}, m={}, multiplicity={})",
+                    distance,
+                    self.length,
+                    pos.distance_from_front,
+                    m,
+                    pos.multiplicity
+                );
+                self.base_distances.push(distance);
                 self.item_types.push(pos.item_type);
                 self.item_counts.push(pos.item_count);
             }
@@ -660,5 +669,34 @@ mod tests {
             future_distances[0], expected,
             "non-stalled belt should interpolate"
         );
+    }
+
+    /// Test that sync panics (via debug_assert) when given an invalid belt state
+    /// where multiplicity expansion would exceed belt length.
+    ///
+    /// In production, belt logic should never create such invalid states.
+    /// This debug_assert catches bugs during development.
+    #[test]
+    #[should_panic(expected = "Belt item position")]
+    #[cfg(debug_assertions)]
+    fn sync_panics_on_invalid_multiplicity() {
+        use factory_core::logistics::MultiStack;
+
+        // Create an INVALID belt state where multiplicity would expand beyond belt length.
+        // Belt: 5 slots (640 length), empty_space_front=256 (2 slots)
+        // Item at distance 256 with multiplicity 4 would span [256, 768) - exceeds belt!
+        // This is an invalid state, but with_state doesn't validate.
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5, // 5 slots = 640
+            ITEM_SIZE,
+            ITEM_SIZE * 2, // empty_space_front = 256 (item starts at slot 2)
+            0,             // empty_space_back = 0 (invalid: should be -128!)
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)], // multiplicity = 4
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        // This should panic because position 640 == belt_length
+        cache.sync(belt_id, &belt, 100);
     }
 }
