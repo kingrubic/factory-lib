@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+sanity-check = ["factory-core/sanity-check"]
+
 [dependencies]
 factory-types = { workspace = true }
 factory-core = { workspace = true }

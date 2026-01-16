@@ -798,3 +798,54 @@ fn belt_with_source_no_sink_fills_and_stalls() {
         initial_distances, future_distances
     );
 }
+
+/// Tests belt invariants when a slow belt backs up due to production exceeding consumption.
+///
+/// Setup:
+/// - Slow belt: 10 slots, speed = 4 units/tick (much slower than ITEM_SIZE = 128)
+/// - Source factory: produces 1 item every 60 ticks
+/// - Sink factory: consumes 1 item every 90 ticks
+///
+/// Since production (1 item/60 ticks) exceeds consumption (1 item/90 ticks), the belt
+/// gradually fills up and backs up. This exercises the belt compression logic when
+/// items can't drain to the output.
+///
+/// Regression test for a bug where drain_to_output incorrectly added movement distance
+/// to both empty_space_front AND empty_space_back, breaking the belt invariant.
+#[test]
+#[cfg(feature = "sanity-check")]
+fn slow_belt_backup_maintains_invariants() {
+    use factory_core::utils::builders::EdgeSpec;
+
+    // Slow belt configuration
+    const BELT_LENGTH: u32 = ITEM_SIZE * 10; // 10 slots = 1280 units
+    const BELT_SPEED: u32 = 4; // Very slow: 4 units/tick (vs ITEM_SIZE = 128)
+    const ITEM_TYPE: u16 = 1;
+
+    // Source produces slightly faster than sink consumes
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_TYPE, 1, 60)) // 1 item every 60 ticks
+        .factory(FactoryBuilder::sink(vec![(ITEM_TYPE, 1)], 90)) // 1 item every 90 ticks
+        .edge(
+            EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(BELT_LENGTH, BELT_SPEED),
+        )
+        .build();
+
+    let mut client = Client::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    // Run for many ticks to let the belt fill up and back up.
+    // The bug manifested after ~2000 ticks when belt compression accumulated errors.
+    for _ in 0..5000u64 {
+        client.tick();
+
+        // Access the segment and check belt invariants after each tick
+        let segment_arc = client.segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+
+        for belt in segment.belts() {
+            belt.sanity_check();
+        }
+    }
+}

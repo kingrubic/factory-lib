@@ -672,14 +672,14 @@ impl Belt {
             };
 
             if max_by_distance == 0 && !allow_immediate {
-                // No items can be drained this tick. If there's remaining distance,
-                // it becomes leading empty space. If distance_to_move is 0 (e.g., after
-                // draining an item with allow_immediate), just break without modifying.
-                if distance_to_move > 0 {
-                    self.empty_space_front = distance_to_move;
-                    self.empty_space_back += distance_to_move;
-                    consumed += distance_to_move;
-                }
+                // No items can be drained this tick because the remaining distance
+                // is less than ITEM_SIZE. We do NOT modify the belt state here -
+                // the remaining distance will be handled by advance_without_connections
+                // which properly compresses gaps between items.
+                //
+                // Previously this code set empty_space_front = distance_to_move AND
+                // added to empty_space_back, which was double-counting and broke the
+                // belt invariant (total space exceeded belt length).
                 break;
             }
 
@@ -730,16 +730,9 @@ impl Belt {
                 // the remaining items stay at the front and back space increases.)
                 self.empty_space_back += removable * ITEM_SIZE;
 
-                // When distance remains after partially removing a stack, the leftover
-                // distance turns into a leading gap.
-                if distance_to_move > 0 {
-                    self.empty_space_front = distance_to_move;
-                    // Note: We do NOT add to empty_space_back here. The front gap will
-                    // be consumed by advance_without_connections (via consume_front_gap),
-                    // which correctly transfers front space to back space.
-                    consumed += distance_to_move;
-                }
-
+                // Any remaining distance will be handled by advance_without_connections.
+                // We do NOT create a front gap here - that would break the invariant
+                // by adding space without a corresponding decrease elsewhere.
                 break;
             }
 
