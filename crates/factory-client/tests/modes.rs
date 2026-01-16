@@ -560,3 +560,241 @@ fn factory_stalls_when_belt_backed_up() {
         final_total
     );
 }
+
+/// Tests sub-tick interpolation behavior on a stalled belt (source but no sink).
+///
+/// When a belt has items stalled at the front (no output to drain them), the cache
+/// detects this and disables interpolation. Items maintain their synced positions
+/// regardless of elapsed time, preventing visual artifacts.
+///
+/// ## What This Test Verifies
+///
+/// 1. **Item count remains constant** - no extra items spawn from interpolation
+/// 2. **Stalled items maintain positions** - no visual piling at distance 0
+/// 3. **No inter-frame jitter** - positions stay stable when stalled
+#[test]
+fn stalled_belt_interpolation_no_jitter() {
+    use factory_core::logistics::{Belt, MultiStack};
+    use factory_types::ITEM_SIZE;
+
+    // Create a 5-slot belt with items stalled at the front
+    // Layout: [item at front, item at slot 1, empty, empty, empty]
+    let belt = Belt::with_state(
+        ITEM_SIZE * 5, // length = 5 slots
+        ITEM_SIZE,     // speed = 1 slot per tick
+        0,             // empty_space_front = 0 (first item AT front)
+        ITEM_SIZE * 3, // empty_space_back = 3 slots empty at back
+        vec![
+            (MultiStack::new(1, 1), Some(0), 1), // Item type 1 at front, gap=0 to next
+            (MultiStack::new(1, 1), None, 1),    // Item type 1 right behind it (backed up)
+        ],
+    );
+
+    let belt_id = BeltId::new(0, 0);
+    let sync_tick: u64 = 100;
+
+    // Create cache and sync the belt
+    let mut cache = factory_client::LocalBeltCache::new();
+    cache.sync(belt_id, &belt, sync_tick);
+
+    let entry = cache.get_mut(belt_id).expect("belt should be cached");
+
+    // Verify the belt is detected as stalled
+    assert!(
+        entry.is_stalled(),
+        "belt with items at front should be stalled"
+    );
+
+    // Verify initial state at sync_tick
+    let initial_distances = entry.distances(RenderTick::at_tick(sync_tick)).to_vec();
+    assert_eq!(initial_distances.len(), 2, "should have 2 items");
+    assert_eq!(initial_distances[0], 0, "first item at front (distance 0)");
+    assert_eq!(
+        initial_distances[1], ITEM_SIZE,
+        "second item one slot behind front"
+    );
+
+    // Record initial item count
+    let initial_item_count = entry.len();
+
+    // === KEY TEST: Query positions at future render ticks WITHOUT re-syncing ===
+    // The belt is stalled, so interpolation is disabled.
+
+    // Query at 10 ticks later (belt hasn't actually moved because it's stalled)
+    let future_tick = sync_tick + 10;
+    let future_distances = entry.distances(RenderTick::at_tick(future_tick)).to_vec();
+
+    // CRITICAL: Item count must not change during interpolation
+    assert_eq!(
+        future_distances.len(),
+        initial_item_count,
+        "FAIL: Item count changed during interpolation! Initial: {}, Future: {}.",
+        initial_item_count,
+        future_distances.len()
+    );
+
+    println!("Initial distances: {:?}", initial_distances);
+    println!("Future distances (10 ticks later): {:?}", future_distances);
+
+    // CRITICAL: Stalled items maintain their positions (no piling at distance 0)
+    assert_eq!(
+        future_distances, initial_distances,
+        "Stalled belt items should maintain their synced positions. \
+         Expected {:?}, got {:?}",
+        initial_distances, future_distances
+    );
+
+    // Query at sub-tick (fractional) - should also stay stable
+    let fractional_tick = RenderTick::new(sync_tick + 5, 0.5);
+    let fractional_distances = entry.distances(fractional_tick).to_vec();
+    assert_eq!(
+        fractional_distances, initial_distances,
+        "Stalled belt fractional positions should stay stable"
+    );
+
+    // === Verify no inter-frame jitter ===
+    // Stalled belts should have identical positions across all frames
+
+    let frame_0 = entry.distances(RenderTick::new(sync_tick, 0.0)).to_vec();
+    let frame_1 = entry.distances(RenderTick::new(sync_tick, 0.1)).to_vec();
+    let frame_2 = entry.distances(RenderTick::new(sync_tick, 0.2)).to_vec();
+
+    assert_eq!(
+        frame_0, frame_1,
+        "stalled belt positions should not change between frames"
+    );
+    assert_eq!(
+        frame_1, frame_2,
+        "stalled belt positions should not change between frames"
+    );
+
+    // Verify positions are stable across many frames
+    for f in 0..=10 {
+        let fraction = f as f32 * 0.1;
+        let current = entry
+            .distances(RenderTick::new(sync_tick, fraction))
+            .to_vec();
+        assert_eq!(
+            current, initial_distances,
+            "stalled belt positions should be stable at fraction {}",
+            fraction
+        );
+    }
+}
+
+/// Tests the specific scenario: source factory produces to a belt with NO sink.
+/// Items should fill the belt, stall at the front, and maintain stable positions.
+///
+/// ## Scenario
+///
+/// A factory outputs items to a belt that has no sink (dead end). Items travel
+/// down the belt, reach the front, and stall. The belt fills up completely
+/// and the factory eventually stalls because it can't emit more items.
+///
+/// ## What This Test Verifies
+///
+/// 1. Items properly fill the belt from back to front
+/// 2. Full belt rejects additional items
+/// 3. Item count remains constant during interpolation (no spawning bug)
+/// 4. Stalled items maintain their positions (no piling at distance 0)
+#[test]
+fn belt_with_source_no_sink_fills_and_stalls() {
+    use factory_core::logistics::{Belt, BeltEndpoints};
+    use factory_types::ITEM_SIZE;
+
+    // Create a 5-slot belt with no sink
+    let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+    let belt_id = BeltId::new(0, 0);
+
+    use factory_core::logistics::Stack;
+
+    // Add items one at a time, advancing the belt between each to make room
+    for i in 0..5 {
+        let added = belt.add_item(Stack::new(1, 1));
+        assert!(added, "should be able to add item {} to non-full belt", i);
+
+        // Advance 1 tick to move item forward and make room at back (except last item)
+        if i < 4 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+    }
+
+    // Run the belt more to compress items at the front (no output to drain)
+    for _ in 0..10 {
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+    }
+
+    // Verify items are stalled at front
+    assert_eq!(
+        belt.empty_space_front(),
+        0,
+        "items should be stalled at front"
+    );
+
+    // The belt should be full (5 items backed up)
+    let item_count: u32 = belt.item_positions().map(|p| p.multiplicity).sum();
+    assert_eq!(item_count, 5, "belt should have exactly 5 items");
+
+    // Try to add another item - should fail (belt is full)
+    let added = belt.add_item(Stack::new(1, 1));
+    assert!(!added, "should not be able to add to full belt");
+
+    // Sync to cache and verify positions at sync tick
+    let sync_tick: u64 = 100;
+    let mut cache = factory_client::LocalBeltCache::new();
+    cache.sync(belt_id, &belt, sync_tick);
+
+    let entry = cache.get_mut(belt_id).expect("belt should be cached");
+
+    // Verify the belt is detected as stalled
+    assert!(
+        entry.is_stalled(),
+        "full belt with items at front should be stalled"
+    );
+
+    let initial_distances = entry.distances(RenderTick::at_tick(sync_tick)).to_vec();
+
+    println!("Stalled belt positions at sync: {:?}", initial_distances);
+    println!("Number of entries: {}", initial_distances.len());
+
+    // Verify correct positions at sync tick
+    assert_eq!(
+        initial_distances.len(),
+        5,
+        "cache should show exactly 5 item positions (expanded from multiplicity)"
+    );
+
+    // Items should be contiguous at front: 0, ITEM_SIZE, 2*ITEM_SIZE, ...
+    for (i, &dist) in initial_distances.iter().enumerate() {
+        let expected = (i as u32) * ITEM_SIZE;
+        assert_eq!(
+            dist, expected,
+            "item {} should be at distance {}, got {}",
+            i, expected, dist
+        );
+    }
+
+    // === CRITICAL: Verify no extra items spawn at future ticks ===
+    let future_tick = sync_tick + 100;
+    let future_distances = entry.distances(RenderTick::at_tick(future_tick)).to_vec();
+
+    assert_eq!(
+        future_distances.len(),
+        5,
+        "FAIL: Item count changed! Initial: 5, Future: {}.",
+        future_distances.len()
+    );
+
+    println!(
+        "Stalled belt positions at future tick: {:?}",
+        future_distances
+    );
+
+    // CRITICAL: Stalled items maintain their positions (no piling at distance 0)
+    assert_eq!(
+        future_distances, initial_distances,
+        "Stalled belt items should maintain their synced positions. \
+         Expected {:?}, got {:?}",
+        initial_distances, future_distances
+    );
+}

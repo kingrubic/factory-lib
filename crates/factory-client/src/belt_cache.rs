@@ -59,6 +59,12 @@ use crate::RenderTick;
 ///
 /// Items with multiplicity > 1 from the source `Belt` are expanded into separate
 /// entries at adjacent positions (spaced by `ITEM_SIZE`), simplifying rendering code.
+///
+/// ## Stalled Belt Handling
+///
+/// When a belt has items stalled at the front (no output to drain them), interpolation
+/// is disabled. Items maintain their synced positions regardless of elapsed time.
+/// This prevents visual artifacts where items appear to "pile up" at distance 0.
 #[derive(Debug, Clone)]
 pub struct BeltCacheEntry {
     /// Belt ID for correlation.
@@ -69,6 +75,9 @@ pub struct BeltCacheEntry {
     speed: u32,
     /// Belt length (for bounds checking).
     length: u32,
+    /// Whether the belt is stalled (items at front, can't move forward).
+    /// When true, interpolation is disabled and items stay at synced positions.
+    is_stalled: bool,
 
     // SoA layout for base values (populated on sync)
     // Items with multiplicity > 1 are expanded into separate entries
@@ -89,6 +98,7 @@ impl BeltCacheEntry {
             sync_tick: 0,
             speed: 0,
             length: 0,
+            is_stalled: false,
             base_distances: Vec::new(),
             item_types: Vec::new(),
             item_counts: Vec::new(),
@@ -102,10 +112,19 @@ impl BeltCacheEntry {
     /// Call this when the belt is woken (executed) to update base positions.
     /// Items with multiplicity > 1 are expanded into separate entries at adjacent
     /// positions (spaced by `ITEM_SIZE`).
+    ///
+    /// Automatically detects if the belt is stalled (items at front with no room
+    /// to move forward). When stalled, interpolation is disabled to prevent
+    /// items from visually piling up at distance 0.
     pub fn sync(&mut self, belt: &Belt, tick: Ticks) {
         self.sync_tick = tick;
         self.speed = belt.speed();
         self.length = belt.length();
+
+        // Detect stalled state: items at front with no room to move
+        // A belt is stalled when empty_space_front == 0 (item touching the front)
+        // and the belt is not empty. In this case, items can't move forward.
+        self.is_stalled = belt.empty_space_front() == 0 && !belt.is_empty();
 
         // Clear SoA arrays
         self.base_distances.clear();
@@ -144,6 +163,13 @@ impl BeltCacheEntry {
     /// Returns the belt length.
     pub fn length(&self) -> u32 {
         self.length
+    }
+
+    /// Returns whether the belt is stalled (items at front, can't move forward).
+    ///
+    /// When stalled, interpolation is disabled and items stay at their synced positions.
+    pub fn is_stalled(&self) -> bool {
+        self.is_stalled
     }
 
     /// Returns whether the cache is empty (no items).
@@ -185,17 +211,24 @@ impl BeltCacheEntry {
 
     /// Recomputes cached distances for the given render tick.
     fn recompute_distances(&mut self, render: RenderTick) {
-        // Use float arithmetic for fractional tick support
-        let elapsed = render.elapsed_from(self.sync_tick);
-        let offset = (elapsed * self.speed as f32) as u32;
-
         // Resize cached_distances to match base_distances
         self.cached_distances.clear();
         self.cached_distances.reserve(self.base_distances.len());
 
-        // SIMD-friendly loop: subtract offset from all base distances
-        for &base in &self.base_distances {
-            self.cached_distances.push(base.saturating_sub(offset));
+        if self.is_stalled {
+            // Belt is stalled: items can't move forward, so skip interpolation.
+            // Just copy base distances to prevent visual piling at distance 0.
+            self.cached_distances
+                .extend_from_slice(&self.base_distances);
+        } else {
+            // Normal interpolation: subtract elapsed distance from base positions
+            let elapsed = render.elapsed_from(self.sync_tick);
+            let offset = (elapsed * self.speed as f32) as u32;
+
+            // SIMD-friendly loop: subtract offset from all base distances
+            for &base in &self.base_distances {
+                self.cached_distances.push(base.saturating_sub(offset));
+            }
         }
 
         self.cached_render = render;
@@ -253,6 +286,7 @@ impl Default for BeltCacheEntry {
             sync_tick: 0,
             speed: 0,
             length: 0,
+            is_stalled: false,
             base_distances: Vec::new(),
             item_types: Vec::new(),
             item_counts: Vec::new(),
@@ -547,5 +581,84 @@ mod tests {
         // Should display same as belt (first 3 slots filled with '*', last 2 empty)
         assert_eq!(entry.to_string(), "F<[ * * * _ _ ]");
         assert_eq!(entry.to_string(), belt.to_string());
+    }
+
+    #[test]
+    fn stalled_belt_skips_interpolation() {
+        use factory_core::logistics::MultiStack;
+
+        // Create a belt with items at front (stalled state)
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5, // 5 slots
+            ITEM_SIZE,
+            0,             // empty_space_front = 0 (item at front - stalled)
+            ITEM_SIZE * 3, // empty_space_back = 3 slots empty
+            vec![
+                (MultiStack::new(1, 1), Some(0), 1), // Item at front
+                (MultiStack::new(1, 1), None, 1),    // Item behind it
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+
+        // Belt should be detected as stalled
+        assert!(
+            entry.is_stalled(),
+            "belt with items at front should be stalled"
+        );
+
+        // Get base distances
+        let base = entry.base_distances().to_vec();
+        assert_eq!(base, vec![0, ITEM_SIZE]);
+
+        // Query at future tick - distances should NOT change (stalled)
+        let future_distances = entry.distances(RenderTick::at_tick(200)).to_vec();
+        assert_eq!(
+            future_distances, base,
+            "stalled belt should maintain positions"
+        );
+
+        // Query at fractional tick - still stable
+        let frac_distances = entry.distances(RenderTick::new(150, 0.5)).to_vec();
+        assert_eq!(
+            frac_distances, base,
+            "stalled belt should maintain positions at fractional ticks"
+        );
+    }
+
+    #[test]
+    fn non_stalled_belt_interpolates_normally() {
+        // Create a belt with items NOT at front (not stalled)
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+        // Item is at back, not front - belt is not stalled
+
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+
+        // Belt should NOT be stalled (item not at front)
+        assert!(
+            !entry.is_stalled(),
+            "belt with items not at front should not be stalled"
+        );
+
+        // Get base distance
+        let base = entry.base_distances()[0];
+
+        // Query at future tick - distance should decrease (normal interpolation)
+        let future_distances = entry.distances(RenderTick::at_tick(105));
+        let expected = base.saturating_sub(5 * ITEM_SIZE);
+        assert_eq!(
+            future_distances[0], expected,
+            "non-stalled belt should interpolate"
+        );
     }
 }
