@@ -4,6 +4,7 @@
 mod common;
 
 mod logistics {
+    mod belt_backpressure;
     mod belt_group_size;
     mod belt_travel_times;
     mod router_topologies;
