@@ -1408,6 +1408,10 @@ mod tests {
         }
     }
 
+    // =========================================================================
+    // Panic/Validation Tests
+    // =========================================================================
+
     #[test]
     #[should_panic(expected = "Belt speed must be greater than 0")]
     fn belt_speed_zero_panics() {
@@ -1419,6 +1423,10 @@ mod tests {
     fn belt_speed_over_item_size_panics() {
         Belt::new(256, ITEM_SIZE + 1);
     }
+
+    // =========================================================================
+    // Single Item Movement Tests
+    // =========================================================================
 
     #[test]
     fn add_run_remove_single_item() {
@@ -1451,6 +1459,12 @@ mod tests {
         assert_eq!(belt.empty_space_front, belt.length);
         assert_eq!(belt.empty_space_back, belt.length);
     }
+
+    // =========================================================================
+    // Connection Tests (Belt + Buffer)
+    //
+    // Tests that interact with InputItemBuffer/OutputItemBuffer via BeltEndpoints.
+    // =========================================================================
 
     #[test]
     fn input_connection_feeds_belt() {
@@ -1499,6 +1513,10 @@ mod tests {
         assert_eq!(connection.buffered_item_count(), 2);
         assert_eq!(belt.item_count(), 1);
     }
+
+    // =========================================================================
+    // Multi-Item Movement Tests
+    // =========================================================================
 
     #[test]
     fn multiple_items_progress_individually() {
@@ -2031,6 +2049,10 @@ mod tests {
         assert_eq!(belt.item_count(), 6);
     }
 
+    // =========================================================================
+    // Backpressure and Stall Tests
+    // =========================================================================
+
     #[test]
     fn belt_with_no_output_stalls_items_at_front() {
         let mut belt = belt_with_slots(4, ITEM_SIZE);
@@ -2114,6 +2136,10 @@ mod tests {
 
         belt.sanity_check();
     }
+
+    // =========================================================================
+    // Group Size Consistency Tests
+    // =========================================================================
 
     /// Regression test: pop_front_entry only updates the new head's group_size,
     /// leaving the tail's group_size stale. When append_stack_from_connection
@@ -2567,6 +2593,12 @@ mod tests {
 
         assert_eq!(belt.to_string(), "F<[ _ _ _ _ ^ _ _ & _ ~ ]");
     }
+
+    // =========================================================================
+    // Connection Placement Tests
+    //
+    // Regression tests ensuring items enter at correct positions.
+    // =========================================================================
 
     /// Regression test: items from input connections must enter at the back of the belt,
     /// not teleport to the front. This ensures proper belt travel time.
