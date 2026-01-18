@@ -440,7 +440,12 @@ pub enum NodeId {
 )]
 pub struct PowerNetworkId(pub usize);
 
-/// Unique identifier for a power node (abstract connection point in power graph).
+/// Globally unique identifier for a power node (abstract connection point in power graph).
+///
+/// Unlike segment-scoped IDs (e.g., [`FactoryId`], [`BeltId`]), this ID is globally unique
+/// and does not require a [`SegmentId`] qualifier. It doesn't follow the `*Ref` naming
+/// convention because power nodes exist outside the segment hierarchy - they're managed
+/// by the world-level `PowerNodeGraph`.
 #[derive(
     Debug,
     Clone,

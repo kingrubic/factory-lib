@@ -6,7 +6,8 @@
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::power::{
-    ConnectionResult, DisconnectionResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
+    ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
+    PowerNodeGraph,
 };
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
@@ -500,6 +501,30 @@ impl World {
             let network = n.read().unwrap();
             network.total_constant_production() + network.theoretical_fuel_capacity()
         })
+    }
+
+    /// Returns statistics for a power network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
+        let network_arc = self.power_networks.get(&network_id)?;
+        let network = network_arc.read().unwrap();
+
+        Some(NetworkStats {
+            satisfaction: network.satisfaction(),
+            production: network.total_production(),
+            consumption: network.total_consumption(),
+            capacity: network.total_constant_production() + network.theoretical_fuel_capacity(),
+        })
+    }
+
+    /// Returns network statistics for a power node.
+    ///
+    /// Convenience method that looks up the network for the node and returns
+    /// its statistics. Returns `None` if the node doesn't exist.
+    pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
+        let network_id = self.power_node_graph.network_for_node(node_id)?;
+        self.network_stats(network_id)
     }
 
     /// Adds a constant generator to a power network.

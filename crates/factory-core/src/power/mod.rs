@@ -19,3 +19,40 @@ pub mod node_graph;
 pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 pub use node_graph::{ConnectionResult, DisconnectionResult, PowerNodeError, PowerNodeGraph};
+
+use factory_types::Power;
+
+/// Statistics for a power network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkStats {
+    /// Satisfaction ratio (0-1024, where 1024 = 100%).
+    pub satisfaction: u64,
+    /// Current production (constant + online fuel generators).
+    pub production: Power,
+    /// Total consumption from all registered consumers.
+    pub consumption: Power,
+    /// Theoretical max capacity (constant + all fuel generator capacity).
+    pub capacity: Power,
+}
+
+impl NetworkStats {
+    /// Returns satisfaction as a percentage (0.0 to 1.0).
+    pub fn satisfaction_percent(&self) -> f32 {
+        self.satisfaction as f32 / POWER_SCALE as f32
+    }
+
+    /// Returns true if the network has full power (satisfaction >= 100%).
+    pub fn is_full_power(&self) -> bool {
+        self.satisfaction >= POWER_SCALE
+    }
+
+    /// Returns the production deficit (consumption - production), or 0 if surplus.
+    pub fn deficit(&self) -> Power {
+        self.consumption.saturating_sub(self.production)
+    }
+
+    /// Returns the production surplus (production - consumption), or 0 if deficit.
+    pub fn surplus(&self) -> Power {
+        self.production.saturating_sub(self.consumption)
+    }
+}
