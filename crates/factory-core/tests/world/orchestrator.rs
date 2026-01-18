@@ -740,6 +740,74 @@ fn world_add_remove_constant_generator() {
 }
 
 #[test]
+fn network_stats_returns_bundled_statistics() {
+    use factory_core::power::POWER_SCALE;
+
+    let mut world = World::new();
+
+    // Create a power network with generators and consumers
+    let mut network = PowerNetwork::new();
+    network.add_constant_generator(100);
+    network.add_constant_generator(200);
+    network.register_consumer(50); // Add consumption
+    let network_id = world.add_power_network(network);
+
+    let stats = world
+        .network_stats(network_id)
+        .expect("network should exist");
+
+    assert_eq!(stats.production, 300);
+    assert_eq!(stats.consumption, 50);
+    assert_eq!(stats.capacity, 300);
+    assert_eq!(stats.satisfaction, POWER_SCALE); // 300 >= 50, so full satisfaction
+    assert!(stats.is_full_power());
+    assert_eq!(stats.surplus(), 250);
+    assert_eq!(stats.deficit(), 0);
+}
+
+#[test]
+fn network_stats_returns_none_for_missing_network() {
+    let world = World::new();
+    let fake_network = PowerNetworkId(9999);
+
+    assert!(world.network_stats(fake_network).is_none());
+}
+
+#[test]
+fn power_node_stats_looks_up_network() {
+    use factory_core::power::POWER_SCALE;
+
+    let mut world = World::new();
+
+    // Add a power node (this creates a singleton network)
+    let node_id = world.add_power_node();
+
+    // The singleton network starts with 0 production/consumption = 100% satisfaction
+    let stats = world
+        .power_node_stats(node_id)
+        .expect("node should have a network");
+
+    assert_eq!(stats.satisfaction, POWER_SCALE);
+    assert!(stats.is_full_power());
+
+    // Add a generator to the node's network
+    let network_id = world.network_for_node(node_id).unwrap();
+    world.add_constant_generator(network_id, 500);
+
+    let stats = world.power_node_stats(node_id).unwrap();
+    assert_eq!(stats.production, 500);
+    assert_eq!(stats.capacity, 500);
+}
+
+#[test]
+fn power_node_stats_returns_none_for_missing_node() {
+    let world = World::new();
+    let fake_node = PowerNodeId(9999);
+
+    assert!(world.power_node_stats(fake_node).is_none());
+}
+
+#[test]
 fn factory_builder_with_power_node() {
     use factory_core::utils::builders::FactoryBuilder;
 

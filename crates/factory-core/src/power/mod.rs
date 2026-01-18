@@ -56,3 +56,76 @@ impl NetworkStats {
         self.production.saturating_sub(self.consumption)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn satisfaction_percent_at_full_power() {
+        let stats = NetworkStats {
+            satisfaction: POWER_SCALE,
+            production: 100,
+            consumption: 100,
+            capacity: 100,
+        };
+        assert!((stats.satisfaction_percent() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn satisfaction_percent_at_half_power() {
+        let stats = NetworkStats {
+            satisfaction: POWER_SCALE / 2,
+            production: 50,
+            consumption: 100,
+            capacity: 100,
+        };
+        assert!((stats.satisfaction_percent() - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn is_full_power_when_satisfied() {
+        let stats = NetworkStats {
+            satisfaction: POWER_SCALE,
+            production: 100,
+            consumption: 100,
+            capacity: 100,
+        };
+        assert!(stats.is_full_power());
+    }
+
+    #[test]
+    fn is_not_full_power_when_undersatisfied() {
+        let stats = NetworkStats {
+            satisfaction: POWER_SCALE - 1,
+            production: 99,
+            consumption: 100,
+            capacity: 100,
+        };
+        assert!(!stats.is_full_power());
+    }
+
+    #[test]
+    fn deficit_when_consumption_exceeds_production() {
+        let stats = NetworkStats {
+            satisfaction: POWER_SCALE / 2,
+            production: 50,
+            consumption: 100,
+            capacity: 100,
+        };
+        assert_eq!(stats.deficit(), 50);
+        assert_eq!(stats.surplus(), 0);
+    }
+
+    #[test]
+    fn surplus_when_production_exceeds_consumption() {
+        let stats = NetworkStats {
+            satisfaction: POWER_SCALE,
+            production: 150,
+            consumption: 100,
+            capacity: 200,
+        };
+        assert_eq!(stats.deficit(), 0);
+        assert_eq!(stats.surplus(), 50);
+    }
+}
