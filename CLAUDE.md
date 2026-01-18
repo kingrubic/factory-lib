@@ -33,6 +33,60 @@ The repository has a pre-commit hook that:
 
 Both must pass before commits succeed.
 
+## Test Organization
+
+Tests are organized by scope:
+
+### Integration Tests (`crates/factory-core/tests/`)
+
+Integration tests exercise multiple components together and live in the `tests/` directory:
+
+```
+tests/
+├── common/              # Shared test utilities (assertions, segment helpers)
+├── drone/               # Drone logistics (inter-segment, coordinates)
+├── execution/           # Segment execution (batch scheduling, compiled mode, determinism)
+├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
+├── power/               # Power systems (brownout, fuel bootstrap, partial satisfaction)
+├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
+├── world/               # World orchestration (cross_segment, orchestrator)
+└── *.rs                 # Entry point files declaring submodules
+```
+
+**Move a test to `tests/` if it:**
+- Tests 2+ components interacting (e.g., Factory + Buffer, Belt + Router)
+- Simulates multiple ticks across component boundaries
+- Tests World or Segment orchestration
+
+### Unit Tests (inline `#[cfg(test)]`)
+
+Unit tests stay inline in their source files:
+
+**Keep a test inline if it:**
+- Tests a single struct or function in isolation
+- Uses only the public API of one component
+- Requires access to private fields or helper functions
+
+### Section Comments
+
+Large test modules use section comments for organization:
+
+```rust
+// =========================================================================
+// Wake Scheduling Tests
+// =========================================================================
+
+#[test]
+fn wake_at_tick_schedules_correctly() { ... }
+```
+
+Common section groupings:
+- **Panic/Validation Tests** - Input validation, bounds checking
+- **Single Item Tests** - Basic operations with one item
+- **Multi-Item Tests** - Batch operations, grouping behavior
+- **Backpressure/Stall Tests** - Flow control, blocking conditions
+- **State Query Tests** - Getters, inspection methods
+
 ## Workspace Structure
 
 This is a Cargo workspace for factory game simulation with QUIC-based networking:
