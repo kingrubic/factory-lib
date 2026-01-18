@@ -2,6 +2,18 @@
 //!
 //! This crate contains all ID types and primitive definitions that define
 //! the wire format for network communication.
+//!
+//! ## ID Scope Conventions
+//!
+//! This crate uses two naming conventions for identifiers:
+//!
+//! - **`*Id`**: Either segment-local (e.g., `FactoryId`, `BeltId`) or globally unique
+//!   (e.g., `PowerNetworkId`). Check the doc comment for scope.
+//! - **`*Ref`**: Always a cross-segment reference containing `{ segment: SegmentId, local: *Id }`.
+//!   Examples: `FactoryRef`, `StationRef`.
+//!
+//! Segment-local IDs are only valid within their segment's arrays. Use the corresponding
+//! `*Ref` type when referencing entities across segment boundaries.
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -101,7 +113,7 @@ impl SegmentId {
 }
 
 // =============================================================================
-// Logistics IDs
+// Logistics IDs (Segment-Local - require SegmentId for cross-segment use)
 // =============================================================================
 
 /// Unique identifier for a belt within a segment.
@@ -229,7 +241,7 @@ impl StorageId {
 }
 
 // =============================================================================
-// Production IDs
+// Production IDs (Segment-Local)
 // =============================================================================
 
 /// Unique identifier for a factory within a segment.
@@ -412,15 +424,18 @@ impl RouterRef {
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
-    /// Station slot for drone logistics.
-    /// Uses StationRef (segment + local) so segments can handle belt transfers locally.
-    StationSlot(StationRef, StationSlotId),
+    /// Station slot for drone logistics (segment-local belt connections).
+    ///
+    /// Uses segment-local station ID since station slots only participate in
+    /// belt topology within their containing segment. Cross-segment station
+    /// coordination uses [`StationRef`] directly in drone messages.
+    StationSlot(SegmentLocalStationId, StationSlotId),
     /// Router for item distribution between belts.
     Router(RouterId),
 }
 
 // =============================================================================
-// Power IDs
+// Power IDs (Globally Unique - no segment qualifier needed)
 // =============================================================================
 
 /// Unique identifier for a power network.
@@ -536,7 +551,7 @@ pub enum PoweredEntityId {
 }
 
 // =============================================================================
-// Drone Logistics IDs
+// Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================
 
 /// Unique identifier for a logistics station (world-level).

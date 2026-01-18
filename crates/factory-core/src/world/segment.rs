@@ -115,11 +115,13 @@ pub struct Segment {
     /// Maps belt ID to graph edge index for O(1) lookup.
     pub(super) belt_to_graph_edge: HashMap<BeltId, usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
-    pub(super) station_slot_to_order_index: HashMap<(StationRef, StationSlotId), usize>,
+    pub(super) station_slot_to_order_index: HashMap<(SegmentLocalStationId, StationSlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
-    pub(super) station_slot_input_belts: HashMap<(StationRef, StationSlotId), Vec<BeltId>>,
+    pub(super) station_slot_input_belts:
+        HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
     /// Precomputed output belts for each station slot (belts that slot feeds into).
-    pub(super) station_slot_output_belts: HashMap<(StationRef, StationSlotId), Vec<BeltId>>,
+    pub(super) station_slot_output_belts:
+        HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
 
     // === Router Belt Endpoint Overrides ===
     /// Explicit source nodes for router input belts (from router EdgeSpecs).
@@ -1499,10 +1501,8 @@ impl Segment {
                 }
                 ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
                 ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_idx)) => {
-                    // Deterministic tie-breaker: combine segment, local station, and slot
-                    let key = ((station_id.segment.idx() as u64) << 48)
-                        | ((station_id.local.0 as u64) << 32)
-                        | (slot_idx.0 as u64);
+                    // Deterministic tie-breaker: combine station and slot indices
+                    let key = ((station_id.0 as u64) << 32) | (slot_idx.0 as u64);
                     (4, 0, key)
                 }
             },
@@ -1534,9 +1534,8 @@ impl Segment {
             }
             ExecutionStep::Node(GraphNode::Storage(sid)) => (3, 0, sid.idx() as u64),
             ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_idx)) => {
-                let key = ((station_id.segment.idx() as u64) << 48)
-                    | ((station_id.local.0 as u64) << 32)
-                    | (slot_idx.0 as u64);
+                // Deterministic tie-breaker: combine station and slot indices
+                let key = ((station_id.0 as u64) << 32) | (slot_idx.0 as u64);
                 (4, 0, key)
             }
         }

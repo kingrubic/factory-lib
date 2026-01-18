@@ -33,7 +33,7 @@ impl ExecutionStep {
             ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.idx()),
             ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
                 // Combine station and slot for unique ordering
-                (4, station_id.local.0 as usize * 1000 + slot_id.0)
+                (4, station_id.0 as usize * 1000 + slot_id.0)
             }
         }
     }
