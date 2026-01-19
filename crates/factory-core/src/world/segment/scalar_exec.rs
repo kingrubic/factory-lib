@@ -7,8 +7,8 @@ use crate::execution::ExecutionStep;
 use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, NodeId, RouterId, TICK_NEVER, Ticks};
-use std::collections::HashSet;
+use factory_types::{BeltId, NodeId, RouterId, TICK_NEVER, Ticks};
+use fixedbitset::FixedBitSet;
 
 use super::Segment;
 use super::endpoints_for_graph_edge;
@@ -20,21 +20,21 @@ impl Segment {
         step: ExecutionStep,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        due_factory_set: &HashSet<FactoryId>,
-        due_belt_set: &HashSet<BeltId>,
-        due_router_set: &HashSet<RouterId>,
+        due_factory_set: &FixedBitSet,
+        due_belt_set: &FixedBitSet,
+        due_router_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
 
         // Check if component is due to run (was collected by drain_due_* at tick start)
         let is_due = match step {
             ExecutionStep::Node(graph_node) => match graph_node {
-                GraphNode::Factory(fid) => due_factory_set.contains(&fid),
-                GraphNode::Router(rid) => due_router_set.contains(&rid),
+                GraphNode::Factory(fid) => due_factory_set.contains(fid.idx()),
+                GraphNode::Router(rid) => due_router_set.contains(rid.idx()),
                 GraphNode::Storage(_) => true, // Storages are passive, always run if in order
                 GraphNode::StationSlot(_, _) => false, // Handled at World level
             },
-            ExecutionStep::Belt(bid) => due_belt_set.contains(&bid),
+            ExecutionStep::Belt(bid) => due_belt_set.contains(bid.idx()),
         };
 
         if !is_due {

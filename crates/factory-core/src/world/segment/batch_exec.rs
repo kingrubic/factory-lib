@@ -8,7 +8,7 @@ use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, RouterId, StorageId, TICK_NEVER, Ticks};
-use std::collections::HashSet;
+use fixedbitset::FixedBitSet;
 
 use super::Segment;
 use super::endpoints_for_graph_edge;
@@ -32,11 +32,20 @@ impl Segment {
         let current_tick = self.current_tick;
 
         // Store due lists for batch filtering
-        // Convert to HashSet for O(1) lookup during batch execution
+        // Use FixedBitSet for O(1) lookup with no heap allocation
         let build_due_sets_span = tracing::trace_span!("build_due_sets").entered();
-        let due_factory_set: HashSet<FactoryId> = due_factories.iter().copied().collect();
-        let due_belt_set: HashSet<BeltId> = due_belts.iter().copied().collect();
-        let due_router_set: HashSet<RouterId> = due_routers.iter().copied().collect();
+        let mut due_factory_set = FixedBitSet::with_capacity(self.factory_arrays.len());
+        for &fid in due_factories {
+            due_factory_set.insert(fid.idx());
+        }
+        let mut due_belt_set = FixedBitSet::with_capacity(self.belts.len());
+        for &bid in due_belts {
+            due_belt_set.insert(bid.idx());
+        }
+        let mut due_router_set = FixedBitSet::with_capacity(self.router_arrays.len());
+        for &rid in due_routers {
+            due_router_set.insert(rid.idx());
+        }
         build_due_sets_span.exit();
 
         // Increment tick counter for metrics
@@ -63,9 +72,9 @@ impl Segment {
         layer_idx: usize,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        due_factory_set: &HashSet<FactoryId>,
-        due_belt_set: &HashSet<BeltId>,
-        due_router_set: &HashSet<RouterId>,
+        due_factory_set: &FixedBitSet,
+        due_belt_set: &FixedBitSet,
+        due_router_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
         // Clone the layer to avoid borrow issues
@@ -95,9 +104,9 @@ impl Segment {
         current_tick: Ticks,
         layer: &BatchLayer,
         networks: &[&PowerNetwork],
-        due_factory_set: &HashSet<FactoryId>,
-        due_belt_set: &HashSet<BeltId>,
-        due_router_set: &HashSet<RouterId>,
+        due_factory_set: &FixedBitSet,
+        due_belt_set: &FixedBitSet,
+        due_router_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_batch_step").entered();
         match *step {
@@ -146,9 +155,9 @@ impl Segment {
         block: &SccBlock,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        due_factory_set: &HashSet<FactoryId>,
-        due_belt_set: &HashSet<BeltId>,
-        due_router_set: &HashSet<RouterId>,
+        due_factory_set: &FixedBitSet,
+        due_belt_set: &FixedBitSet,
+        due_router_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_scc_block").entered();
         for step in &block.steps {
@@ -192,7 +201,7 @@ impl Segment {
         &mut self,
         batch: &BatchGroup<BeltId>,
         current_tick: Ticks,
-        due_belt_set: &HashSet<BeltId>,
+        due_belt_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_belt_batch").entered();
         // Filter to only due belts (from drain_due_belts at tick start)
@@ -201,7 +210,7 @@ impl Segment {
             .ids
             .iter()
             .copied()
-            .filter(|bid| due_belt_set.contains(bid))
+            .filter(|bid| due_belt_set.contains(bid.idx()))
             .collect();
         filter_due_span.exit();
 
@@ -494,7 +503,7 @@ impl Segment {
         batch: &BatchGroup<FactoryId>,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        due_factory_set: &HashSet<FactoryId>,
+        due_factory_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
         // Filter to only due factories (from drain_due_factories at tick start)
@@ -503,7 +512,7 @@ impl Segment {
             .ids
             .iter()
             .copied()
-            .filter(|fid| due_factory_set.contains(fid))
+            .filter(|fid| due_factory_set.contains(fid.idx()))
             .collect();
         filter_due_span.exit();
 
@@ -729,7 +738,7 @@ impl Segment {
         &mut self,
         batch: &BatchGroup<RouterId>,
         current_tick: Ticks,
-        due_router_set: &HashSet<RouterId>,
+        due_router_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_router_batch").entered();
 
@@ -740,7 +749,7 @@ impl Segment {
             .ids
             .iter()
             .copied()
-            .filter(|rid| due_router_set.contains(rid))
+            .filter(|rid| due_router_set.contains(rid.idx()))
             .collect();
         filter_due_span.exit();
 

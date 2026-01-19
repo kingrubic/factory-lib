@@ -12,6 +12,7 @@ sanity-check = []
 [dependencies]
 factory-types = { workspace = true }
 tracing = { workspace = true }
+fixedbitset = "0.5"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

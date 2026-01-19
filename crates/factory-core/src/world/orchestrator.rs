@@ -85,6 +85,8 @@ impl std::error::Error for AddSegmentError {}
 /// sync with server-assigned IDs).
 pub struct World {
     pub(super) segments: HashMap<SegmentId, Arc<Mutex<Segment>>>,
+    /// Cached set of segment IDs (updated on add/remove to avoid per-tick allocation).
+    segment_ids_cache: HashSet<SegmentId>,
     pub(super) power_networks: HashMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
     pub(super) power_node_graph: PowerNodeGraph,
 
@@ -119,6 +121,7 @@ impl World {
 
         Self {
             segments: HashMap::new(),
+            segment_ids_cache: HashSet::new(),
             power_networks: HashMap::new(),
             power_node_graph: PowerNodeGraph::new(),
             drone_networks: HashMap::new(),
@@ -258,6 +261,7 @@ impl World {
 
         // Insert segment
         self.segments.insert(id, Arc::new(Mutex::new(segment)));
+        self.segment_ids_cache.insert(id);
         self.dependency_graph.invalidate();
 
         // Register factories in power node graph (for later detach/query operations)
@@ -465,7 +469,7 @@ impl World {
 
     /// Returns an iterator over all segment IDs.
     pub fn segment_ids(&self) -> impl Iterator<Item = SegmentId> + '_ {
-        self.segments.keys().copied()
+        self.segment_ids_cache.iter().copied()
     }
 
     /// Returns true if a segment with this ID exists.
@@ -845,6 +849,7 @@ impl World {
 
         // Remove the segment from HashMap
         self.segments.remove(&segment);
+        self.segment_ids_cache.remove(&segment);
 
         // Invalidate dependency graph (will be recomputed on next access)
         self.dependency_graph.invalidate();
@@ -857,8 +862,8 @@ impl World {
     /// Segments in the same wave can run in parallel. Call after adding all
     /// segments and connections to get the final wave count.
     pub fn wave_count(&mut self) -> usize {
-        let segment_ids: HashSet<SegmentId> = self.segments.keys().copied().collect();
-        self.dependency_graph.ensure_computed(&segment_ids);
+        self.dependency_graph
+            .ensure_computed(&self.segment_ids_cache);
         self.dependency_graph.wave_count()
     }
 
@@ -1024,8 +1029,8 @@ impl World {
         }
 
         // 2. Run segments in wave order
-        let segment_ids: HashSet<SegmentId> = self.segments.keys().copied().collect();
-        self.dependency_graph.ensure_computed(&segment_ids);
+        self.dependency_graph
+            .ensure_computed(&self.segment_ids_cache);
         let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
 
         for wave in waves {

@@ -406,6 +406,11 @@ pub struct FactoryArrays {
     /// Whether factory is currently producing power (mid-cycle with power_output_per_tick).
     /// Only meaningful for factories with power_output_per_tick.is_some().
     is_online: Vec<bool>,
+
+    // === OPTIMIZATION CACHES ===
+    /// Reusable cache for grouping factories by network during fast-forward.
+    /// Cleared and reused each tick to avoid repeated allocations.
+    network_groups_cache: std::collections::HashMap<usize, Vec<usize>>,
 }
 
 impl FactoryArrays {
@@ -1715,8 +1720,8 @@ impl FactoryArrays {
 
         // Group factories by network_id for batched power accounting.
         // Key: network index (usize), Value: list of factory_id indices
-        let mut network_groups: std::collections::HashMap<usize, Vec<usize>> =
-            std::collections::HashMap::new();
+        // Reuse the cache to avoid per-tick allocation
+        self.network_groups_cache.clear();
 
         // Power-independent factories (no network_id) - just need elapsed-tick decrement
         let mut power_independent: Vec<usize> = Vec::new();
@@ -1732,11 +1737,14 @@ impl FactoryArrays {
             let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
 
             if needs_fast_forward && is_mid_cycle {
-                if let Some(config) = self.config(fid)
+                if let Some(config) = self.configs.get(idx)
                     && let Some(network_id) = config.network_id
                 {
                     // Powered factory - group by network for SIMD power accounting
-                    network_groups.entry(network_id.0).or_default().push(i);
+                    self.network_groups_cache
+                        .entry(network_id.0)
+                        .or_default()
+                        .push(i);
                 } else {
                     // Power-independent factory - runs at 100% satisfaction
                     power_independent.push(i);
@@ -1745,9 +1753,9 @@ impl FactoryArrays {
         }
 
         // Process each network batch with SIMD
-        for (network_idx, group_indices) in network_groups {
+        for (network_idx, group_indices) in &self.network_groups_cache {
             let power_delivered = network_power_delivered
-                .get(network_idx)
+                .get(*network_idx)
                 .copied()
                 .unwrap_or(0);
 
