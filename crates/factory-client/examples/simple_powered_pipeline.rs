@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use factory_client::Client;
+use factory_client::ClientSubsystem;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::{PowerNetworkId, PowerNodeId, SegmentId};
@@ -83,7 +83,7 @@ fn build_segment(power_node_id: PowerNodeId) -> Segment {
 
 fn main() {
     // Create the client
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
 
     // Create a power node and get its network
     // The power node creates its own network automatically
@@ -162,12 +162,12 @@ fn main() {
 
 /// Prints statistics about the current state of the pipeline.
 fn print_stats(
-    client: &Client,
+    client: &ClientSubsystem,
     segment_id: SegmentId,
     power_network_id: PowerNetworkId,
     tick: u64,
 ) {
-    let segment_arc = client.segment(segment_id).unwrap();
+    let segment_arc = client.world().segment(segment_id).unwrap();
     let segment = segment_arc.lock().unwrap();
 
     // Power statistics

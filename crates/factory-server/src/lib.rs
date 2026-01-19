@@ -1,110 +1,113 @@
-//! Authoritative server for factory simulation.
+//! Synchronous state machine for factory simulation.
 //!
-//! The server runs the full `World` simulation and coordinates clients via QUIC.
-//! Each client owns a connected segment graph and runs local simulation,
-//! receiving only minimal sync data from the server:
-//! - Tick advancement signals (lockstep)
-//! - Power satisfaction for shared networks
-//! - Cross-segment drone flight schedules
+//! This crate provides `FactorySubsystem`, a pure synchronous API for running
+//! factory simulation ticks. It is transport-agnostic - networking is handled
+//! by the embedding application.
+//!
+//! # Usage
+//!
+//! ```ignore
+//! let mut subsystem = FactorySubsystem::new(world);
+//!
+//! // Client connects (your networking layer handles this)
+//! let outputs = subsystem.process(FactoryInput::AssignClient {
+//!     client: ClientHandle(1),
+//!     segments: vec![SegmentId::new(0, 0)],
+//! });
+//!
+//! // Game loop
+//! let outputs = subsystem.try_tick(); // or force_tick()
+//! for output in outputs {
+//!     match output {
+//!         FactoryOutput::SendTick { client, .. } => { /* send via your network */ }
+//!         FactoryOutput::TickCompleted { woken, .. } => { /* update caches */ }
+//!         _ => {}
+//!     }
+//! }
+//! ```
 
-mod modes;
-mod services;
-mod tls;
-
-pub use modes::DedicatedServer;
-#[cfg(feature = "listen-server")]
-pub use modes::ListenServerGame;
-pub use services::{ClientMessage, ServerServices};
-pub use tls::generate_self_signed_cert;
+use std::collections::HashMap;
 
 use factory_core::world::World;
-use factory_types::Ticks;
-use std::net::SocketAddr;
-use tracing::{debug, info};
+use factory_core::world::segment::WokenEntities;
+use factory_protocol::DroneFlightSchedule;
+use factory_types::{SegmentId, Ticks};
+use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
+///
+/// Game assigns these - factory subsystem doesn't care how clients are identified
+/// by the transport layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClientId(pub u64);
+pub struct ClientHandle(pub u64);
 
-/// Server configuration.
+/// Input events processed by the factory subsystem.
 #[derive(Debug, Clone)]
-pub struct ServerSettings {
-    /// Address to bind the QUIC endpoint.
-    pub bind_addr: SocketAddr,
-    /// Maximum number of connected clients.
-    pub max_clients: usize,
-    /// Tick rate in ticks per second (0 = as fast as possible).
-    pub tick_rate: u32,
+pub enum FactoryInput {
+    /// Client acknowledged a tick.
+    ClientTickAck { client: ClientHandle, tick: Ticks },
+    /// Client disconnected.
+    ClientDisconnected { client: ClientHandle },
+    /// Assign segments to a client.
+    AssignClient {
+        client: ClientHandle,
+        segments: Vec<SegmentId>,
+    },
 }
 
-impl Default for ServerSettings {
-    fn default() -> Self {
-        Self {
-            bind_addr: "0.0.0.0:4433".parse().unwrap(),
-            max_clients: 64,
-            tick_rate: 60,
-        }
-    }
+/// Output events produced by the factory subsystem.
+#[derive(Debug, Clone)]
+pub enum FactoryOutput {
+    /// Send tick data to a client.
+    SendTick {
+        client: ClientHandle,
+        tick: Ticks,
+        incoming_flights: Vec<DroneFlightSchedule>,
+    },
+    /// Send welcome message to a newly assigned client.
+    SendWelcome {
+        client: ClientHandle,
+        assigned_segments: Vec<SegmentId>,
+        initial_tick: Ticks,
+    },
+    /// A tick has completed.
+    TickCompleted {
+        tick: Ticks,
+        woken: HashMap<SegmentId, WokenEntities>,
+    },
 }
 
-/// Server error types.
-#[derive(Debug)]
-pub enum ServerError {
-    /// Failed to bind to address.
-    Bind(String),
-    /// Server not bound yet.
-    NotBound,
-    /// TLS/certificate error.
-    Tls(String),
-    /// Connection error.
-    Connection(String),
-    /// Serialization error.
-    Serialization(String),
-    /// Client not found.
-    ClientNotFound(ClientId),
+/// Internal state for a connected client.
+struct ClientState {
+    /// Segments this client is responsible for.
+    assigned_segments: Vec<SegmentId>,
+    /// Last tick this client acknowledged.
+    acked_tick: Ticks,
 }
 
-impl std::fmt::Display for ServerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bind(e) => write!(f, "bind error: {}", e),
-            Self::NotBound => write!(f, "server not bound"),
-            Self::Tls(e) => write!(f, "TLS error: {}", e),
-            Self::Connection(e) => write!(f, "connection error: {}", e),
-            Self::Serialization(e) => write!(f, "serialization error: {}", e),
-            Self::ClientNotFound(id) => write!(f, "client {:?} not found", id),
-        }
-    }
-}
-
-impl std::error::Error for ServerError {}
-
-/// The authoritative factory simulation server.
-pub struct Server {
+/// Synchronous factory simulation state machine.
+///
+/// This is the authoritative simulation subsystem. It manages the `World` and
+/// coordinates tick advancement with connected clients via lockstep synchronization.
+pub struct FactorySubsystem {
     /// The simulation world (authoritative state).
     world: World,
-    /// Server settings.
-    settings: ServerSettings,
-    /// Client management and networking services.
-    services: ServerServices,
-    /// Current simulation tick.
-    current_tick: Ticks,
+    /// Connected clients and their state.
+    clients: HashMap<ClientHandle, ClientState>,
 }
 
-impl Server {
-    /// Creates a new server with the given world and settings.
-    pub fn new(world: World, settings: ServerSettings) -> Self {
+impl FactorySubsystem {
+    /// Creates a new subsystem with the given world.
+    pub fn new(world: World) -> Self {
         Self {
             world,
-            settings,
-            services: ServerServices::new(),
-            current_tick: 0,
+            clients: HashMap::new(),
         }
     }
 
-    /// Creates a new server with default settings.
-    pub fn with_world(world: World) -> Self {
-        Self::new(world, ServerSettings::default())
+    /// Creates an empty subsystem with a new world.
+    pub fn empty() -> Self {
+        Self::new(World::new())
     }
 
     /// Returns a reference to the world.
@@ -117,164 +120,323 @@ impl Server {
         &mut self.world
     }
 
-    /// Returns a reference to the server services.
-    pub fn services(&self) -> &ServerServices {
-        &self.services
-    }
-
-    /// Returns a mutable reference to the server services.
-    pub fn services_mut(&mut self) -> &mut ServerServices {
-        &mut self.services
-    }
-
-    /// Returns the current tick.
+    /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
-        self.current_tick
+        self.world.current_tick()
+    }
+
+    /// Processes an input event and returns output events.
+    pub fn process(&mut self, input: FactoryInput) -> Vec<FactoryOutput> {
+        match input {
+            FactoryInput::ClientTickAck { client, tick } => {
+                self.handle_tick_ack(client, tick);
+                vec![]
+            }
+            FactoryInput::ClientDisconnected { client } => {
+                self.clients.remove(&client);
+                info!("Client {:?} disconnected", client);
+                vec![]
+            }
+            FactoryInput::AssignClient { client, segments } => {
+                self.handle_assign_client(client, segments)
+            }
+        }
+    }
+
+    /// Attempts to advance the simulation by one tick.
+    ///
+    /// Returns empty if not all clients have acknowledged the current tick.
+    /// Returns `TickCompleted` and `SendTick` outputs on success.
+    pub fn try_tick(&mut self) -> Vec<FactoryOutput> {
+        if !self.all_clients_ready() {
+            debug!(
+                "Waiting for client acks before tick {}",
+                self.current_tick() + 1
+            );
+            return vec![];
+        }
+        self.execute_tick()
+    }
+
+    /// Forces a tick to advance regardless of client acknowledgments.
+    ///
+    /// Use this for single-player mode or when clients are considered optional.
+    pub fn force_tick(&mut self) -> Vec<FactoryOutput> {
+        self.execute_tick()
+    }
+
+    /// Returns whether all clients have acknowledged the current tick.
+    ///
+    /// Returns `true` if there are no clients (allows single-player mode).
+    pub fn all_clients_ready(&self) -> bool {
+        let current = self.current_tick();
+        self.clients.values().all(|c| c.acked_tick >= current)
     }
 
     /// Returns the number of connected clients.
     pub fn client_count(&self) -> usize {
-        self.services.client_count()
+        self.clients.len()
     }
 
-    /// Binds the server to its configured address.
-    ///
-    /// Uses self-signed certificates for development.
-    pub async fn bind(&mut self) -> Result<(), ServerError> {
-        self.services.bind(self.settings.bind_addr).await
+    /// Returns the segments assigned to a client.
+    pub fn client_segments(&self, client: ClientHandle) -> Option<&[SegmentId]> {
+        self.clients
+            .get(&client)
+            .map(|c| c.assigned_segments.as_slice())
     }
 
-    /// Runs the server main loop.
-    ///
-    /// This handles:
-    /// - Accepting new client connections
-    /// - Running the simulation tick loop
-    /// - Dispatching tick messages to clients
-    /// - Waiting for client acknowledgments (lockstep)
-    pub async fn run(&mut self) -> Result<(), ServerError> {
-        // Start accepting connections
-        self.services.accept_connections()?;
+    /// Returns an iterator over all client handles.
+    pub fn clients(&self) -> impl Iterator<Item = ClientHandle> + '_ {
+        self.clients.keys().copied()
+    }
 
-        info!("Server running, waiting for clients...");
+    // === Private Implementation ===
 
-        // Calculate tick interval
-        let tick_interval = if self.settings.tick_rate > 0 {
-            Some(tokio::time::Duration::from_secs_f64(
-                1.0 / self.settings.tick_rate as f64,
-            ))
-        } else {
-            None
-        };
-
-        let mut tick_timer = tick_interval.map(tokio::time::interval);
-
-        loop {
-            tokio::select! {
-                // Handle client messages
-                Some(msg) = self.services.poll_client_message() => {
-                    self.handle_client_message(msg).await?;
-                }
-
-                // Run simulation tick (if we have a tick rate)
-                _ = async {
-                    if let Some(ref mut timer) = tick_timer {
-                        timer.tick().await
-                    } else {
-                        std::future::pending::<tokio::time::Instant>().await
-                    }
-                } => {
-                    if self.services.client_count() > 0 {
-                        self.run_tick().await?;
-                    }
-                }
+    fn handle_tick_ack(&mut self, client: ClientHandle, tick: Ticks) {
+        let current = self.current_tick();
+        if let Some(state) = self.clients.get_mut(&client) {
+            if tick == current {
+                state.acked_tick = tick;
+                debug!("Client {:?} acked tick {}", client, tick);
+            } else {
+                warn!(
+                    "Client {:?} acked wrong tick: expected {}, got {}",
+                    client, current, tick
+                );
             }
         }
     }
 
-    /// Handles a message from a client connection handler.
-    async fn handle_client_message(&mut self, msg: ClientMessage) -> Result<(), ServerError> {
-        match msg {
-            ClientMessage::Connected {
-                client_id,
-                connection,
-                hello,
-            } => {
-                self.services
-                    .handle_client_connect(
-                        client_id,
-                        connection,
-                        hello,
-                        &self.world,
-                        self.current_tick,
-                    )
-                    .await?;
-            }
-            ClientMessage::Disconnected { client_id } => {
-                self.services.handle_client_disconnect(client_id);
-            }
-            ClientMessage::TickAck { client_id, ack } => {
-                self.services
-                    .handle_tick_ack(client_id, ack, self.current_tick);
-            }
-        }
-        Ok(())
+    fn handle_assign_client(
+        &mut self,
+        client: ClientHandle,
+        segments: Vec<SegmentId>,
+    ) -> Vec<FactoryOutput> {
+        let current = self.current_tick();
+
+        info!("Client {:?} assigned {} segments", client, segments.len());
+
+        self.clients.insert(
+            client,
+            ClientState {
+                assigned_segments: segments.clone(),
+                // Ready for next tick - they don't need to ack the current tick
+                // since they're joining mid-stream
+                acked_tick: current,
+            },
+        );
+
+        vec![FactoryOutput::SendWelcome {
+            client,
+            assigned_segments: segments,
+            initial_tick: current,
+        }]
     }
 
-    /// Runs a single simulation tick.
-    async fn run_tick(&mut self) -> Result<(), ServerError> {
-        // Wait for all clients to ack previous tick
-        if !self.services.all_clients_acked() {
-            debug!(
-                "Waiting for client acks before tick {}",
-                self.current_tick + 1
-            );
-            return Ok(());
+    fn execute_tick(&mut self) -> Vec<FactoryOutput> {
+        // Run the simulation
+        let woken = self.world.run();
+        let current = self.current_tick();
+
+        // Build outputs
+        let mut outputs = Vec::with_capacity(self.clients.len() + 1);
+
+        // TickCompleted event
+        outputs.push(FactoryOutput::TickCompleted {
+            tick: current,
+            woken: woken.clone(),
+        });
+
+        // SendTick for each client
+        for (&client, state) in &self.clients {
+            // TODO: Filter incoming flights to only those destined for this client's segments
+            let incoming_flights = self.collect_incoming_flights(&state.assigned_segments);
+
+            outputs.push(FactoryOutput::SendTick {
+                client,
+                tick: current,
+                incoming_flights,
+            });
         }
 
-        // Advance the simulation
-        self.world.run();
-        self.current_tick += 1;
+        debug!("Tick {} complete", current);
+        outputs
+    }
 
-        // Mark all clients as not acked for this tick
-        self.services.mark_all_unacked();
-
-        // Broadcast tick to all clients
-        self.services
-            .broadcast_tick(self.current_tick, &self.world)
-            .await?;
-
-        debug!("Tick {} complete", self.current_tick);
-        Ok(())
+    fn collect_incoming_flights(&self, _segments: &[SegmentId]) -> Vec<DroneFlightSchedule> {
+        // TODO: Collect cross-segment drone flights destined for these segments
+        // This requires iterating drone networks and finding flights where
+        // destination_station.segment is in the client's segment list
+        vec![]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::world::World;
 
     #[test]
-    fn server_creation() {
-        let world = World::new();
-        let server = Server::with_world(world);
-
-        assert_eq!(server.current_tick(), 0);
-        assert_eq!(server.client_count(), 0);
+    fn new_subsystem_starts_at_tick_zero() {
+        let subsystem = FactorySubsystem::empty();
+        assert_eq!(subsystem.current_tick(), 0);
+        assert_eq!(subsystem.client_count(), 0);
     }
 
     #[test]
-    fn server_settings_default() {
-        let settings = ServerSettings::default();
-
-        assert_eq!(settings.max_clients, 64);
-        assert_eq!(settings.tick_rate, 60);
+    fn all_clients_ready_with_no_clients() {
+        let subsystem = FactorySubsystem::empty();
+        assert!(subsystem.all_clients_ready());
     }
 
     #[test]
-    fn server_has_services() {
-        let world = World::new();
-        let server = Server::with_world(world);
+    fn assign_client_produces_welcome() {
+        let mut subsystem = FactorySubsystem::empty();
+        let outputs = subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![SegmentId::new(0, 0)],
+        });
 
-        assert_eq!(server.services().client_count(), 0);
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            FactoryOutput::SendWelcome {
+                client,
+                assigned_segments,
+                initial_tick,
+            } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert_eq!(assigned_segments.len(), 1);
+                assert_eq!(*initial_tick, 0);
+            }
+            _ => panic!("Expected SendWelcome"),
+        }
+    }
+
+    #[test]
+    fn try_tick_waits_for_ack() {
+        let mut subsystem = FactorySubsystem::empty();
+
+        // Add a client
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![],
+        });
+
+        // First tick works (client starts acked at current tick)
+        let outputs = subsystem.try_tick();
+        assert!(!outputs.is_empty());
+
+        // Now client hasn't acked the new tick
+        let outputs = subsystem.try_tick();
+        assert!(outputs.is_empty());
+
+        // Ack and tick again
+        subsystem.process(FactoryInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+        let outputs = subsystem.try_tick();
+        assert!(!outputs.is_empty());
+    }
+
+    #[test]
+    fn force_tick_ignores_acks() {
+        let mut subsystem = FactorySubsystem::empty();
+
+        // Add a client that won't ack
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![],
+        });
+
+        // First tick
+        subsystem.force_tick();
+
+        // Force tick works even without ack
+        let outputs = subsystem.force_tick();
+        assert!(!outputs.is_empty());
+    }
+
+    #[test]
+    fn client_disconnect_removes_state() {
+        let mut subsystem = FactorySubsystem::empty();
+
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![],
+        });
+        assert_eq!(subsystem.client_count(), 1);
+
+        subsystem.process(FactoryInput::ClientDisconnected {
+            client: ClientHandle(1),
+        });
+        assert_eq!(subsystem.client_count(), 0);
+    }
+
+    #[test]
+    fn tick_produces_outputs_for_each_client() {
+        let mut subsystem = FactorySubsystem::empty();
+
+        // Add two clients
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![],
+        });
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(2),
+            segments: vec![],
+        });
+
+        let outputs = subsystem.try_tick();
+
+        // Should have 1 TickCompleted + 2 SendTick
+        assert_eq!(outputs.len(), 3);
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, FactoryOutput::TickCompleted { .. }))
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, FactoryOutput::SendTick { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn client_segments_returns_assigned() {
+        let mut subsystem = FactorySubsystem::empty();
+
+        let segments = vec![SegmentId::new(0, 0), SegmentId::new(1, 0)];
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: segments.clone(),
+        });
+
+        assert_eq!(
+            subsystem.client_segments(ClientHandle(1)),
+            Some(segments.as_slice())
+        );
+        assert_eq!(subsystem.client_segments(ClientHandle(99)), None);
+    }
+
+    #[test]
+    fn clients_iterator() {
+        let mut subsystem = FactorySubsystem::empty();
+
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![],
+        });
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(2),
+            segments: vec![],
+        });
+
+        let clients: Vec<_> = subsystem.clients().collect();
+        assert_eq!(clients.len(), 2);
+        assert!(clients.contains(&ClientHandle(1)));
+        assert!(clients.contains(&ClientHandle(2)));
     }
 }

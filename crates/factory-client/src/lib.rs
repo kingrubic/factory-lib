@@ -1,155 +1,222 @@
-//! Client library for factory simulation networking.
+//! Synchronous state machine for factory client simulation.
 //!
-//! This library is designed for integration with game engines (Bevy, Godot).
-//! The client runs local simulation of its assigned segment graph and syncs
-//! with the server using lockstep tick synchronization.
+//! This crate provides `ClientSubsystem`, a pure synchronous API for running
+//! factory client simulation. It is transport-agnostic - networking is handled
+//! by the embedding application.
 //!
-//! ## Usage
+//! # Two Modes of Operation
 //!
-//! 1. Create a `Client` with server address
-//! 2. Call `connect()` to establish connection and receive assigned segments
-//! 3. Each tick:
-//!    - Call `wait_for_tick()` to receive server sync data
-//!    - Call `run_tick()` to advance local simulation
-//!    - Call `send_tick_ack()` to acknowledge tick completion
+//! ## Networked Mode
 //!
-//! ## Observation API
+//! For multiplayer games connected to a server:
 //!
-//! For rendering, use the unified cache-based observation APIs with sub-tick interpolation:
+//! ```ignore
+//! let mut client = ClientSubsystem::new();
 //!
-//! - Factories: `set_observed_factories()` + sync-on-wake + `factory_cache().get(id).progress(render)`
-//! - Belts: `belt_cache_mut().get_mut(belt_id).distances(render)`
+//! // Network layer provides welcome message
+//! let outputs = client.process(ClientInput::ReceiveWelcome {
+//!     assigned_segments: vec![SegmentId::new(0, 0)],
+//!     initial_tick: 0,
+//! });
+//!
+//! // Load segments as requested
+//! for output in outputs {
+//!     if let ClientOutput::NeedSegment { segment_id } = output {
+//!         let segment = load_segment(segment_id);
+//!         client.process(ClientInput::LoadSegment { segment_id, segment });
+//!     }
+//! }
+//!
+//! // Per-tick loop
+//! for output in client.process(ClientInput::ReceiveTick { tick, incoming_flights }) {
+//!     match output {
+//!         ClientOutput::SendTickAck { tick } => send_to_server(tick),
+//!         ClientOutput::TickCompleted { woken, .. } => update_game(woken),
+//!         _ => {}
+//!     }
+//! }
+//! ```
+//!
+//! ## Offline Mode
+//!
+//! For single-player games with no network:
+//!
+//! ```ignore
+//! let mut client = ClientSubsystem::new_offline();
+//!
+//! // Add segments and power networks directly
+//! client.add_segment(segment_id, segment);
+//! client.add_power_network(network_id, network);
+//!
+//! // Game loop
+//! loop {
+//!     let outputs = client.tick();
+//!     for output in outputs {
+//!         if let ClientOutput::TickCompleted { woken, .. } = output {
+//!             // Update game state
+//!         }
+//!     }
+//!
+//!     // Render with interpolation
+//!     let render = RenderTick::new(client.current_tick(), frame_fraction);
+//!     if let Some(cache) = client.belt_cache_mut(segment_id) {
+//!         // ... render belts
+//!     }
+//! }
+//! ```
+//!
+//! # Render Caches
+//!
+//! For rendering, use the cache-based observation APIs with sub-tick interpolation:
+//!
+//! - **Factories**: `set_observed_factories()` + sync-on-wake + `factory_cache().get(id).progress(render)`
+//! - **Belts**: `belt_cache_mut().get_mut(belt_id).distances(render)`
 //!
 //! Use [`RenderTick`] for sub-tick interpolation (combines integer tick + fractional component).
-//!
-//! Belt and factory caches use lazy computation - values are synced on wake events and
-//! interpolated on query, enabling smooth rendering between simulation ticks.
+//! Caches use lazy computation - values are synced on wake events and interpolated on query.
 
 mod belt_cache;
 mod entity_cache;
 mod factory_cache;
-mod network;
 mod render_tick;
 mod services;
 
 pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
 pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
-pub use network::NetworkConnection;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
 // Re-export types from factory-core for convenience
-pub use factory_core::world::{AddSegmentError, WokenEntities};
+pub use factory_core::world::AddSegmentError;
+pub use factory_core::world::segment::WokenEntities;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use factory_core::power::PowerNetwork;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
-use factory_protocol::{DroneFlightSchedule, ServerWelcome};
+use factory_protocol::DroneFlightSchedule;
 use factory_types::{FactoryId, PowerNetworkId, SegmentId, Ticks};
+use tracing::info;
 
-/// Client configuration.
-#[derive(Debug, Clone)]
-pub struct ClientSettings {
-    /// Server address to connect to.
-    pub server_addr: SocketAddr,
-    /// Home segment to request from server.
-    pub home_segment: SegmentId,
-    /// Whether to skip TLS certificate verification (development only).
-    pub skip_cert_verification: bool,
-}
-
-impl Default for ClientSettings {
-    fn default() -> Self {
-        Self {
-            server_addr: "127.0.0.1:4433".parse().unwrap(),
-            home_segment: SegmentId::new(0, 0),
-            skip_cert_verification: true,
-        }
-    }
-}
-
-/// Current state of the client connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionState {
-    /// Not connected to server.
+/// Current state of the client subsystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientState {
+    /// Waiting for welcome message from server (networked mode).
+    AwaitingWelcome,
+    /// Loading segments after receiving welcome.
+    LoadingSegments {
+        /// Number of segments loaded so far.
+        loaded: usize,
+        /// Total number of segments to load.
+        total: usize,
+    },
+    /// Running simulation (ready to process ticks).
+    Running,
+    /// Disconnected from server.
     Disconnected,
-    /// Connecting to server.
-    Connecting,
-    /// Connected and synchronized.
-    Connected,
-    /// Connection lost, attempting to reconnect.
-    Reconnecting,
 }
 
-/// Data received from server for a tick.
+/// Input events processed by the client subsystem.
+///
+/// Note: Does not implement `Clone` or `Debug` because `Segment` doesn't.
+pub enum ClientInput {
+    /// Received welcome message from server with assigned segments.
+    ReceiveWelcome {
+        assigned_segments: Vec<SegmentId>,
+        initial_tick: Ticks,
+    },
+    /// Load a segment (called after welcome, game provides snapshot data).
+    LoadSegment {
+        segment_id: SegmentId,
+        segment: Box<Segment>,
+    },
+    /// Received tick data from server.
+    ReceiveTick {
+        tick: Ticks,
+        incoming_flights: Vec<DroneFlightSchedule>,
+    },
+    /// Server disconnected.
+    Disconnected,
+}
+
+/// Output events produced by the client subsystem.
 #[derive(Debug, Clone)]
-pub struct TickData {
-    /// Current tick number.
-    pub tick: Ticks,
-    /// Incoming drone flights from other clients' segments.
-    pub incoming_flights: Vec<DroneFlightSchedule>,
+pub enum ClientOutput {
+    /// Request segment data from game (game should fetch and call LoadSegment).
+    NeedSegment { segment_id: SegmentId },
+    /// Client is ready (all segments loaded, initial tick synced).
+    Ready,
+    /// Send tick acknowledgment to server.
+    SendTickAck { tick: Ticks },
+    /// Tick completed locally.
+    TickCompleted {
+        tick: Ticks,
+        woken: HashMap<SegmentId, WokenEntities>,
+    },
 }
 
-/// The factory simulation client.
+/// Synchronous client simulation state machine.
 ///
-/// Runs full local simulation via `World::run()` and syncs with server.
-/// Uses a `World` instance internally for full local simulation, matching
-/// the server's execution model.
-///
-/// Supports two modes:
-/// - **Remote client mode**: Created with `Client::new()`, connects to server
-/// - **Offline mode**: Created with `Client::new_offline()`, no networking
-pub struct Client {
+/// This runs local simulation of assigned segments and syncs with the server
+/// using lockstep tick synchronization. It is transport-agnostic.
+pub struct ClientSubsystem {
     /// The simulation world (owns segments, power networks, drone networks).
     world: World,
     /// Rendering and observation services.
     services: ClientServices,
-    /// Network connection (None for offline mode).
-    network: Option<NetworkConnection>,
+    /// Current state.
+    state: ClientState,
+    /// Segments pending load (networked mode only).
+    pending_segments: Vec<SegmentId>,
 }
 
-impl Client {
-    /// Creates a new client for remote mode with the given settings.
+impl ClientSubsystem {
+    /// Creates a new client subsystem in networked mode.
     ///
-    /// Call `connect()` to establish connection to the server.
-    pub fn new(settings: ClientSettings) -> Self {
+    /// Starts in `AwaitingWelcome` state. Use `process()` to handle server messages.
+    pub fn new() -> Self {
         Self {
             world: World::new(),
             services: ClientServices::new(),
-            network: Some(NetworkConnection::new(settings)),
+            state: ClientState::AwaitingWelcome,
+            pending_segments: Vec::new(),
         }
     }
 
-    /// Creates a new client for offline/single-player mode.
+    /// Creates a new client subsystem in offline/self-hosted mode.
     ///
-    /// No networking - use `world_mut()` to add segments directly.
+    /// Starts in `Running` state. Use `add_segment()`, `add_power_network()`,
+    /// and `tick()` directly without network involvement.
     pub fn new_offline() -> Self {
         Self {
             world: World::new(),
             services: ClientServices::new(),
-            network: None,
+            state: ClientState::Running,
+            pending_segments: Vec::new(),
         }
     }
 
-    /// Creates a new client with default settings.
-    pub fn with_server(server_addr: SocketAddr) -> Self {
-        Self::new(ClientSettings {
-            server_addr,
-            ..Default::default()
-        })
+    /// Returns the current state.
+    pub fn state(&self) -> ClientState {
+        self.state.clone()
     }
 
-    /// Returns the current connection state.
-    pub fn state(&self) -> ConnectionState {
-        self.network
-            .as_ref()
-            .map(|n| n.state())
-            .unwrap_or(ConnectionState::Disconnected)
+    /// Returns the current simulation tick.
+    pub fn current_tick(&self) -> Ticks {
+        self.world.current_tick()
+    }
+
+    /// Returns a reference to the world.
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// Returns a mutable reference to the world.
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
     }
 
     /// Returns a reference to the client services.
@@ -162,98 +229,197 @@ impl Client {
         &mut self.services
     }
 
-    /// Returns the current tick.
-    pub fn current_tick(&self) -> Ticks {
-        self.world.current_tick()
+    /// Processes an input event and returns output events.
+    pub fn process(&mut self, input: ClientInput) -> Vec<ClientOutput> {
+        match input {
+            ClientInput::ReceiveWelcome {
+                assigned_segments,
+                initial_tick: _,
+            } => self.handle_welcome(assigned_segments),
+            ClientInput::LoadSegment {
+                segment_id,
+                segment,
+            } => self.handle_load_segment(segment_id, *segment),
+            ClientInput::ReceiveTick {
+                tick,
+                incoming_flights,
+            } => self.handle_tick(tick, incoming_flights),
+            ClientInput::Disconnected => {
+                self.state = ClientState::Disconnected;
+                vec![]
+            }
+        }
     }
 
-    /// Returns a reference to the underlying World.
-    pub fn world(&self) -> &World {
-        &self.world
+    /// Runs a tick locally without server input (offline/self-hosted mode).
+    ///
+    /// Only works when state is `Running`. Returns `TickCompleted` output.
+    /// Does not produce `SendTickAck` since there is no server.
+    pub fn tick(&mut self) -> Vec<ClientOutput> {
+        if !matches!(self.state, ClientState::Running) {
+            return vec![];
+        }
+
+        self.execute_tick(&[])
     }
 
-    /// Returns a mutable reference to the underlying World.
-    pub fn world_mut(&mut self) -> &mut World {
-        &mut self.world
-    }
+    // === Direct Segment/Network Management (Offline Mode) ===
 
-    /// Returns an Arc to a local segment for locking.
+    /// Directly adds a segment to the client's world.
     ///
-    /// The segment is wrapped in `Arc<Mutex<>>` for thread-safe access.
-    pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
-        self.world.segment(id)
-    }
-
-    /// Adds a segment to the client's local state with a specific ID.
-    ///
-    /// Call this after receiving the welcome message to populate segments
-    /// with server-assigned IDs.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - The segment ID already exists
-    /// - A factory references a power node that doesn't exist
+    /// Use this in offline mode for setup. In networked mode, use the
+    /// `ReceiveWelcome` + `LoadSegment` protocol instead.
     pub fn add_segment(&mut self, id: SegmentId, segment: Segment) -> Result<(), AddSegmentError> {
         self.world.insert_segment(id, segment)
     }
 
-    /// Adds a power network to the client's local state with a specific ID.
+    /// Directly adds a power network to the client's world.
+    ///
+    /// Use this in offline mode for setup.
     pub fn add_power_network(&mut self, id: PowerNetworkId, network: PowerNetwork) {
         self.world
             .insert_power_network(id, network)
             .expect("duplicate power network ID");
     }
 
-    /// Connects to the server.
-    ///
-    /// Returns the welcome message containing assigned segments.
-    /// Only available in remote client mode.
-    pub async fn connect(&mut self) -> Result<ServerWelcome, ClientError> {
-        let network = self.network.as_mut().ok_or(ClientError::NotConnected)?;
-        let welcome = network.connect().await?;
-        Ok(welcome)
+    /// Returns an Arc to a local segment for locking.
+    pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
+        self.world.segment(id)
     }
 
-    /// Waits for the next tick from the server.
-    ///
-    /// Returns the tick data needed for local simulation.
-    /// This blocks until the server sends the next tick.
-    /// Only available in remote client mode.
-    pub async fn wait_for_tick(&mut self) -> Result<TickData, ClientError> {
-        let network = self.network.as_mut().ok_or(ClientError::NotConnected)?;
-        network.wait_for_tick().await
+    // === Render Cache Access ===
+
+    /// Returns a reference to the belt cache for a segment.
+    pub fn belt_cache(&self, segment: SegmentId) -> Option<&LocalBeltCache> {
+        self.services.belt_cache(segment)
     }
 
-    /// Runs one tick in offline mode.
-    ///
-    /// Use this for single-player/offline gameplay. Synthesizes TickData internally.
-    /// For networked mode, use the `run_tick()`/`wait_for_tick()` protocol instead.
-    ///
-    /// Belt and factory caches are automatically synced for woken entities.
-    pub fn tick(&mut self) -> HashMap<SegmentId, WokenEntities> {
-        let tick_data = TickData {
-            tick: self.world.current_tick(),
-            incoming_flights: vec![],
-        };
-        self.run_tick(&tick_data).unwrap_or_default()
+    /// Returns a mutable reference to the belt cache for a segment.
+    pub fn belt_cache_mut(&mut self, segment: SegmentId) -> Option<&mut LocalBeltCache> {
+        self.services.belt_cache_mut(segment)
     }
 
-    /// Runs local simulation for one tick with server-provided tick data.
-    ///
-    /// Advances all segments via `world.run()` and returns woken entities for cache sync.
-    /// Use this in networked mode after receiving tick data from `wait_for_tick()`.
-    ///
-    /// Belt and factory caches are automatically synced for woken entities.
-    pub fn run_tick(
+    /// Returns a reference to the factory cache for a segment.
+    pub fn factory_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.services.factory_cache(segment)
+    }
+
+    /// Returns a mutable reference to the factory cache for a segment.
+    pub fn factory_cache_mut(
         &mut self,
-        tick_data: &TickData,
-    ) -> Result<HashMap<SegmentId, WokenEntities>, ClientError> {
+        segment: SegmentId,
+    ) -> Option<&mut EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.services.factory_cache_mut(segment)
+    }
+
+    /// Sets the factories to observe for a segment (replaces current set).
+    pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
+        self.services.set_observed_factories(segment, ids);
+    }
+
+    /// Adds a factory to the observation set.
+    pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
+        self.services.observe_factory(segment, id);
+    }
+
+    /// Removes a factory from the observation set.
+    pub fn unobserve_factory(&mut self, segment: SegmentId, id: FactoryId) {
+        self.services.unobserve_factory(segment, id);
+    }
+
+    /// Returns observed factory IDs for a segment.
+    pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
+        self.services.observed_factories(segment)
+    }
+
+    /// Cleans up stale entries from the factory cache.
+    pub fn cleanup_factory_cache(&mut self, segment: SegmentId) {
+        self.services.cleanup_factory_cache(segment);
+    }
+
+    // === Private Implementation ===
+
+    fn handle_welcome(&mut self, assigned_segments: Vec<SegmentId>) -> Vec<ClientOutput> {
+        self.pending_segments = assigned_segments;
+        self.state = ClientState::LoadingSegments {
+            loaded: 0,
+            total: self.pending_segments.len(),
+        };
+
+        info!(
+            "Received welcome with {} segments",
+            self.pending_segments.len()
+        );
+
+        // Request first segment (or go directly to Ready if none)
+        if let Some(&segment_id) = self.pending_segments.first() {
+            vec![ClientOutput::NeedSegment { segment_id }]
+        } else {
+            self.state = ClientState::Running;
+            vec![ClientOutput::Ready]
+        }
+    }
+
+    fn handle_load_segment(
+        &mut self,
+        segment_id: SegmentId,
+        segment: Segment,
+    ) -> Vec<ClientOutput> {
+        // Add segment to world
+        if let Err(e) = self.world.insert_segment(segment_id, segment) {
+            tracing::error!("Failed to load segment {:?}: {:?}", segment_id, e);
+            return vec![];
+        }
+
+        // Remove from pending
+        self.pending_segments.retain(|&id| id != segment_id);
+
+        // Update state
+        if let ClientState::LoadingSegments { loaded, total } = &mut self.state {
+            *loaded += 1;
+            info!("Loaded segment {:?} ({}/{})", segment_id, *loaded, *total);
+        }
+
+        // Request next or transition to Running
+        if let Some(&next_segment) = self.pending_segments.first() {
+            vec![ClientOutput::NeedSegment {
+                segment_id: next_segment,
+            }]
+        } else {
+            self.state = ClientState::Running;
+            vec![ClientOutput::Ready]
+        }
+    }
+
+    fn handle_tick(
+        &mut self,
+        _tick: Ticks,
+        incoming_flights: Vec<DroneFlightSchedule>,
+    ) -> Vec<ClientOutput> {
+        if !matches!(self.state, ClientState::Running) {
+            return vec![];
+        }
+
+        let mut outputs = self.execute_tick(&incoming_flights);
+
+        // In networked mode, also send ack
+        outputs.push(ClientOutput::SendTickAck {
+            tick: self.current_tick(),
+        });
+
+        outputs
+    }
+
+    fn execute_tick(&mut self, incoming_flights: &[DroneFlightSchedule]) -> Vec<ClientOutput> {
         // TODO: Apply incoming drone flights to local segments
-        let _ = &tick_data.incoming_flights;
+        let _ = incoming_flights;
 
         // Run the full world simulation
-        let world_run_span = tracing::info_span!("world_run", tick = tick_data.tick).entered();
+        let world_run_span =
+            tracing::info_span!("world_run", tick = self.world.current_tick()).entered();
         let all_woken = self.world.run();
         world_run_span.exit();
 
@@ -277,125 +443,26 @@ impl Client {
         }
         sync_woken_span.exit();
 
-        Ok(all_woken)
+        let tick = self.current_tick();
+        vec![ClientOutput::TickCompleted {
+            tick,
+            woken: all_woken,
+        }]
     }
 
-    /// Sends tick acknowledgment to the server.
-    /// Only available in remote client mode.
-    pub async fn send_tick_ack(&mut self) -> Result<(), ClientError> {
-        let network = self.network.as_mut().ok_or(ClientError::NotConnected)?;
-        let tick = self.world.current_tick();
-        network.send_tick_ack(tick).await
-    }
-
-    /// Returns a reference to the belt cache for a segment.
-    ///
-    /// Use this for per-frame position queries with cheap interpolation.
-    pub fn belt_cache(&self, segment: SegmentId) -> Option<&LocalBeltCache> {
-        self.services.belt_cache(segment)
-    }
-
-    /// Returns a mutable reference to the belt cache for a segment.
-    pub fn belt_cache_mut(&mut self, segment: SegmentId) -> Option<&mut LocalBeltCache> {
-        self.services.belt_cache_mut(segment)
-    }
-
-    // === Factory Cache APIs ===
-
-    /// Returns a reference to the factory cache for a segment.
-    ///
-    /// Use this to query cached factory states with [`RenderTick`] for interpolation.
-    pub fn factory_cache(
-        &self,
-        segment: SegmentId,
-    ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
-        self.services.factory_cache(segment)
-    }
-
-    /// Returns a mutable reference to the factory cache for a segment.
-    pub fn factory_cache_mut(
-        &mut self,
-        segment: SegmentId,
-    ) -> Option<&mut EntityCache<FactoryId, FactoryCacheEntry>> {
-        self.services.factory_cache_mut(segment)
-    }
-
-    /// Sets the factories to observe for a segment (replaces current set).
-    ///
-    /// Use this after camera frustum culling to set which factories are visible.
-    /// Factories will be synced automatically when they wake.
-    pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
-        self.services.set_observed_factories(segment, ids);
-    }
-
-    /// Adds a factory to the observation set.
-    pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
-        self.services.observe_factory(segment, id);
-    }
-
-    /// Removes a factory from the observation set.
-    pub fn unobserve_factory(&mut self, segment: SegmentId, id: FactoryId) {
-        self.services.unobserve_factory(segment, id);
-    }
-
-    /// Returns observed factory IDs for a segment.
-    pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
-        self.services.observed_factories(segment)
-    }
-
-    /// Cleans up stale entries from the factory cache.
-    ///
-    /// Call periodically (not every frame) to free memory.
-    pub fn cleanup_factory_cache(&mut self, segment: SegmentId) {
-        self.services.cleanup_factory_cache(segment);
-    }
-
-    /// Builds the power satisfaction array from the world's power networks.
     fn build_power_satisfactions(&self) -> Vec<u64> {
-        // Use World's power_satisfaction method for each network ID
-        // This handles sparse network IDs correctly
         let max_network_id = self.world.power_network_count();
         (0..max_network_id)
             .map(|i| self.world.power_satisfaction(PowerNetworkId(i)))
             .collect()
     }
+}
 
-    /// Disconnects from the server.
-    pub fn disconnect(&mut self) {
-        if let Some(network) = self.network.as_mut() {
-            network.disconnect();
-        }
+impl Default for ClientSubsystem {
+    fn default() -> Self {
+        Self::new()
     }
 }
-
-/// Client error types.
-#[derive(Debug)]
-pub enum ClientError {
-    /// Connection error.
-    Connection(String),
-    /// Not connected to server.
-    NotConnected,
-    /// Protocol error.
-    Protocol(String),
-    /// Serialization error.
-    Serialization(String),
-    /// TLS error.
-    Tls(String),
-}
-
-impl std::fmt::Display for ClientError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Connection(e) => write!(f, "connection error: {}", e),
-            Self::NotConnected => write!(f, "not connected to server"),
-            Self::Protocol(e) => write!(f, "protocol error: {}", e),
-            Self::Serialization(e) => write!(f, "serialization error: {}", e),
-            Self::Tls(e) => write!(f, "TLS error: {}", e),
-        }
-    }
-}
-
-impl std::error::Error for ClientError {}
 
 #[cfg(test)]
 mod tests {
@@ -417,56 +484,168 @@ mod tests {
     }
 
     #[test]
-    fn client_creation() {
-        let client = Client::new(ClientSettings::default());
-
-        assert_eq!(client.state(), ConnectionState::Disconnected);
+    fn new_client_starts_in_awaiting_welcome() {
+        let client = ClientSubsystem::new();
+        assert_eq!(client.state(), ClientState::AwaitingWelcome);
         assert_eq!(client.current_tick(), 0);
     }
 
     #[test]
-    fn client_settings_default() {
-        let settings = ClientSettings::default();
-
-        assert_eq!(settings.home_segment, SegmentId::new(0, 0));
-        assert!(settings.skip_cert_verification);
+    fn offline_client_starts_in_running() {
+        let client = ClientSubsystem::new_offline();
+        assert_eq!(client.state(), ClientState::Running);
+        assert_eq!(client.current_tick(), 0);
     }
 
     #[test]
-    fn tick_data_creation() {
-        let tick_data = TickData {
-            tick: 100,
+    fn receive_welcome_transitions_to_loading() {
+        let mut client = ClientSubsystem::new();
+
+        let outputs = client.process(ClientInput::ReceiveWelcome {
+            assigned_segments: vec![SegmentId::new(0, 0), SegmentId::new(1, 0)],
+            initial_tick: 0,
+        });
+
+        assert_eq!(
+            client.state(),
+            ClientState::LoadingSegments {
+                loaded: 0,
+                total: 2
+            }
+        );
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(
+            outputs[0],
+            ClientOutput::NeedSegment {
+                segment_id: SegmentId { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn receive_welcome_with_no_segments_transitions_to_running() {
+        let mut client = ClientSubsystem::new();
+
+        let outputs = client.process(ClientInput::ReceiveWelcome {
+            assigned_segments: vec![],
+            initial_tick: 0,
+        });
+
+        assert_eq!(client.state(), ClientState::Running);
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(outputs[0], ClientOutput::Ready));
+    }
+
+    #[test]
+    fn load_segment_updates_state() {
+        let mut client = ClientSubsystem::new();
+
+        client.process(ClientInput::ReceiveWelcome {
+            assigned_segments: vec![SegmentId::new(0, 0)],
+            initial_tick: 0,
+        });
+
+        let outputs = client.process(ClientInput::LoadSegment {
+            segment_id: SegmentId::new(0, 0),
+            segment: Box::new(empty_segment()),
+        });
+
+        assert_eq!(client.state(), ClientState::Running);
+        assert!(outputs.iter().any(|o| matches!(o, ClientOutput::Ready)));
+        assert_eq!(client.world().segment_count(), 1);
+    }
+
+    #[test]
+    fn receive_tick_produces_ack_and_completed() {
+        let mut client = ClientSubsystem::new_offline();
+        client
+            .add_segment(SegmentId::new(0, 0), empty_segment())
+            .unwrap();
+
+        // Switch to networked-style tick handling
+        let mut networked_client = ClientSubsystem::new();
+        networked_client.process(ClientInput::ReceiveWelcome {
+            assigned_segments: vec![SegmentId::new(0, 0)],
+            initial_tick: 0,
+        });
+        networked_client.process(ClientInput::LoadSegment {
+            segment_id: SegmentId::new(0, 0),
+            segment: Box::new(empty_segment()),
+        });
+
+        let outputs = networked_client.process(ClientInput::ReceiveTick {
+            tick: 0,
             incoming_flights: vec![],
-        };
+        });
 
-        assert_eq!(tick_data.tick, 100);
-        assert!(tick_data.incoming_flights.is_empty());
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, ClientOutput::SendTickAck { .. }))
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, ClientOutput::TickCompleted { .. }))
+        );
     }
 
     #[test]
-    fn offline_client_creation() {
-        let client = Client::new_offline();
-        assert_eq!(client.current_tick(), 0);
+    fn offline_tick_only_produces_completed() {
+        let mut client = ClientSubsystem::new_offline();
+        client
+            .add_segment(SegmentId::new(0, 0), empty_segment())
+            .unwrap();
+
+        let outputs = client.tick();
+
+        // Should have TickCompleted but NOT SendTickAck (no server)
+        assert!(
+            outputs
+                .iter()
+                .any(|o| matches!(o, ClientOutput::TickCompleted { .. }))
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, ClientOutput::SendTickAck { .. }))
+        );
     }
 
     #[test]
-    fn offline_client_add_segment_and_tick() {
-        let mut client = Client::new_offline();
-        let segment = empty_segment();
-        let segment_id = SegmentId::new(0, 0);
+    fn disconnected_input_changes_state() {
+        let mut client = ClientSubsystem::new();
 
-        client.add_segment(segment_id, segment).unwrap();
+        client.process(ClientInput::Disconnected);
 
-        // Run a tick
-        let woken = client.tick();
-        assert_eq!(woken.len(), 1);
-        assert!(woken.contains_key(&segment_id));
+        assert_eq!(client.state(), ClientState::Disconnected);
     }
 
     #[test]
-    fn offline_client_services_accessible() {
-        let client = Client::new_offline();
+    fn tick_does_nothing_before_running() {
+        let mut client = ClientSubsystem::new();
+
+        // Still in AwaitingWelcome
+        let outputs = client.tick();
+        assert!(outputs.is_empty());
+    }
+
+    #[test]
+    fn services_accessible() {
+        let client = ClientSubsystem::new_offline();
         assert_eq!(client.services().belt_cache_count(), 0);
         assert_eq!(client.services().factory_cache_count(), 0);
+    }
+
+    #[test]
+    fn world_mutable_access() {
+        let mut client = ClientSubsystem::new_offline();
+
+        client
+            .world_mut()
+            .insert_segment(SegmentId::new(0, 0), empty_segment())
+            .unwrap();
+
+        assert_eq!(client.world().segment_count(), 1);
     }
 }

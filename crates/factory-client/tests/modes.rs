@@ -1,11 +1,23 @@
 //! Integration tests for offline client mode.
 
-use factory_client::{Client, RenderTick};
+use factory_client::{ClientOutput, ClientSubsystem, RenderTick};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::{BeltId, ITEM_SIZE, SegmentId};
+
+/// Extract the woken entities map from ClientOutput::TickCompleted.
+fn extract_woken(
+    outputs: Vec<ClientOutput>,
+) -> std::collections::HashMap<SegmentId, factory_core::world::segment::WokenEntities> {
+    for output in outputs {
+        if let ClientOutput::TickCompleted { woken, .. } = output {
+            return woken;
+        }
+    }
+    std::collections::HashMap::new()
+}
 
 /// Creates an empty segment for testing.
 fn empty_segment() -> Segment {
@@ -21,7 +33,7 @@ fn empty_segment() -> Segment {
 
 #[test]
 fn offline_client_runs_ticks() {
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
 
     // Add a segment
     client
@@ -30,14 +42,15 @@ fn offline_client_runs_ticks() {
 
     // Run 100 ticks without any networking
     for i in 0..100 {
-        let woken = client.tick();
+        let outputs = client.tick();
+        let woken = extract_woken(outputs);
 
         // Should have one segment's woken entities
         assert_eq!(woken.len(), 1);
         assert!(woken.contains_key(&SegmentId::new(0, 0)));
 
         // Verify tick progression via segment
-        let segment = client.segment(SegmentId::new(0, 0)).unwrap();
+        let segment = client.world().segment(SegmentId::new(0, 0)).unwrap();
         let segment_lock = segment.lock().unwrap();
         assert_eq!(segment_lock.current_tick(), i + 1);
     }
@@ -45,7 +58,7 @@ fn offline_client_runs_ticks() {
 
 #[test]
 fn offline_client_multiple_segments() {
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
 
     // Add multiple segments
     client
@@ -61,7 +74,8 @@ fn offline_client_multiple_segments() {
     assert_eq!(client.world().segment_count(), 3);
 
     // Run a tick
-    let woken = client.tick();
+    let outputs = client.tick();
+    let woken = extract_woken(outputs);
 
     // Should have woken entities for all segments
     assert_eq!(woken.len(), 3);
@@ -69,7 +83,7 @@ fn offline_client_multiple_segments() {
 
 #[test]
 fn offline_client_services_integration() {
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
 
     // Add a segment
     let segment_id = SegmentId::new(42, 0);
@@ -95,7 +109,7 @@ fn offline_client_services_integration() {
 
 #[test]
 fn offline_client_world_access() {
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
 
     // Add segment via client
     client
@@ -156,14 +170,14 @@ fn belt_observation_sees_items_moving() {
     assert_eq!(segment.belts().len(), 1, "should have 1 belt");
     assert_eq!(segment.storages().len(), 1, "should have 1 storage");
 
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.add_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 
     // Helper to get current belt display (interpolated cache state)
-    let get_display = |client: &mut Client, tick: u64| -> String {
+    let get_display = |client: &mut ClientSubsystem, tick: u64| -> String {
         let belt_cache = client.services_mut().belt_cache_mut(segment_id).unwrap();
         let state = belt_cache.get_mut(belt_id).unwrap();
         state.distances(RenderTick::at_tick(tick));
@@ -240,7 +254,7 @@ fn belt_observation_sees_items_moving() {
 
     // Verify storage received first item (second still on belt at slot 1)
     let storage_count = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
@@ -258,7 +272,7 @@ fn belt_observation_sees_items_moving() {
 
     // Verify more items delivered
     let final_storage_count = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
@@ -300,7 +314,7 @@ fn belt_observation_shows_backup_when_full() {
         )
         .build();
 
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.add_segment(segment_id, segment).unwrap();
 
@@ -316,7 +330,7 @@ fn belt_observation_shows_backup_when_full() {
 
     // Verify storage filled up
     let storage_count = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -324,7 +338,7 @@ fn belt_observation_shows_backup_when_full() {
 
     // Check belt directly for backup
     let (belt_item_count, empty_space_front) = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         let belt = &segment.belts()[0];
         (belt.item_count(), belt.empty_space_front())
@@ -445,7 +459,7 @@ fn factory_stalls_when_belt_backed_up() {
         )
         .build();
 
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.add_segment(segment_id, segment).unwrap();
 
@@ -460,7 +474,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Verify storage is full
     let storage_count = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -468,7 +482,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Verify belt is backed up (has item at front)
     let (belt_item_count, belt_backed_up) = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         let belt = &segment.belts()[0];
         (belt.item_count(), belt.empty_space_front() == 0)
@@ -535,7 +549,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Re-check counts
     let final_storage_count = {
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -829,7 +843,7 @@ fn slow_belt_backup_maintains_invariants() {
         .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(BELT_LENGTH, BELT_SPEED))
         .build();
 
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.add_segment(segment_id, segment).unwrap();
 
@@ -839,7 +853,7 @@ fn slow_belt_backup_maintains_invariants() {
         client.tick();
 
         // Access the segment and check belt invariants after each tick
-        let segment_arc = client.segment(segment_id).unwrap();
+        let segment_arc = client.world().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
 
         for belt in segment.belts() {

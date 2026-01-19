@@ -239,11 +239,13 @@ impl World {
 ### Client Data Flow
 
 **Per-tick flow:**
-1. Receive `ServerTick` with power satisfaction + drone flights
-2. Apply external data to local segments
+1. Receive `ServerTick` with drone flights (power computed locally)
+2. Apply external data (incoming drone flights) to local segments
 3. Run `segment.run()` for each assigned segment
 4. Send `ClientTickAck`
 5. Game engine queries `StateQuery` for rendering
+
+**Note:** Power satisfactions are NOT sent over the network. Segment assignment is "closed under power network unions" - all segments sharing a power network are assigned to the same client, so clients compute power locally.
 
 **Mutation flow:**
 1. Game engine calls `client.request_mutation(segment, ops)`
@@ -334,7 +336,6 @@ For cross-segment edges, only the server simulates the edge:
 
 pub struct ServerTick {
     pub tick: Ticks,
-    pub shared_power_satisfactions: Vec<(PowerNetworkId, u64)>,
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
 
     // Cross-segment edge item arrivals
@@ -343,6 +344,9 @@ pub struct ServerTick {
     // Game-layer state delta (opaque to core)
     // Contains: power pole updates, decoration changes, player state, etc.
     pub game_state_delta: Vec<u8>,
+
+    // Note: Power satisfactions are NOT included - computed locally by each client.
+    // Segment assignment is closed under power network unions.
 }
 
 pub struct EdgeArrival {
@@ -693,10 +697,10 @@ pub struct ServerWelcome {
 // Per-tick sync (sent before clients run their tick)
 pub struct ServerTick {
     pub tick: Ticks,
-    pub shared_power_satisfactions: Vec<(PowerNetworkId, u64)>,
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
     pub edge_arrivals: Vec<EdgeArrival>,
     pub game_state_delta: Vec<u8>,                      // Game-layer per-tick updates
+    // Note: No power satisfactions - computed locally (segments closed under power networks)
 }
 
 // Mutation success (broadcast to all observers)
@@ -737,7 +741,7 @@ Client A                        Server                        Client B
    ├──────────────── TICK LOOP ───┼──────────────────────────────┤
    │                              │                              │
    │◄── ServerTick ───────────────│─── ServerTick ──────────────►│
-   │    (power, drones, edges,    │    (power, drones, edges,    │
+   │    (drones, edges,           │    (drones, edges,           │
    │     game_state_delta)        │     game_state_delta)        │
    │                              │                              │
    │    [run local simulation]    │                              │    [run local simulation]

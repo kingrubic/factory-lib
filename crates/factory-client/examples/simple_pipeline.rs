@@ -10,7 +10,7 @@
 
 use std::time::{Duration, Instant};
 
-use factory_client::{Client, RenderTick};
+use factory_client::{ClientSubsystem, RenderTick};
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::SegmentId;
@@ -80,7 +80,7 @@ fn main() {
     let segment = build_segment();
     let segment_id = SegmentId::new(0, 0);
 
-    let mut client = Client::new_offline();
+    let mut client = ClientSubsystem::new_offline();
     client.add_segment(segment_id, segment).unwrap();
 
     // Timing configuration
@@ -146,8 +146,8 @@ fn main() {
 }
 
 /// Prints statistics about the current state of the pipeline.
-fn print_stats(client: &Client, segment_id: SegmentId, tick: u64) {
-    let segment_arc = client.segment(segment_id).unwrap();
+fn print_stats(client: &ClientSubsystem, segment_id: SegmentId, tick: u64) {
+    let segment_arc = client.world().segment(segment_id).unwrap();
     let segment = segment_arc.lock().unwrap();
 
     // Count items on belts and show per-belt details
