@@ -90,7 +90,7 @@ impl PowerNetwork {
             fuel_generators: HashMap::new(),
             total_constant_production: 0,
             total_consumption: 0,
-            current_satisfaction: POWER_SCALE, // 100% when no consumption
+            current_satisfaction: 0, // 0% when empty (no production, no consumption)
             previous_satisfaction: 0, // Start at 0 so first generation triggers wake broadcast
             power_delivered: 0,
             last_delivery_tick: 0,
@@ -310,12 +310,17 @@ impl PowerNetwork {
 
         self.previous_satisfaction = self.current_satisfaction;
 
-        if self.total_consumption == 0 {
-            self.current_satisfaction = POWER_SCALE; // 100% if no consumption
+        // Total production = constant generators + online fuel generators
+        let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
+        let total_prod = self.total_constant_production + online_fuel;
+
+        if total_prod == 0 && self.total_consumption == 0 {
+            // Empty network (no generators, no consumers) = 0% satisfaction
+            self.current_satisfaction = 0;
+        } else if self.total_consumption == 0 {
+            // Has production but no consumption = 100% satisfaction
+            self.current_satisfaction = POWER_SCALE;
         } else {
-            // Total production = constant generators + online fuel generators
-            let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
-            let total_prod = self.total_constant_production + online_fuel;
             // satisfaction = (production << 10) / consumption, clamped to 1024
             self.current_satisfaction =
                 ((total_prod << POWER_SHIFT) / self.total_consumption).min(POWER_SCALE);
@@ -356,12 +361,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_network_has_full_satisfaction() {
+    fn empty_network_has_zero_satisfaction() {
         let mut network = PowerNetwork::new();
         network.update(10);
-        // No consumption = 100% satisfaction
-        assert_eq!(network.satisfaction(), POWER_SCALE);
+        // No production, no consumption = 0% satisfaction (empty infrastructure)
+        assert_eq!(network.satisfaction(), 0);
         assert_eq!(network.total_production(), 0);
+    }
+
+    #[test]
+    fn production_only_network_has_full_satisfaction() {
+        let mut network = PowerNetwork::new();
+        network.add_constant_generator(100);
+        network.update(1);
+        assert_eq!(network.total_production(), 100);
+        // Has production but no consumers = 100% satisfaction
+        assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
     #[test]
@@ -370,7 +385,7 @@ mod tests {
         network.add_constant_generator(100);
         network.update(1);
         assert_eq!(network.total_production(), 100);
-        // Still 100% - no consumers registered
+        // Has production, no consumers = 100% satisfaction
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -454,6 +469,10 @@ mod tests {
         network.add_constant_generator(100);
         network.register_consumer(100);
 
+        // Initialize satisfaction at tick 0 (network starts at 0% until first update)
+        network.update(0);
+        assert_eq!(network.satisfaction(), POWER_SCALE); // 100% with 100 prod / 100 cons
+
         // Update for 10 ticks at 100% satisfaction
         for tick in 1..=10 {
             network.update(tick);
@@ -469,6 +488,10 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_constant_generator(100);
         network.register_consumer(100);
+
+        // Initialize satisfaction at tick 0 (network starts at 0% until first update)
+        network.update(0);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Update for 5 ticks at 100% (ticks 1-5)
         for tick in 1..=5 {

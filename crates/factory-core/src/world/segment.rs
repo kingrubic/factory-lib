@@ -988,6 +988,8 @@ impl Segment {
     /// A factory requires power only if `energy_per_tick > 0` AND it has a `network_id`.
     /// Fuel generators (energy_per_tick = 0, but with network_id to report power output)
     /// run at full speed regardless of network satisfaction.
+    ///
+    /// Returns 0 if the factory's network doesn't exist (invalid state).
     pub fn factory_satisfaction(&self, factory_id: FactoryId) -> u64 {
         use crate::power::POWER_SCALE;
 
@@ -999,7 +1001,7 @@ impl Segment {
                 .network_satisfactions
                 .get(network_id.0)
                 .copied()
-                .unwrap_or(POWER_SCALE);
+                .unwrap_or(0); // Non-existent network = 0% satisfaction
         }
         POWER_SCALE // No power requirement = 100% satisfied
     }

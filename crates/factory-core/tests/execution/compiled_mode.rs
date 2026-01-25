@@ -130,7 +130,8 @@ fn decompile_on_no_power() {
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
-    // Use a simple source factory that can compile
+    // Create a segment with a powered factory (one that consumes power).
+    // We need: source (generator) -> sink (consumer) to test power-dependent behavior.
     let segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
         .factory(
@@ -138,14 +139,32 @@ fn decompile_on_no_power() {
                 .with_power_node(0, power_node_id)
                 .with_power_output(GENERATOR_POWER_OUTPUT),
         )
-        .storage(1000)
-        .connect_factory_to_storage(0, 0)
+        .factory(
+            FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+        )
+        .connect_factories(0, 0, 1, 0)
         .build();
 
     // Add segment to world to trigger auto-attach (sets network_id on factory configs)
     world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
     let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
+
+    let network_arc = world
+        .power_network(network_id)
+        .expect("network should exist");
+
+    // Initialize network (needed since empty networks start at 0%)
+    network_arc.write().unwrap().update(0);
+
+    // Run some ticks to prime (let items flow through)
+    for _ in 0..20 {
+        segment.set_network_satisfactions(&[1024]);
+        let network_guard = network_arc.read().unwrap();
+        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.run(&[network_ref]);
+    }
 
     // Compile the segment
     let result = segment.compile();
@@ -155,9 +174,6 @@ fn decompile_on_no_power() {
     // Run one tick with full power
     segment.set_network_satisfactions(&[1024]);
     {
-        let network_arc = world
-            .power_network(network_id)
-            .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
@@ -167,9 +183,6 @@ fn decompile_on_no_power() {
     // Run a tick with zero power - should decompile
     segment.set_network_satisfactions(&[0]); // No power
     {
-        let network_arc = world
-            .power_network(network_id)
-            .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
@@ -329,9 +342,13 @@ fn factory_classification() {
         .power_network(network_id)
         .expect("network should exist");
 
+    // Initialize network satisfaction (needed since empty networks start at 0%)
+    network_arc.write().unwrap().update(0);
+
     // Run to prime (let some products flow through)
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
+
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);

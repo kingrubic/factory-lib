@@ -1943,14 +1943,16 @@ impl FactoryArrays {
             if needs_fast_forward && is_mid_cycle {
                 if let Some(config) = self.configs.get(idx)
                     && let Some(network_id) = config.network_id
+                    && config.energy_per_tick > 0
                 {
-                    // Powered factory - group by network for SIMD power accounting
+                    // Powered factory (consumes power) - group by network for SIMD power accounting
                     self.network_groups_cache
                         .entry(network_id.0)
                         .or_default()
                         .push(i);
                 } else {
-                    // Power-independent factory - runs at 100% satisfaction
+                    // Power-independent factory (doesn't consume power) - runs at 100% satisfaction
+                    // This includes pure generators with network_id but energy_per_tick = 0
                     power_independent.push(i);
                 }
             }

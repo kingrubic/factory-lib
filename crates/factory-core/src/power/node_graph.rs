@@ -18,6 +18,9 @@ pub enum PowerNodeError {
     NotConnected,
     EntityNotFound,
     EntityAlreadyAttached,
+    /// Entity doesn't require power (energy_per_tick = 0).
+    /// Factories with no power requirements should not be attached to power nodes.
+    PowerNotRequired,
 }
 
 /// Result of connecting two power nodes.

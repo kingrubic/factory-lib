@@ -208,8 +208,23 @@ impl World {
             let factory_id = FactoryId::new(i as u32, 0);
             if let Some(config) = segment.factory_arrays().config(factory_id) {
                 // If factory uses power_node_id, collect for attachment
+                // Only attach if factory participates in power (consumes or produces)
                 if let Some(node_id) = config.power_node_id {
-                    to_attach.push((i, node_id, config.energy_per_tick));
+                    let participates =
+                        config.energy_per_tick > 0 || config.power_output_per_tick.is_some();
+                    debug_assert!(
+                        participates,
+                        "Factory {} has power_node_id but doesn't consume or produce power",
+                        i
+                    );
+                    if participates {
+                        to_attach.push((
+                            i,
+                            node_id,
+                            config.energy_per_tick,
+                            config.power_output_per_tick,
+                        ));
+                    }
                 }
                 // If factory uses network_id directly (legacy path), register as consumer
                 else if config.energy_per_tick > 0
@@ -230,11 +245,11 @@ impl World {
             }
         }
 
-        // For factories using power_node_id:
+        // For factories using power_node_id (that participate in power network):
         // 1. Set network_id directly on segment (before inserting, while we have mutable access)
-        // 2. Register as power consumers
+        // 2. Register as power consumers (if consuming power)
         // 3. Verify power nodes exist
-        for (idx, node_id, energy_per_tick) in &to_attach {
+        for (idx, node_id, energy_per_tick, _power_output) in &to_attach {
             // Verify power node exists
             let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
                 return Err(AddSegmentError::PowerNodeNotFound {
@@ -243,13 +258,13 @@ impl World {
                 });
             };
 
-            // Set network_id directly on segment's factory config
+            // Set network_id for power network participation (consumption or production)
             let factory_id = FactoryId::new(*idx as u32, 0);
             segment
                 .factory_arrays_mut()
                 .set_factory_network(factory_id, Some(network_id));
 
-            // Register as power consumer
+            // Register as power consumer (only if consuming power)
             if *energy_per_tick > 0
                 && let Some(network_arc) = self.power_networks.get(&network_id)
             {
@@ -267,7 +282,7 @@ impl World {
 
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
-        for (idx, node_id, _) in to_attach {
+        for (idx, node_id, _, _) in to_attach {
             let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u32, 0));
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
@@ -367,6 +382,7 @@ impl World {
 
     /// Disconnect two power nodes. May cause network to split.
     /// Automatically updates factory configs if networks split.
+    /// Also transfers power consumption to the new network.
     pub fn disconnect_power_nodes(
         &mut self,
         a: PowerNodeId,
@@ -375,16 +391,43 @@ impl World {
         let result = self.power_node_graph.disconnect_nodes(a, b)?;
 
         // If networks split, sync factories that moved to the new network
+        // and transfer their consumption to the new network
         if result.did_split() {
+            let mut consumption_moving: Power = 0;
+
             // Get all entities that are now on network_b (the new network)
             let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
             for node_id in nodes_in_new_network {
                 let entities = self.power_node_graph.entities_on_node(node_id);
                 for entity in entities {
                     if let PoweredEntityId::Factory(factory_ref) = entity {
+                        // Track consumption for factories moving to new network
+                        if let Some(energy) = self.get_factory_energy_per_tick(factory_ref)
+                            && energy > 0
+                        {
+                            consumption_moving += energy;
+                        }
                         self.sync_factory_network(factory_ref, Some(result.network_b));
                     }
                 }
+            }
+
+            // Transfer consumption from old network (network_a) to new network (network_b)
+            if consumption_moving > 0 {
+                // Remove from old network
+                if let Some(old_net) = self.power_networks.get(&result.network_a) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .unregister_consumer(consumption_moving);
+                }
+                // Add to new network (create it if needed)
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())))
+                    .write()
+                    .unwrap()
+                    .register_consumer(consumption_moving);
             }
         }
 
@@ -394,17 +437,41 @@ impl World {
     /// Attach a powered entity (factory, fuel generator) to a power node.
     /// Entity joins whatever network the node belongs to.
     /// Automatically updates the factory config to reflect the new network.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PowerNotRequired` if the factory neither consumes nor produces power.
+    /// Factories must have `energy_per_tick > 0` or `power_output_per_tick.is_some()`
+    /// to be attached to power nodes.
     pub fn attach_to_power_node(
         &mut self,
         entity: PoweredEntityId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
+        // Validate: factories must participate in power network (consume or produce)
+        // Only reject if we can find the factory AND it doesn't participate.
+        // If factory/segment doesn't exist, allow attachment (for testing/internal use).
+        if let PoweredEntityId::Factory(factory_ref) = entity
+            && self.factory_participates_in_power(factory_ref) == Some(false)
+        {
+            return Err(PowerNodeError::PowerNotRequired);
+        }
+
         self.power_node_graph.attach_entity(entity, node)?;
 
-        // Sync factory config to the node's network
+        // Sync factory config to the node's network and register as consumer
         if let PoweredEntityId::Factory(factory_ref) = entity {
-            let network = self.power_node_graph.network_for_node(node);
-            self.sync_factory_network(factory_ref, network);
+            let network_id = self.power_node_graph.network_for_node(node);
+            self.sync_factory_network(factory_ref, network_id);
+
+            // Register as power consumer
+            if let (Some(network_id), Some(energy)) =
+                (network_id, self.get_factory_energy_per_tick(factory_ref))
+                && energy > 0
+                && let Some(network_arc) = self.power_networks.get(&network_id)
+            {
+                network_arc.write().unwrap().register_consumer(energy);
+            }
         }
 
         Ok(())
@@ -413,10 +480,23 @@ impl World {
     /// Detach entity from power. Entity becomes unpowered.
     /// Automatically updates the factory config to remove network assignment.
     pub fn detach_from_power(&mut self, entity: PoweredEntityId) -> Result<(), PowerNodeError> {
+        // Get current network BEFORE detaching (for unregistering consumer)
+        let current_network = self.power_node_graph.network_for_entity(entity);
+
         self.power_node_graph.detach_entity(entity)?;
 
-        // Sync factory config to unpowered
+        // Sync factory config to unpowered and unregister consumer
         if let PoweredEntityId::Factory(factory_ref) = entity {
+            // Unregister as power consumer
+            if let (Some(network_id), Some(energy)) = (
+                current_network,
+                self.get_factory_energy_per_tick(factory_ref),
+            ) && energy > 0
+                && let Some(network_arc) = self.power_networks.get(&network_id)
+            {
+                network_arc.write().unwrap().unregister_consumer(energy);
+            }
+
             self.sync_factory_network(factory_ref, None);
         }
 
@@ -447,7 +527,30 @@ impl World {
 
     /// Sync factory network assignments after a network merge.
     /// Updates all factories on old_network to point to new_network.
+    /// Also transfers power consumption from old network to new network.
     fn sync_network_merge(&mut self, old_network: PowerNetworkId, new_network: PowerNetworkId) {
+        // Transfer consumption from old network to new network
+        let old_consumption = self
+            .power_networks
+            .get(&old_network)
+            .map(|n| n.read().unwrap().total_consumption())
+            .unwrap_or(0);
+
+        if old_consumption > 0 {
+            // Add consumption to new network
+            if let Some(new_net) = self.power_networks.get(&new_network) {
+                new_net.write().unwrap().register_consumer(old_consumption);
+            }
+            // Remove consumption from old network
+            if let Some(old_net) = self.power_networks.get(&old_network) {
+                old_net
+                    .write()
+                    .unwrap()
+                    .unregister_consumer(old_consumption);
+            }
+        }
+
+        // Remap factory configs
         for segment in self.segments.values() {
             let mut seg = segment.lock().unwrap();
             seg.factory_arrays_mut()
@@ -468,6 +571,30 @@ impl World {
         }
     }
 
+    /// Returns the energy consumption per tick for a factory.
+    /// Returns None if the segment or factory doesn't exist.
+    fn get_factory_energy_per_tick(&self, factory_ref: FactoryRef) -> Option<Power> {
+        self.segments
+            .get(&factory_ref.segment)?
+            .lock()
+            .ok()?
+            .factory_arrays()
+            .config(factory_ref.local)
+            .map(|c| c.energy_per_tick)
+    }
+
+    /// Returns whether the factory participates in the power network.
+    /// Returns `Some(true)` if factory consumes power (energy_per_tick > 0)
+    /// or produces power (power_output_per_tick.is_some()).
+    /// Returns `Some(false)` if factory doesn't participate.
+    /// Returns `None` if the factory/segment doesn't exist.
+    fn factory_participates_in_power(&self, factory_ref: FactoryRef) -> Option<bool> {
+        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = segment.lock().ok()?;
+        let config = segment.factory_arrays().config(factory_ref.local)?;
+        Some(config.energy_per_tick > 0 || config.power_output_per_tick.is_some())
+    }
+
     /// Returns an iterator over all segment IDs.
     pub fn segment_ids(&self) -> impl Iterator<Item = SegmentId> + '_ {
         self.segment_ids_cache.iter().copied()
@@ -479,11 +606,14 @@ impl World {
     }
 
     /// Returns the satisfaction ratio for a power network (0-1024, where 1024 = 100%).
+    ///
+    /// Returns 0 if the network doesn't exist. Factories without power requirements
+    /// should skip this check entirely (they have no network_id).
     pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
         self.power_networks
             .get(&network_id)
             .map(|n| n.read().unwrap().satisfaction())
-            .unwrap_or(crate::power::POWER_SCALE)
+            .unwrap_or(0)
     }
 
     /// Returns the current power production for a network (constant + online fuel).

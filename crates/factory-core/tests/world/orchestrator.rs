@@ -694,6 +694,8 @@ fn world_power_network_query_methods() {
     let mut network = PowerNetwork::new();
     network.add_constant_generator(100);
     network.add_constant_generator(200);
+    // Initialize satisfaction (networks start at 0% until first update)
+    network.update(0);
     let network_id = world.add_power_network(network);
 
     // Test query methods
@@ -750,6 +752,8 @@ fn network_stats_returns_bundled_statistics() {
     network.add_constant_generator(100);
     network.add_constant_generator(200);
     network.register_consumer(50); // Add consumption
+    // Initialize satisfaction (networks start at 0% until first update)
+    network.update(0);
     let network_id = world.add_power_network(network);
 
     let stats = world
@@ -782,21 +786,25 @@ fn power_node_stats_looks_up_network() {
     // Add a power node (this creates a singleton network)
     let node_id = world.add_power_node();
 
-    // The singleton network starts with 0 production/consumption = 100% satisfaction
+    // The singleton network starts with 0 production/consumption = 0% satisfaction
+    // (empty networks return 0% to distinguish "has power" from "just infrastructure")
     let stats = world
         .power_node_stats(node_id)
         .expect("node should have a network");
 
-    assert_eq!(stats.satisfaction, POWER_SCALE);
-    assert!(stats.is_full_power());
+    assert_eq!(stats.satisfaction, 0);
+    assert!(!stats.is_full_power());
 
     // Add a generator to the node's network
     let network_id = world.network_for_node(node_id).unwrap();
     world.add_constant_generator(network_id, 500);
+    // Run one tick to update satisfaction
+    world.run();
 
     let stats = world.power_node_stats(node_id).unwrap();
     assert_eq!(stats.production, 500);
     assert_eq!(stats.capacity, 500);
+    assert_eq!(stats.satisfaction, POWER_SCALE); // Has production, no consumption = 100%
 }
 
 #[test]

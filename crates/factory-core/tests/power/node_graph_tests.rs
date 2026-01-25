@@ -403,3 +403,211 @@ fn attach_detach_syncs_factory_config() {
         assert_eq!(config.network_id, None);
     }
 }
+
+// === Generator Tests ===
+// Tests for factories that produce power (power_output_per_tick > 0, energy_per_tick = 0)
+
+#[test]
+fn generator_auto_attaches_during_segment_insertion() {
+    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut world = World::new();
+    let power_node_id = world.add_power_node();
+    let network_id = world.network_for_node(power_node_id).unwrap();
+
+    // Create a segment with a generator that has power_node_id set
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(1, 1, 5)
+                .with_power_node(0, power_node_id) // energy_per_tick = 0
+                .with_power_output(1000), // power_output = 1000
+        )
+        .storage(100)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+
+    // Verify generator was attached to network
+    let seg = world.segment(SegmentId::new(0, 0)).unwrap();
+    let seg_lock = seg.lock().unwrap();
+    let config = seg_lock
+        .factory_arrays()
+        .config(FactoryId::new(0, 0))
+        .unwrap();
+    assert_eq!(config.network_id, Some(network_id));
+    assert_eq!(config.power_output_per_tick, Some(1000));
+    assert_eq!(config.energy_per_tick, 0);
+}
+
+#[test]
+fn generator_follows_network_merge() {
+    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut world = World::new();
+
+    // Create two separate power nodes
+    let node_a = world.add_power_node();
+    let node_b = world.add_power_node();
+
+    let network_a = world.network_for_node(node_a).unwrap();
+    let network_b = world.network_for_node(node_b).unwrap();
+    assert_ne!(network_a, network_b);
+
+    // Create segment with generator on node_a
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(1, 1, 5)
+                .with_power_node(0, node_a)
+                .with_power_output(1000),
+        )
+        .storage(100)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+
+    // Verify initial network
+    {
+        let seg = world.segment(SegmentId::new(0, 0)).unwrap();
+        let seg_lock = seg.lock().unwrap();
+        let config = seg_lock
+            .factory_arrays()
+            .config(FactoryId::new(0, 0))
+            .unwrap();
+        assert_eq!(config.network_id, Some(network_a));
+    }
+
+    // Merge networks
+    let result = world.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Verify generator's network_id was updated
+    {
+        let seg = world.segment(SegmentId::new(0, 0)).unwrap();
+        let seg_lock = seg.lock().unwrap();
+        let config = seg_lock
+            .factory_arrays()
+            .config(FactoryId::new(0, 0))
+            .unwrap();
+        assert_eq!(config.network_id, Some(result.resulting_network));
+    }
+}
+
+#[test]
+fn generator_follows_network_split() {
+    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut world = World::new();
+
+    // Create chain: A - B - C
+    let node_a = world.add_power_node();
+    let node_b = world.add_power_node();
+    let node_c = world.add_power_node();
+
+    world.connect_power_nodes(node_a, node_b).unwrap();
+    world.connect_power_nodes(node_b, node_c).unwrap();
+
+    let network_before = world.network_for_node(node_a).unwrap();
+
+    // Create segment with two generators: one on A, one on C
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(1, 1, 5)
+                .with_power_node(0, node_a)
+                .with_power_output(1000),
+        )
+        .factory(
+            FactoryBuilder::source(2, 1, 5)
+                .with_power_node(0, node_c)
+                .with_power_output(2000),
+        )
+        .storage(100)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build();
+
+    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
+
+    // Verify both factories on same network initially
+    {
+        let seg = world.segment(SegmentId::new(0, 0)).unwrap();
+        let seg_lock = seg.lock().unwrap();
+        let config0 = seg_lock
+            .factory_arrays()
+            .config(FactoryId::new(0, 0))
+            .unwrap();
+        let config1 = seg_lock
+            .factory_arrays()
+            .config(FactoryId::new(1, 0))
+            .unwrap();
+        assert_eq!(config0.network_id, Some(network_before));
+        assert_eq!(config1.network_id, Some(network_before));
+    }
+
+    // Split by disconnecting A-B
+    let result = world.disconnect_power_nodes(node_a, node_b).unwrap();
+    assert!(result.did_split());
+
+    // Verify generators are now on different networks
+    {
+        let seg = world.segment(SegmentId::new(0, 0)).unwrap();
+        let seg_lock = seg.lock().unwrap();
+        let config0 = seg_lock
+            .factory_arrays()
+            .config(FactoryId::new(0, 0))
+            .unwrap();
+        let config1 = seg_lock
+            .factory_arrays()
+            .config(FactoryId::new(1, 0))
+            .unwrap();
+
+        // They should be on different networks now
+        assert_ne!(config0.network_id, config1.network_id);
+
+        // One should be on network_a, one on network_b
+        let expected_networks: std::collections::HashSet<_> =
+            [Some(result.network_a), Some(result.network_b)]
+                .into_iter()
+                .collect();
+        let actual_networks: std::collections::HashSet<_> =
+            [config0.network_id, config1.network_id]
+                .into_iter()
+                .collect();
+        assert_eq!(expected_networks, actual_networks);
+    }
+}
+
+#[test]
+fn reject_power_independent_factory_attachment() {
+    use factory_core::power::PowerNodeError;
+
+    let mut world = World::new();
+    let node = world.add_power_node();
+
+    // Create segment with factory that has no power requirements and no power output
+    let mut factory_arrays = FactoryArrays::new();
+    factory_arrays.add_from_config(
+        FactoryConfig {
+            input_requirements: vec![],
+            output_products: vec![],
+            energy_per_tick: 0, // No consumption
+            power_node_id: None,
+            network_id: None,
+            power_output_per_tick: None, // No production
+        },
+        1,
+    );
+
+    let segment = factories_only_segment(factory_arrays);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let entity = PoweredEntityId::Factory(factory_ref);
+
+    // Should reject attachment since factory doesn't participate in power
+    let result = world.attach_to_power_node(entity, node);
+    assert_eq!(result, Err(PowerNodeError::PowerNotRequired));
+}
