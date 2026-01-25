@@ -359,6 +359,76 @@ pub struct ObservedFactoryState {
     pub power_satisfaction: u64,
 }
 
+/// Aggregated buffer state for a factory.
+///
+/// Provides a snapshot of input/output buffer contents, useful for:
+/// - UI display of factory I/O status
+/// - Debugging stalled factories
+/// - Game engine overlays showing buffer fill levels
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FactoryBufferState {
+    /// Total items currently in all input buffers.
+    pub input_items: u32,
+    /// Total capacity across all input buffers.
+    pub input_capacity: u32,
+    /// Total items currently in all output buffers.
+    pub output_items: u32,
+    /// Total capacity across all output buffers.
+    pub output_capacity: u32,
+}
+
+impl FactoryBufferState {
+    /// Returns true if all input buffers are empty.
+    #[inline]
+    pub fn inputs_empty(&self) -> bool {
+        self.input_items == 0
+    }
+
+    /// Returns true if all output buffers are at capacity.
+    #[inline]
+    pub fn outputs_full(&self) -> bool {
+        self.output_capacity > 0 && self.output_items >= self.output_capacity
+    }
+
+    /// Returns input fill ratio (0.0 to 1.0).
+    #[inline]
+    pub fn input_fill_ratio(&self) -> f32 {
+        if self.input_capacity == 0 {
+            0.0
+        } else {
+            self.input_items as f32 / self.input_capacity as f32
+        }
+    }
+
+    /// Returns output fill ratio (0.0 to 1.0).
+    #[inline]
+    pub fn output_fill_ratio(&self) -> f32 {
+        if self.output_capacity == 0 {
+            0.0
+        } else {
+            self.output_items as f32 / self.output_capacity as f32
+        }
+    }
+}
+
+/// Current status of a factory.
+///
+/// Used for diagnostics and UI display to show what a factory is doing.
+/// When multiple conditions apply, this represents the primary one in priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactoryStatus {
+    /// Factory has no power (network satisfaction is 0).
+    NoPower,
+    /// Factory is waiting for inputs (input buffers empty or missing required items).
+    WaitingForInputs,
+    /// Factory is waiting for output space (output buffers full).
+    OutputsFull,
+    /// Factory is mid-cycle (actively producing).
+    InCycle,
+    /// Factory is idle and ready to start a new cycle.
+    Ready,
+}
+
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
 #[derive(Debug, Default, PartialEq)]

@@ -9,6 +9,7 @@ use crate::power::{
     ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
     PowerNodeGraph,
 };
+use crate::production::factory::{FactoryBufferState, FactoryStatus};
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
     Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, StationRef, Ticks, TimeCostFn,
@@ -528,6 +529,80 @@ impl World {
     /// its statistics. Returns `None` if the node doesn't exist.
     pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
         let network_id = self.power_node_graph.network_for_node(node_id)?;
+        self.network_stats(network_id)
+    }
+
+    // =========================================================================
+    // Factory Query Methods
+    // =========================================================================
+
+    /// Returns aggregated buffer state for a factory.
+    ///
+    /// Convenience method that handles segment locking internally.
+    /// Returns `None` if the segment or factory doesn't exist.
+    pub fn factory_buffer_state(
+        &self,
+        segment: SegmentId,
+        factory_id: FactoryId,
+    ) -> Option<FactoryBufferState> {
+        self.segment(segment)?
+            .lock()
+            .ok()?
+            .factory_buffer_state(factory_id)
+    }
+
+    /// Returns the power network ID for a factory.
+    ///
+    /// Returns `None` if the segment/factory doesn't exist or factory is unpowered.
+    pub fn factory_power_network(
+        &self,
+        segment: SegmentId,
+        factory_id: FactoryId,
+    ) -> Option<PowerNetworkId> {
+        self.segment(segment)?
+            .lock()
+            .ok()?
+            .factory_power_network(factory_id)
+    }
+
+    /// Returns the power satisfaction for a factory.
+    ///
+    /// Returns `None` if segment/factory doesn't exist.
+    /// Returns `POWER_SCALE` (100%) for unpowered factories.
+    pub fn factory_satisfaction(&self, segment: SegmentId, factory_id: FactoryId) -> Option<u64> {
+        Some(
+            self.segment(segment)?
+                .lock()
+                .ok()?
+                .factory_satisfaction(factory_id),
+        )
+    }
+
+    /// Returns the current status of a factory.
+    ///
+    /// Returns `None` if segment/factory doesn't exist.
+    pub fn factory_status(
+        &self,
+        segment: SegmentId,
+        factory_id: FactoryId,
+    ) -> Option<FactoryStatus> {
+        self.segment(segment)?
+            .lock()
+            .ok()?
+            .factory_status(factory_id)
+    }
+
+    /// Returns network stats for a factory's power network.
+    ///
+    /// Convenience method that navigates from factory to its network and returns stats.
+    /// Returns `None` if segment/factory doesn't exist, factory is unpowered,
+    /// or network doesn't exist.
+    pub fn factory_network_stats(
+        &self,
+        segment: SegmentId,
+        factory_id: FactoryId,
+    ) -> Option<NetworkStats> {
+        let network_id = self.factory_power_network(segment, factory_id)?;
         self.network_stats(network_id)
     }
 

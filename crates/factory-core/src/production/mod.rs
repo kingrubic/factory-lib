@@ -1,8 +1,8 @@
 pub mod factory;
 
 pub use factory::{
-    BufferParams, DisplacedStack, FactoryArrays, FactoryBatchClassification,
-    FactoryClassificationResult, FactoryConfig, FactoryState, FastForwardResult,
+    BufferParams, DisplacedStack, FactoryArrays, FactoryBatchClassification, FactoryBufferState,
+    FactoryClassificationResult, FactoryConfig, FactoryState, FactoryStatus, FastForwardResult,
     MidCycleBatchResult, ObservedFactoryState, RecipeChangeError, RecipeChangeResult,
 };
 

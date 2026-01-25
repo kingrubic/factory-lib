@@ -9,7 +9,9 @@ use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays};
 use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Storage};
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
-use crate::production::factory::{BufferParams, FactoryConfig, RecipeChangeError};
+use crate::production::factory::{
+    BufferParams, FactoryBufferState, FactoryConfig, FactoryStatus, RecipeChangeError,
+};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
@@ -1025,6 +1027,92 @@ impl Segment {
                 .unwrap_or(0);
         }
         0 // No power requirement = no power tracking
+    }
+
+    /// Returns the power network ID for a factory, if it uses power.
+    ///
+    /// Convenience method for navigating from factory to its power network.
+    /// Returns `None` if:
+    /// - Factory ID is invalid
+    /// - Factory has no power requirement (unpowered factory)
+    pub fn factory_power_network(&self, factory_id: FactoryId) -> Option<PowerNetworkId> {
+        self.factory_arrays
+            .config(factory_id)
+            .and_then(|c| c.network_id)
+    }
+
+    /// Returns aggregated buffer state for a factory.
+    ///
+    /// Iterates through the factory's input and output buffer IDs, summing
+    /// item counts and capacities. Returns `None` if the factory ID is invalid.
+    ///
+    /// # Performance
+    /// O(n) where n is the number of connected buffers (typically 1-4).
+    pub fn factory_buffer_state(&self, factory_id: FactoryId) -> Option<FactoryBufferState> {
+        if !self.factory_arrays.is_valid(factory_id) {
+            return None;
+        }
+
+        let mut state = FactoryBufferState::default();
+
+        // Aggregate input buffers
+        for &buf_id in self.factory_arrays.input_buffer_ids(factory_id) {
+            if let Some(buf) = self.connection_buffers.get(buf_id)
+                && let Some(input) = buf.as_input_item()
+            {
+                state.input_items += input.buffered_item_count() as u32;
+                state.input_capacity += input.item_limit() as u32;
+            }
+        }
+
+        // Aggregate output buffers
+        for &buf_id in self.factory_arrays.output_buffer_ids(factory_id) {
+            if let Some(buf) = self.connection_buffers.get(buf_id)
+                && let Some(output) = buf.as_output_item()
+            {
+                state.output_items += output.buffered_item_count() as u32;
+                state.output_capacity += output.item_limit() as u32;
+            }
+        }
+
+        Some(state)
+    }
+
+    /// Returns the current status of a factory.
+    ///
+    /// Useful for diagnostics and UI display to show what a factory is doing.
+    /// Returns `None` if the factory ID is invalid.
+    pub fn factory_status(&self, factory_id: FactoryId) -> Option<FactoryStatus> {
+        if !self.factory_arrays.is_valid(factory_id) {
+            return None;
+        }
+
+        // Check power first
+        let satisfaction = self.factory_satisfaction(factory_id);
+        if satisfaction == 0 {
+            return Some(FactoryStatus::NoPower);
+        }
+
+        // Check mid-cycle
+        let remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
+        if remaining > 0 {
+            return Some(FactoryStatus::InCycle);
+        }
+
+        // Check I/O using existing classification logic
+        if !self
+            .factory_arrays
+            .can_start_cycle_from_config(factory_id, &self.connection_buffers)
+        {
+            // Determine if input or output is the issue
+            let buffer_state = self.factory_buffer_state(factory_id)?;
+            if buffer_state.outputs_full() {
+                return Some(FactoryStatus::OutputsFull);
+            }
+            return Some(FactoryStatus::WaitingForInputs);
+        }
+
+        Some(FactoryStatus::Ready)
     }
 
     /// Returns a reference to the segment's factory arrays (SoA execution state).
