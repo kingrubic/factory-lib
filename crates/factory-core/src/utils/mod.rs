@@ -5,13 +5,11 @@
 //! - `metrics`: Batch execution metrics printing for benchmarks
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
 //! - `simd`: Portable SIMD wrappers for batch operations (AVX2 on x86_64)
-//! - `wake_wheel`: Timing wheel for O(k) wake scheduling (preserved for future use)
 
 pub mod builders;
 pub mod metrics;
 pub mod packed_bitmap;
 pub mod simd;
-pub mod wake_wheel;
 
 // Re-export builder types
 pub use builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterBuilder, RouterPort, SegmentBuilder};

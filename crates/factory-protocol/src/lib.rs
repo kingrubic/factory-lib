@@ -7,9 +7,7 @@
 //!
 //! Uses rkyv for zero-copy deserialization.
 
-use factory_types::{
-    FlightId, ItemType, PowerNetworkId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
-};
+use factory_types::{FlightId, ItemType, SegmentId, StationRef, Ticks};
 use rkyv::{Archive, Deserialize, Serialize};
 
 // =============================================================================
@@ -88,68 +86,6 @@ pub struct ClientHello {
 pub struct ClientTickAck {
     /// Tick that was processed.
     pub tick: Ticks,
-}
-
-// =============================================================================
-// Snapshot Types (Initial State)
-// =============================================================================
-
-/// Snapshot of a segment's state for initial sync.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct SegmentSnapshot {
-    /// Segment identifier.
-    pub segment: SegmentId,
-    /// Serialized segment state (using factory-core's serde format).
-    /// This is the YAML representation for now, will optimize later.
-    pub state_yaml: String,
-}
-
-/// Snapshot of a power network's configuration.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct PowerNetworkSnapshot {
-    /// Network identifier.
-    pub network_id: PowerNetworkId,
-    /// Whether this network is shared (spans multiple client graphs).
-    pub is_shared: bool,
-    /// Current satisfaction ratio (scaled by POWER_SCALE).
-    pub satisfaction: u64,
-}
-
-/// Snapshot of a drone network's configuration.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct DroneNetworkSnapshot {
-    /// Network identifier.
-    pub network_id: factory_types::DroneNetworkId,
-    /// Stations in this network that are in the client's segment graph.
-    pub local_stations: Vec<StationSnapshot>,
-}
-
-/// Snapshot of a station's state.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct StationSnapshot {
-    /// Global station identifier.
-    pub station_id: StationId,
-    /// Segment containing this station.
-    pub segment: SegmentId,
-    /// Slot configurations and current state.
-    pub slots: Vec<StationSlotSnapshot>,
-    /// Number of drones available at this station.
-    pub available_drones: u32,
-}
-
-/// Snapshot of a station slot's state.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct StationSlotSnapshot {
-    /// Slot identifier within the station.
-    pub slot_id: StationSlotId,
-    /// Item type this slot handles.
-    pub item_type: ItemType,
-    /// Current item count in the slot.
-    pub item_count: u32,
-    /// Slot capacity.
-    pub capacity: u32,
-    /// Whether this slot supplies or demands items.
-    pub is_supplier: bool,
 }
 
 // =============================================================================

@@ -224,26 +224,6 @@ impl SegmentDependencyGraph {
         self.edges.iter()
     }
 
-    /// Returns a mutable iterator over all edges.
-    pub fn edges_mut(&mut self) -> impl Iterator<Item = &mut CrossSegmentEdge> {
-        self.edges.iter_mut()
-    }
-
-    /// Returns edges incoming to a specific segment.
-    pub fn incoming_edges(&self, segment: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge> {
-        self.edges.iter().filter(move |e| e.to_segment == segment)
-    }
-
-    /// Returns edges outgoing from a specific segment.
-    pub fn outgoing_edges(&self, segment: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge> {
-        self.edges.iter().filter(move |e| e.from_segment == segment)
-    }
-
-    /// Returns the wave assignment for a segment.
-    pub fn wave_of(&self, segment: SegmentId) -> Option<usize> {
-        self.wave_assignments.get(&segment).copied()
-    }
-
     /// Returns all waves (each wave is a list of segments that can run in parallel).
     pub fn waves(&self) -> &[Vec<SegmentId>] {
         &self.waves
@@ -254,7 +234,14 @@ impl SegmentDependencyGraph {
         self.waves.len()
     }
 
+    /// Returns the wave assignment for a segment.
+    #[cfg(test)]
+    pub fn wave_of(&self, segment: SegmentId) -> Option<usize> {
+        self.wave_assignments.get(&segment).copied()
+    }
+
     /// Returns true if the graph needs recomputation.
+    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }

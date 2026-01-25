@@ -7,25 +7,20 @@
 //! - **Thread pool**: Thread count configuration via `ThreadPool`.
 //! - **Batch execution**: Group independent components for cache-efficient
 //!   execution via `BatchSchedule` and topological layers.
-//! - **Batch operations**: Scalar batch operations for array manipulation.
 
 mod batch;
-mod batch_ops;
 mod lazy;
 mod thread_pool;
 mod waves;
 
-// Batch execution infrastructure
+// Batch execution infrastructure (public for introspection)
 pub use batch::{
     BatchClassification, BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation,
-    BatchSchedule, BatchStep, BatchType, LayerStep, SccBlock, partition_into_batches,
+    BatchSchedule, BatchStep, BatchType, SccBlock,
 };
 
-// Batch array operations (scalar, SIMD-ready)
-pub use batch_ops::{
-    batch_check_zero, batch_clear_scheduled_wake, batch_decrement_remaining, batch_mark_computed,
-    batch_schedule_wake,
-};
+// Internal batch execution (crate-only)
+pub(crate) use batch::{LayerStep, partition_into_batches};
 
 // Lazy evaluation (sleep/wake system)
 pub use lazy::ExecutionStep;
@@ -34,4 +29,7 @@ pub use lazy::ExecutionStep;
 pub use thread_pool::ThreadPool;
 
 // Wave-based parallel execution
-pub use waves::{BufferedNodeId, CrossSegmentEdge, InvalidBufferedNode, SegmentDependencyGraph};
+pub use waves::{BufferedNodeId, InvalidBufferedNode};
+
+// Internal wave types (crate-only)
+pub(crate) use waves::{CrossSegmentEdge, SegmentDependencyGraph};
