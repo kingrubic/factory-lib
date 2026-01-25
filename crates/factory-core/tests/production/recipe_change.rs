@@ -8,7 +8,7 @@
 
 use factory_core::logistics::buffer::ConnectionBufferArrays;
 use factory_core::production::{BufferParams, FactoryArrays, FactoryConfig, RecipeChangeError};
-use factory_types::{FactoryId, ItemBatch, ItemType, Ticks};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
 // Item type constants
 const IRON: ItemType = 1;
@@ -34,10 +34,9 @@ fn make_config(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> Facto
                 quantity,
             })
             .collect(),
-        energy_per_tick: 0,
+        power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
-        power_output_per_tick: None,
     }
 }
 

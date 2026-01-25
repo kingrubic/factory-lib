@@ -59,7 +59,7 @@ fn add_producer(
     power_node_id: PowerNodeId,
 ) -> FactoryId {
     let config = FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
-        .with_power_node(ENERGY_PER_TICK, power_node_id)
+        .with_power_consumer(power_node_id, ENERGY_PER_TICK)
         .to_config();
     arrays.add_from_config(config, PRODUCER_CYCLE_TICKS)
 }
@@ -74,7 +74,7 @@ fn add_linear_processor(
 ) -> FactoryId {
     let config =
         FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
-            .with_power_node(ENERGY_PER_TICK, power_node_id)
+            .with_power_consumer(power_node_id, ENERGY_PER_TICK)
             .to_config();
     arrays.add_from_config(config, cycle_ticks)
 }
@@ -96,7 +96,7 @@ fn add_multi_input_processor(
         .collect();
     let config =
         FactoryBuilder::processor(inputs, vec![(output_type, output_quantity)], cycle_ticks)
-            .with_power_node(ENERGY_PER_TICK * 2, power_node_id)
+            .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
             .to_config();
     arrays.add_from_config(config, cycle_ticks)
 }
@@ -680,7 +680,7 @@ fn stress_test_large_factory_count() {
         // Stage 0: Source (no input, produces item 0)
         builder = builder.factory(
             FactoryBuilder::source(base_item, 1, PRODUCER_CYCLE_TICKS)
-                .with_power_node(ENERGY_PER_TICK, power_node_id)
+                .with_power_consumer(power_node_id, ENERGY_PER_TICK)
                 .with_buffers(20, 20),
         );
 
@@ -694,7 +694,7 @@ fn stress_test_large_factory_count() {
                     vec![(output_item, 1)],
                     PROCESSOR_CYCLE_TICKS,
                 )
-                .with_power_node(ENERGY_PER_TICK, power_node_id)
+                .with_power_consumer(power_node_id, ENERGY_PER_TICK)
                 .with_buffers(20, 20),
             );
         }

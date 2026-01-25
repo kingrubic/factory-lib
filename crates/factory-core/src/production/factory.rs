@@ -204,7 +204,7 @@ use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use factory_types::{
-    Energy, FactoryId, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, TICK_NEVER, Ticks,
+    FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, TICK_NEVER, Ticks,
 };
 
 /// Immutable configuration data for a factory.
@@ -215,8 +215,12 @@ pub struct FactoryConfig {
     pub input_requirements: Vec<ItemBatch>,
     /// Items produced per production cycle.
     pub output_products: Vec<ItemBatch>,
-    /// Energy required per tick of operation (Joules).
-    pub energy_per_tick: Energy,
+    /// How this factory interacts with the power network.
+    ///
+    /// - `PowerRole::None`: Unpowered, runs at full speed
+    /// - `PowerRole::Consumer { watts }`: Consumes power, scales with satisfaction
+    /// - `PowerRole::Producer { watts }`: Produces power while mid-cycle
+    pub power_role: PowerRole,
     /// Power node this factory attaches to.
     /// When the segment is added to the World, the factory is automatically
     /// attached to this power node.
@@ -225,9 +229,6 @@ pub struct FactoryConfig {
     /// This is an internal field set by the World when the factory is attached
     /// to a power node. Used for runtime satisfaction lookup.
     pub network_id: Option<PowerNetworkId>,
-    /// Power capacity contributed to network while running (Watts per tick).
-    /// If Some, this factory generates power while mid-cycle.
-    pub power_output_per_tick: Option<Power>,
 }
 
 /// Result of fast-forwarding mid-cycle factories.
@@ -1120,13 +1121,13 @@ impl FactoryArrays {
         ) {
             // Going IDLE - report offline if power generator was online
             let idx = id.idx();
-            if let (Some(power_output), Some(network_id)) =
-                (config.power_output_per_tick, config.network_id)
+            if let PowerRole::Producer { watts } = config.power_role
+                && let Some(network_id) = config.network_id
                 && self.is_online[idx]
             {
                 self.is_online[idx] = false;
                 if let Some(network) = networks.get(network_id.0) {
-                    network.report_capacity_offline(power_output);
+                    network.report_capacity_offline(watts);
                 }
             }
             // Sleep until woken by input arrival or output drain
@@ -1139,13 +1140,13 @@ impl FactoryArrays {
 
         // Starting cycle - report online if power generator was offline
         let idx = id.idx();
-        if let (Some(power_output), Some(network_id)) =
-            (config.power_output_per_tick, config.network_id)
+        if let PowerRole::Producer { watts } = config.power_role
+            && let Some(network_id) = config.network_id
             && !self.is_online[idx]
         {
             self.is_online[idx] = true;
             if let Some(network) = networks.get(network_id.0) {
-                network.report_capacity_online(power_output);
+                network.report_capacity_online(watts);
             }
         }
 
@@ -1943,7 +1944,7 @@ impl FactoryArrays {
             if needs_fast_forward && is_mid_cycle {
                 if let Some(config) = self.configs.get(idx)
                     && let Some(network_id) = config.network_id
-                    && config.energy_per_tick > 0
+                    && config.power_role.is_consumer()
                 {
                     // Powered factory (consumes power) - group by network for SIMD power accounting
                     self.network_groups_cache
@@ -1952,7 +1953,7 @@ impl FactoryArrays {
                         .push(i);
                 } else {
                     // Power-independent factory (doesn't consume power) - runs at 100% satisfaction
-                    // This includes pure generators with network_id but energy_per_tick = 0
+                    // This includes pure generators which produce but don't consume power
                     power_independent.push(i);
                 }
             }
@@ -2278,10 +2279,9 @@ mod tests {
                     item_type: OUTPUT_TYPE,
                     quantity: 3,
                 }],
-                energy_per_tick: 0,
+                power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
-                power_output_per_tick: None,
             },
             ticks_per_cycle,
         )
@@ -2410,10 +2410,9 @@ mod tests {
         let config = FactoryConfig {
             input_requirements: vec![],
             output_products: vec![],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         };
         let fid = arrays.add_with_state(
             config, 10, 5,     // remaining_ticks
@@ -2440,10 +2439,9 @@ mod tests {
         let config = FactoryConfig {
             input_requirements: vec![],
             output_products: vec![],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         };
         let fid = arrays.add_with_state(config, 10, 5, 100, 95, false);
 
@@ -2734,10 +2732,9 @@ mod tests {
             FactoryConfig {
                 input_requirements: vec![], // No inputs required
                 output_products: vec![],    // No outputs either (just testing timing)
-                energy_per_tick: 0,
+                power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
-                power_output_per_tick: None,
             },
             10,
         );

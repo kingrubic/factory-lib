@@ -35,7 +35,7 @@ use crate::production::factory::FactoryBufferConfig;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
-    BeltId, Energy, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId,
+    BeltId, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
     RouterId, StorageId, Ticks,
 };
 use std::collections::HashMap;
@@ -330,15 +330,12 @@ pub struct FactorySpec {
     pub input_requirements: Vec<ItemBatch>,
     /// Items produced per production cycle.
     pub output_products: Vec<ItemBatch>,
-    /// Energy required per tick of operation (Joules).
-    pub energy_per_tick: Energy,
+    /// How this factory interacts with the power network.
+    pub power_role: PowerRole,
     /// Power node this factory attaches to.
     /// When the segment is added to the World, the factory is automatically
     /// attached to this power node.
     pub power_node_id: Option<PowerNodeId>,
-    /// Power capacity contributed to network while running (Watts per tick).
-    /// If Some, this factory generates power while mid-cycle.
-    pub power_output_per_tick: Option<Power>,
     /// Ticks per production cycle (must be >= 1).
     pub ticks_per_cycle: Ticks,
     /// Number of input connection slots.
@@ -360,9 +357,8 @@ impl Default for FactorySpec {
         Self {
             input_requirements: vec![],
             output_products: vec![],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
-            power_output_per_tick: None,
             ticks_per_cycle: 1,
             num_inputs: 0,
             num_outputs: 0,
@@ -417,9 +413,15 @@ impl FactorySpec {
         self
     }
 
-    /// Sets power output per tick for power-generating factories.
-    pub fn with_power_output(mut self, power: Power) -> Self {
-        self.power_output_per_tick = Some(power);
+    /// Sets power role as producer for power-generating factories.
+    pub fn with_power_producer(mut self, watts: Power) -> Self {
+        self.power_role = PowerRole::producer(watts);
+        self
+    }
+
+    /// Sets power role as consumer for power-consuming factories.
+    pub fn with_power_consumer(mut self, watts: Power) -> Self {
+        self.power_role = PowerRole::consumer(watts);
         self
     }
 
@@ -430,10 +432,9 @@ impl FactorySpec {
         FactoryConfig {
             input_requirements: self.input_requirements.clone(),
             output_products: self.output_products.clone(),
-            energy_per_tick: self.energy_per_tick,
+            power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: None, // Set by World during power node attachment
-            power_output_per_tick: self.power_output_per_tick,
         }
     }
 }
@@ -969,13 +970,11 @@ impl<'a> SegmentMutation<'a> {
 
                     // Check for power generator going offline
                     if let Some(config) = segment.factory_arrays().config(id)
-                        && let Some(power_output) = config.power_output_per_tick
+                        && let PowerRole::Producer { watts } = config.power_role
                         && let Some(network_id) = config.network_id
                         && segment.factory_arrays().is_online(id)
                     {
-                        result
-                            .power_generators_offline
-                            .push((network_id, power_output));
+                        result.power_generators_offline.push((network_id, watts));
                     }
 
                     segment.factory_arrays_mut().remove(id);

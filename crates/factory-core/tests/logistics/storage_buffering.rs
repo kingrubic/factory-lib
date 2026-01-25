@@ -27,8 +27,8 @@ fn storage_to_factory_flow() {
 
     // Build segment: source -> storage -> sink
     let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
-        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
+        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power_consumer(power_node_id, 100))
         .storage(100)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
@@ -92,11 +92,11 @@ fn storage_buffers_between_factories() {
     let segment = SegmentBuilder::new()
         .factory(
             FactoryBuilder::source(ITEM_A, 2, 5) // Produces 2 items every 5 ticks
-                .with_power_node(100, power_node_id),
+                .with_power_consumer(power_node_id, 100),
         )
         .factory(
             FactoryBuilder::sink(vec![(ITEM_A, 1)], 10) // Consumes 1 item every 10 ticks
-                .with_power_node(100, power_node_id),
+                .with_power_consumer(power_node_id, 100),
         )
         .storage(1000) // Large buffer
         .connect_factory_to_storage(0, 0)

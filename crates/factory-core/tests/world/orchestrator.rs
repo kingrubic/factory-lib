@@ -20,8 +20,8 @@ use factory_core::world::World;
 use factory_core::world::mutation::FactorySpec;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId,
-    StationSlotId, StorageId, TICK_NEVER,
+    Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, PowerRole,
+    SegmentId, StationSlotId, StorageId, TICK_NEVER,
 };
 
 // =========================================================================
@@ -166,10 +166,9 @@ fn factory_wakes_when_power_becomes_available() {
                 item_type: 1,
                 quantity: 2,
             }],
-            energy_per_tick: 100,
+            power_role: PowerRole::consumer(100),
             power_node_id: None,
             network_id: Some(power_network_id),
-            power_output_per_tick: None,
         },
         1,
     );
@@ -278,10 +277,9 @@ fn independent_segments_run_in_same_wave() {
                 item_type: 1,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         1,
     );
@@ -294,10 +292,9 @@ fn independent_segments_run_in_same_wave() {
                 item_type: 2,
                 quantity: 2,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         1,
     );
@@ -348,10 +345,9 @@ fn cross_segment_item_transfer() {
                 item_type: 1,
                 quantity: 5,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         1,
     );
@@ -580,10 +576,9 @@ fn remove_segment_removes_cross_segment_edges() {
                 item_type: 1,
                 quantity: 5,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         1,
     );
@@ -816,21 +811,22 @@ fn power_node_stats_returns_none_for_missing_node() {
 }
 
 #[test]
-fn factory_builder_with_power_node() {
+fn factory_builder_with_power_consumer() {
     use factory_core::utils::builders::FactoryBuilder;
+    use factory_types::PowerRole;
 
     let node_id = PowerNodeId(42);
     let builder =
-        FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10).with_power_node(50, node_id);
+        FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10).with_power_consumer(node_id, 50);
 
     // Check builder fields
     assert_eq!(builder.power_node_id, Some(node_id));
-    assert_eq!(builder.energy_per_tick, 50);
+    assert_eq!(builder.power_role, PowerRole::consumer(50));
 
     // Check that to_mutation_spec includes power_node_id
     let spec = builder.to_mutation_spec();
     assert_eq!(spec.power_node_id, Some(node_id));
-    assert_eq!(spec.energy_per_tick, 50);
+    assert_eq!(spec.power_role, PowerRole::consumer(50));
 }
 
 // =========================================================================

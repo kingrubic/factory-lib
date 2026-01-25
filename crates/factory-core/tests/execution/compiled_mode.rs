@@ -44,8 +44,7 @@ fn single_source_factory_can_compile() {
         // Factory 0: Power generator (source - no inputs needed from internal)
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         // Output storage
         .storage(1000)
@@ -87,12 +86,12 @@ fn multiple_networks_prevents_compilation() {
         // Factory on network A (source - no inputs)
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_a),
+                .with_power_consumer(power_node_a, FACTORY_ENERGY_PER_TICK),
         )
         // Factory on network B (source - no inputs)
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_b),
+                .with_power_consumer(power_node_b, FACTORY_ENERGY_PER_TICK),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -136,12 +135,11 @@ fn decompile_on_no_power() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .factory(
             FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         .connect_factories(0, 0, 1, 0)
         .build();
@@ -207,8 +205,7 @@ fn decompile_restores_state() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -267,8 +264,7 @@ fn compiled_advances_tick_counter() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -322,13 +318,12 @@ fn factory_classification() {
         // Factory 0: Power generator and source
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         // Factory 1: Sink (exit factory)
         .factory(
             FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         .connect_factories(0, 0, 1, 0)
         .build();
@@ -393,8 +388,7 @@ fn compilation_captures_factory_state() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -449,11 +443,11 @@ fn can_compile_reports_errors() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_a),
+                .with_power_consumer(power_node_a, FACTORY_ENERGY_PER_TICK),
         )
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_b),
+                .with_power_consumer(power_node_b, FACTORY_ENERGY_PER_TICK),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -489,8 +483,7 @@ fn compile_idempotent() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -518,8 +511,7 @@ fn decompile_reason_topology_changed() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .storage(1000)
         .connect_factory_to_storage(0, 0)
@@ -596,12 +588,11 @@ fn balanced_chain_compiles() {
         .with_id(SegmentId::new(0, 0))
         .factory(
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         .factory(
             FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         .connect_factories(0, 0, 1, 0)
         .build();
@@ -660,8 +651,7 @@ fn compiled_vs_interpreted_output_equivalence() {
             .with_id(id)
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(0, power_node_id)
-                    .with_power_output(GENERATOR_POWER_OUTPUT),
+                    .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
             )
             .storage(1000)
             .connect_factory_to_storage(0, 0)
@@ -757,13 +747,12 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
             // Source: produces 1 product per 5 ticks
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(0, power_node_id)
-                    .with_power_output(GENERATOR_POWER_OUTPUT),
+                    .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
             )
             // Sink: consumes 1 product per 5 ticks
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             .connect_factories(0, 0, 1, 0)
             .build()

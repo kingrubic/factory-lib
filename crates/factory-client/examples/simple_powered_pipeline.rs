@@ -58,19 +58,19 @@ fn build_segment(power_node_id: PowerNodeId) -> Segment {
         // Each requires 50 J/tick from the power network
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
+                .with_power_consumer(power_node_id, POWER_PER_TRANSFORMER),
         )
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
+                .with_power_consumer(power_node_id, POWER_PER_TRANSFORMER),
         )
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
+                .with_power_consumer(power_node_id, POWER_PER_TRANSFORMER),
         )
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
-                .with_power_node(POWER_PER_TRANSFORMER, power_node_id),
+                .with_power_consumer(power_node_id, POWER_PER_TRANSFORMER),
         )
         // Factory 5: Sink (consumes 1 item B every 60 ticks = 1/sec)
         .factory(FactoryBuilder::sink(vec![(ITEM_B, 1)], TICK_RATE))

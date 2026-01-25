@@ -116,7 +116,7 @@ fn print_help() {
 
 fn producer_spec(output_type: ItemType, power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
-        .with_power_node(ENERGY_PER_TICK, power_node_id)
+        .with_power_consumer(power_node_id, ENERGY_PER_TICK)
         .with_buffers(50, 50)
 }
 
@@ -127,7 +127,7 @@ fn linear_processor_spec(
     power_node_id: PowerNodeId,
 ) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
-        .with_power_node(ENERGY_PER_TICK, power_node_id)
+        .with_power_consumer(power_node_id, ENERGY_PER_TICK)
         .with_buffers(50, 50)
 }
 
@@ -146,7 +146,7 @@ fn multi_input_processor_spec(
         .collect();
 
     FactoryBuilder::processor(inputs, vec![(output_type, output_quantity)], cycle_ticks)
-        .with_power_node(ENERGY_PER_TICK * 2, power_node_id)
+        .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
         .with_buffers(100, 50)
 }
 

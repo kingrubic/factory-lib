@@ -40,7 +40,7 @@ fn factory_produces_at_partial_satisfaction() {
     // Build segment with a consumer that needs 100 power
     let segment = SegmentBuilder::new()
         // Factory 0: consumer - needs 100 power, 5-tick cycle
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 0: output
         .storage(1000)
         // Connect: Consumer → Storage
@@ -111,13 +111,9 @@ fn partial_power_bootstraps_to_full_power() {
     // CoalProducer(needs 100) → FuelGenerator(produces 200)
     let segment = SegmentBuilder::new()
         // Factory 0: coal producer - needs 100 power, produces coal
-        .factory(FactoryBuilder::source(COAL, 1, 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::source(COAL, 1, 5).with_power_consumer(power_node_id, 100))
         // Factory 1: fuel generator - consumes coal, produces 200 power
-        .factory(
-            FactoryBuilder::sink(vec![(COAL, 1)], 5)
-                .with_power_node(0, power_node_id)
-                .with_power_output(200),
-        )
+        .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Connect: CoalProducer output 0 → FuelGenerator input 0
         .connect_factories(0, 0, 1, 0)
         .build();
@@ -201,13 +197,9 @@ fn fuel_generator_adds_capacity() {
         // Storage 0: coal source (100 items)
         .storage_with_items(COAL, 100)
         // Factory 0: fuel generator - consumes coal, produces 200 power
-        .factory(
-            FactoryBuilder::sink(vec![(COAL, 1)], 5)
-                .with_power_node(0, power_node_id)
-                .with_power_output(200),
-        )
+        .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Factory 1: consumer - needs 100 power
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output for consumer
         .storage(1000)
         // Connect: Storage0 → FuelGenerator
@@ -287,15 +279,11 @@ fn fuel_generator_increases_capacity_headroom() {
         // Storage 0: coal source
         .storage_with_items(COAL, 100)
         // Factory 0: fuel generator
-        .factory(
-            FactoryBuilder::sink(vec![(COAL, 1)], 5)
-                .with_power_node(0, power_node_id)
-                .with_power_output(150),
-        )
+        .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 150))
         // Factory 1: consumer 1
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Factory 2: consumer 2
-        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_node(100, power_node_id))
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output
         .storage(1000)
         // Connect: Storage0 → FuelGenerator

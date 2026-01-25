@@ -4,18 +4,17 @@ use factory_core::production::FactoryArrays;
 use factory_core::production::factory::FactoryConfig;
 use factory_core::utils::{factories_only_segment, powered_source_factory};
 use factory_core::world::World;
-use factory_types::{FactoryId, FactoryRef, PoweredEntityId, SegmentId};
+use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId};
 
 /// Helper to create an unpowered factory with energy requirements.
-fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, energy_per_tick: u64) -> FactoryId {
+fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, watts: u64) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         1, // cycle_ticks
     )
@@ -419,9 +418,7 @@ fn generator_auto_attaches_during_segment_insertion() {
     let segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
         .factory(
-            FactoryBuilder::source(1, 1, 5)
-                .with_power_node(0, power_node_id) // energy_per_tick = 0
-                .with_power_output(1000), // power_output = 1000
+            FactoryBuilder::source(1, 1, 5).with_power_producer(power_node_id, 1000), // power_output = 1000
         )
         .storage(100)
         .connect_factory_to_storage(0, 0)
@@ -437,8 +434,8 @@ fn generator_auto_attaches_during_segment_insertion() {
         .config(FactoryId::new(0, 0))
         .unwrap();
     assert_eq!(config.network_id, Some(network_id));
-    assert_eq!(config.power_output_per_tick, Some(1000));
-    assert_eq!(config.energy_per_tick, 0);
+    assert!(config.power_role.is_producer());
+    assert_eq!(config.power_role.watts(), 1000);
 }
 
 #[test]
@@ -458,11 +455,7 @@ fn generator_follows_network_merge() {
     // Create segment with generator on node_a
     let segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
-        .factory(
-            FactoryBuilder::source(1, 1, 5)
-                .with_power_node(0, node_a)
-                .with_power_output(1000),
-        )
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_producer(node_a, 1000))
         .storage(100)
         .connect_factory_to_storage(0, 0)
         .build();
@@ -514,16 +507,8 @@ fn generator_follows_network_split() {
     // Create segment with two generators: one on A, one on C
     let segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
-        .factory(
-            FactoryBuilder::source(1, 1, 5)
-                .with_power_node(0, node_a)
-                .with_power_output(1000),
-        )
-        .factory(
-            FactoryBuilder::source(2, 1, 5)
-                .with_power_node(0, node_c)
-                .with_power_output(2000),
-        )
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_producer(node_a, 1000))
+        .factory(FactoryBuilder::source(2, 1, 5).with_power_producer(node_c, 2000))
         .storage(100)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
@@ -593,10 +578,9 @@ fn reject_power_independent_factory_attachment() {
         FactoryConfig {
             input_requirements: vec![],
             output_products: vec![],
-            energy_per_tick: 0, // No consumption
+            power_role: PowerRole::None, // No participation in power
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None, // No production
         },
         1,
     );

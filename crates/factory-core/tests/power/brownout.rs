@@ -6,7 +6,7 @@
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::{FactoryArrays, FactoryConfig};
-use factory_types::{FactoryId, ItemBatch, ItemType, Ticks};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
 // =========================================================================
 // Test Fixtures and Helpers
@@ -45,10 +45,9 @@ fn sample_factory(
             item_type: OUTPUT_TYPE,
             quantity: 3,
         }],
-        energy_per_tick: 0,
+        power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
-        power_output_per_tick: None,
     };
 
     let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);

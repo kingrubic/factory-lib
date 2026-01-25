@@ -12,7 +12,8 @@ use crate::power::{
 use crate::production::factory::{FactoryBufferState, FactoryStatus};
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
-    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, StationRef, Ticks, TimeCostFn,
+    Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, SegmentId, StationRef, Ticks,
+    TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -210,38 +211,28 @@ impl World {
                 // If factory uses power_node_id, collect for attachment
                 // Only attach if factory participates in power (consumes or produces)
                 if let Some(node_id) = config.power_node_id {
-                    let participates =
-                        config.energy_per_tick > 0 || config.power_output_per_tick.is_some();
                     debug_assert!(
-                        participates,
+                        config.power_role.participates(),
                         "Factory {} has power_node_id but doesn't consume or produce power",
                         i
                     );
-                    if participates {
-                        to_attach.push((
-                            i,
-                            node_id,
-                            config.energy_per_tick,
-                            config.power_output_per_tick,
-                        ));
+                    if config.power_role.participates() {
+                        to_attach.push((i, node_id, config.power_role));
                     }
                 }
                 // If factory uses network_id directly (legacy path), register as consumer
-                else if config.energy_per_tick > 0
+                else if let PowerRole::Consumer { watts } = config.power_role
                     && let Some(network_id) = config.network_id
                 {
-                    to_register.push((network_id, config.energy_per_tick));
+                    to_register.push((network_id, watts));
                 }
             }
         }
 
         // Register power consumers for factories using legacy network_id
-        for (network_id, energy_per_tick) in to_register {
+        for (network_id, watts) in to_register {
             if let Some(network_arc) = self.power_networks.get(&network_id) {
-                network_arc
-                    .write()
-                    .unwrap()
-                    .register_consumer(energy_per_tick);
+                network_arc.write().unwrap().register_consumer(watts);
             }
         }
 
@@ -249,7 +240,7 @@ impl World {
         // 1. Set network_id directly on segment (before inserting, while we have mutable access)
         // 2. Register as power consumers (if consuming power)
         // 3. Verify power nodes exist
-        for (idx, node_id, energy_per_tick, _power_output) in &to_attach {
+        for (idx, node_id, power_role) in &to_attach {
             // Verify power node exists
             let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
                 return Err(AddSegmentError::PowerNodeNotFound {
@@ -265,13 +256,10 @@ impl World {
                 .set_factory_network(factory_id, Some(network_id));
 
             // Register as power consumer (only if consuming power)
-            if *energy_per_tick > 0
+            if let PowerRole::Consumer { watts } = power_role
                 && let Some(network_arc) = self.power_networks.get(&network_id)
             {
-                network_arc
-                    .write()
-                    .unwrap()
-                    .register_consumer(*energy_per_tick);
+                network_arc.write().unwrap().register_consumer(*watts);
             }
         }
 
@@ -282,7 +270,7 @@ impl World {
 
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
-        for (idx, node_id, _, _) in to_attach {
+        for (idx, node_id, _) in to_attach {
             let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u32, 0));
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
@@ -402,7 +390,7 @@ impl World {
                 for entity in entities {
                     if let PoweredEntityId::Factory(factory_ref) = entity {
                         // Track consumption for factories moving to new network
-                        if let Some(energy) = self.get_factory_energy_per_tick(factory_ref)
+                        if let Some(energy) = self.get_factory_consumption(factory_ref)
                             && energy > 0
                         {
                             consumption_moving += energy;
@@ -466,7 +454,7 @@ impl World {
 
             // Register as power consumer
             if let (Some(network_id), Some(energy)) =
-                (network_id, self.get_factory_energy_per_tick(factory_ref))
+                (network_id, self.get_factory_consumption(factory_ref))
                 && energy > 0
                 && let Some(network_arc) = self.power_networks.get(&network_id)
             {
@@ -488,10 +476,9 @@ impl World {
         // Sync factory config to unpowered and unregister consumer
         if let PoweredEntityId::Factory(factory_ref) = entity {
             // Unregister as power consumer
-            if let (Some(network_id), Some(energy)) = (
-                current_network,
-                self.get_factory_energy_per_tick(factory_ref),
-            ) && energy > 0
+            if let (Some(network_id), Some(energy)) =
+                (current_network, self.get_factory_consumption(factory_ref))
+                && energy > 0
                 && let Some(network_arc) = self.power_networks.get(&network_id)
             {
                 network_arc.write().unwrap().unregister_consumer(energy);
@@ -571,28 +558,27 @@ impl World {
         }
     }
 
-    /// Returns the energy consumption per tick for a factory.
-    /// Returns None if the segment or factory doesn't exist.
-    fn get_factory_energy_per_tick(&self, factory_ref: FactoryRef) -> Option<Power> {
-        self.segments
-            .get(&factory_ref.segment)?
-            .lock()
-            .ok()?
-            .factory_arrays()
-            .config(factory_ref.local)
-            .map(|c| c.energy_per_tick)
+    /// Returns the power consumption per tick for a factory (consumers only).
+    /// Returns None if the segment or factory doesn't exist, or if it's not a consumer.
+    fn get_factory_consumption(&self, factory_ref: FactoryRef) -> Option<Power> {
+        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = segment.lock().ok()?;
+        let config = segment.factory_arrays().config(factory_ref.local)?;
+        match config.power_role {
+            PowerRole::Consumer { watts } => Some(watts),
+            _ => None,
+        }
     }
 
     /// Returns whether the factory participates in the power network.
-    /// Returns `Some(true)` if factory consumes power (energy_per_tick > 0)
-    /// or produces power (power_output_per_tick.is_some()).
+    /// Returns `Some(true)` if factory consumes or produces power.
     /// Returns `Some(false)` if factory doesn't participate.
     /// Returns `None` if the factory/segment doesn't exist.
     fn factory_participates_in_power(&self, factory_ref: FactoryRef) -> Option<bool> {
         let segment = self.segments.get(&factory_ref.segment)?;
         let segment = segment.lock().ok()?;
         let config = segment.factory_arrays().config(factory_ref.local)?;
-        Some(config.energy_per_tick > 0 || config.power_output_per_tick.is_some())
+        Some(config.power_role.participates())
     }
 
     /// Returns an iterator over all segment IDs.
@@ -1028,25 +1014,19 @@ impl World {
                 let factory_id = FactoryId::new(i as u32, 0);
                 if let Some(config) = segment.factory_arrays().config(factory_id) {
                     // Unregister power consumer
-                    if config.energy_per_tick > 0
+                    if let PowerRole::Consumer { watts } = config.power_role
                         && let Some(network_id) = config.network_id
                         && let Some(network_arc) = self.power_networks.get(&network_id)
                     {
-                        network_arc
-                            .write()
-                            .unwrap()
-                            .unregister_consumer(config.energy_per_tick);
+                        network_arc.write().unwrap().unregister_consumer(watts);
                     }
                     // Report power generator offline
-                    if let Some(power_output) = config.power_output_per_tick
+                    if let PowerRole::Producer { watts } = config.power_role
                         && let Some(network_id) = config.network_id
                         && segment.factory_arrays().is_online(factory_id)
                         && let Some(network_arc) = self.power_networks.get(&network_id)
                     {
-                        network_arc
-                            .read()
-                            .unwrap()
-                            .report_capacity_offline(power_output);
+                        network_arc.read().unwrap().report_capacity_offline(watts);
                     }
                 }
             }

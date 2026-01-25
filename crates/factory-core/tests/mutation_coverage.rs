@@ -55,9 +55,10 @@ fn test_factory_spec_with_input_filters() {
 }
 
 #[test]
-fn test_factory_spec_with_power_output() {
-    let spec = FactorySpec::simple(vec![], vec![], 10, 0, 1).with_power_output(1000);
-    assert_eq!(spec.power_output_per_tick, Some(1000));
+fn test_factory_spec_with_power_producer() {
+    use factory_types::PowerRole;
+    let spec = FactorySpec::simple(vec![], vec![], 10, 0, 1).with_power_producer(1000);
+    assert_eq!(spec.power_role, PowerRole::producer(1000));
 }
 
 // =============================================================================

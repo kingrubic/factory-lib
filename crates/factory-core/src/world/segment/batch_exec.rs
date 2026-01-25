@@ -7,7 +7,7 @@ use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
 use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, RouterId, StorageId, TICK_NEVER, Ticks};
+use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, TICK_NEVER, Ticks};
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
@@ -668,13 +668,13 @@ impl Segment {
         // 4. Report power capacity online for fuel generators that started
         for &fid in &started {
             if let Some(config) = self.factory_arrays.config(fid)
-                && let Some(power_output) = config.power_output_per_tick
+                && let PowerRole::Producer { watts } = config.power_role
                 && let Some(network_id) = config.network_id
                 && !self.factory_arrays.is_online(fid)
             {
                 self.factory_arrays.set_online(fid, true);
                 if let Some(network) = networks.get(network_id.0) {
-                    network.report_capacity_online(power_output);
+                    network.report_capacity_online(watts);
                 }
             }
         }

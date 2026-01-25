@@ -51,13 +51,12 @@ fn fuel_generator_enables_powered_factories() {
         // Factory 0: fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id) // 0 energy consumption (runs on fuel)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         // Factory 1: consumer - produces items, needs power
         .factory(
             FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
-                .with_power_node(CONSUMER_ENERGY_PER_TICK, power_node_id),
+                .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
         )
         // Storage 1: output collection
         .storage(1000)
@@ -142,13 +141,12 @@ fn no_power_without_fuel() {
         // Factory 0: fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         // Factory 1: consumer - produces items, needs power
         .factory(
             FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
-                .with_power_node(CONSUMER_ENERGY_PER_TICK, power_node_id),
+                .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
         )
         // Storage 1: output collection
         .storage(1000)

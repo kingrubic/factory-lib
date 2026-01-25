@@ -16,7 +16,7 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, SegmentId, StorageId};
+use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SegmentId, StorageId};
 
 fn dummy_buffer_ref(idx: u32) -> BufferRef {
     BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
@@ -34,10 +34,9 @@ fn create_linear_chain() -> Segment {
                 item_type: 1,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         10, // ticks_per_cycle
     );
@@ -53,10 +52,9 @@ fn create_linear_chain() -> Segment {
                 item_type: 2,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         10, // ticks_per_cycle
     );
@@ -126,10 +124,9 @@ fn create_parallel_chains() -> Segment {
                 item_type: 1,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         10,
     );
@@ -142,10 +139,9 @@ fn create_parallel_chains() -> Segment {
                 item_type: 2,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         10,
     );
@@ -214,10 +210,9 @@ fn create_independent_belts() -> Segment {
                 item_type: 1,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         10,
     );
@@ -230,10 +225,9 @@ fn create_independent_belts() -> Segment {
                 item_type: 1,
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         10,
     );

@@ -38,8 +38,7 @@ fn build_complex_segment(
         // Factory 0: Fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
-                .with_power_node(0, power_node_id)
-                .with_power_output(GENERATOR_POWER_OUTPUT),
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         // Factory 1: Fuel producer - produces fuel from raw materials
         .factory(
@@ -48,7 +47,7 @@ fn build_complex_segment(
                 vec![(FUEL, 1)],
                 FUEL_FACTORY_CYCLE_TICKS,
             )
-            .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Factory 2: Intermediate processor - processes raw materials
         .factory(
@@ -57,7 +56,7 @@ fn build_complex_segment(
                 vec![(INTERMEDIATE, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id)
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
             .with_output_connections(2), // Two output connections for router
         )
         // Factory 3: Product maker A - consumes intermediate
@@ -67,7 +66,7 @@ fn build_complex_segment(
                 vec![(PRODUCT, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Factory 4: Product maker B - consumes intermediate
         .factory(
@@ -76,7 +75,7 @@ fn build_complex_segment(
                 vec![(PRODUCT, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Storage 2: Fuel collection from fuel producer
         .storage(1000)
@@ -178,12 +177,11 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .storage_with_items(FUEL, 100)
             .factory(
                 FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
-                    .with_power_node(0, power_node_id)
-                    .with_power_output(GENERATOR_POWER_OUTPUT),
+                    .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
             )
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             .storage(1000)
             .connect_storage_to_factory(0, 0, 0)
@@ -239,18 +237,18 @@ fn segment_determinism_router_distribution() {
             // Producer factory with 2 outputs
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id)
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
                     .with_output_connections(2),
             )
             // Consumer A
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             // Consumer B
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_node(FACTORY_ENERGY_PER_TICK, power_node_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             // Connect producer outputs to consumers via router
             .connect_factories(0, 0, 1, 0)

@@ -44,7 +44,7 @@ fn add_source_factory(
     power_node_id: PowerNodeId,
 ) -> FactoryId {
     let config = FactoryBuilder::source(output_type, quantity, cycle_ticks)
-        .with_power_node(energy_per_tick, power_node_id)
+        .with_power_consumer(power_node_id, energy_per_tick)
         .to_config();
     arrays.add_from_config(config, cycle_ticks)
 }
@@ -64,7 +64,7 @@ fn add_processor_factory(
         vec![(output_type, 1)],
         cycle_ticks,
     )
-    .with_power_node(energy_per_tick, power_node_id)
+    .with_power_consumer(power_node_id, energy_per_tick)
     .to_config();
     arrays.add_from_config(config, cycle_ticks)
 }

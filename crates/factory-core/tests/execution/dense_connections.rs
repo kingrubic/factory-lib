@@ -16,7 +16,7 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, StorageId, Ticks};
+use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, StorageId, Ticks};
 
 const NUM_PRODUCERS: usize = 50;
 const CYCLE_TICKS: Ticks = 10;
@@ -116,10 +116,9 @@ fn build_dense_segment() -> Segment {
                     item_type,
                     quantity: 1,
                 }],
-                energy_per_tick: 0,
+                power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
-                power_output_per_tick: None,
             },
             CYCLE_TICKS,
         );
@@ -143,10 +142,9 @@ fn build_dense_segment() -> Segment {
                 item_type: 100, // Output item
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         CYCLE_TICKS,
     );
@@ -249,10 +247,9 @@ fn build_dense_segment_with_speeds() -> Segment {
                     item_type,
                     quantity: 1,
                 }],
-                energy_per_tick: 0,
+                power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
-                power_output_per_tick: None,
             },
             CYCLE_TICKS,
         );
@@ -276,10 +273,9 @@ fn build_dense_segment_with_speeds() -> Segment {
                 item_type: 100, // Output item
                 quantity: 1,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         CYCLE_TICKS,
     );

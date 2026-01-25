@@ -994,7 +994,7 @@ impl Segment {
         use crate::power::POWER_SCALE;
 
         if let Some(config) = self.factory_arrays.config(factory_id)
-            && config.energy_per_tick > 0
+            && config.power_role.is_consumer()
             && let Some(network_id) = config.network_id
         {
             return self

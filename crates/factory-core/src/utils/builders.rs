@@ -12,8 +12,8 @@ use crate::production::factory::FactoryConfig;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::Segment;
 use factory_types::{
-    BeltId, Energy, FactoryId, ITEM_SIZE, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
-    SegmentId, StorageId, Ticks,
+    BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
+    PowerRole, SegmentId, StorageId, Ticks,
 };
 
 // =============================================================================
@@ -40,10 +40,8 @@ pub struct FactoryBuilder {
     pub output_connection_count: Option<usize>,
     /// Power node this factory attaches to
     pub power_node_id: Option<PowerNodeId>,
-    /// Energy consumption per tick (used with power_node_id)
-    pub energy_per_tick: Energy,
-    /// Optional power output (for fuel generators that produce power)
-    pub power_output: Option<Energy>,
+    /// How this factory interacts with the power network
+    pub power_role: PowerRole,
 }
 
 impl FactoryBuilder {
@@ -58,8 +56,7 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power_node_id: None,
-            energy_per_tick: 0,
-            power_output: None,
+            power_role: PowerRole::None,
         }
     }
 
@@ -78,8 +75,7 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power_node_id: None,
-            energy_per_tick: 0,
-            power_output: None,
+            power_role: PowerRole::None,
         }
     }
 
@@ -94,19 +90,30 @@ impl FactoryBuilder {
             output_stack_size: 1,
             output_connection_count: None,
             power_node_id: None,
-            energy_per_tick: 0,
-            power_output: None,
+            power_role: PowerRole::None,
         }
     }
 
-    /// Adds power requirements to this factory via a power node.
+    /// Adds power consumer requirements to this factory via a power node.
     ///
     /// This is the preferred method for spatial power grids. The factory will
     /// attach to the specified power node and consume energy from whatever
     /// network the node belongs to.
-    pub fn with_power_node(mut self, energy_per_tick: Energy, node_id: PowerNodeId) -> Self {
+    pub fn with_power_consumer(mut self, node_id: PowerNodeId, watts: Power) -> Self {
         self.power_node_id = Some(node_id);
-        self.energy_per_tick = energy_per_tick;
+        self.power_role = PowerRole::consumer(watts);
+        self
+    }
+
+    /// Makes this factory a power producer (fuel generator).
+    ///
+    /// A fuel generator:
+    /// - Produces power for the network while mid-cycle
+    /// - Typically has input requirements (fuel items)
+    /// - Must be attached to a power node
+    pub fn with_power_producer(mut self, node_id: PowerNodeId, watts: Power) -> Self {
+        self.power_node_id = Some(node_id);
+        self.power_role = PowerRole::producer(watts);
         self
     }
 
@@ -127,17 +134,6 @@ impl FactoryBuilder {
     /// Use when a factory needs to output to multiple destinations.
     pub fn with_output_connections(mut self, count: usize) -> Self {
         self.output_connection_count = Some(count);
-        self
-    }
-
-    /// Sets power output per tick (for fuel generators that produce power).
-    ///
-    /// A fuel generator typically has:
-    /// - `energy_per_tick: 0` (doesn't consume power)
-    /// - `power_output > 0` (produces power for the network)
-    /// - Input requirements (fuel items)
-    pub fn with_power_output(mut self, power_output: Energy) -> Self {
-        self.power_output = Some(power_output);
         self
     }
 
@@ -164,10 +160,9 @@ impl FactoryBuilder {
         FactoryConfig {
             input_requirements,
             output_products,
-            energy_per_tick: self.energy_per_tick,
+            power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: None, // Set by World during power node attachment
-            power_output_per_tick: self.power_output,
         }
     }
 
@@ -216,9 +211,8 @@ impl FactoryBuilder {
         MutationFactorySpec {
             input_requirements,
             output_products,
-            energy_per_tick: self.energy_per_tick,
+            power_role: self.power_role,
             power_node_id: self.power_node_id,
-            power_output_per_tick: self.power_output,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
             num_outputs,
@@ -1192,10 +1186,9 @@ pub fn source_factory(
                 item_type: output_type,
                 quantity,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1215,10 +1208,9 @@ pub fn sink_factory(
                 quantity,
             }],
             output_products: vec![],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1243,10 +1235,9 @@ pub fn processor_factory(
                 item_type: output_type,
                 quantity: output_qty,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1280,10 +1271,9 @@ pub fn dual_input_processor_factory(
                 item_type: output_type,
                 quantity: output_qty,
             }],
-            energy_per_tick: 0,
+            power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1295,7 +1285,7 @@ pub fn powered_source_factory(
     output_type: ItemType,
     quantity: u32,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1305,10 +1295,9 @@ pub fn powered_source_factory(
                 item_type: output_type,
                 quantity,
             }],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1323,7 +1312,7 @@ pub fn powered_processor_factory(
     output_type: ItemType,
     output_qty: u32,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1336,10 +1325,9 @@ pub fn powered_processor_factory(
                 item_type: output_type,
                 quantity: output_qty,
             }],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1351,7 +1339,7 @@ pub fn powered_sink_factory(
     input_type: ItemType,
     quantity: u32,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1361,10 +1349,9 @@ pub fn powered_sink_factory(
                 quantity,
             }],
             output_products: vec![],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1381,7 +1368,7 @@ pub fn powered_dual_input_processor_factory(
     output_type: ItemType,
     output_qty: u32,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1400,10 +1387,9 @@ pub fn powered_dual_input_processor_factory(
                 item_type: output_type,
                 quantity: output_qty,
             }],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1417,7 +1403,7 @@ pub fn source_factory_dual_output(
     output_type: ItemType,
     quantity: u32,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1427,10 +1413,9 @@ pub fn source_factory_dual_output(
                 item_type: output_type,
                 quantity,
             }],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1445,7 +1430,7 @@ pub fn processor_factory_dual_input(
     input2_type: ItemType,
     output_type: ItemType,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1464,10 +1449,9 @@ pub fn processor_factory_dual_input(
                 item_type: output_type,
                 quantity: 1,
             }],
-            energy_per_tick,
+            power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: None,
         },
         cycle_ticks,
     )
@@ -1477,15 +1461,14 @@ pub fn processor_factory_dual_input(
 ///
 /// A fuel generator:
 /// - Consumes `quantity` items of `fuel_type` per cycle
-/// - Produces `power_output` power units per tick for the network
-/// - Does NOT consume power itself (energy_per_tick = 0)
+/// - Produces `watts` power for the network while mid-cycle
 /// - Has NO item outputs (just produces power)
 pub fn fuel_generator(
     arrays: &mut FactoryArrays,
     fuel_type: ItemType,
     quantity: u32,
     cycle_ticks: Ticks,
-    power_output: Energy,
+    watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1495,10 +1478,9 @@ pub fn fuel_generator(
                 quantity,
             }],
             output_products: vec![], // No item outputs - just power
-            energy_per_tick: 0,      // Doesn't consume power
+            power_role: PowerRole::producer(watts),
             power_node_id: None,
             network_id: Some(network_id),
-            power_output_per_tick: Some(power_output),
         },
         cycle_ticks,
     )
@@ -1510,10 +1492,10 @@ pub fn fuel_generator(
 
 /// Creates a power network with sufficient capacity for the specified number of factories.
 ///
-/// Adds 25% headroom to the required energy.
-pub fn create_power_network(energy_per_tick: Energy, num_factories: usize) -> PowerNetwork {
+/// Adds 25% headroom to the required power.
+pub fn create_power_network(watts_per_factory: Power, num_factories: usize) -> PowerNetwork {
     let mut network = PowerNetwork::new();
-    let required = energy_per_tick * num_factories as u64;
+    let required = watts_per_factory * num_factories as u64;
     let with_headroom = required + required / 4; // 25% headroom
     network.add_constant_generator(with_headroom);
     network
@@ -1786,7 +1768,7 @@ mod tests {
 
         assert_eq!(config.input_requirements.len(), 2);
         assert_eq!(config.output_products.len(), 1);
-        assert_eq!(config.energy_per_tick, 0);
+        assert_eq!(config.power_role, PowerRole::None);
         assert!(config.network_id.is_none());
     }
 

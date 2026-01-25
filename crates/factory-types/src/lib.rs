@@ -528,6 +528,101 @@ pub struct ConstantGeneratorId(pub usize);
 )]
 pub struct FuelGeneratorId(pub usize);
 
+// =============================================================================
+// Power Role
+// =============================================================================
+
+/// Defines how a factory interacts with the power network.
+///
+/// # Variants
+///
+/// - `None`: Factory does not participate in power (unpowered).
+/// - `Consumer`: Factory consumes power from the network while running.
+///   Registered once when added; watts count toward network's `total_consumption`.
+/// - `Producer`: Factory produces power for the network while running (fuel generator).
+///   Reports watts online/offline during cycles; affects `online_fuel_capacity`.
+///
+/// # Network Calculation
+///
+/// The power network calculates satisfaction as:
+/// `satisfaction = (constant + online_fuel) << 10 / total_consumption` (0-1024 scale)
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub enum PowerRole {
+    /// Factory does not participate in power (unpowered).
+    #[default]
+    None,
+    /// Factory consumes power from the network while running.
+    ///
+    /// The `watts` value is registered once when the factory is added to a segment.
+    /// It counts toward the network's `total_consumption` for satisfaction calculation.
+    Consumer {
+        /// Power consumption rate in watts.
+        watts: Power,
+    },
+    /// Factory produces power for the network while running (fuel generator).
+    ///
+    /// The `watts` value is reported online when a cycle starts and offline when
+    /// the factory stalls or goes idle. Only online capacity contributes to satisfaction.
+    Producer {
+        /// Power production rate in watts.
+        watts: Power,
+    },
+}
+
+impl PowerRole {
+    /// Returns true if this factory consumes power.
+    #[inline]
+    pub const fn is_consumer(&self) -> bool {
+        matches!(self, PowerRole::Consumer { .. })
+    }
+
+    /// Returns true if this factory produces power.
+    #[inline]
+    pub const fn is_producer(&self) -> bool {
+        matches!(self, PowerRole::Producer { .. })
+    }
+
+    /// Returns true if this factory participates in power (consumer or producer).
+    #[inline]
+    pub const fn participates(&self) -> bool {
+        !matches!(self, PowerRole::None)
+    }
+
+    /// Returns the watts value for consumers or producers, or 0 for unpowered.
+    #[inline]
+    pub const fn watts(&self) -> Power {
+        match self {
+            PowerRole::None => 0,
+            PowerRole::Consumer { watts } | PowerRole::Producer { watts } => *watts,
+        }
+    }
+
+    /// Creates a consumer power role.
+    #[inline]
+    pub const fn consumer(watts: Power) -> Self {
+        PowerRole::Consumer { watts }
+    }
+
+    /// Creates a producer power role.
+    #[inline]
+    pub const fn producer(watts: Power) -> Self {
+        PowerRole::Producer { watts }
+    }
+}
+
 /// Reference to a powered entity that can be attached to a power node.
 ///
 /// Uses cross-segment references (`FactoryRef`) so that the segment containing

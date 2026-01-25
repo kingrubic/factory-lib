@@ -4,7 +4,7 @@
 
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{Energy, ItemType, PowerNodeId, Ticks};
+use factory_types::{ItemType, Power, PowerNodeId, Ticks};
 
 /// Builds a production chain segment with two sources feeding two processors.
 ///
@@ -19,7 +19,7 @@ pub fn build_dual_source_dual_processor_segment(
     item_b: ItemType,
     item_c: ItemType,
     cycle_ticks: Ticks,
-    energy_per_tick: Energy,
+    watts: Power,
     power_node_id: PowerNodeId,
 ) -> Segment {
     SegmentBuilder::new()
@@ -27,13 +27,13 @@ pub fn build_dual_source_dual_processor_segment(
         .factory(
             FactoryBuilder::source(item_a, 2, cycle_ticks)
                 .with_output_connections(2)
-                .with_power_node(energy_per_tick, power_node_id),
+                .with_power_consumer(power_node_id, watts),
         )
         // Factory 1: Source B (outputs to C1 and C2)
         .factory(
             FactoryBuilder::source(item_b, 2, cycle_ticks)
                 .with_output_connections(2)
-                .with_power_node(energy_per_tick, power_node_id),
+                .with_power_consumer(power_node_id, watts),
         )
         // Factory 2: Processor C1 (A + B -> C)
         .factory(
@@ -42,7 +42,7 @@ pub fn build_dual_source_dual_processor_segment(
                 vec![(item_c, 1)],
                 cycle_ticks,
             )
-            .with_power_node(energy_per_tick, power_node_id),
+            .with_power_consumer(power_node_id, watts),
         )
         // Factory 3: Processor C2 (A + B -> C)
         .factory(
@@ -51,7 +51,7 @@ pub fn build_dual_source_dual_processor_segment(
                 vec![(item_c, 1)],
                 cycle_ticks,
             )
-            .with_power_node(energy_per_tick, power_node_id),
+            .with_power_consumer(power_node_id, watts),
         )
         // Storage for output
         .storage(1000)

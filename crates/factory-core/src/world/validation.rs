@@ -959,7 +959,7 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
     for fid_idx in 0..segment.factory_arrays().len() {
         let fid = FactoryId::new(fid_idx as u32, 0);
         if let Some(config) = segment.factory_arrays().config(fid)
-            && config.power_output_per_tick.is_some()
+            && config.power_role.is_producer()
         {
             executed_set.insert(fid);
         }
