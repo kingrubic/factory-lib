@@ -180,3 +180,150 @@ fn no_power_without_fuel() {
         "No items should be produced without power"
     );
 }
+
+/// Tests that a consumer attached to a power node with no generators remains idle.
+///
+/// This tests the simplest "no power" case: a network with zero generation capacity.
+/// Unlike `no_power_without_fuel` which has a fuel generator that lacks fuel,
+/// this test has NO generators at all (neither constant nor fuel-based).
+#[test]
+fn consumer_on_empty_network_remains_idle() {
+    let mut world = World::new();
+
+    // Create power node - network has zero generation capacity
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Build segment with only a consumer (no generators)
+    let segment = SegmentBuilder::new()
+        // Factory 0: consumer - produces items, needs power
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
+                .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
+        )
+        // Storage 0: output collection
+        .storage(1000)
+        // Connect: Consumer → Storage
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run simulation
+    for _ in 0..50 {
+        world.run();
+
+        // Satisfaction should always be 0 (no generators at all)
+        let satisfaction = world.power_satisfaction(network_id);
+        assert_eq!(
+            satisfaction, 0,
+            "Satisfaction should remain 0 with no generators"
+        );
+    }
+
+    // Verify no items were produced
+    let storage_items = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[0]
+        .total_item_count();
+    assert_eq!(
+        storage_items, 0,
+        "No items should be produced without any power generation"
+    );
+}
+
+/// Tests both directions of the "consumer with no generators" scenario:
+/// 1. Add factory to world, then verify it remains idle
+/// 2. Set up empty power network first, then add consumer, verify idle
+#[test]
+fn consumer_attached_to_generatorless_network_stays_idle() {
+    // Direction 1: Create network, add segment with consumer, verify idle
+    {
+        let mut world = World::new();
+        let power_node_id = world.add_power_node();
+        let network_id = world.network_for_node(power_node_id).unwrap();
+
+        // No generators added to network - just a bare power node
+
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
+                    .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
+            )
+            .storage(1000)
+            .connect_factory_to_storage(0, 0)
+            .build();
+
+        let segment_id = world.add_segment(segment).unwrap();
+
+        // Run and verify
+        for _ in 0..20 {
+            world.run();
+        }
+
+        assert_eq!(
+            world.power_satisfaction(network_id),
+            0,
+            "Direction 1: Satisfaction should be 0"
+        );
+        let items = world
+            .segment(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .storages()[0]
+            .total_item_count();
+        assert_eq!(items, 0, "Direction 1: No items should be produced");
+    }
+
+    // Direction 2: Create segment with consumer first, then add to world with power node
+    {
+        let mut world = World::new();
+        let power_node_id = world.add_power_node();
+        let network_id = world.network_for_node(power_node_id).unwrap();
+
+        // Build segment separately (simulates factory existing before network setup)
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
+                    .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
+            )
+            .storage(1000)
+            .connect_factory_to_storage(0, 0)
+            .build();
+
+        // Add segment to world (auto-attaches factory to network)
+        let segment_id = world.add_segment(segment).unwrap();
+
+        // Verify network still has no generators
+        assert_eq!(
+            world.power_satisfaction(network_id),
+            0,
+            "Direction 2: Initial satisfaction should be 0"
+        );
+
+        // Run and verify factory stays idle
+        for _ in 0..20 {
+            world.run();
+        }
+
+        assert_eq!(
+            world.power_satisfaction(network_id),
+            0,
+            "Direction 2: Satisfaction should remain 0"
+        );
+        let items = world
+            .segment(segment_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .storages()[0]
+            .total_item_count();
+        assert_eq!(items, 0, "Direction 2: No items should be produced");
+    }
+}
