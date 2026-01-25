@@ -226,13 +226,20 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 
 ## Buffer Design
 
-**Buffers are per-belt-connection, not per-recipe-slot:**
-- A `ConnectionBufferId` is allocated only when a belt connects to a factory slot
-- Factory `input_buffer_ids` / `output_buffer_ids` are unordered lists of connected buffer IDs
-- Position in the list has no semantic meaning
+**Factories own internal buffers based on recipe requirements:**
+- Buffer count = `max(num_inputs/num_outputs, recipe slot count)`
+- Buffers are allocated when factories are created via `add_with_buffers()` or mutation API
+- `change_recipe()` allocates new buffers on expansion, removes buffers on contraction
+- Belt connections reference existing factory buffers (at the specified port index)
+- Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
 - Item type matching happens at runtime via iteration (see `can_start_cycle`, `emit_outputs`)
-- `change_recipe` updates filters on existing buffers but never creates new buffers
-- Belt connection = buffer allocation; recipe change = filter update only
+- Position matters: buffer at index N corresponds to recipe requirement N
+
+**Buffer allocation lifecycle:**
+- **Factory creation**: Allocates input/output buffers based on recipe
+- **Belt connection**: References existing factory buffer at `from_index`/`to_index`
+- **Recipe expansion**: Allocates additional buffers, returns new IDs in `RecipeChangeResult`
+- **Recipe contraction**: Removes excess buffers, displaces items, returns removed IDs
 
 ## Breaking Changes Policy
 

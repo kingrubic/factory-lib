@@ -10,7 +10,8 @@ use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Stora
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, FactoryBufferState, FactoryConfig, FactoryStatus, RecipeChangeError,
+    BufferParams, FactoryBufferConfig, FactoryBufferState, FactoryConfig, FactoryStatus,
+    RecipeChangeError,
 };
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
@@ -1123,6 +1124,33 @@ impl Segment {
     /// Returns a mutable reference to the segment's factory arrays.
     pub fn factory_arrays_mut(&mut self) -> &mut FactoryArrays {
         &mut self.factory_arrays
+    }
+
+    /// Adds a factory with pre-allocated buffers based on recipe requirements.
+    ///
+    /// Factories own their internal buffers. This method allocates input buffers
+    /// based on `input_requirements.len()` and output buffers based on
+    /// `output_products.len()` in the config.
+    ///
+    /// # Arguments
+    /// * `config` - Factory configuration (inputs, outputs, power)
+    /// * `ticks_per_cycle` - Duration of one production cycle
+    /// * `buffer_config` - Buffer capacity settings
+    ///
+    /// # Returns
+    /// The `FactoryId` of the newly created factory.
+    pub fn add_factory_with_buffers(
+        &mut self,
+        config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        buffer_config: FactoryBufferConfig,
+    ) -> FactoryId {
+        self.factory_arrays.add_with_buffers(
+            config,
+            ticks_per_cycle,
+            buffer_config,
+            &mut self.connection_buffers,
+        )
     }
 
     /// Changes a factory's recipe, returning displaced items.

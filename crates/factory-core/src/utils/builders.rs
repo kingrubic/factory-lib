@@ -4,8 +4,6 @@
 //! use the `World` API to add segments and `World::mutate_segment` to modify
 //! segment internals.
 
-use std::collections::HashMap;
-
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, RouterArrays, Storage};
 use crate::power::PowerNetwork;
@@ -212,6 +210,9 @@ impl FactoryBuilder {
             )
         };
 
+        // Use explicit output_connection_count if specified, otherwise use recipe output count
+        let num_outputs = self.output_connection_count.unwrap_or(self.outputs.len());
+
         MutationFactorySpec {
             input_requirements,
             output_products,
@@ -220,7 +221,7 @@ impl FactoryBuilder {
             power_output_per_tick: self.power_output,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
-            num_outputs: if self.outputs.is_empty() { 0 } else { 1 },
+            num_outputs,
             input_buffer_capacity: self.input_buffer as u32,
             output_buffer_capacity: self.output_buffer as u32,
             output_stack_size: self.output_stack_size as u32,
@@ -1003,37 +1004,26 @@ impl SegmentBuilder {
         }
 
         // Add edges from EdgeSpec (each creates a belt + graph edge)
-        // Track allocated buffer IDs for each factory output connection
-        let mut factory_output_buffers: HashMap<(usize, usize), ConnectionBufferId> =
-            HashMap::new();
-        // Track allocated buffer IDs for each factory input connection
-        let mut factory_input_buffers: HashMap<(usize, usize), ConnectionBufferId> = HashMap::new();
+        // Factories already have buffers pre-allocated via mutation API
         // Track router endpoint buffers for later linking (after routers are created)
-        // Key: (router_idx, port), Value: (buffer_id, is_output_buffer)
         let mut router_endpoint_buffers: Vec<(usize, RouterPort, ConnectionBufferId)> = Vec::new();
 
         for edge_spec in &self.edges {
             let belt = edge_spec.create_belt();
             let belt_id = segment.add_belt(belt);
 
-            // Allocate or reuse buffer for source (from)
+            // Get buffer for source (from) - factories use pre-allocated buffers
             let from_buffer = match edge_spec.from {
                 Endpoint::Storage(idx) => BufferRef::Storage(StorageId::new(idx as u32, 0)),
                 Endpoint::Factory(idx, port) => {
-                    let key = (idx, port);
-                    if let Some(&id) = factory_output_buffers.get(&key) {
-                        BufferRef::Buffer(id)
-                    } else {
-                        // Get factory spec to determine buffer params
-                        let factory_spec = &self.factories[idx];
-                        let id = segment.connection_buffers_mut().allocate_output_item(
-                            factory_spec.output_buffer,
-                            factory_spec.output_stack_size,
-                            None,
-                        );
-                        factory_output_buffers.insert(key, id);
-                        BufferRef::Buffer(id)
-                    }
+                    // Use factory's pre-allocated output buffer at the specified port
+                    let factory_id = FactoryId::new(idx as u32, 0);
+                    let output_ids = segment.factory_arrays().output_buffer_ids(factory_id);
+                    let id = output_ids
+                        .get(port)
+                        .copied()
+                        .expect("factory output buffer at port index should exist");
+                    BufferRef::Buffer(id)
                 }
                 Endpoint::Router(rid, port) => {
                     // Router outputs use passthrough buffers
@@ -1043,22 +1033,18 @@ impl SegmentBuilder {
                 }
             };
 
-            // Allocate or reuse buffer for destination (to)
+            // Get buffer for destination (to) - factories use pre-allocated buffers
             let to_buffer = match edge_spec.to {
                 Endpoint::Storage(idx) => BufferRef::Storage(StorageId::new(idx as u32, 0)),
                 Endpoint::Factory(idx, port) => {
-                    let key = (idx, port);
-                    if let Some(&id) = factory_input_buffers.get(&key) {
-                        BufferRef::Buffer(id)
-                    } else {
-                        // Get factory spec to determine buffer params
-                        let factory_spec = &self.factories[idx];
-                        let id = segment
-                            .connection_buffers_mut()
-                            .allocate_input_item(factory_spec.input_buffer, None);
-                        factory_input_buffers.insert(key, id);
-                        BufferRef::Buffer(id)
-                    }
+                    // Use factory's pre-allocated input buffer at the specified port
+                    let factory_id = FactoryId::new(idx as u32, 0);
+                    let input_ids = segment.factory_arrays().input_buffer_ids(factory_id);
+                    let id = input_ids
+                        .get(port)
+                        .copied()
+                        .expect("factory input buffer at port index should exist");
+                    BufferRef::Buffer(id)
                 }
                 Endpoint::Router(rid, port) => {
                     // Router inputs use passthrough buffers
@@ -1166,48 +1152,6 @@ impl SegmentBuilder {
                 "RouterBuilder is no longer supported. \
                  Use EdgeSpec with Endpoint::Router and high-level patterns like splitter()/merger()."
             );
-        }
-
-        // Populate factory buffer IDs in FactoryArrays from the allocated buffers.
-        // Group buffer IDs by factory index, then set them on the factory.
-        {
-            // Process output buffers
-            let mut factory_outputs: HashMap<usize, Vec<(usize, ConnectionBufferId)>> =
-                HashMap::new();
-            for ((factory_idx, conn_idx), buffer_id) in factory_output_buffers {
-                factory_outputs
-                    .entry(factory_idx)
-                    .or_default()
-                    .push((conn_idx, buffer_id));
-            }
-            for (factory_idx, mut buffers) in factory_outputs {
-                // Sort by connection index to maintain order
-                buffers.sort_by_key(|(idx, _)| *idx);
-                let ids: Vec<ConnectionBufferId> = buffers.into_iter().map(|(_, id)| id).collect();
-                let factory_id = FactoryId::new(factory_idx as u32, 0);
-                segment
-                    .factory_arrays_mut()
-                    .set_output_buffer_ids(factory_id, ids);
-            }
-
-            // Process input buffers
-            let mut factory_inputs: HashMap<usize, Vec<(usize, ConnectionBufferId)>> =
-                HashMap::new();
-            for ((factory_idx, conn_idx), buffer_id) in factory_input_buffers {
-                factory_inputs
-                    .entry(factory_idx)
-                    .or_default()
-                    .push((conn_idx, buffer_id));
-            }
-            for (factory_idx, mut buffers) in factory_inputs {
-                // Sort by connection index to maintain order
-                buffers.sort_by_key(|(idx, _)| *idx);
-                let ids: Vec<ConnectionBufferId> = buffers.into_iter().map(|(_, id)| id).collect();
-                let factory_id = FactoryId::new(factory_idx as u32, 0);
-                segment
-                    .factory_arrays_mut()
-                    .set_input_buffer_ids(factory_id, ids);
-            }
         }
 
         // Mark execution order dirty to recompute after all modifications

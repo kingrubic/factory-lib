@@ -216,10 +216,10 @@ fn shrinking_removes_buffers() {
 }
 
 #[test]
-fn expanding_recipe_does_not_add_buffers() {
+fn expanding_recipe_adds_buffers() {
     // Recipe: [copper] -> [wire], change to [iron, coal] -> [steel]
-    // Buffers are per-belt-connection, not per-recipe-slot.
-    // Recipe change never adds buffers - belt connections create buffers.
+    // Factories own buffers based on recipe requirements.
+    // Recipe expansion allocates new buffers.
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
@@ -245,14 +245,17 @@ fn expanding_recipe_does_not_add_buffers() {
     assert_eq!(result.displaced_inputs[0].item_type, COPPER);
     assert_eq!(result.displaced_inputs[0].count, 5);
 
-    // No buffers removed (we still have our 1 connected belt)
+    // No buffers removed (original buffer kept, new one added)
     assert!(result.removed_inputs.is_empty());
 
-    // Factory still has only 1 input buffer (the one from the connected belt)
-    // Recipe needs 2 inputs but we only have 1 belt connected
+    // Factory now has 2 input buffers (original + new one for coal)
     let new_ids = factory_arrays.input_buffer_ids(factory_id);
-    assert_eq!(new_ids.len(), 1);
+    assert_eq!(new_ids.len(), 2);
     assert_eq!(new_ids[0], original_input_id); // Original buffer kept
+
+    // New buffer was allocated
+    assert_eq!(result.new_input_buffers.len(), 1);
+    assert_eq!(new_ids[1], result.new_input_buffers[0]);
 }
 
 #[test]

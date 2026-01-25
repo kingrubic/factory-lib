@@ -29,8 +29,9 @@
 //! let result = mutation.commit()?;
 //! ```
 
-use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
+use crate::logistics::{Belt, BufferRef, MultiStack, Stack, Storage};
 use crate::production::FactoryConfig;
+use crate::production::factory::FactoryBufferConfig;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
@@ -760,11 +761,66 @@ impl<'a> SegmentMutation<'a> {
             }
         }
 
-        // Step 1: Add factories
+        // Step 1: Add factories (with pre-allocated buffers)
+        // Factories own their internal buffers. Buffer count is max of:
+        // - Recipe slots (input_requirements.len() / output_products.len())
+        // - Declared connection count (num_inputs / num_outputs)
         for (pending_id, spec) in factory_adds {
-            let factory_id = segment
-                .factory_arrays_mut()
-                .add_from_config(spec.to_config(), spec.ticks_per_cycle);
+            let buffer_config = FactoryBufferConfig {
+                input_capacity: spec.input_buffer_capacity as u16,
+                output_capacity: spec.output_buffer_capacity as u16,
+                output_stack_size: spec.output_stack_size as u16,
+            };
+            let factory_id = segment.add_factory_with_buffers(
+                spec.to_config(),
+                spec.ticks_per_cycle,
+                buffer_config,
+            );
+
+            // Allocate additional buffers if num_inputs/num_outputs exceeds recipe slot count
+            let recipe_inputs = spec.input_requirements.len();
+            let recipe_outputs = spec.output_products.len();
+            if spec.num_inputs > recipe_inputs {
+                let extra_count = spec.num_inputs - recipe_inputs;
+                let mut extra_ids: Vec<_> = (0..extra_count)
+                    .map(|_| {
+                        segment
+                            .connection_buffers_mut()
+                            .allocate_input_item(spec.input_buffer_capacity as u16, None)
+                    })
+                    .collect();
+                // Append to existing buffer IDs
+                let mut all_ids = segment
+                    .factory_arrays()
+                    .input_buffer_ids(factory_id)
+                    .to_vec();
+                all_ids.append(&mut extra_ids);
+                segment
+                    .factory_arrays_mut()
+                    .set_input_buffer_ids(factory_id, all_ids);
+            }
+            if spec.num_outputs > recipe_outputs {
+                let extra_count = spec.num_outputs - recipe_outputs;
+                let mut extra_ids: Vec<_> = (0..extra_count)
+                    .map(|_| {
+                        segment.connection_buffers_mut().allocate_output_item(
+                            spec.output_buffer_capacity as u16,
+                            spec.output_stack_size as u16,
+                            None,
+                        )
+                    })
+                    .collect();
+                // Append to existing buffer IDs
+                let mut all_ids = segment
+                    .factory_arrays()
+                    .output_buffer_ids(factory_id)
+                    .to_vec();
+                all_ids.append(&mut extra_ids);
+                segment
+                    .factory_arrays_mut()
+                    .set_output_buffer_ids(factory_id, all_ids);
+            }
+
             result.factory_id_map.insert(pending_id, factory_id);
         }
 
@@ -780,12 +836,7 @@ impl<'a> SegmentMutation<'a> {
         }
 
         // Step 3: Add edges (belts)
-        // Track factory buffer allocations for later population
-        // Note: Buffers are per-belt-connection, not per-recipe-slot. Position has no meaning.
-        let mut factory_output_buffers: HashMap<FactoryId, Vec<ConnectionBufferId>> =
-            HashMap::new();
-        let mut factory_input_buffers: HashMap<FactoryId, Vec<ConnectionBufferId>> = HashMap::new();
-
+        // Factories already have buffers pre-allocated. Belt connections reference existing buffers.
         for (pending_id, spec) in edge_adds {
             // Resolve node refs to actual NodeIds
             let from_node = resolve_node_ref(segment, spec.from, &result)?;
@@ -795,17 +846,17 @@ impl<'a> SegmentMutation<'a> {
             let belt = Belt::new(spec.belt_length, spec.belt_speed);
             let belt_id = segment.add_belt(belt);
 
-            // Allocate buffer for source (from) based on node type
+            // Get buffer for source (from) based on node type
+            // Factories use their pre-allocated output buffers; other types allocate on demand
             let from_buffer = match from_node {
                 NodeId::Storage(id) => BufferRef::Storage(id),
                 NodeId::Factory(fid) => {
-                    let id = segment.connection_buffers_mut().allocate_output_item(
-                        DEFAULT_BUFFER_LIMIT,
-                        DEFAULT_OUTPUT_STACK_SIZE,
-                        None,
-                    );
-                    // Track this buffer for later population
-                    factory_output_buffers.entry(fid).or_default().push(id);
+                    // Use factory's pre-allocated output buffer at the specified index
+                    let output_ids = segment.factory_arrays().output_buffer_ids(fid);
+                    let id = output_ids
+                        .get(spec.from_index)
+                        .copied()
+                        .expect("factory output buffer at from_index should exist");
                     BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
@@ -822,15 +873,17 @@ impl<'a> SegmentMutation<'a> {
                 }
             };
 
-            // Allocate buffer for destination (to) based on node type
+            // Get buffer for destination (to) based on node type
+            // Factories use their pre-allocated input buffers; other types allocate on demand
             let to_buffer = match to_node {
                 NodeId::Storage(id) => BufferRef::Storage(id),
                 NodeId::Factory(fid) => {
-                    let id = segment
-                        .connection_buffers_mut()
-                        .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
-                    // Track this buffer for later population
-                    factory_input_buffers.entry(fid).or_default().push(id);
+                    // Use factory's pre-allocated input buffer at the specified index
+                    let input_ids = segment.factory_arrays().input_buffer_ids(fid);
+                    let id = input_ids
+                        .get(spec.to_index)
+                        .copied()
+                        .expect("factory input buffer at to_index should exist");
                     BufferRef::Buffer(id)
                 }
                 NodeId::StationSlot(_, _) => {
@@ -866,19 +919,6 @@ impl<'a> SegmentMutation<'a> {
 
             segment.add_graph_edge(graph_edge);
             result.belt_id_map.insert(pending_id, belt_id);
-        }
-
-        // Populate factory buffer IDs from the allocated buffers
-        // Note: Order doesn't matter - item matching happens by type at runtime
-        for (fid, buffers) in factory_output_buffers {
-            segment
-                .factory_arrays_mut()
-                .set_output_buffer_ids(fid, buffers);
-        }
-        for (fid, buffers) in factory_input_buffers {
-            segment
-                .factory_arrays_mut()
-                .set_input_buffer_ids(fid, buffers);
         }
 
         // Step 4: Add routers
