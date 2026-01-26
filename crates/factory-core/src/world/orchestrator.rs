@@ -1058,12 +1058,12 @@ impl World {
             let _span = info_span!("power_phase").entered();
             self.update_power_networks();
 
-            // Broadcast wake events for networks where power just became available (0 → >0)
-            // Collect network IDs first to avoid borrow conflict
+            // Broadcast wake events for networks where power satisfaction increased.
+            // This allows mid-cycle factories to reschedule for earlier completion.
             let networks_to_wake: Vec<_> = self
                 .power_networks
                 .iter()
-                .filter(|(_, n)| n.read().unwrap().satisfaction_just_became_available())
+                .filter(|(_, n)| n.read().unwrap().satisfaction_increased())
                 .map(|(&id, _)| id)
                 .collect();
 

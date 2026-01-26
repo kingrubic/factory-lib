@@ -1,0 +1,182 @@
+//! Tests for eager factory wake rescheduling when power satisfaction increases.
+//!
+//! When power satisfaction increases, mid-cycle factories should reschedule
+//! their wake times to complete earlier rather than waiting for their
+//! originally scheduled wake time.
+
+use factory_core::power::POWER_SCALE;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
+use factory_types::ItemType;
+
+const ITEM_A: ItemType = 1;
+
+/// Tests that mid-cycle factories reschedule when power satisfaction increases.
+///
+/// Scenario:
+/// 1. Factory starts at 50% power with 100-tick cycle
+/// 2. After ~10 ticks, satisfaction jumps to 100% (add another generator)
+/// 3. Factory should complete in ~105 ticks total, not 200
+///
+/// Without eager rescheduling, the factory would wake at its original
+/// scheduled time (calculated at 50% satisfaction), delaying completion.
+#[test]
+fn satisfaction_increase_reschedules_mid_cycle_factories() {
+    let mut world = World::new();
+
+    // Create power node with initial 50% capacity
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Start with 50% power (generator provides 50, consumer needs 100)
+    world
+        .add_constant_generator(network_id, 50)
+        .expect("network should exist");
+
+    // Build segment with a consumer factory that has a 100-tick cycle
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node_id, 100))
+        .storage(1000)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run a few ticks to let factory start its cycle at 50% satisfaction
+    for _ in 0..10 {
+        world.run();
+    }
+
+    // Verify we're at 50% satisfaction
+    let satisfaction = world.power_satisfaction(network_id);
+    assert_eq!(
+        satisfaction,
+        POWER_SCALE / 2,
+        "Should be at 50% satisfaction, got {}",
+        satisfaction
+    );
+
+    // Add more power -> satisfaction jumps to 100%
+    world
+        .add_constant_generator(network_id, 50)
+        .expect("network should exist");
+
+    // Run one tick to trigger the satisfaction increase detection
+    world.run();
+
+    let new_satisfaction = world.power_satisfaction(network_id);
+    assert_eq!(
+        new_satisfaction, POWER_SCALE,
+        "Should be at 100% satisfaction after adding generator"
+    );
+
+    // Factory should now complete faster than originally scheduled.
+    // At 50% for ~10 ticks = 5 effective ticks of progress
+    // Remaining ~95 ticks at 100% = 95 effective ticks
+    // Total: should complete in ~105 ticks, not 200
+
+    let mut ticks_run = 11; // Already ran 11 ticks (10 + 1)
+    for _ in 0..150 {
+        world.run();
+        ticks_run += 1;
+
+        let items = world.storage_item_count(segment_id, 0).unwrap();
+        if items > 0 {
+            break;
+        }
+    }
+
+    // Should complete well before 200 ticks (the original 50% schedule)
+    // With eager rescheduling, expect ~105-110 ticks
+    assert!(
+        ticks_run < 130,
+        "Factory should complete in ~105 ticks with eager rescheduling, got {}",
+        ticks_run
+    );
+
+    // Also verify it didn't complete impossibly fast (sanity check)
+    assert!(
+        ticks_run > 90,
+        "Factory completion time {} is too fast (expected ~105)",
+        ticks_run
+    );
+}
+
+/// Tests that satisfaction increases during continuous production still work.
+///
+/// This tests multiple satisfaction jumps across multiple factory cycles
+/// to ensure the rescheduling mechanism is robust.
+#[test]
+fn multiple_satisfaction_increases_reschedule_correctly() {
+    let mut world = World::new();
+
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Start with 25% power
+    world
+        .add_constant_generator(network_id, 25)
+        .expect("network should exist");
+
+    // Factory with 40-tick cycle at full power
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 40).with_power_consumer(power_node_id, 100))
+        .storage(1000)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until factory starts
+    for _ in 0..5 {
+        world.run();
+    }
+
+    // Verify 25% satisfaction
+    assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 4);
+
+    // Jump to 50%
+    world
+        .add_constant_generator(network_id, 25)
+        .expect("network should exist");
+    world.run();
+    assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 2);
+
+    // Run a bit more
+    for _ in 0..10 {
+        world.run();
+    }
+
+    // Jump to 100%
+    world
+        .add_constant_generator(network_id, 50)
+        .expect("network should exist");
+    world.run();
+    assert_eq!(world.power_satisfaction(network_id), POWER_SCALE);
+
+    // Count ticks until first production
+    let mut total_ticks = 17; // Already ran 17 ticks
+    for _ in 0..200 {
+        world.run();
+        total_ticks += 1;
+
+        let items = world.storage_item_count(segment_id, 0).unwrap();
+        if items > 0 {
+            break;
+        }
+    }
+
+    // Should complete much faster than 160 ticks (40 ticks at 25%)
+    // Rough estimate: 5 ticks at 25% (1.25 effective) + 10 ticks at 50% (5 effective)
+    //                 + remaining at 100% (~34 ticks for ~34 effective)
+    // Total: ~50 ticks, definitely under 80
+    assert!(
+        total_ticks < 80,
+        "Factory should complete much faster than 160 ticks, got {}",
+        total_ticks
+    );
+}

@@ -213,11 +213,13 @@ impl PowerNetwork {
         self.current_satisfaction
     }
 
-    /// Returns true if satisfaction just transitioned from 0 to >0.
+    /// Returns true if satisfaction increased since the last update.
     ///
-    /// Use this to broadcast wake events when power becomes available.
-    pub fn satisfaction_just_became_available(&self) -> bool {
-        self.previous_satisfaction == 0 && self.current_satisfaction > 0
+    /// Use this to wake mid-cycle factories when power conditions improve,
+    /// so they can reschedule their wake_at_tick for earlier completion.
+    /// This includes both 0→>0 transitions AND satisfaction improvements (e.g., 50%→100%).
+    pub fn satisfaction_increased(&self) -> bool {
+        self.current_satisfaction > self.previous_satisfaction
     }
 
     /// Returns true if satisfaction changed since the last update.
@@ -469,24 +471,24 @@ mod tests {
     }
 
     #[test]
-    fn satisfaction_transition_detection() {
+    fn satisfaction_increased_detects_transitions() {
         let mut network = PowerNetwork::new();
         network.report_consumer_online(100);
         network.update(1);
         // No production -> 0% satisfaction
         assert_eq!(network.satisfaction(), 0);
-        assert!(!network.satisfaction_just_became_available());
+        assert!(!network.satisfaction_increased());
 
         // Add a generator
         network.add_constant_generator(100);
         network.update(2);
         // Now has production -> satisfaction > 0
         assert_eq!(network.satisfaction(), POWER_SCALE);
-        assert!(network.satisfaction_just_became_available());
+        assert!(network.satisfaction_increased()); // 0 -> 1024
 
         // Next tick - no longer a transition
         network.update(3);
-        assert!(!network.satisfaction_just_became_available());
+        assert!(!network.satisfaction_increased()); // 1024 -> 1024
     }
 
     #[test]
@@ -615,12 +617,12 @@ mod tests {
         network.update(1);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // First update DOES trigger wake (0→100% is a real transition)
-        assert!(network.satisfaction_just_became_available());
+        assert!(network.satisfaction_increased()); // 0 -> 1024
 
         // Second tick establishes baseline at 100%
         network.update(2);
         assert_eq!(network.satisfaction(), POWER_SCALE);
-        assert!(!network.satisfaction_just_became_available()); // No longer a transition
+        assert!(!network.satisfaction_increased()); // No longer a transition
 
         // Add another consumer: 200 prod, 200 cons = 100% (exact match)
         // Satisfaction stays at 100% (was 100%, now 100%)
@@ -628,7 +630,7 @@ mod tests {
         network.update(3);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // Should NOT trigger wake - satisfaction stayed at 100%
-        assert!(!network.satisfaction_just_became_available());
+        assert!(!network.satisfaction_increased());
         assert!(!network.satisfaction_changed()); // Both 1024 → 1024
 
         // Remove a consumer: 200 prod, 100 cons = 100% (excess again)
@@ -636,7 +638,7 @@ mod tests {
         network.update(4);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // Should NOT trigger wake - satisfaction stayed at 100%
-        assert!(!network.satisfaction_just_became_available());
+        assert!(!network.satisfaction_increased());
         assert!(!network.satisfaction_changed()); // Both 1024 → 1024
     }
 

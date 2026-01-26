@@ -11,4 +11,5 @@ mod power {
     mod fuel_bootstrap;
     mod node_graph_tests;
     mod partial_satisfaction;
+    mod satisfaction_reschedule;
 }
