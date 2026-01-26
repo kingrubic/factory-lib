@@ -432,10 +432,8 @@ impl ClientSubsystem {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
                 self.services.sync_woken(
-                    *segment_id,
                     woken,
-                    segment.belts(),
-                    segment.factory_arrays(),
+                    &segment,
                     &power_satisfactions,
                     segment.current_tick(),
                 );

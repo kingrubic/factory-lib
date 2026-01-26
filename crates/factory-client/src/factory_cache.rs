@@ -10,7 +10,8 @@
 //! - **Lazy interpolation**: Progress computed on query using [`RenderTick`]
 //! - **No allocation**: All values stored in the entry, no per-query allocation
 
-use factory_core::production::FactoryArrays;
+use factory_core::production::FactoryStatus;
+use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, Ticks};
 
 use crate::RenderTick;
@@ -31,8 +32,8 @@ pub struct FactoryCacheEntry {
     remaining_at_sync: Ticks,
     /// Total ticks per production cycle.
     ticks_per_cycle: Ticks,
-    /// Whether the factory is online (producing).
-    is_online: bool,
+    /// Current factory status (producing, waiting for inputs, etc.).
+    status: FactoryStatus,
     /// Power satisfaction ratio (0-1024 scale, 1024 = 100%).
     power_satisfaction: u64,
 }
@@ -45,28 +46,37 @@ impl FactoryCacheEntry {
             sync_tick: 0,
             remaining_at_sync: 0,
             ticks_per_cycle: 0,
-            is_online: false,
+            status: FactoryStatus::Ready,
             power_satisfaction: 1024,
         }
     }
 
-    /// Syncs this entry from the authoritative factory state.
+    /// Syncs this entry from the authoritative segment state.
     ///
     /// Call this when the factory is woken (executed) to update cached values.
+    /// The `factory_id` parameter should match the ID this entry was created for.
     pub fn sync(
         &mut self,
-        factory_arrays: &FactoryArrays,
+        factory_id: FactoryId,
+        segment: &Segment,
         power_satisfactions: &[u64],
         tick: Ticks,
     ) {
+        // Update factory_id in case entry was created via Default
+        self.factory_id = factory_id;
         self.sync_tick = tick;
-        self.remaining_at_sync = factory_arrays.remaining_ticks_in_cycle(self.factory_id);
-        self.ticks_per_cycle = factory_arrays.ticks_per_cycle(self.factory_id);
-        self.is_online = factory_arrays.is_online(self.factory_id);
+        self.remaining_at_sync = segment
+            .factory_arrays()
+            .remaining_ticks_in_cycle(factory_id);
+        self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(factory_id);
+
+        let status_from_segment = segment.factory_status(factory_id);
+        self.status = status_from_segment.unwrap_or(FactoryStatus::Ready);
 
         // Get power satisfaction from network
-        self.power_satisfaction = factory_arrays
-            .config(self.factory_id)
+        self.power_satisfaction = segment
+            .factory_arrays()
+            .config(factory_id)
             .and_then(|c| c.network_id)
             .and_then(|net_id| power_satisfactions.get(net_id.0).copied())
             .unwrap_or(1024);
@@ -96,9 +106,14 @@ impl FactoryCacheEntry {
         (1.0 - (remaining / self.ticks_per_cycle as f32)).clamp(0.0, 1.0)
     }
 
-    /// Returns whether the factory is online (producing).
-    pub fn is_online(&self) -> bool {
-        self.is_online
+    /// Returns the current factory status.
+    pub fn status(&self) -> FactoryStatus {
+        self.status
+    }
+
+    /// Returns whether the factory is actively producing (in cycle).
+    pub fn is_producing(&self) -> bool {
+        self.status == FactoryStatus::InCycle
     }
 
     /// Returns the power satisfaction ratio (0-1024 scale).
@@ -128,7 +143,7 @@ impl Default for FactoryCacheEntry {
             sync_tick: 0,
             remaining_at_sync: 0,
             ticks_per_cycle: 0,
-            is_online: false,
+            status: FactoryStatus::Ready,
             power_satisfaction: 1024,
         }
     }

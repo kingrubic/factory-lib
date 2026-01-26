@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 
 use factory_core::logistics::Belt;
-use factory_core::production::FactoryArrays;
 use factory_core::world::WokenEntities;
+use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, SegmentId, Ticks};
 
 use crate::belt_cache::LocalBeltCache;
@@ -100,16 +100,15 @@ impl ClientServices {
     /// Syncs factory caches for woken factories after a tick runs.
     ///
     /// Only syncs factories that are both woken AND observed.
-    /// Call this after `segment_id.run()` to update factory caches.
+    /// Call this after `segment.run()` to update factory caches.
     pub fn sync_woken_factories(
         &mut self,
-        segment_id: SegmentId,
         woken: &WokenEntities,
-        factory_arrays: &FactoryArrays,
+        segment: &Segment,
         power_satisfactions: &[u64],
         tick: Ticks,
     ) {
-        let Some(cache) = self.factory_caches.get_mut(&segment_id) else {
+        let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
         };
 
@@ -117,7 +116,7 @@ impl ClientServices {
         for &id in &woken.factories {
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
-                entry.sync(factory_arrays, power_satisfactions, tick);
+                entry.sync(id, segment, power_satisfactions, tick);
             }
         }
     }
@@ -160,26 +159,26 @@ impl ClientServices {
 
     /// Syncs all caches for woken entities after a tick runs.
     ///
-    /// Call this after `segment_id.run()` to update all caches in one call.
+    /// Call this after `segment.run()` to update all caches in one call.
     pub fn sync_woken(
         &mut self,
-        segment_id: SegmentId,
         woken: &WokenEntities,
-        belts: &[Belt],
-        factory_arrays: &FactoryArrays,
+        segment: &Segment,
         power_satisfactions: &[u64],
         tick: Ticks,
     ) {
+        let segment_id = segment.id();
+
         // Sync belts
         let belt_cache = self.belt_caches.entry(segment_id).or_default();
-        belt_cache.sync_woken(&woken.belts, belts, tick);
+        belt_cache.sync_woken(&woken.belts, segment.belts(), tick);
 
         // Sync factories (only observed ones)
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
             for &id in &woken.factories {
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
-                    entry.sync(factory_arrays, power_satisfactions, tick);
+                    entry.sync(id, segment, power_satisfactions, tick);
                 }
             }
         }

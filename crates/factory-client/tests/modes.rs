@@ -861,3 +861,348 @@ fn slow_belt_backup_maintains_invariants() {
         }
     }
 }
+
+// =============================================================================
+// FactoryStatus Cache Integration Tests
+// =============================================================================
+
+/// Tests that a source factory's InCycle status is correctly synced to the cache.
+///
+/// A source factory produces items without inputs. It will immediately start
+/// a cycle when it can, so we verify InCycle status during production.
+#[test]
+fn factory_status_source_in_cycle() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    // Source produces 1 item every 10 ticks (long enough to reliably observe InCycle)
+    let cycle_ticks: u64 = 10;
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, cycle_ticks))
+        .storage(100)
+        .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
+            0, 0,
+        ))
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0, 0);
+
+    // Observe this factory so it gets synced
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+
+    // Run one tick - factory should start its cycle
+    client.tick();
+
+    // Verify status is InCycle (mid-production)
+    let status = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_eq!(
+        status,
+        FactoryStatus::InCycle,
+        "factory should be InCycle after starting production"
+    );
+
+    // Also verify is_producing() helper
+    let is_producing = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .is_producing();
+    assert!(is_producing, "is_producing() should be true when InCycle");
+}
+
+/// Tests that a processor factory correctly reports WaitingForInputs when input buffers are empty.
+#[test]
+fn factory_status_waiting_for_inputs() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    // Processor that requires item type 1 to produce item type 2
+    // With no input source, it will always be WaitingForInputs
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 5))
+        .storage(100)
+        .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
+            0, 0,
+        ))
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0, 0);
+
+    // Observe this factory
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+
+    // Run a tick
+    client.tick();
+
+    // Verify status is WaitingForInputs
+    let status = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_eq!(
+        status,
+        FactoryStatus::WaitingForInputs,
+        "processor with no inputs should be WaitingForInputs"
+    );
+}
+
+/// Tests that a factory correctly reports OutputsFull when output buffers are full.
+#[test]
+fn factory_status_outputs_full() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    // Source factory with a 2-tick cycle and very small output buffer (capacity 1)
+    // After first cycle completes, output buffer fills, then factory can't start new cycle
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 2).with_buffers(10, 1))
+        // No edge - output has nowhere to go, will fill up
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0, 0);
+
+    // Observe this factory
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+
+    // Run enough ticks to fill output buffer and complete cycle
+    // Tick 1: Factory starts cycle (remaining = cycle_ticks - 1 = 1)
+    // Tick 2: Factory completes cycle, emits to output buffer (now full)
+    // Tick 3: Factory tries to start new cycle, but output is full -> OutputsFull
+    for _ in 0..10 {
+        client.tick();
+    }
+
+    // Verify status is OutputsFull
+    let status = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_eq!(
+        status,
+        FactoryStatus::OutputsFull,
+        "source with full output buffer should be OutputsFull"
+    );
+}
+
+/// Tests that a factory transitions from InCycle to OutputsFull when output backs up.
+///
+/// This test verifies that the status correctly transitions:
+/// 1. InCycle (producing)
+/// 2. OutputsFull (output buffer filled, can't emit)
+#[test]
+fn factory_status_transitions_to_outputs_full() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    // Source with 3-tick cycle and small output buffer
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3).with_buffers(10, 1))
+        // No edge - output has nowhere to go
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0, 0);
+
+    // Observe this factory
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+
+    // Track status transitions
+    let mut statuses_seen = vec![];
+
+    // Run until we see OutputsFull
+    for _ in 0..20 {
+        client.tick();
+
+        let status = client
+            .services()
+            .factory_cache(segment_id)
+            .unwrap()
+            .get(factory_id)
+            .unwrap()
+            .status();
+
+        // Record new statuses
+        if statuses_seen.last() != Some(&status) {
+            statuses_seen.push(status);
+        }
+    }
+
+    // Should have seen InCycle first, then OutputsFull
+    assert!(
+        statuses_seen.contains(&FactoryStatus::InCycle),
+        "should have seen InCycle status"
+    );
+    assert!(
+        statuses_seen.contains(&FactoryStatus::OutputsFull),
+        "should have seen OutputsFull status"
+    );
+
+    // Verify the transition order: InCycle should come before OutputsFull
+    let in_cycle_idx = statuses_seen
+        .iter()
+        .position(|s| *s == FactoryStatus::InCycle);
+    let outputs_full_idx = statuses_seen
+        .iter()
+        .position(|s| *s == FactoryStatus::OutputsFull);
+    assert!(
+        in_cycle_idx < outputs_full_idx,
+        "InCycle should come before OutputsFull"
+    );
+}
+
+/// Tests that a sink factory (no outputs) correctly reports WaitingForInputs
+/// when it has nothing to consume.
+#[test]
+fn factory_status_sink_waiting_for_inputs() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    // Sink that consumes item type 1
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::sink(vec![(1, 1)], 5))
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0, 0);
+
+    // Observe this factory
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+
+    // Run a tick
+    client.tick();
+
+    // Verify status is WaitingForInputs
+    let status = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_eq!(
+        status,
+        FactoryStatus::WaitingForInputs,
+        "sink with no inputs should be WaitingForInputs"
+    );
+}
+
+/// Tests that a processor transitions from WaitingForInputs to InCycle
+/// when items are provided via a belt, tracking status changes through the cache.
+#[test]
+fn factory_status_processor_transitions() {
+    use factory_core::production::FactoryStatus;
+    use factory_core::utils::builders::EdgeSpec;
+    use factory_types::FactoryId;
+
+    // Source feeds processor through a belt (adds travel time)
+    // Source cycle = 10 ticks, belt = 5 slots at 1 slot/tick = 5 ticks travel
+    // So processor won't get first item until tick ~15
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 10)) // Produces item 1 every 10 ticks
+        .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 3))
+        .storage(100)
+        // Belt from source to processor
+        .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(ITEM_SIZE * 5, ITEM_SIZE))
+        .edge(EdgeSpec::factory_to_storage(1, 0))
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let processor_id = FactoryId::new(1, 0);
+
+    // Observe the processor
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[processor_id]);
+
+    // Track status transitions
+    let mut statuses_seen = vec![];
+
+    // Run enough ticks to see transitions
+    for _ in 0..40 {
+        client.tick();
+
+        let status = client
+            .services()
+            .factory_cache(segment_id)
+            .unwrap()
+            .get(processor_id)
+            .unwrap()
+            .status();
+
+        if statuses_seen.last() != Some(&status) {
+            statuses_seen.push(status);
+        }
+    }
+
+    // Should have seen WaitingForInputs (before item arrives from belt)
+    assert!(
+        statuses_seen.contains(&FactoryStatus::WaitingForInputs),
+        "should have seen WaitingForInputs, got {:?}",
+        statuses_seen
+    );
+
+    // Should have seen InCycle (after receiving input)
+    assert!(
+        statuses_seen.contains(&FactoryStatus::InCycle),
+        "should have seen InCycle after receiving input, got {:?}",
+        statuses_seen
+    );
+
+    // Verify that items were actually processed by checking storage
+    let storage_count = {
+        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment = segment_arc.lock().unwrap();
+        segment.storages()[0].item_count(2) // Item type 2 produced by processor
+    };
+    assert!(
+        storage_count >= 1,
+        "processor should have produced at least 1 item, got {}",
+        storage_count
+    );
+}
