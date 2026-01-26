@@ -1,18 +1,59 @@
 # factory-lib
 
-Rust libraries for simulating factory game components. WIP! I *really* want to build a factory game simulation that can scale very hard. I think the interesting "mechanic" here is to be able to "compile" a factory segment, where we skip the intermediate stages in a factory pipeline once we've verified it is built properly.
+Rust libraries for simulating factory game components. Built for scale with lazy evaluation, batch scheduling, and segment-based parallelism.
 
-# Design Considerations
+## Quick Start
 
-I like the satisfactory style format that prefers splitters (Satisfactory) over inserters (Factorio, DSP). It seems like this should make scalability and optimizations easier, but who knows. So for now I'm going to have splitters/mergers and no inserters.
+```rust
+use factory_client::ClientSubsystem;
+use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
 
-Exploit lazy eval where possible: most of the time things arent actually happening. The rendering part of the client has to update things every tick or every few ticks for visual feedback, but the actual factory simulation should be event based. There likely aren't scenarios where a factory is doing something meaningful 60 times a second, most factory games have a min cycle time of ~1 second, and throughput is scaled up through item stacks.
+// Build a segment
+let mut world = World::new_sequential();
+let power_node = world.add_power_node();
+let network = world.network_for_node(power_node).unwrap();
+world.add_constant_generator(network, 1000).unwrap();
 
-Exploit work batching where possible: This is just classic optimization - use work batching, simd, etc. Since the purpose is to scale, we need to be able to do operations in bulk if they take any meaningful amount of time.
+let segment = SegmentBuilder::new()
+    .factory(FactoryBuilder::source(1, 1, 60)
+        .with_power_consumer(power_node, 100))
+    .storage(1000)
+    .connect_factory_to_storage(0, 0)
+    .build();
 
-Do less: If we can just do less, do less. We are ok paying more "upfront" cost on user interactions with factory in order to optimize the running steady state tickrate of the factory.
+let segment_id = world.add_segment(segment).unwrap();
 
-# Crates
+// Run simulation
+for _ in 0..100 {
+    world.run();
+}
+
+// Query state
+let items = world.storage_item_count(segment_id, 0).unwrap();
+```
+
+## API Layers
+
+The library has a three-layer hierarchy. **Prefer higher layers when possible:**
+
+```
+ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
+       │
+       ▼
+    World (factory-core)          ← Orchestration, power networks, queries
+       │
+       ▼
+   Segment (factory-core)         ← Self-contained simulation unit
+```
+
+| Use Case | Layer | Key Methods |
+|----------|-------|-------------|
+| Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
+| Run simulation, query state | `World` | `run()`, `storage_item_count()`, `power_satisfaction()` |
+| Add entities at runtime | `Segment` | `begin_mutation()` |
+| Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
+
+## Crates
 
 | Crate | Description |
 |-------|-------------|
@@ -24,11 +65,19 @@ Do less: If we can just do less, do less. We are ok paying more "upfront" cost o
 
 See individual crate READMEs for detailed documentation.
 
-# Vibes
+## Design Philosophy
 
-Also, trying out how hard I can vibe. Current thoughts are mixed, but gotta push it hard to learn.
+**Satisfactory-style logistics**: Splitters and mergers instead of inserters (Factorio). Belt networks branch and merge; items flow automatically.
 
-# License
+**Lazy evaluation**: Components sleep when idle and wake on events. Most factories aren't doing meaningful work 60 times per second—they sleep until inputs arrive or cycles complete.
+
+**Batch scheduling**: Operations are batched for cache efficiency. SoA (Structure-of-Arrays) layout for hot execution data.
+
+**Segment parallelism**: All mutable state lives in segments. Segments can execute independently (future parallel execution).
+
+**Pay upfront, run cheap**: Accept higher costs during player building interactions to optimize steady-state tick performance.
+
+## License
 
 This project is licensed under GPL-3.0-only. See [LICENSE](LICENSE).
 

@@ -26,3 +26,6 @@ Cargo.lock
 
 # JSON files in root directory
 /*.json
+
+# claude local project preferences
+.claude/

@@ -2,9 +2,60 @@
 
 Deterministic simulation engine for factory game logistics. This crate contains the core simulation logic for segments, factories, belts, power systems, and drone logistics.
 
-## Status: Internal Library
+## Usage: Prefer High-Level APIs
 
-This crate is primarily internal to the factory-lib workspace. For game engine integration, use [`factory-client`](../factory-client/README.md) which provides a higher-level API with rendering caches and sub-tick interpolation.
+**Use `World` and `Segment` methods rather than accessing internal SoA arrays directly.**
+
+For game engine integration, use [`factory-client`](../factory-client/README.md) which provides rendering caches and sub-tick interpolation on top of this crate.
+
+### World API (Recommended)
+
+```rust
+use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
+
+let mut world = World::new_sequential();
+
+// Power setup
+let power_node = world.add_power_node();
+let network = world.network_for_node(power_node).unwrap();
+world.add_constant_generator(network, 1000).unwrap();
+
+// Add segment
+let segment = SegmentBuilder::new()
+    .factory(FactoryBuilder::source(1, 2, 60)
+        .with_power_consumer(power_node, 100))
+    .storage(1000)
+    .connect_factory_to_storage(0, 0)
+    .build();
+let segment_id = world.add_segment(segment).unwrap();
+
+// Run simulation
+for _ in 0..100 {
+    world.run();
+}
+
+// Query via World methods (preferred)
+let items = world.storage_item_count(segment_id, 0).unwrap();
+let satisfaction = world.power_satisfaction(network).unwrap();  // 0-1024
+let factory_power = world.factory_satisfaction(segment_id, FactoryId(0)).unwrap();
+```
+
+### Segment Mutation (Runtime Changes)
+
+```rust
+world.mutate_segment(segment_id, |mutation| {
+    let factory = mutation.add_factory(FactorySpec { ... })?;
+    let storage = mutation.add_storage(StorageSpec { ... })?;
+    mutation.add_edge(PendingEdgeSpec { ... })?;
+    mutation.commit()
+})?;
+```
+
+### When to Access Internals
+
+Only access `FactoryArrays`, `RouterArrays`, etc. directly when:
+- Implementing new execution features in factory-core
+- You need access that no high-level API provides (consider adding one)
 
 ## Module Structure
 
@@ -225,15 +276,34 @@ tests/
 Use the builders in `utils` for constructing segments:
 
 ```rust
-use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder, EdgeSpec};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
 let segment = SegmentBuilder::new()
-    .factory(FactoryBuilder::source(1, 1, 60))  // Item type 1, qty 1, 60 ticks
-    .factory(FactoryBuilder::transformer(1, 2, 1, 1, 120))  // 1->2, 120 ticks
-    .storage(2)  // Accept item type 2
-    .edge(EdgeSpec::factory_to_factory(0, 1))
-    .edge(EdgeSpec::factory_to_storage(1, 0))
+    // Source: produces item type 1, qty 2, every 60 ticks
+    .factory(FactoryBuilder::source(1, 2, 60)
+        .with_power_consumer(power_node, 100))
+    // Processor: consumes item 1, produces item 2
+    .factory(FactoryBuilder::processor(
+        vec![(ItemType(1), 1)],  // inputs
+        vec![(ItemType(2), 1)],  // outputs
+        120,                      // ticks per cycle
+    ).with_power_consumer(power_node, 100))
+    .storage(1000)
+    .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
+    .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
     .build();
+```
+
+### Builder Convenience Methods
+
+```rust
+SegmentBuilder::new()
+    .connect_chain(&[0, 1, 2, 3])           // Linear chain: 0 → 1 → 2 → 3
+    .connect_one_to_many(0, 0, &[1, 2, 3])  // Fan-out
+    .connect_many_to_one(&[0, 1], 2)        // Fan-in
+    .splitter(src, router, &[d1, d2])       // Source → router → destinations
+    .merger(&[s1, s2], router, dest)        // Sources → router → destination
+    .balancer(&[s1, s2], router, &[d1, d2]) // Load balancing
 ```
 
 ## License

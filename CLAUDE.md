@@ -128,6 +128,227 @@ factory-lib/
 | **factory-server** | Authoritative server running full `World` simulation via QUIC |
 | **factory-client** | Client library for Bevy/Godot with local simulation + server sync |
 
+## API Usage Best Practices
+
+**Prefer high-level APIs over direct internal access.** The library has a three-layer hierarchy:
+
+```
+ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
+       │
+       ▼
+    World (factory-core)          ← Orchestration, power networks, queries
+       │
+       ▼
+   Segment (factory-core)         ← Self-contained simulation unit
+```
+
+### Layer Selection Guide
+
+| Goal | Use This Layer | Example Method |
+|------|----------------|----------------|
+| Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
+| Run simulation | `World` | `run()` |
+| Query power state | `World` | `power_satisfaction()`, `factory_network_stats()` |
+| Query storage contents | `World` | `storage_item_count()`, `storage_item_count_by_type()` |
+| Add/remove segments | `World` | `add_segment()`, `remove_segment()` |
+| Add power infrastructure | `World` | `add_power_node()`, `add_constant_generator()` |
+| Add entities at runtime | `Segment` | `begin_mutation()` → `SegmentMutation` |
+| Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
+| Query entity counts | `Segment` | `factory_count()`, `belt_count()` |
+
+### Do NOT Access Internal Arrays Directly
+
+Avoid reaching into `FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, etc. directly unless:
+- You're implementing a new execution feature in factory-core
+- You need access that no high-level API provides (consider adding one)
+
+**Bad:**
+```rust
+// Reaching into internals
+let segment = world.segment(id).unwrap().lock().unwrap();
+let progress = segment.factory_arrays.remaining_ticks_in_cycle[factory_id.0 as usize];
+```
+
+**Good:**
+```rust
+// Use World query API
+let stats = world.factory_network_stats(segment_id, factory_id)?;
+```
+
+### ClientSubsystem Usage (Game Engines)
+
+```rust
+// Create offline client for single-player
+let mut client = ClientSubsystem::new_offline();
+
+// Add segments and power networks
+let segment_id = client.add_segment(segment)?;
+let network_id = client.add_power_network(network)?;
+
+// Game loop
+loop {
+    // Run one tick (60 TPS)
+    let outputs = client.tick();
+
+    // Render with interpolation
+    let render_tick = RenderTick::new(client.current_tick(), frame_fraction);
+    if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
+        let distances = cache.get_mut(belt_id).distances(render_tick);
+        // Use distances for smooth item animation
+    }
+}
+```
+
+### Rendering Caches
+
+The client provides caches for smooth rendering with sub-tick interpolation:
+
+**Belt Cache** - For animating items on belts:
+```rust
+let render_tick = RenderTick::new(client.current_tick(), frame_fraction);
+let services = client.services_mut();
+
+if let Some(cache) = services.belt_cache_mut(segment_id) {
+    // Get interpolated item distances along belt
+    let distances = cache.get_mut(belt_id).distances(render_tick);
+    for (distance, item_type) in distances {
+        // Render item at `distance` along belt path
+    }
+}
+```
+
+**Factory Cache** - For animating factory progress bars:
+```rust
+// Register which factories to observe (culling)
+services.set_observed_factories(segment_id, &visible_factory_ids);
+
+// Query factory state for rendering
+if let Some(cache) = services.factory_cache_mut(segment_id) {
+    let status = cache.factory_status(factory_id, render_tick);
+    // status contains: progress (0.0-1.0), is_active, power_satisfaction
+}
+```
+
+**Important:** Belt caches are synced automatically during `tick()` via the sync-on-wake pattern. Only woken belts are updated, making this efficient for large factories.
+
+### World Usage (Direct Simulation)
+
+```rust
+let mut world = World::new_sequential();
+
+// Power setup
+let power_node = world.add_power_node();
+let network_id = world.network_for_node(power_node).unwrap();
+world.add_constant_generator(network_id, 1000)?;
+
+// Add segment
+let segment_id = world.add_segment(segment)?;
+
+// Run simulation
+for _ in 0..100 {
+    let woken = world.run();  // One tick
+}
+
+// Query state via World APIs
+let items = world.storage_item_count(segment_id, storage_idx)?;
+let satisfaction = world.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100%)
+```
+
+### Segment Mutation (Runtime Changes)
+
+```rust
+// Get segment and begin mutation
+world.mutate_segment(segment_id, |mutation| {
+    // Add factory
+    let factory = mutation.add_factory(FactorySpec {
+        ticks_per_cycle: 60,
+        inputs: vec![(ItemType(1), 1)],
+        outputs: vec![(ItemType(2), 1)],
+        power_role: PowerRole::consumer(100),
+        power_node_id: Some(power_node),
+    })?;
+
+    // Add storage
+    let storage = mutation.add_storage(StorageSpec {
+        capacity: 1000,
+        ..Default::default()
+    })?;
+
+    // Connect them
+    mutation.add_edge(PendingEdgeSpec {
+        from: PendingNode::Factory { id: factory, port: 0 },
+        to: PendingNode::Storage { id: storage },
+        belt_length: 512,
+    })?;
+
+    mutation.commit()
+})?;
+```
+
+### Test Setup with Builders
+
+```rust
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+#[test]
+fn production_chain() {
+    let mut world = World::new_sequential();
+
+    // Power
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 1000).unwrap();
+
+    // Build segment with builder pattern
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 60)
+            .with_power_consumer(power_node, 100))
+        .factory(FactoryBuilder::processor(
+            vec![(ITEM_A, 1)],
+            vec![(ITEM_B, 1)],
+            60,
+        ).with_power_consumer(power_node, 100))
+        .storage(1000)
+        .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
+        .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
+        .build();
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run and verify
+    for _ in 0..200 {
+        world.run();
+    }
+
+    assert!(world.storage_item_count(segment_id, 0).unwrap() > 0);
+}
+```
+
+### Builder Convenience Methods
+
+`SegmentBuilder` has helpers for common patterns:
+
+```rust
+SegmentBuilder::new()
+    // Linear chain: 0 → 1 → 2 → 3
+    .connect_chain(&[0, 1, 2, 3])
+
+    // Fan-out: factory 0 output 0 → factories 1, 2, 3
+    .connect_one_to_many(0, 0, &[1, 2, 3])
+
+    // Fan-in: factories 0, 1 → factory 2
+    .connect_many_to_one(&[0, 1], 2)
+
+    // Splitter: source → router → destinations
+    .splitter(source_factory, router_id, &[dest1, dest2])
+
+    // Merger: sources → router → destination
+    .merger(&[src1, src2], router_id, dest_factory)
+
+    // Balancer: sources ↔ router ↔ destinations
+    .balancer(&[src1, src2], router_id, &[dest1, dest2])
+```
+
 ## Code Architecture
 
 This models factory game logistics inspired by Satisfactory's splitter-based item transport (as opposed to Factorio's inserter model).
@@ -189,18 +410,18 @@ Sleep conditions:
 ### World and Segment Structure
 
 - **`World`**: Contains segments, power networks, and drone networks. Orchestrates three-phase execution.
-- **`Segment`**: Self-contained execution unit with:
-  - `belts: Vec<Belt>`, `storages: Vec<Storage>`
-  - `factory_arrays: FactoryArrays` (SoA factory state)
-  - `router_arrays: RouterArrays` (SoA router state)
-  - `belt_sleep_arrays: BeltSleepArrays` (SoA belt sleep/wake state)
-  - `connection_buffers: ConnectionBufferArrays` (unified buffer pool)
-  - `graph_edges: Vec<GraphEdge>` (unified graph representation)
-  - `power_buffers: StationPowerBuffers` (station energy buffers)
-  - `station_arrays: SegmentStationArrays`, `drone_queues: DroneQueues`
-  - `current_tick: Ticks`, `execution_order: Vec<ExecutionStep>`
-  - `batch_schedule: BatchSchedule` (pre-computed batch groups for layer-based execution)
-  - Factory-to-belt indices for O(1) lookup: `factory_to_upstream_belts`, `factory_to_downstream_belts`
+  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_constant_generator()`, `power_satisfaction()`, `storage_item_count()`, `mutate_segment()`
+  - **Segment access**: `world.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
+
+- **`Segment`**: Self-contained execution unit with internal SoA storage.
+  - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`
+  - **Internal storage** (prefer high-level APIs over direct access):
+    - `belts: Vec<Belt>`, `storages: Vec<Storage>`
+    - `factory_arrays: FactoryArrays` (SoA factory state)
+    - `router_arrays: RouterArrays` (SoA router state)
+    - `belt_sleep_arrays: BeltSleepArrays` (SoA belt sleep/wake state)
+    - `connection_buffers: ConnectionBufferArrays` (unified buffer pool)
+    - `graph_edges: Vec<GraphEdge>` (unified graph representation)
 
 - **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(StationRef, StationSlotId)`, or `Router(RouterId)`
 - **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
@@ -333,6 +554,25 @@ Use tree-sitter for structural code analysis:
 - `search_project` - Text search with structural context
 
 Use for refactoring tasks that need to understand code structure across multiple files.
+
+## Quick Reference: Common Operations
+
+| Operation | Crate | API |
+|-----------|-------|-----|
+| Create offline game | factory-client | `ClientSubsystem::new_offline()` |
+| Run one tick | factory-client | `client.tick()` |
+| Run one tick (direct) | factory-core | `world.run()` |
+| Get current tick | both | `client.current_tick()` / `world.current_tick()` |
+| Add segment | both | `client.add_segment(seg)` / `world.add_segment(seg)` |
+| Add power node | factory-core | `world.add_power_node()` |
+| Add generator | factory-core | `world.add_constant_generator(network, watts)` |
+| Query power satisfaction | factory-core | `world.power_satisfaction(network_id)` |
+| Query factory power | factory-core | `world.factory_satisfaction(seg, factory)` |
+| Query storage count | factory-core | `world.storage_item_count(seg, idx)` |
+| Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
+| Render belt items | factory-client | `services.belt_cache_mut(seg)` |
+| Render factories | factory-client | `services.factory_cache_mut(seg)` |
+| Build test segment | factory-core | `SegmentBuilder::new()...build()` |
 
 ## Future Work Notes
 

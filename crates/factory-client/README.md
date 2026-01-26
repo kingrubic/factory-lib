@@ -2,42 +2,35 @@
 
 Client library for integrating factory-lib simulations into game engines like Godot, Bevy, or custom engines.
 
-## Status: Work in Progress
-
-**This library is under active development.** While `factory-client` is the intended API layer for game engine integration, the current implementation is incomplete. You may need to access `factory-core` internals directly for functionality not yet exposed through the client API.
-
-Key limitations:
-- **Belt observation** is fully implemented with sub-tick interpolation
-- **Factory observation** is implemented but may need direct `FactoryArrays` access for some queries
-- **Router, storage, and power observation** require direct `factory-core` access
-- **Networking** (QUIC-based server sync) is stubbed but not production-ready
-
 ## Quick Start
 
 ```rust
-use factory_client::{Client, RenderTick};
+use factory_client::{ClientSubsystem, RenderTick};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_types::SegmentId;
 
-// Build a segment using factory-core builders
+// Create an offline client (single-player, no networking)
+let mut client = ClientSubsystem::new_offline();
+
+// Build and add a segment
 let segment = SegmentBuilder::new()
-    .factory(FactoryBuilder::source(1, 1, 60)) // Produce item type 1 every 60 ticks
-    .storage(1)
-    .edge(EdgeSpec::factory_to_storage(0, 0))
+    .factory(FactoryBuilder::source(1, 2, 60))  // Produce item type 1 every 60 ticks
+    .storage(1000)
+    .connect_factory_to_storage(0, 0)
     .build();
-
-// Create an offline client (no networking)
-let mut client = Client::new_offline();
-client.add_segment(SegmentId(0), segment);
+let segment_id = client.add_segment(segment)?;
 
 // Game loop
 loop {
-    // Run simulation tick (typically at fixed rate, e.g., 60 Hz)
+    // Run simulation tick (60 TPS)
     client.tick();
 
-    // Query caches for rendering (can run at any frame rate)
+    // Render with sub-tick interpolation
     let render = RenderTick::new(client.current_tick(), frame_fraction);
-    // ... use caches for interpolated rendering
+
+    if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
+        let distances = cache.get_mut(belt_id).distances(render);
+        // Use distances for smooth item animation
+    }
 }
 ```
 
@@ -52,7 +45,7 @@ loop {
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                     factory-client                          │
-│  - Client (owns World + services)                           │
+│  - ClientSubsystem (owns World + services)                  │
 │  - RenderTick (sub-tick interpolation)                      │
 │  - BeltCacheEntry / LocalBeltCache                          │
 │  - FactoryCacheEntry / EntityCache                          │
@@ -62,35 +55,34 @@ loop {
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
 │                     factory-core                            │
+│  - World (multi-segment orchestration, queries)             │
 │  - Segment (belts, factories, routers, storage)             │
-│  - World (multi-segment orchestration)                      │
 │  - Builders (SegmentBuilder, FactoryBuilder)                │
-│  - Direct access when client API is insufficient            │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ## Core Concepts
 
-### Client
+### ClientSubsystem
 
-The `Client` is the main entry point. It owns:
+The `ClientSubsystem` is the main entry point for game engines. It owns:
 - A `World` containing simulation state (segments, power networks)
-- `ClientServices` for rendering caches
+- `ClientServices` for rendering caches with sub-tick interpolation
 
 ```rust
 // Offline mode (single-player, no networking)
-let mut client = Client::new_offline();
+let mut client = ClientSubsystem::new_offline();
 
-// Add segments
-client.add_segment(SegmentId(0), segment);
+// Add segments and power networks
+let segment_id = client.add_segment(segment)?;
+let network_id = client.add_power_network(network)?;
 
 // Run simulation
-let woken = client.tick(); // Returns HashMap<SegmentId, WokenEntities>
+let outputs = client.tick();
 
-// Access world directly when needed
-let segment = client.segment(SegmentId(0)).unwrap();
-let guard = segment.lock().unwrap();
-// ... access segment internals
+// Access world for queries
+let items = client.world().storage_item_count(segment_id, 0)?;
+let satisfaction = client.world().power_satisfaction(network_id)?;
 ```
 
 ### RenderTick
@@ -106,87 +98,85 @@ let frame_fraction = elapsed_since_last_tick / tick_duration;
 let render = RenderTick::new(current_tick, frame_fraction);
 
 // Query caches with interpolation
-if let Some(entry) = client.belt_cache_mut(segment_id)?.get_mut(belt_id) {
-    let distances = entry.distances(render); // Interpolated positions
-    let item_types = entry.item_types();
-
-    for i in 0..entry.len() {
-        render_item_at(distances[i], item_types[i]);
+let services = client.services_mut();
+if let Some(cache) = services.belt_cache_mut(segment_id) {
+    let entry = cache.get_mut(belt_id);
+    let distances = entry.distances(render);  // Interpolated positions
+    for (distance, item_type) in distances {
+        render_item_at(distance, item_type);
     }
 }
 ```
 
-### Belt Observation
+### Belt Cache
 
-Belts are cached automatically on wake events. Query with `RenderTick` for interpolated positions:
+Belts are cached automatically via sync-on-wake during `tick()`. Query with `RenderTick` for interpolated positions:
 
 ```rust
-// Get belt cache for a segment
-if let Some(cache) = client.belt_cache_mut(segment_id) {
-    if let Some(entry) = cache.get_mut(belt_id) {
-        // Get interpolated distances from front of belt
-        let distances: &[u32] = entry.distances(render);
-        let item_types: &[ItemType] = entry.item_types();
-        let item_counts: &[u16] = entry.item_counts();
+let services = client.services_mut();
+if let Some(cache) = services.belt_cache_mut(segment_id) {
+    let entry = cache.get_mut(belt_id);
+    // Get interpolated distances from front of belt
+    let distances = entry.distances(render);
 
-        // Render each item
-        for i in 0..entry.len() {
-            let world_pos = belt_front_position + distances[i] as f32;
-            spawn_item_sprite(world_pos, item_types[i]);
-        }
+    // Render each item
+    for (distance, item_type) in distances {
+        let world_pos = belt_front_position + distance as f32;
+        spawn_item_sprite(world_pos, item_type);
     }
 }
 ```
 
-### Factory Observation
+### Factory Cache
 
-Factories require explicit observation registration (for future frustum culling):
+Factories require explicit observation registration (for frustum culling):
 
 ```rust
+let services = client.services_mut();
+
 // Register factories to observe
-client.set_observed_factories(segment_id, &[factory_id]);
+services.set_observed_factories(segment_id, &visible_factory_ids);
 
-// After ticks, query cached state
-if let Some(cache) = client.factory_cache(segment_id) {
-    if let Some(entry) = cache.get(factory_id) {
-        let progress = entry.progress(render); // 0.0 to 1.0
-        let is_online = entry.is_online();
-
-        update_progress_bar(progress);
-        update_status_indicator(is_online);
-    }
+// Query cached state for rendering
+if let Some(cache) = services.factory_cache_mut(segment_id) {
+    let status = cache.factory_status(factory_id, render);
+    // status contains: progress (0.0-1.0), is_active, power_satisfaction
+    update_progress_bar(status.progress);
 }
 ```
 
-## Accessing factory-core Directly
+## Querying State via World
 
-When the client API doesn't expose what you need, access `factory-core` directly:
+For non-rendering queries, use `World` methods (preferred over direct segment access):
+
+```rust
+// Query via World (recommended)
+let items = client.world().storage_item_count(segment_id, storage_idx)?;
+let items_by_type = client.world().storage_item_count_by_type(segment_id, idx, item_type)?;
+let satisfaction = client.world().power_satisfaction(network_id)?;
+let factory_power = client.world().factory_satisfaction(segment_id, factory_id)?;
+```
+
+## Segment Access (When Needed)
+
+For functionality not exposed through high-level APIs:
 
 ```rust
 // Get the segment (wrapped in Arc<Mutex<>>)
-let segment_arc = client.segment(segment_id).unwrap();
+let segment_arc = client.world().segment(segment_id).unwrap();
 let segment = segment_arc.lock().unwrap();
 
-// Access internal state
-let belts = segment.belts();
-let storages = segment.storages();
-let factory_arrays = segment.factory_arrays();
-let routers = segment.router_arrays();
+// Query counts
+let factory_count = segment.factory_count();
+let belt_count = segment.belt_count();
 
-// Example: Query storage contents
-let storage = &storages[0];
-let iron_count = storage.item_count(ITEM_IRON);
-let total_items = storage.total_item_count();
-
-// Example: Query factory config
-let config = factory_arrays.config(factory_id);
-let inputs = &config.inputs;   // Vec<(ItemType, u32)>
-let outputs = &config.outputs; // Vec<(ItemType, u32)>
-
-// Example: Check router state
-let router_id = RouterId::new(0, 0);
-let round_robin_idx = routers.round_robin_out(router_id);
+// Runtime mutation
+let mut mutation = segment.begin_mutation();
+mutation.add_factory(FactorySpec { ... })?;
+mutation.commit()?;
 ```
+
+**Note:** Avoid accessing internal SoA arrays (`factory_arrays`, `router_arrays`, etc.) directly unless implementing new execution features.
 
 ## Game Engine Integration
 
@@ -203,16 +193,13 @@ impl FactoryWorld {
 
     #[func]
     fn get_belt_items(&mut self, segment_id: i64, belt_id: i64) -> PackedFloat32Array {
-        let sid = SegmentId(segment_id as usize);
-        let bid = BeltId::new(belt_id as u32, 0);
-
         let render = RenderTick::new(self.client.current_tick(), self.frame_fraction);
 
-        if let Some(cache) = self.client.belt_cache_mut(sid) {
-            if let Some(entry) = cache.get_mut(bid) {
-                let distances = entry.distances(render);
-                return distances.iter().map(|&d| d as f32).collect();
-            }
+        let services = self.client.services_mut();
+        if let Some(cache) = services.belt_cache_mut(segment_id) {
+            let entry = cache.get_mut(belt_id);
+            let distances = entry.distances(render);
+            return distances.iter().map(|(d, _)| d as f32).collect();
         }
         PackedFloat32Array::new()
     }
@@ -225,7 +212,7 @@ impl FactoryWorld {
 // Resource holding the client
 #[derive(Resource)]
 struct FactorySimulation {
-    client: Client,
+    client: ClientSubsystem,
 }
 
 // Fixed timestep system for simulation
@@ -235,7 +222,7 @@ fn run_simulation(mut sim: ResMut<FactorySimulation>) {
 
 // Render system (runs every frame)
 fn render_belts(
-    sim: Res<FactorySimulation>,
+    mut sim: ResMut<FactorySimulation>,
     time: Res<Time>,
     mut query: Query<(&BeltRenderer, &mut Transform)>,
 ) {
@@ -243,40 +230,32 @@ fn render_belts(
     let fraction = /* compute frame fraction */;
     let render = RenderTick::new(tick, fraction);
 
-    // Update belt item positions...
+    let services = sim.client.services_mut();
+    // Update belt item positions using services.belt_cache_mut()...
 }
-```
-
-## Example
-
-See [`examples/simple_pipeline.rs`](examples/simple_pipeline.rs) for a complete working example that demonstrates:
-
-- Building a segment with source, transformers, and sink
-- Running the simulation at 60 Hz
-- Using `RenderTick` for sub-tick interpolation
-- Querying segment state for statistics
-
-Run it with:
-```bash
-cargo run --example simple_pipeline -p factory-client
 ```
 
 ## API Reference
 
-### Client Methods
+### ClientSubsystem Methods
 
 | Method | Description |
 |--------|-------------|
 | `new_offline()` | Create client for single-player (no networking) |
-| `add_segment(id, segment)` | Add a segment to the simulation |
+| `add_segment(segment)` | Add a segment, returns `SegmentId` |
+| `add_power_network(network)` | Add power network, returns `PowerNetworkId` |
 | `tick()` | Run one simulation tick |
 | `current_tick()` | Get current simulation tick |
-| `segment(id)` | Get Arc<Mutex<Segment>> for direct access |
-| `world()` / `world_mut()` | Access underlying World |
-| `services()` / `services_mut()` | Access ClientServices |
-| `belt_cache(id)` / `belt_cache_mut(id)` | Get belt cache for segment |
-| `factory_cache(id)` / `factory_cache_mut(id)` | Get factory cache for segment |
-| `set_observed_factories(id, &[ids])` | Register factories for observation |
+| `world()` / `world_mut()` | Access underlying World for queries |
+| `services()` / `services_mut()` | Access ClientServices for rendering caches |
+
+### ClientServices Methods
+
+| Method | Description |
+|--------|-------------|
+| `belt_cache_mut(segment_id)` | Get belt cache for segment |
+| `factory_cache_mut(segment_id)` | Get factory cache for segment |
+| `set_observed_factories(segment_id, &[ids])` | Register factories for observation |
 
 ### RenderTick Methods
 
@@ -284,26 +263,15 @@ cargo run --example simple_pipeline -p factory-client
 |--------|-------------|
 | `new(tick, fraction)` | Create with tick + frame fraction (0.0-1.0) |
 | `at_tick(tick)` | Create at exact tick (fraction = 0) |
-| `elapsed_from(sync_tick)` | Compute elapsed time from a sync point |
 
-### BeltCacheEntry Methods
-
-| Method | Description |
-|--------|-------------|
-| `distances(render)` | Get interpolated distances from belt front |
-| `item_types()` | Get item type for each cached item |
-| `item_counts()` | Get stack count for each cached item |
-| `len()` | Number of cached items |
-| `sync_tick()` | Tick when cache was last synced |
-
-### FactoryCacheEntry Methods
+### World Query Methods
 
 | Method | Description |
 |--------|-------------|
-| `progress(render)` | Get production progress (0.0-1.0) |
-| `is_online()` | Whether factory is producing |
-| `remaining_ticks(render)` | Ticks until cycle completes |
-| `ticks_per_cycle()` | Total ticks per production cycle |
+| `storage_item_count(segment, idx)` | Total items in storage |
+| `storage_item_count_by_type(segment, idx, type)` | Items of specific type |
+| `power_satisfaction(network)` | Power satisfaction (0-1024) |
+| `factory_satisfaction(segment, factory)` | Factory power satisfaction |
 
 ## License
 
