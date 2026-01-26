@@ -358,7 +358,8 @@ pub struct FactoryState {
     pub remaining_ticks: Ticks,
     /// Total ticks for one complete production cycle.
     pub ticks_per_cycle: Ticks,
-    /// Whether this factory is currently producing power (only meaningful for generators).
+    /// Whether this factory is currently mid-cycle and participating in power network.
+    /// For producers: contributing to network capacity. For consumers: drawing from network.
     pub is_online: bool,
 }
 
@@ -399,7 +400,8 @@ pub struct ObservedFactoryState {
     pub ticks_per_cycle: Ticks,
     /// Production progress as a ratio in [0.0, 1.0].
     pub progress: f32,
-    /// Whether this factory is currently producing power (only meaningful for generators).
+    /// Whether this factory is currently mid-cycle and participating in power network.
+    /// For producers: contributing to network capacity. For consumers: drawing from network.
     pub is_online: bool,
     /// Power satisfaction ratio (0-1024 scale, where 1024 = 100%).
     /// For unpowered factories, this is always 1024.
@@ -519,9 +521,11 @@ pub struct FactoryArrays {
     /// Used to compute exact power received during sleep via subtraction.
     last_observed_power: Vec<u64>,
 
-    // === POWER GENERATION TRACKING ===
-    /// Whether factory is currently producing power (mid-cycle with power_output_per_tick).
-    /// Only meaningful for factories with power_output_per_tick.is_some().
+    // === POWER PARTICIPATION TRACKING ===
+    /// Whether factory is currently mid-cycle and participating in power network.
+    /// For producers: contributes to network capacity when online.
+    /// For consumers: contributes to network consumption when online.
+    /// Idle factories (waiting for inputs/outputs) don't participate in power.
     is_online: Vec<bool>,
 
     // === OPTIMIZATION CACHES ===

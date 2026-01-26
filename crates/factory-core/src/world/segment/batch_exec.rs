@@ -665,16 +665,46 @@ impl Segment {
             .copied()
             .collect();
 
-        // 4. Report power capacity online for fuel generators that started
+        // 4. Report power participation for factories that started
         for &fid in &started {
-            if let Some(config) = self.factory_arrays.config(fid)
-                && let PowerRole::Producer { watts } = config.power_role
-                && let Some(network_id) = config.network_id
+            // Extract config info first to avoid borrow conflicts
+            let power_info = self.factory_arrays.config(fid).and_then(|config| {
+                config.network_id.map(|nid| (nid, config.power_role))
+            });
+            if let Some((network_id, power_role)) = power_info
                 && !self.factory_arrays.is_online(fid)
             {
                 self.factory_arrays.set_online(fid, true);
                 if let Some(network) = networks.get(network_id.0) {
-                    network.report_capacity_online(watts);
+                    match power_role {
+                        PowerRole::Producer { watts } => network.report_capacity_online(watts),
+                        PowerRole::Consumer { watts } => network.report_consumer_online(watts),
+                        PowerRole::None => {}
+                    }
+                }
+            }
+        }
+
+        // 5. Report power participation offline for factories that went idle
+        // These are factories in cycle_transition that couldn't start (not in started set)
+        let started_set: std::collections::HashSet<_> = started.iter().copied().collect();
+        for &fid in &classified.cycle_transition {
+            if !started_set.contains(&fid) {
+                // Extract config info first to avoid borrow conflicts
+                let power_info = self.factory_arrays.config(fid).and_then(|config| {
+                    config.network_id.map(|nid| (nid, config.power_role))
+                });
+                if let Some((network_id, power_role)) = power_info
+                    && self.factory_arrays.is_online(fid)
+                {
+                    self.factory_arrays.set_online(fid, false);
+                    if let Some(network) = networks.get(network_id.0) {
+                        match power_role {
+                            PowerRole::Producer { watts } => network.report_capacity_offline(watts),
+                            PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                            PowerRole::None => {}
+                        }
+                    }
                 }
             }
         }

@@ -200,10 +200,11 @@ impl World {
         // Ensure the segment's internal ID matches the HashMap key
         segment.set_id(id);
 
-        // Collect power node attachments and network registrations BEFORE inserting.
+        // Collect power node attachments BEFORE inserting.
         // We use index-only factory IDs (generation 0) since these factories are freshly created.
+        // Note: We no longer statically register consumers - they register dynamically when
+        // they start a production cycle (via report_consumer_online).
         let mut to_attach = Vec::new();
-        let mut to_register = Vec::new();
         for i in 0..segment.factory_arrays().len() {
             // Use generation 0 since factories are created with generation 0
             let factory_id = FactoryId::new(i as u32, 0);
@@ -217,30 +218,19 @@ impl World {
                         i
                     );
                     if config.power_role.participates() {
-                        to_attach.push((i, node_id, config.power_role));
+                        to_attach.push((i, node_id));
                     }
                 }
-                // If factory uses network_id directly (legacy path), register as consumer
-                else if let PowerRole::Consumer { watts } = config.power_role
-                    && let Some(network_id) = config.network_id
-                {
-                    to_register.push((network_id, watts));
-                }
-            }
-        }
-
-        // Register power consumers for factories using legacy network_id
-        for (network_id, watts) in to_register {
-            if let Some(network_arc) = self.power_networks.get(&network_id) {
-                network_arc.write().unwrap().register_consumer(watts);
+                // Legacy path: factories with network_id directly set don't need attachment,
+                // they'll report online/offline dynamically during execution
             }
         }
 
         // For factories using power_node_id (that participate in power network):
-        // 1. Set network_id directly on segment (before inserting, while we have mutable access)
-        // 2. Register as power consumers (if consuming power)
-        // 3. Verify power nodes exist
-        for (idx, node_id, power_role) in &to_attach {
+        // 1. Verify power nodes exist
+        // 2. Set network_id directly on segment (before inserting, while we have mutable access)
+        // Note: Consumer registration happens dynamically when factories start cycles
+        for (idx, node_id) in &to_attach {
             // Verify power node exists
             let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
                 return Err(AddSegmentError::PowerNodeNotFound {
@@ -254,13 +244,6 @@ impl World {
             segment
                 .factory_arrays_mut()
                 .set_factory_network(factory_id, Some(network_id));
-
-            // Register as power consumer (only if consuming power)
-            if let PowerRole::Consumer { watts } = power_role
-                && let Some(network_arc) = self.power_networks.get(&network_id)
-            {
-                network_arc.write().unwrap().register_consumer(*watts);
-            }
         }
 
         // Insert segment
@@ -270,7 +253,7 @@ impl World {
 
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
-        for (idx, node_id, _) in to_attach {
+        for (idx, node_id) in to_attach {
             let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u32, 0));
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
@@ -379,9 +362,9 @@ impl World {
         let result = self.power_node_graph.disconnect_nodes(a, b)?;
 
         // If networks split, sync factories that moved to the new network
-        // and transfer their consumption to the new network
+        // and transfer their online consumption to the new network
         if result.did_split() {
-            let mut consumption_moving: Power = 0;
+            let mut online_consumption_moving: Power = 0;
 
             // Get all entities that are now on network_b (the new network)
             let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
@@ -389,33 +372,31 @@ impl World {
                 let entities = self.power_node_graph.entities_on_node(node_id);
                 for entity in entities {
                     if let PoweredEntityId::Factory(factory_ref) = entity {
-                        // Track consumption for factories moving to new network
+                        // Track online consumption for mid-cycle factories moving to new network
                         if let Some(energy) = self.get_factory_consumption(factory_ref)
                             && energy > 0
+                            && self.is_factory_online(factory_ref)
                         {
-                            consumption_moving += energy;
+                            online_consumption_moving += energy;
                         }
                         self.sync_factory_network(factory_ref, Some(result.network_b));
                     }
                 }
             }
 
-            // Transfer consumption from old network (network_a) to new network (network_b)
-            if consumption_moving > 0 {
+            // Transfer online consumption from old network (network_a) to new network (network_b)
+            if online_consumption_moving > 0 {
                 // Remove from old network
                 if let Some(old_net) = self.power_networks.get(&result.network_a) {
-                    old_net
-                        .write()
-                        .unwrap()
-                        .unregister_consumer(consumption_moving);
+                    old_net.read().unwrap().report_consumer_offline(online_consumption_moving);
                 }
                 // Add to new network (create it if needed)
                 self.power_networks
                     .entry(result.network_b)
-                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())))
-                    .write()
-                    .unwrap()
-                    .register_consumer(consumption_moving);
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(&result.network_b) {
+                    new_net.read().unwrap().report_consumer_online(online_consumption_moving);
+                }
             }
         }
 
@@ -447,19 +428,11 @@ impl World {
 
         self.power_node_graph.attach_entity(entity, node)?;
 
-        // Sync factory config to the node's network and register as consumer
+        // Sync factory config to the node's network
+        // Note: Consumer registration happens dynamically when factories start cycles
         if let PoweredEntityId::Factory(factory_ref) = entity {
             let network_id = self.power_node_graph.network_for_node(node);
             self.sync_factory_network(factory_ref, network_id);
-
-            // Register as power consumer
-            if let (Some(network_id), Some(energy)) =
-                (network_id, self.get_factory_consumption(factory_ref))
-                && energy > 0
-                && let Some(network_arc) = self.power_networks.get(&network_id)
-            {
-                network_arc.write().unwrap().register_consumer(energy);
-            }
         }
 
         Ok(())
@@ -468,20 +441,21 @@ impl World {
     /// Detach entity from power. Entity becomes unpowered.
     /// Automatically updates the factory config to remove network assignment.
     pub fn detach_from_power(&mut self, entity: PoweredEntityId) -> Result<(), PowerNodeError> {
-        // Get current network BEFORE detaching (for unregistering consumer)
+        // Get current network BEFORE detaching (for reporting offline)
         let current_network = self.power_node_graph.network_for_entity(entity);
 
         self.power_node_graph.detach_entity(entity)?;
 
-        // Sync factory config to unpowered and unregister consumer
+        // Sync factory config to unpowered and report offline if mid-cycle
         if let PoweredEntityId::Factory(factory_ref) = entity {
-            // Unregister as power consumer
+            // Report offline if factory was mid-cycle
             if let (Some(network_id), Some(energy)) =
                 (current_network, self.get_factory_consumption(factory_ref))
                 && energy > 0
+                && self.is_factory_online(factory_ref)
                 && let Some(network_arc) = self.power_networks.get(&network_id)
             {
-                network_arc.write().unwrap().unregister_consumer(energy);
+                network_arc.read().unwrap().report_consumer_offline(energy);
             }
 
             self.sync_factory_network(factory_ref, None);
@@ -514,26 +488,24 @@ impl World {
 
     /// Sync factory network assignments after a network merge.
     /// Updates all factories on old_network to point to new_network.
-    /// Also transfers power consumption from old network to new network.
+    /// Also transfers online power consumption from old network to new network.
     fn sync_network_merge(&mut self, old_network: PowerNetworkId, new_network: PowerNetworkId) {
-        // Transfer consumption from old network to new network
-        let old_consumption = self
+        // Transfer online consumption from old network to new network
+        // (only mid-cycle factories contribute to online_consumption)
+        let old_online_consumption = self
             .power_networks
             .get(&old_network)
-            .map(|n| n.read().unwrap().total_consumption())
+            .map(|n| n.read().unwrap().online_consumption())
             .unwrap_or(0);
 
-        if old_consumption > 0 {
-            // Add consumption to new network
+        if old_online_consumption > 0 {
+            // Add to new network
             if let Some(new_net) = self.power_networks.get(&new_network) {
-                new_net.write().unwrap().register_consumer(old_consumption);
+                new_net.read().unwrap().report_consumer_online(old_online_consumption);
             }
-            // Remove consumption from old network
+            // Remove from old network
             if let Some(old_net) = self.power_networks.get(&old_network) {
-                old_net
-                    .write()
-                    .unwrap()
-                    .unregister_consumer(old_consumption);
+                old_net.read().unwrap().report_consumer_offline(old_online_consumption);
             }
         }
 
@@ -568,6 +540,15 @@ impl World {
             PowerRole::Consumer { watts } => Some(watts),
             _ => None,
         }
+    }
+
+    /// Returns whether a factory is currently mid-cycle (online).
+    /// Returns false if the segment or factory doesn't exist.
+    fn is_factory_online(&self, factory_ref: FactoryRef) -> bool {
+        self.segments
+            .get(&factory_ref.segment)
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|seg| seg.factory_arrays().is_online(factory_ref.local))
     }
 
     /// Returns whether the factory participates in the power network.
@@ -1006,27 +987,26 @@ impl World {
             self.dependency_graph.remove_edge(edge_id);
         }
 
-        // Unregister power consumers and report generators offline
+        // Report power offline for mid-cycle factories (both consumers and producers)
         {
             let segment_arc = self.segments.get(&segment).unwrap();
             let segment = segment_arc.lock().unwrap();
             for i in 0..segment.factory_arrays().len() {
                 let factory_id = FactoryId::new(i as u32, 0);
-                if let Some(config) = segment.factory_arrays().config(factory_id) {
-                    // Unregister power consumer
-                    if let PowerRole::Consumer { watts } = config.power_role
-                        && let Some(network_id) = config.network_id
-                        && let Some(network_arc) = self.power_networks.get(&network_id)
-                    {
-                        network_arc.write().unwrap().unregister_consumer(watts);
-                    }
-                    // Report power generator offline
-                    if let PowerRole::Producer { watts } = config.power_role
-                        && let Some(network_id) = config.network_id
-                        && segment.factory_arrays().is_online(factory_id)
-                        && let Some(network_arc) = self.power_networks.get(&network_id)
-                    {
-                        network_arc.read().unwrap().report_capacity_offline(watts);
+                if let Some(config) = segment.factory_arrays().config(factory_id)
+                    && let Some(network_id) = config.network_id
+                    && segment.factory_arrays().is_online(factory_id)
+                    && let Some(network_arc) = self.power_networks.get(&network_id)
+                {
+                    // Report offline for mid-cycle factories
+                    match config.power_role {
+                        PowerRole::Producer { watts } => {
+                            network_arc.read().unwrap().report_capacity_offline(watts);
+                        }
+                        PowerRole::Consumer { watts } => {
+                            network_arc.read().unwrap().report_consumer_offline(watts);
+                        }
+                        PowerRole::None => {}
                     }
                 }
             }

@@ -19,9 +19,10 @@ const ITEM_A: ItemType = 1;
 /// Setup:
 /// - Constant generator provides 50 power
 /// - Consumer factory needs 100 power per tick
-/// - Initial satisfaction = 50% (512/1024)
 ///
 /// Expected behavior:
+/// - Initially: satisfaction = 100% (factory is idle, not consuming)
+/// - After factory starts: satisfaction = 50% (50 prod / 100 cons)
 /// - Factory runs at half speed (accumulates power over time)
 /// - Eventually produces items (takes ~2x as long as full power)
 #[test]
@@ -49,23 +50,31 @@ fn factory_produces_at_partial_satisfaction() {
 
     let segment_id = world.add_segment(segment).unwrap();
 
-    // Verify initial satisfaction is 50%
+    // Initially, factory is idle (hasn't started a cycle yet)
+    // So online_consumption = 0, and satisfaction = 100%
     world.run();
     let initial_satisfaction = world.power_satisfaction(network_id);
     assert_eq!(
         initial_satisfaction,
-        POWER_SCALE / 2,
-        "Initial satisfaction should be 50% (512), got {}",
+        POWER_SCALE,
+        "Initial satisfaction should be 100% (idle factory doesn't consume), got {}",
         initial_satisfaction
     );
 
-    // Run for enough ticks that even at 50% speed, we should produce items
-    // At full power: 5 ticks per cycle
-    // At 50% power: ~10 ticks per cycle
-    // Run for 25 ticks to ensure at least 1-2 items produced
-    for _ in 0..25 {
+    // After a few ticks, the factory should start and satisfaction should drop to 50%
+    let mut saw_partial_satisfaction = false;
+    for _ in 0..30 {
         world.run();
+        let satisfaction = world.power_satisfaction(network_id);
+        if satisfaction == POWER_SCALE / 2 {
+            saw_partial_satisfaction = true;
+        }
     }
+
+    assert!(
+        saw_partial_satisfaction,
+        "Should see 50% satisfaction after factory starts"
+    );
 
     // Verify items were produced
     let storage_items = world
