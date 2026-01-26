@@ -88,13 +88,18 @@ impl FactoryCacheEntry {
     ///
     /// Progress is in the range `[0.0, 1.0]` where 1.0 means cycle complete.
     /// Smoothly interpolates between simulation ticks using the fractional component.
+    /// Progress rate is scaled by power satisfaction (at 50% power, progress advances
+    /// at half the rate).
     pub fn progress(&self, render: RenderTick) -> f32 {
         if self.ticks_per_cycle == 0 {
             return 0.0;
         }
 
         let elapsed = render.elapsed_from(self.sync_tick);
-        let remaining = (self.remaining_at_sync as f32 - elapsed).max(0.0);
+        // Scale elapsed by power satisfaction (0-1024 scale where 1024 = 100%).
+        // At partial power, factories make less progress per wall-clock tick.
+        let effective_elapsed = elapsed * (self.power_satisfaction as f32 / 1024.0);
+        let remaining = (self.remaining_at_sync as f32 - effective_elapsed).max(0.0);
         (1.0 - (remaining / self.ticks_per_cycle as f32)).clamp(0.0, 1.0)
     }
 
@@ -116,10 +121,13 @@ impl FactoryCacheEntry {
     /// Returns remaining ticks at the given render tick.
     ///
     /// Unlike `progress()`, this returns the raw remaining tick count
-    /// with fractional interpolation applied.
+    /// with fractional interpolation applied. Remaining ticks decrease at a rate
+    /// scaled by power satisfaction.
     pub fn remaining_ticks(&self, render: RenderTick) -> f32 {
         let elapsed = render.elapsed_from(self.sync_tick);
-        (self.remaining_at_sync as f32 - elapsed).max(0.0)
+        // Scale elapsed by power satisfaction (0-1024 scale where 1024 = 100%).
+        let effective_elapsed = elapsed * (self.power_satisfaction as f32 / 1024.0);
+        (self.remaining_at_sync as f32 - effective_elapsed).max(0.0)
     }
 
     /// Returns the total ticks per production cycle.
@@ -198,5 +206,141 @@ mod tests {
         assert_eq!(entry.remaining_ticks(RenderTick::at_tick(105)), 5.0);
         assert_eq!(entry.remaining_ticks(RenderTick::new(105, 0.5)), 4.5);
         assert_eq!(entry.remaining_ticks(RenderTick::at_tick(115)), 0.0); // Clamped
+    }
+
+    #[test]
+    fn progress_scales_with_partial_power() {
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 100;
+        entry.ticks_per_cycle = 100;
+        entry.power_satisfaction = 512; // 50% power
+
+        // At sync tick: progress = 1 - 100/100 = 0.0
+        assert_eq!(entry.progress(RenderTick::at_tick(100)), 0.0);
+
+        // 50 ticks later at 50% power: effective_elapsed = 50 * 0.5 = 25
+        // remaining = 100 - 25 = 75, progress = 1 - 75/100 = 0.25
+        assert_eq!(entry.progress(RenderTick::at_tick(150)), 0.25);
+
+        // 100 ticks later at 50% power: effective_elapsed = 100 * 0.5 = 50
+        // remaining = 100 - 50 = 50, progress = 1 - 50/100 = 0.5
+        assert_eq!(entry.progress(RenderTick::at_tick(200)), 0.5);
+
+        // 200 ticks later at 50% power: effective_elapsed = 200 * 0.5 = 100
+        // remaining = 100 - 100 = 0, progress = 1.0
+        assert_eq!(entry.progress(RenderTick::at_tick(300)), 1.0);
+
+        // Sub-tick interpolation: 50 ticks + 0.5 at 50% power
+        // effective_elapsed = 50.5 * 0.5 = 25.25
+        // remaining = 100 - 25.25 = 74.75, progress = 1 - 74.75/100 = 0.2525
+        assert_eq!(entry.progress(RenderTick::new(150, 0.5)), 0.2525);
+    }
+
+    #[test]
+    fn remaining_ticks_scales_with_partial_power() {
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 100;
+        entry.power_satisfaction = 512; // 50% power
+
+        // At sync tick: remaining = 100
+        assert_eq!(entry.remaining_ticks(RenderTick::at_tick(100)), 100.0);
+
+        // 50 ticks later at 50% power: effective_elapsed = 25
+        // remaining = 100 - 25 = 75
+        assert_eq!(entry.remaining_ticks(RenderTick::at_tick(150)), 75.0);
+
+        // 100 ticks later at 50% power: effective_elapsed = 50
+        // remaining = 100 - 50 = 50
+        assert_eq!(entry.remaining_ticks(RenderTick::at_tick(200)), 50.0);
+    }
+
+    #[test]
+    fn full_power_progress_unchanged() {
+        // Verify that full power (1024) behavior is unchanged
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 10;
+        entry.ticks_per_cycle = 20;
+        entry.power_satisfaction = 1024; // 100% power (default)
+
+        // Same assertions as progress_interpolates_correctly
+        assert_eq!(entry.progress(RenderTick::at_tick(100)), 0.5);
+        assert_eq!(entry.progress(RenderTick::at_tick(105)), 0.75);
+        assert_eq!(entry.progress(RenderTick::new(105, 0.5)), 0.775);
+        assert_eq!(entry.progress(RenderTick::at_tick(110)), 1.0);
+    }
+
+    /// Helper for floating point comparison with tolerance.
+    fn approx_eq(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn power_change_mid_cycle_resync() {
+        // Simulate: factory starts at 50% power, then gets full power mid-cycle.
+        // When power changes, the factory wakes and re-syncs with updated values.
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.ticks_per_cycle = 100;
+
+        // Phase 1: Running at 50% power
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 100;
+        entry.power_satisfaction = 512; // 50% power
+
+        // At tick 120: 20 wall-clock ticks, 10 effective ticks of progress
+        // remaining = 100 - 10 = 90, progress = 10/100 = 0.1
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(120)), 0.1));
+
+        // Phase 2: Power restored to 100% at tick 120, factory re-syncs.
+        // The simulation would have computed remaining=90 (from 100 - 10 effective).
+        entry.sync_tick = 120;
+        entry.remaining_at_sync = 90; // Actual remaining after 10 effective ticks
+        entry.power_satisfaction = 1024; // Full power now
+
+        // Progress at re-sync point: (100-90)/100 = 0.1
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(120)), 0.1));
+
+        // At tick 130: 10 wall-clock ticks at full power = 10 effective ticks
+        // remaining = 90 - 10 = 80, progress = 20/100 = 0.2
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(130)), 0.2));
+
+        // Sub-tick just after power change: tick 120.5
+        // 0.5 effective ticks at full power, remaining = 90 - 0.5 = 89.5
+        // progress = (100 - 89.5) / 100 = 0.105
+        assert!(approx_eq(entry.progress(RenderTick::new(120, 0.5)), 0.105));
+    }
+
+    #[test]
+    fn power_drops_mid_cycle_resync() {
+        // Opposite scenario: full power drops to 50% mid-cycle
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.ticks_per_cycle = 100;
+
+        // Phase 1: Running at 100% power
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 100;
+        entry.power_satisfaction = 1024;
+
+        // At tick 120: 20 effective ticks of progress
+        // remaining = 100 - 20 = 80, progress = 0.2
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(120)), 0.2));
+
+        // Phase 2: Power drops to 50% at tick 120, factory re-syncs
+        entry.sync_tick = 120;
+        entry.remaining_at_sync = 80;
+        entry.power_satisfaction = 512; // 50% power now
+
+        // Progress at re-sync: 0.2
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(120)), 0.2));
+
+        // At tick 140: 20 wall-clock ticks at 50% = 10 effective ticks
+        // remaining = 80 - 10 = 70, progress = 30/100 = 0.3
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(140)), 0.3));
+
+        // Would take 160 more wall-clock ticks to finish (80 remaining / 0.5 rate)
+        // Completion at tick 120 + 160 = 280
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(280)), 1.0));
     }
 }
