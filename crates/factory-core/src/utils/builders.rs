@@ -11,6 +11,7 @@ use crate::production::FactoryArrays;
 use crate::production::factory::FactoryConfig;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::Segment;
+use crate::world::World;
 use factory_types::{
     BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
     PowerRole, SegmentId, StorageId, Ticks,
@@ -1166,6 +1167,47 @@ impl SegmentBuilder {
 
         // Mark execution order dirty to recompute after all modifications
         segment.mark_order_dirty();
+
+        segment
+    }
+
+    /// Builds the Segment and auto-resolves `network_id` for factories based on their `power_node_id`.
+    ///
+    /// This is a convenience method for tests that run segments directly without using
+    /// `World::add_segment()`. It performs the same network_id resolution that World does
+    /// when inserting segments.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let mut world = World::new();
+    /// let power_node = world.add_power_node();
+    ///
+    /// // Without build_with_world: must manually add .with_network_id(network_id)
+    /// // With build_with_world: network_id is resolved automatically
+    /// let segment = SegmentBuilder::new()
+    ///     .factory(FactoryBuilder::source(1, 1, 5)
+    ///         .with_power_consumer(power_node, 100))
+    ///     .storage(1000)
+    ///     .connect_factory_to_storage(0, 0)
+    ///     .build_with_world(&world);
+    /// ```
+    pub fn build_with_world(self, world: &World) -> Segment {
+        let mut segment = self.build();
+
+        // Resolve network_id for factories with power_node_id set
+        for idx in 0..segment.factory_count() {
+            let factory_id = FactoryId::new(idx as u32, 0);
+            if let Some(config) = segment.factory_arrays().config(factory_id)
+                && let Some(power_node_id) = config.power_node_id
+                && config.network_id.is_none()
+                && let Some(network_id) = world.network_for_node(power_node_id)
+            {
+                segment
+                    .factory_arrays_mut()
+                    .set_factory_network(factory_id, Some(network_id));
+            }
+        }
 
         segment
     }

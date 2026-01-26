@@ -592,11 +592,10 @@ fn balanced_chain_compiles() {
         )
         .factory(
             FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-                .with_network_id(network_id),
+                .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         .connect_factories(0, 0, 1, 0)
-        .build();
+        .build_with_world(&world);
 
     let network_arc = world
         .power_network(network_id)
@@ -753,11 +752,10 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
             // Sink: consumes 1 product per 5 ticks
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-                    .with_network_id(network_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             .connect_factories(0, 0, 1, 0)
-            .build()
+            .build_with_world(&world)
     };
 
     let network_arc = world

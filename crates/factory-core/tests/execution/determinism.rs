@@ -28,7 +28,7 @@ const PROCESSOR_CYCLE_TICKS: u64 = 5;
 fn build_complex_segment(
     segment_id: SegmentId,
     power_node_id: PowerNodeId,
-    network_id: factory_types::PowerNetworkId,
+    world: &World,
 ) -> factory_core::world::Segment {
     SegmentBuilder::new()
         .with_id(segment_id)
@@ -48,8 +48,7 @@ fn build_complex_segment(
                 vec![(FUEL, 1)],
                 FUEL_FACTORY_CYCLE_TICKS,
             )
-            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-            .with_network_id(network_id),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Factory 2: Intermediate processor - processes raw materials
         .factory(
@@ -59,7 +58,6 @@ fn build_complex_segment(
                 PROCESSOR_CYCLE_TICKS,
             )
             .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-            .with_network_id(network_id)
             .with_output_connections(2), // Two output connections for router
         )
         // Factory 3: Product maker A - consumes intermediate
@@ -69,8 +67,7 @@ fn build_complex_segment(
                 vec![(PRODUCT, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-            .with_network_id(network_id),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Factory 4: Product maker B - consumes intermediate
         .factory(
@@ -79,8 +76,7 @@ fn build_complex_segment(
                 vec![(PRODUCT, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-            .with_network_id(network_id),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Storage 2: Fuel collection from fuel producer
         .storage(1000)
@@ -105,7 +101,7 @@ fn build_complex_segment(
         .connect_factory_to_storage(3, 3)
         // Product Maker B -> Storage 4
         .connect_factory_to_storage(4, 4)
-        .build()
+        .build_with_world(world)
 }
 
 /// Tests that two identical segments produce identical results when run tick-by-tick.
@@ -126,8 +122,8 @@ fn segment_determinism_with_power_and_routers() {
         .expect("should add constant generator");
 
     // Build two identical segments
-    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, network_id);
-    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, network_id);
+    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, &world);
+    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, &world);
 
     // Verify initial state is identical
     assert!(segment_a == segment_b, "Initial segment states differ");
@@ -209,13 +205,12 @@ fn segment_determinism_simple_fuel_bootstrap() {
             )
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-                    .with_network_id(network_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             .storage(1000)
             .connect_storage_to_factory(0, 0, 0)
             .connect_factory_to_storage(1, 1)
-            .build()
+            .build_with_world(&world)
     };
 
     let mut segment_a = build_segment(SegmentId::new(0, 0));
@@ -281,25 +276,22 @@ fn segment_determinism_router_distribution() {
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                     .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-                    .with_network_id(network_id)
                     .with_output_connections(2),
             )
             // Consumer A
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-                    .with_network_id(network_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             // Consumer B
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
-                    .with_network_id(network_id),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             // Connect producer outputs to consumers via router
             .connect_factories(0, 0, 1, 0)
             .connect_factories(0, 1, 2, 0)
-            .build()
+            .build_with_world(&world)
     };
 
     let mut segment_a = build_segment(SegmentId::new(0, 0));
