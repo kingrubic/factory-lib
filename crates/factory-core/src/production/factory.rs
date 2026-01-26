@@ -23,15 +23,19 @@
 //!
 //! ## Power Integration
 //!
-//! Factories can be powered or unpowered:
+//! Factory power behavior is determined by `PowerRole`:
 //!
-//! - **Unpowered Factories**: `network_id = None`, run at full speed always
-//! - **Powered Factories**: `network_id = Some(id)`, run at speed determined by power network satisfaction
+//! - **`PowerRole::None`**: Power-independent, runs at full speed always
+//! - **`PowerRole::producer(watts)`**: Generates power, runs at full speed always
+//! - **`PowerRole::consumer(watts)`**: Requires power from a network
+//!   - With `network_id = Some(id)`: Runs at speed determined by network satisfaction
+//!   - With `network_id = None`: NoPower status, factory is idle (no progress)
 //!
-//! Powered factories:
-//! - Consume `energy_per_tick` Joules per tick from their power network
+//! Consumer factories:
+//! - Must have a `network_id` to receive power (attach via `World::attach_to_power_node`)
 //! - Production speed scales with network satisfaction ratio (0.0 to 1.0)
 //! - At 50% satisfaction, a 100-tick cycle takes 200 ticks
+//! - At 0% satisfaction (no generators), factory makes no progress
 //! - Factories don't buffer power locally - they use network ratios directly
 //!
 //! ## Input/Output Connections
@@ -825,9 +829,21 @@ impl FactoryArrays {
 
     /// Sets the power network for a specific factory.
     /// Used when attaching/detaching factories from power nodes.
+    ///
+    /// Resets `last_observed_power` to 0 when the network changes to prevent
+    /// stale power data from affecting fast-forward calculations. This is important
+    /// because `last_observed_power` tracks cumulative power delivery from a specific
+    /// network, and that value is meaningless after switching networks.
     pub fn set_factory_network(&mut self, id: FactoryId, network: Option<PowerNetworkId>) {
         if let Some(config) = self.configs.get_mut(id.idx()) {
+            let old_network = config.network_id;
             config.network_id = network;
+
+            // Reset last_observed_power when network changes to avoid crediting
+            // stale power from the old network during fast-forward
+            if old_network != network {
+                self.set_last_observed_power(id, 0);
+            }
         }
     }
 
@@ -907,12 +923,24 @@ impl FactoryArrays {
             1.0 - (remaining as f32 / ticks_per_cycle as f32)
         };
 
-        // Get power satisfaction (1024 = 100% for unpowered factories)
-        let power_satisfaction = self
-            .config(id)
-            .and_then(|c| c.network_id)
-            .and_then(|net_id| network_satisfactions.get(net_id.0).copied())
-            .unwrap_or(1024);
+        // Get power satisfaction based on PowerRole:
+        // - Consumer with network_id -> lookup satisfaction
+        // - Consumer without network_id -> 0 (NoPower)
+        // - Not a consumer (None or Producer) -> 1024 (100%)
+        let power_satisfaction = if let Some(config) = self.config(id)
+            && config.power_role.is_consumer()
+        {
+            if let Some(network_id) = config.network_id {
+                network_satisfactions
+                    .get(network_id.0)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0 // Consumer with no network = NoPower
+            }
+        } else {
+            1024 // Not a consumer = 100% satisfied
+        };
 
         Some(ObservedFactoryState {
             factory_id: id,
@@ -1928,8 +1956,11 @@ impl FactoryArrays {
         // Reuse the cache to avoid per-tick allocation
         self.network_groups_cache.clear();
 
-        // Power-independent factories (no network_id) - just need elapsed-tick decrement
+        // Power-independent factories (PowerRole::None or Producer) - runs at 100% satisfaction
         let mut power_independent: Vec<usize> = Vec::new();
+
+        // Consumers without network - skipped (NoPower, no progress)
+        // We just update last_computed_tick but don't advance remaining_ticks_in_cycle
 
         for (i, &fid) in factory_ids.iter().enumerate() {
             let idx = fid.idx();
@@ -1941,19 +1972,25 @@ impl FactoryArrays {
             let needs_fast_forward = current_tick.saturating_sub(last_computed) > 1;
             let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
 
-            if needs_fast_forward && is_mid_cycle {
-                if let Some(config) = self.configs.get(idx)
-                    && let Some(network_id) = config.network_id
-                    && config.power_role.is_consumer()
-                {
-                    // Powered factory (consumes power) - group by network for SIMD power accounting
-                    self.network_groups_cache
-                        .entry(network_id.0)
-                        .or_default()
-                        .push(i);
+            if needs_fast_forward
+                && is_mid_cycle
+                && let Some(config) = self.configs.get(idx)
+            {
+                if config.power_role.is_consumer() {
+                    if let Some(network_id) = config.network_id {
+                        // Consumer with network - group by network for SIMD power accounting
+                        self.network_groups_cache
+                            .entry(network_id.0)
+                            .or_default()
+                            .push(i);
+                    } else {
+                        // Consumer without network - NoPower, just update last_computed_tick
+                        // No progress made (remaining_ticks_in_cycle unchanged)
+                        self.last_computed_tick[idx] = current_tick;
+                        result.processed += 1;
+                    }
                 } else {
-                    // Power-independent factory (doesn't consume power) - runs at 100% satisfaction
-                    // This includes pure generators which produce but don't consume power
+                    // Not a consumer (None or Producer) - runs at 100% satisfaction
                     power_independent.push(i);
                 }
             }
@@ -2000,7 +2037,7 @@ impl FactoryArrays {
             }
         }
 
-        // Process power-independent factories (no network_id, run at 100% satisfaction)
+        // Process power-independent factories (PowerRole::None or Producer, run at 100%)
         // Simple elapsed-tick decrement: remaining -= (current_tick - last_computed)
         for &i in &power_independent {
             let fid = factory_ids[i];

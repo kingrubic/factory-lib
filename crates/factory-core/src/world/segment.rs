@@ -984,10 +984,10 @@ impl Segment {
 
     /// Returns the satisfaction ratio for a factory's power network.
     ///
-    /// Returns POWER_SCALE (100%) if the factory has no power requirement.
-    /// A factory requires power only if `energy_per_tick > 0` AND it has a `network_id`.
-    /// Fuel generators (energy_per_tick = 0, but with network_id to report power output)
-    /// run at full speed regardless of network satisfaction.
+    /// Power satisfaction is determined by `PowerRole`:
+    /// - `PowerRole::consumer(watts)` with `network_id: Some(id)` → lookup network satisfaction
+    /// - `PowerRole::consumer(watts)` with `network_id: None` → 0 (NoPower - no network attached)
+    /// - `PowerRole::producer(watts)` or `PowerRole::None` → POWER_SCALE (100%, power-independent)
     ///
     /// Returns 0 if the factory's network doesn't exist (invalid state).
     pub fn factory_satisfaction(&self, factory_id: FactoryId) -> u64 {
@@ -995,15 +995,19 @@ impl Segment {
 
         if let Some(config) = self.factory_arrays.config(factory_id)
             && config.power_role.is_consumer()
-            && let Some(network_id) = config.network_id
         {
-            return self
-                .network_satisfactions
-                .get(network_id.0)
-                .copied()
-                .unwrap_or(0); // Non-existent network = 0% satisfaction
+            // Consumer factory - must have a network to get power
+            if let Some(network_id) = config.network_id {
+                return self
+                    .network_satisfactions
+                    .get(network_id.0)
+                    .copied()
+                    .unwrap_or(0); // Non-existent network = 0% satisfaction
+            } else {
+                return 0; // Consumer with no network = NoPower
+            }
         }
-        POWER_SCALE // No power requirement = 100% satisfied
+        POWER_SCALE // Not a consumer (None or Producer) = 100% satisfied
     }
 
     /// Sets the network power_delivered values for this segment.

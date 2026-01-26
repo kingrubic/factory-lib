@@ -28,6 +28,7 @@ const PROCESSOR_CYCLE_TICKS: u64 = 5;
 fn build_complex_segment(
     segment_id: SegmentId,
     power_node_id: PowerNodeId,
+    network_id: factory_types::PowerNetworkId,
 ) -> factory_core::world::Segment {
     SegmentBuilder::new()
         .with_id(segment_id)
@@ -47,7 +48,8 @@ fn build_complex_segment(
                 vec![(FUEL, 1)],
                 FUEL_FACTORY_CYCLE_TICKS,
             )
-            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+            .with_network_id(network_id),
         )
         // Factory 2: Intermediate processor - processes raw materials
         .factory(
@@ -57,6 +59,7 @@ fn build_complex_segment(
                 PROCESSOR_CYCLE_TICKS,
             )
             .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+            .with_network_id(network_id)
             .with_output_connections(2), // Two output connections for router
         )
         // Factory 3: Product maker A - consumes intermediate
@@ -66,7 +69,8 @@ fn build_complex_segment(
                 vec![(PRODUCT, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+            .with_network_id(network_id),
         )
         // Factory 4: Product maker B - consumes intermediate
         .factory(
@@ -75,7 +79,8 @@ fn build_complex_segment(
                 vec![(PRODUCT, 1)],
                 PROCESSOR_CYCLE_TICKS,
             )
-            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
+            .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+            .with_network_id(network_id),
         )
         // Storage 2: Fuel collection from fuel producer
         .storage(1000)
@@ -113,9 +118,16 @@ fn segment_determinism_with_power_and_routers() {
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
+    // Configure the power network with sufficient generation capacity.
+    // The segment has multiple consumers each needing FACTORY_ENERGY_PER_TICK (50) power.
+    // We add a constant generator providing GENERATOR_POWER_OUTPUT (1000) power.
+    world
+        .add_constant_generator(network_id, GENERATOR_POWER_OUTPUT)
+        .expect("should add constant generator");
+
     // Build two identical segments
-    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id);
-    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id);
+    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, network_id);
+    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, network_id);
 
     // Verify initial state is identical
     assert!(segment_a == segment_b, "Initial segment states differ");
@@ -126,6 +138,15 @@ fn segment_determinism_with_power_and_routers() {
         // Update power satisfaction (simulate what World does)
         segment_a.set_network_satisfactions(&[1024]); // 100% satisfaction (1024 = POWER_SCALE)
         segment_b.set_network_satisfactions(&[1024]);
+
+        // Update the power network to track power delivery over time
+        {
+            let network_arc = world
+                .power_network(network_id)
+                .expect("network should exist");
+            let mut network_guard = network_arc.write().unwrap();
+            network_guard.update(tick as u64);
+        }
 
         // Get power network reference
         let network_arc = world
@@ -170,6 +191,13 @@ fn segment_determinism_simple_fuel_bootstrap() {
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
+    // Configure the power network with sufficient generation capacity.
+    // The consumer needs FACTORY_ENERGY_PER_TICK (50) power per tick.
+    // We add a constant generator providing 1000 power (more than enough).
+    world
+        .add_constant_generator(network_id, GENERATOR_POWER_OUTPUT)
+        .expect("should add constant generator");
+
     // Build a simpler segment: fuel storage -> generator -> powered factory -> output storage
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()
@@ -181,7 +209,8 @@ fn segment_determinism_simple_fuel_bootstrap() {
             )
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+                    .with_network_id(network_id),
             )
             .storage(1000)
             .connect_storage_to_factory(0, 0, 0)
@@ -196,9 +225,18 @@ fn segment_determinism_simple_fuel_bootstrap() {
     assert!(segment_a == segment_b, "Initial segment states differ");
 
     // Run for 100 ticks
-    for _ in 0..100 {
+    for tick in 0..100 {
         segment_a.set_network_satisfactions(&[1024]);
         segment_b.set_network_satisfactions(&[1024]);
+
+        // Update the power network to track power delivery over time
+        {
+            let network_arc = world
+                .power_network(network_id)
+                .expect("network should exist");
+            let mut network_guard = network_arc.write().unwrap();
+            network_guard.update(tick as u64);
+        }
 
         let network_arc = world
             .power_network(network_id)
@@ -229,6 +267,11 @@ fn segment_determinism_router_distribution() {
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
+    // Configure the power network with sufficient generation capacity.
+    world
+        .add_constant_generator(network_id, GENERATOR_POWER_OUTPUT)
+        .expect("should add constant generator");
+
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()
             .with_id(segment_id)
@@ -238,17 +281,20 @@ fn segment_determinism_router_distribution() {
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                     .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+                    .with_network_id(network_id)
                     .with_output_connections(2),
             )
             // Consumer A
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+                    .with_network_id(network_id),
             )
             // Consumer B
             .factory(
                 FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
-                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
+                    .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK)
+                    .with_network_id(network_id),
             )
             // Connect producer outputs to consumers via router
             .connect_factories(0, 0, 1, 0)
@@ -265,6 +311,15 @@ fn segment_determinism_router_distribution() {
     for tick in 0..150 {
         segment_a.set_network_satisfactions(&[1024]);
         segment_b.set_network_satisfactions(&[1024]);
+
+        // Update the power network to track power delivery over time
+        {
+            let network_arc = world
+                .power_network(network_id)
+                .expect("network should exist");
+            let mut network_guard = network_arc.write().unwrap();
+            network_guard.update(tick as u64);
+        }
 
         let network_arc = world
             .power_network(network_id)
@@ -284,4 +339,45 @@ fn segment_determinism_router_distribution() {
     }
 
     assert!(segment_a == segment_b, "Final segment states differ");
+}
+
+/// Tests that factory_satisfaction returns the correct value when network_id is set via builder.
+#[test]
+fn factory_satisfaction_uses_network_id_from_builder() {
+    use factory_core::power::POWER_SCALE;
+
+    let mut world = World::new();
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, 5)
+                .with_power_consumer(power_node_id, 50)
+                .with_network_id(network_id),
+        )
+        .storage(1000)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let factory_id = factory_types::FactoryId::new(0, 0);
+
+    // Verify network_id is set correctly in config
+    let config = segment.factory_arrays().config(factory_id).unwrap();
+    assert_eq!(
+        config.network_id,
+        Some(network_id),
+        "network_id should be set from builder"
+    );
+
+    // Check factory satisfaction with network_satisfactions set
+    let mut seg = segment;
+    seg.set_network_satisfactions(&[POWER_SCALE]);
+    let satisfaction = seg.factory_satisfaction(factory_id);
+    assert_eq!(
+        satisfaction, POWER_SCALE,
+        "Factory should have 100% satisfaction when network has power"
+    );
 }

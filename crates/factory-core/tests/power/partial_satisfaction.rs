@@ -328,3 +328,132 @@ fn fuel_generator_increases_capacity_headroom() {
         "Satisfaction should remain 100% with extra capacity"
     );
 }
+
+/// Tests that a consumer factory without a network_id is treated as NoPower.
+///
+/// A consumer factory that has `PowerRole::consumer(watts)` but no `network_id`
+/// should have 0% satisfaction and make no progress (NoPower status).
+/// This differs from `PowerRole::None` which runs at full speed.
+#[test]
+fn consumer_without_network_is_no_power() {
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus};
+    use factory_core::world::Segment;
+    use factory_types::{ItemBatch, PowerRole};
+
+    // Create a segment directly with a consumer factory that has no network_id
+    let mut segment = Segment::new(
+        vec![],
+        FactoryArrays::new(),
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
+
+    let config = FactoryConfig {
+        input_requirements: vec![],
+        output_products: vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+        power_role: PowerRole::consumer(100), // Is a consumer
+        power_node_id: None,                  // But has no power node
+        network_id: None,                     // And no network
+    };
+
+    let factory_id = segment.add_factory_with_buffers(
+        config,
+        5, // 5 ticks per cycle
+        Default::default(),
+    );
+
+    // Run some ticks
+    let networks = [];
+    for _ in 0..20 {
+        segment.run(&networks);
+    }
+
+    // Factory should have NoPower status
+    let status = segment.factory_status(factory_id);
+    assert_eq!(
+        status,
+        Some(FactoryStatus::NoPower),
+        "consumer without network_id should have NoPower status"
+    );
+
+    // Factory satisfaction should be 0
+    let satisfaction = segment.factory_satisfaction(factory_id);
+    assert_eq!(
+        satisfaction, 0,
+        "consumer without network_id should have 0 satisfaction"
+    );
+
+    // Factory should NOT have started a cycle (remaining = 0 means no cycle started)
+    // With NoPower, the factory never calls start_cycle(), so remaining stays at initial 0
+    let remaining = segment.factory_arrays().remaining_ticks_in_cycle(factory_id);
+    assert_eq!(
+        remaining, 0,
+        "consumer without power should not have started a cycle"
+    );
+}
+
+/// Tests that PowerRole::None factories run at full speed regardless of network_id.
+///
+/// Factories with `PowerRole::None` are power-independent and should always
+/// run at 100% satisfaction, even if they have no network_id.
+#[test]
+fn power_role_none_runs_at_full_speed() {
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus};
+    use factory_core::world::Segment;
+    use factory_types::{ItemBatch, PowerRole};
+
+    // Create a segment directly with a factory that has PowerRole::None
+    let mut segment = Segment::new(
+        vec![],
+        FactoryArrays::new(),
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
+
+    let config = FactoryConfig {
+        input_requirements: vec![],
+        output_products: vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+        power_role: PowerRole::None, // Not a consumer
+        power_node_id: None,
+        network_id: None,
+    };
+
+    let factory_id = segment.add_factory_with_buffers(
+        config,
+        5, // 5 ticks per cycle
+        Default::default(),
+    );
+
+    // Factory satisfaction should be 100% (POWER_SCALE)
+    let satisfaction = segment.factory_satisfaction(factory_id);
+    assert_eq!(
+        satisfaction, POWER_SCALE,
+        "PowerRole::None should have 100% satisfaction"
+    );
+
+    // Run some ticks - factory should make progress
+    let networks = [];
+    for _ in 0..10 {
+        segment.run(&networks);
+    }
+
+    // Factory should NOT be NoPower (it should be producing or waiting for output space)
+    let status = segment.factory_status(factory_id);
+    assert_ne!(
+        status,
+        Some(FactoryStatus::NoPower),
+        "PowerRole::None should never be NoPower"
+    );
+}

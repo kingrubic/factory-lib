@@ -42,6 +42,8 @@ pub struct FactoryBuilder {
     pub power_node_id: Option<PowerNodeId>,
     /// How this factory interacts with the power network
     pub power_role: PowerRole,
+    /// Power network ID (normally set by World, but can be set explicitly for tests)
+    pub network_id: Option<PowerNetworkId>,
 }
 
 impl FactoryBuilder {
@@ -57,6 +59,7 @@ impl FactoryBuilder {
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
+            network_id: None,
         }
     }
 
@@ -76,6 +79,7 @@ impl FactoryBuilder {
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
+            network_id: None,
         }
     }
 
@@ -91,6 +95,7 @@ impl FactoryBuilder {
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
+            network_id: None,
         }
     }
 
@@ -137,6 +142,16 @@ impl FactoryBuilder {
         self
     }
 
+    /// Explicitly sets the network ID for this factory.
+    ///
+    /// This is primarily for tests that bypass `World.add_segment()` and run
+    /// segments directly. Normal usage should rely on `World.add_segment()` which
+    /// automatically sets `network_id` based on the factory's `power_node_id`.
+    pub fn with_network_id(mut self, network_id: PowerNetworkId) -> Self {
+        self.network_id = Some(network_id);
+        self
+    }
+
     /// Converts to `FactoryConfig`.
     pub fn to_config(&self) -> FactoryConfig {
         let input_requirements: Vec<ItemBatch> = self
@@ -162,7 +177,7 @@ impl FactoryBuilder {
             output_products,
             power_role: self.power_role,
             power_node_id: self.power_node_id,
-            network_id: None, // Set by World during power node attachment
+            network_id: self.network_id, // Normally set by World, can be set explicitly for tests
         }
     }
 
@@ -213,6 +228,7 @@ impl FactoryBuilder {
             output_products,
             power_role: self.power_role,
             power_node_id: self.power_node_id,
+            network_id: self.network_id,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
             num_outputs,

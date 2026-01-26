@@ -336,6 +336,10 @@ pub struct FactorySpec {
     /// When the segment is added to the World, the factory is automatically
     /// attached to this power node.
     pub power_node_id: Option<PowerNodeId>,
+    /// Power network this factory belongs to.
+    /// Normally set by World during power node attachment, but can be set
+    /// explicitly for tests that bypass World.add_segment().
+    pub network_id: Option<PowerNetworkId>,
     /// Ticks per production cycle (must be >= 1).
     pub ticks_per_cycle: Ticks,
     /// Number of input connection slots.
@@ -359,6 +363,7 @@ impl Default for FactorySpec {
             output_products: vec![],
             power_role: PowerRole::None,
             power_node_id: None,
+            network_id: None,
             ticks_per_cycle: 1,
             num_inputs: 0,
             num_outputs: 0,
@@ -426,15 +431,15 @@ impl FactorySpec {
     }
 
     /// Converts to FactoryConfig for internal use.
-    /// Note: `network_id` is set to `None` here; the World sets it when attaching
-    /// the factory to its power node.
+    /// Note: `network_id` is normally set by World during power node attachment,
+    /// but can be set explicitly via `FactorySpec` for tests that bypass World.
     pub(crate) fn to_config(&self) -> FactoryConfig {
         FactoryConfig {
             input_requirements: self.input_requirements.clone(),
             output_products: self.output_products.clone(),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
-            network_id: None, // Set by World during power node attachment
+            network_id: self.network_id,
         }
     }
 }
