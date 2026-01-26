@@ -23,7 +23,7 @@ use crate::factory_cache::FactoryCacheEntry;
 /// Works with any World/Segment source - does not own simulation state.
 /// Manages per-segment_id caches for factories and belts with:
 ///
-/// - **Sync-on-wake**: Only sync entities that executed this tick
+/// - **Sync-on-change**: Sync entities that executed or had state changes (e.g., power satisfaction)
 /// - **Observation tracking**: Only cache entities the client is observing
 /// - **Lazy interpolation**: Compute render values on query with fractional tick support
 #[derive(Debug, Default)]

@@ -233,7 +233,7 @@ if let Some(cache) = services.factory_cache(segment_id) {
 }
 ```
 
-**Important:** Belt caches are synced automatically during `tick()` via the sync-on-wake pattern. Only woken belts are updated, making this efficient for large factories.
+**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power satisfaction changes.
 
 ### World Usage (Direct Simulation)
 

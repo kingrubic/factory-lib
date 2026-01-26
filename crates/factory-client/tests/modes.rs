@@ -93,7 +93,7 @@ fn offline_client_services_integration() {
     assert_eq!(client.services().belt_cache_count(), 0);
     assert_eq!(client.services().factory_cache_count(), 0);
 
-    // Run a tick - belt cache is created during sync_woken
+    // Run a tick - belt cache is created during sync_entities
     client.tick();
 
     // Belt cache now exists (created during tick even if empty)

@@ -26,10 +26,10 @@
 //! use factory_client::RenderTick;
 //!
 //! // After running a tick
-//! let woken = segment.run(networks);
+//! let entities = segment.run(networks);
 //!
-//! // Sync woken belts to cache
-//! belt_cache.sync_woken(&woken.belts, &segment.belts, segment.current_tick());
+//! // Sync executed belts to cache
+//! belt_cache.sync_woken(&entities.belts, &segment.belts, segment.current_tick());
 //!
 //! // Per-frame: get mutable state and query distances with fractional tick
 //! let render = RenderTick::new(current_tick, frame_fraction);
