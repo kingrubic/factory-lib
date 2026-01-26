@@ -10,7 +10,7 @@
 
 use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::production::FactoryArrays;
-use factory_core::production::factory::FactoryConfig;
+use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
@@ -111,11 +111,13 @@ fn build_dense_segment() -> Segment {
 
         factory_arrays.add_from_config(
             FactoryConfig {
-                input_requirements: vec![],
-                output_products: vec![ItemBatch {
-                    item_type,
-                    quantity: 1,
-                }],
+                recipe: Some(Recipe::new(
+                    vec![],
+                    vec![ItemBatch {
+                        item_type,
+                        quantity: 1,
+                    }],
+                )),
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
@@ -137,11 +139,13 @@ fn build_dense_segment() -> Segment {
 
     let processor_id = factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements,
-            output_products: vec![ItemBatch {
-                item_type: 100, // Output item
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                input_requirements,
+                vec![ItemBatch {
+                    item_type: 100, // Output item
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -242,11 +246,13 @@ fn build_dense_segment_with_speeds() -> Segment {
 
         factory_arrays.add_from_config(
             FactoryConfig {
-                input_requirements: vec![],
-                output_products: vec![ItemBatch {
-                    item_type,
-                    quantity: 1,
-                }],
+                recipe: Some(Recipe::new(
+                    vec![],
+                    vec![ItemBatch {
+                        item_type,
+                        quantity: 1,
+                    }],
+                )),
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
@@ -268,11 +274,13 @@ fn build_dense_segment_with_speeds() -> Segment {
 
     let processor_id = factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements,
-            output_products: vec![ItemBatch {
-                item_type: 100, // Output item
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                input_requirements,
+                vec![ItemBatch {
+                    item_type: 100, // Output item
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,

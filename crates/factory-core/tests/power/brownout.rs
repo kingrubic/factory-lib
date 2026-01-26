@@ -5,7 +5,7 @@
 
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::power::POWER_SCALE;
-use factory_core::production::{FactoryArrays, FactoryConfig};
+use factory_core::production::{FactoryArrays, FactoryConfig, Recipe};
 use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
 // =========================================================================
@@ -37,14 +37,16 @@ fn sample_factory(
     ticks_per_cycle: Ticks,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {
-        input_requirements: vec![ItemBatch {
-            item_type: INPUT_TYPE,
-            quantity: 2,
-        }],
-        output_products: vec![ItemBatch {
-            item_type: OUTPUT_TYPE,
-            quantity: 3,
-        }],
+        recipe: Some(Recipe::new(
+            vec![ItemBatch {
+                item_type: INPUT_TYPE,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: OUTPUT_TYPE,
+                quantity: 3,
+            }],
+        )),
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,

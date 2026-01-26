@@ -586,7 +586,7 @@ impl FlowGraph {
                     .ticks_per_cycle(FactoryId::new(fid as u32, 0));
                 if ticks_per_cycle > 0 {
                     // Production rates
-                    for product in &config.output_products {
+                    for product in config.output_products() {
                         graph.set_production(
                             node,
                             product.item_type,
@@ -594,7 +594,7 @@ impl FlowGraph {
                         );
                     }
                     // Consumption rates
-                    for input in &config.input_requirements {
+                    for input in config.input_requirements() {
                         graph.set_consumption(
                             node,
                             input.item_type,
@@ -1023,7 +1023,7 @@ fn build_external_io_maps(
             && executed_set.contains(&fid)
             && let Some(config) = segment.factory_arrays().config(fid)
         {
-            for product in &config.output_products {
+            for product in config.output_products() {
                 external_outputs
                     .entry(fid)
                     .or_default()
@@ -1040,7 +1040,7 @@ fn build_external_io_maps(
             && executed_set.contains(&fid)
             && let Some(config) = segment.factory_arrays().config(fid)
         {
-            for input in &config.input_requirements {
+            for input in config.input_requirements() {
                 external_inputs.entry(fid).or_default().push(ExternalInput {
                     storage: sid,
                     item_type: input.item_type,
@@ -1103,15 +1103,15 @@ fn validate_factory_readiness(
             // can_start_cycle returns true if all inputs are satisfied
             let can_start = segment.factory_arrays().can_start_cycle(
                 fid,
-                &config.input_requirements,
-                &config.output_products,
+                config.input_requirements(),
+                config.output_products(),
                 segment.connection_buffers(),
             );
 
             if !can_start {
                 // Factory cannot start - report requirements as missing
                 let missing_inputs: Vec<(ItemType, u32, u32)> = config
-                    .input_requirements
+                    .input_requirements()
                     .iter()
                     .map(|req| (req.item_type, req.quantity, 0))
                     .collect();

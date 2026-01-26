@@ -14,7 +14,7 @@ use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
-use factory_core::production::factory::FactoryConfig;
+use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::{factories_only_segment, powered_source_factory, source_factory};
 use factory_core::world::World;
 use factory_core::world::mutation::FactorySpec;
@@ -161,11 +161,13 @@ fn factory_wakes_when_power_becomes_available() {
 
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 2,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+            )),
             power_role: PowerRole::consumer(100),
             power_node_id: None,
             network_id: Some(power_network_id),
@@ -272,11 +274,13 @@ fn independent_segments_run_in_same_wave() {
     let mut factory_arrays_0 = FactoryArrays::new();
     factory_arrays_0.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -287,11 +291,13 @@ fn independent_segments_run_in_same_wave() {
     let mut factory_arrays_1 = FactoryArrays::new();
     factory_arrays_1.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 2,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 2,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -340,11 +346,13 @@ fn cross_segment_item_transfer() {
 
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 5,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -571,11 +579,13 @@ fn remove_segment_removes_cross_segment_edges() {
     let output_buf = buffers_0.allocate_output_item(10, 1, None);
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 5,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 5,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,

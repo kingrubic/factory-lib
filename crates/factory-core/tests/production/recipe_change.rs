@@ -7,7 +7,9 @@
 //! - Resets factory cycle state
 
 use factory_core::logistics::buffer::ConnectionBufferArrays;
-use factory_core::production::{BufferParams, FactoryArrays, FactoryConfig, RecipeChangeError};
+use factory_core::production::{
+    BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
+};
 use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
 // Item type constants
@@ -20,20 +22,22 @@ const STEEL: ItemType = 6;
 
 fn make_config(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> FactoryConfig {
     FactoryConfig {
-        input_requirements: inputs
-            .iter()
-            .map(|&(item_type, quantity)| ItemBatch {
-                item_type,
-                quantity,
-            })
-            .collect(),
-        output_products: outputs
-            .iter()
-            .map(|&(item_type, quantity)| ItemBatch {
-                item_type,
-                quantity,
-            })
-            .collect(),
+        recipe: Some(Recipe::new(
+            inputs
+                .iter()
+                .map(|&(item_type, quantity)| ItemBatch {
+                    item_type,
+                    quantity,
+                })
+                .collect(),
+            outputs
+                .iter()
+                .map(|&(item_type, quantity)| ItemBatch {
+                    item_type,
+                    quantity,
+                })
+                .collect(),
+        )),
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
@@ -49,13 +53,13 @@ fn create_factory(
     buffer_params: BufferParams,
 ) -> FactoryId {
     let input_ids: Vec<_> = config
-        .input_requirements
+        .input_requirements()
         .iter()
         .map(|req| buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type])))
         .collect();
 
     let output_ids: Vec<_> = config
-        .output_products
+        .output_products()
         .iter()
         .map(|prod| {
             buffers.allocate_output_item(

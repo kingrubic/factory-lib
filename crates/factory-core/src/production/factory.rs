@@ -211,19 +211,49 @@ use factory_types::{
     FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, TICK_NEVER, Ticks,
 };
 
-/// Immutable configuration data for a factory.
-/// Separated from hot execution state for cache efficiency in SoA layouts.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FactoryConfig {
+/// A factory's production recipe - what it consumes and produces per cycle.
+///
+/// This is separated from `FactoryConfig` to allow factories to exist without
+/// a recipe (idle state). Empty recipes (no inputs, no outputs) are distinct
+/// from "no recipe" - empty recipes allow factories to run freely.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Recipe {
     /// Items consumed per production cycle.
     pub input_requirements: Vec<ItemBatch>,
     /// Items produced per production cycle.
     pub output_products: Vec<ItemBatch>,
+}
+
+impl Recipe {
+    /// Creates a new recipe with the given inputs and outputs.
+    pub fn new(input_requirements: Vec<ItemBatch>, output_products: Vec<ItemBatch>) -> Self {
+        Self {
+            input_requirements,
+            output_products,
+        }
+    }
+
+    /// Returns true if this is an "empty" recipe (no inputs, no outputs).
+    /// Empty recipes allow factories to run freely without consuming or producing.
+    pub fn is_empty(&self) -> bool {
+        self.input_requirements.is_empty() && self.output_products.is_empty()
+    }
+}
+
+/// Immutable configuration data for a factory.
+/// Separated from hot execution state for cache efficiency in SoA layouts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactoryConfig {
+    /// The production recipe. `None` means factory is idle (no recipe set).
+    /// This is distinct from an empty recipe, which allows the factory to run.
+    pub recipe: Option<Recipe>,
     /// How this factory interacts with the power network.
     ///
     /// - `PowerRole::None`: Unpowered, runs at full speed
     /// - `PowerRole::Consumer { watts }`: Consumes power, scales with satisfaction
     /// - `PowerRole::Producer { watts }`: Produces power while mid-cycle
+    ///
+    /// The power role is preserved even when the factory has no recipe.
     pub power_role: PowerRole,
     /// Power node this factory attaches to.
     /// When the segment is added to the World, the factory is automatically
@@ -233,6 +263,69 @@ pub struct FactoryConfig {
     /// This is an internal field set by the World when the factory is attached
     /// to a power node. Used for runtime satisfaction lookup.
     pub network_id: Option<PowerNetworkId>,
+}
+
+impl FactoryConfig {
+    /// Creates a new factory config with a recipe.
+    ///
+    /// This is a convenience constructor for creating configs with recipes.
+    /// For factories without recipes, construct the struct directly with `recipe: None`.
+    pub fn with_recipe(
+        input_requirements: Vec<ItemBatch>,
+        output_products: Vec<ItemBatch>,
+    ) -> Self {
+        Self {
+            recipe: Some(Recipe::new(input_requirements, output_products)),
+            power_role: PowerRole::None,
+            power_node_id: None,
+            network_id: None,
+        }
+    }
+
+    /// Creates a factory config with a recipe and power settings.
+    pub fn with_recipe_and_power(
+        input_requirements: Vec<ItemBatch>,
+        output_products: Vec<ItemBatch>,
+        power_role: PowerRole,
+        network_id: Option<PowerNetworkId>,
+    ) -> Self {
+        Self {
+            recipe: Some(Recipe::new(input_requirements, output_products)),
+            power_role,
+            power_node_id: None,
+            network_id,
+        }
+    }
+
+    /// Returns true if this factory has no recipe configured.
+    /// A factory without a recipe is completely idle and will not execute.
+    pub fn is_no_recipe(&self) -> bool {
+        self.recipe.is_none()
+    }
+
+    /// Returns the input requirements.
+    ///
+    /// # Panics
+    /// Panics if factory has no recipe. Check `is_no_recipe()` first.
+    pub fn input_requirements(&self) -> &[ItemBatch] {
+        &self
+            .recipe
+            .as_ref()
+            .expect("input_requirements() called on factory without recipe")
+            .input_requirements
+    }
+
+    /// Returns the output products.
+    ///
+    /// # Panics
+    /// Panics if factory has no recipe. Check `is_no_recipe()` first.
+    pub fn output_products(&self) -> &[ItemBatch] {
+        &self
+            .recipe
+            .as_ref()
+            .expect("output_products() called on factory without recipe")
+            .output_products
+    }
 }
 
 /// Result of fast-forwarding mid-cycle factories.
@@ -284,11 +377,26 @@ pub struct DisplacedStack {
     pub buffer_id: ConnectionBufferId,
 }
 
+/// Result of setting a recipe on a factory that previously had no recipe.
+#[derive(Debug, Clone, Default)]
+pub struct SetRecipeResult {
+    /// Input buffer IDs allocated for the new recipe.
+    pub input_buffers: Vec<ConnectionBufferId>,
+    /// Output buffer IDs allocated for the new recipe.
+    pub output_buffers: Vec<ConnectionBufferId>,
+}
+
 /// Error returned when changing a factory's recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipeChangeError {
     /// The factory ID is invalid (wrong generation or out of range).
     InvalidFactory,
+    /// Tried to set a recipe on a factory that already has one.
+    /// Use `change_recipe()` instead.
+    AlreadyHasRecipe,
+    /// Tried to clear/change a recipe on a factory that has no recipe.
+    /// Use `set_recipe()` instead.
+    NoRecipeToChange,
 }
 
 /// Parameters for creating new buffers when a recipe needs more slots.
@@ -466,6 +574,9 @@ impl FactoryBufferState {
 /// When multiple conditions apply, this represents the primary one in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryStatus {
+    /// Factory has no recipe configured - completely idle.
+    /// A factory without a recipe will never execute until a recipe is set.
+    NoRecipe,
     /// Factory has no power (network satisfaction is 0).
     NoPower,
     /// Factory is waiting for inputs (input buffers empty or missing required items).
@@ -1115,7 +1226,7 @@ impl FactoryArrays {
 
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
-            self.emit_outputs(id, &config.output_products, buffers);
+            self.emit_outputs(id, config.output_products(), buffers);
             self.set_remaining_ticks_in_cycle(id, 0);
             // drain_due_factories already cleared the one-shot wake
             self.wake(id, current_tick + 1);
@@ -1129,7 +1240,7 @@ impl FactoryArrays {
 
             if remaining == 0 {
                 // Cycle completes; push products to outputs
-                self.emit_outputs(id, &config.output_products, buffers);
+                self.emit_outputs(id, config.output_products(), buffers);
                 self.set_remaining_ticks_in_cycle(id, 0);
                 // drain_due_factories already cleared the one-shot wake
                 self.wake(id, current_tick + 1);
@@ -1147,8 +1258,8 @@ impl FactoryArrays {
         // Try to start a new cycle using buffers
         if !self.can_start_cycle(
             id,
-            &config.input_requirements,
-            &config.output_products,
+            config.input_requirements(),
+            config.output_products(),
             buffers,
         ) {
             // Going IDLE - report offline if power generator was online
@@ -1168,7 +1279,7 @@ impl FactoryArrays {
             return false;
         }
 
-        self.consume_inputs(id, &config.input_requirements, buffers);
+        self.consume_inputs(id, config.input_requirements(), buffers);
 
         // Starting cycle - report online if power generator was offline
         let idx = id.idx();
@@ -1189,7 +1300,7 @@ impl FactoryArrays {
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
-            self.emit_outputs(id, &config.output_products, buffers);
+            self.emit_outputs(id, config.output_products(), buffers);
             self.wake(id, current_tick + 1);
         } else {
             // Multi-tick cycle: sleep until expected completion based on current satisfaction.
@@ -1432,6 +1543,33 @@ impl FactoryArrays {
         self.add(config, ticks_per_cycle)
     }
 
+    /// Creates a factory without a recipe (idle state).
+    ///
+    /// The factory will not execute until a recipe is set via `set_recipe()`.
+    /// Power role and node are preserved for when the recipe is set.
+    ///
+    /// # Arguments
+    /// * `power_role` - How this factory will interact with the power network
+    /// * `power_node_id` - Power node this factory attaches to (if any)
+    ///
+    /// # Returns
+    /// The `FactoryId` of the newly created factory.
+    pub fn add_without_recipe(
+        &mut self,
+        power_role: PowerRole,
+        power_node_id: Option<PowerNodeId>,
+    ) -> FactoryId {
+        let config = FactoryConfig {
+            recipe: None,
+            power_role,
+            power_node_id,
+            network_id: None,
+        };
+        let id = self.add(config, 1); // ticks_per_cycle=1 (unused until recipe set)
+        self.wake_at_tick[id.idx()] = TICK_NEVER;
+        id
+    }
+
     /// Creates a new factory and allocates its internal buffers.
     ///
     /// This method creates a factory with buffers pre-allocated based on the recipe
@@ -1474,8 +1612,11 @@ impl FactoryArrays {
         buffer_config: FactoryBufferConfig,
         buffers: &mut ConnectionBufferArrays,
     ) -> FactoryId {
-        let num_inputs = config.input_requirements.len();
-        let num_outputs = config.output_products.len();
+        let (num_inputs, num_outputs) = config
+            .recipe
+            .as_ref()
+            .map(|r| (r.input_requirements.len(), r.output_products.len()))
+            .unwrap_or((0, 0));
 
         // Create the factory first (adds to arrays with empty buffer ID lists)
         let id = self.add(config, ticks_per_cycle);
@@ -1541,7 +1682,7 @@ impl FactoryArrays {
         // Process input buffers
         let input_result = process_input_buffers(
             &mut self.input_buffer_ids[idx],
-            &new_config.input_requirements,
+            new_config.input_requirements(),
             buffers,
             buffer_params,
         );
@@ -1549,7 +1690,7 @@ impl FactoryArrays {
         // Process output buffers
         let output_result = process_output_buffers(
             &mut self.output_buffer_ids[idx],
-            &new_config.output_products,
+            new_config.output_products(),
             buffers,
             buffer_params,
         );
@@ -1572,6 +1713,171 @@ impl FactoryArrays {
             new_input_buffers: input_result.new_buffers,
             new_output_buffers: output_result.new_buffers,
         })
+    }
+
+    /// Sets a recipe on a factory that currently has no recipe.
+    ///
+    /// This "activates" the factory, allocating buffers and scheduling a wake.
+    /// For factories that already have a recipe, use `change_recipe()` instead.
+    ///
+    /// # Arguments
+    /// * `id` - Factory to set the recipe on
+    /// * `recipe` - The recipe to set
+    /// * `ticks_per_cycle` - Duration of one production cycle
+    /// * `buffers` - Shared connection buffer pool to allocate from
+    /// * `buffer_params` - Buffer capacity settings
+    /// * `current_tick` - Current simulation tick (for scheduling wake)
+    ///
+    /// # Returns
+    /// - `Ok(SetRecipeResult)` containing the allocated buffer IDs
+    /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
+    /// - `Err(RecipeChangeError::AlreadyHasRecipe)` if the factory already has a recipe
+    pub fn set_recipe(
+        &mut self,
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
+        buffers: &mut ConnectionBufferArrays,
+        buffer_params: BufferParams,
+        current_tick: Ticks,
+    ) -> Result<SetRecipeResult, RecipeChangeError> {
+        if !self.is_valid(id) {
+            return Err(RecipeChangeError::InvalidFactory);
+        }
+        let idx = id.idx();
+
+        // Check that factory currently has no recipe
+        if self.configs[idx].recipe.is_some() {
+            return Err(RecipeChangeError::AlreadyHasRecipe);
+        }
+
+        // Allocate input buffers
+        let input_buffers: Vec<ConnectionBufferId> = recipe
+            .input_requirements
+            .iter()
+            .map(|req| {
+                buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type]))
+            })
+            .collect();
+
+        // Allocate output buffers
+        let output_buffers: Vec<ConnectionBufferId> = recipe
+            .output_products
+            .iter()
+            .map(|_| {
+                buffers.allocate_output_item(
+                    buffer_params.item_limit,
+                    buffer_params.output_stack_size,
+                    None,
+                )
+            })
+            .collect();
+
+        // Set the buffer IDs on the factory
+        self.input_buffer_ids[idx] = input_buffers.clone();
+        self.output_buffer_ids[idx] = output_buffers.clone();
+
+        // Update factory state
+        self.configs[idx].recipe = Some(recipe);
+        self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
+        self.remaining_ticks_in_cycle[idx] = 0;
+        self.last_computed_tick[idx] = current_tick;
+        self.last_observed_power[idx] = 0;
+
+        // Schedule wake for next tick
+        self.wake_at_tick[idx] = current_tick.saturating_add(1);
+
+        Ok(SetRecipeResult {
+            input_buffers,
+            output_buffers,
+        })
+    }
+
+    /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
+    ///
+    /// Power role and node are preserved. Any items in buffers are displaced.
+    ///
+    /// # Arguments
+    /// * `id` - Factory to clear the recipe from
+    /// * `buffers` - Shared connection buffer pool to deallocate from
+    ///
+    /// # Returns
+    /// - `Ok(RecipeChangeResult)` containing displaced items and removed buffer IDs
+    /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
+    /// - `Err(RecipeChangeError::NoRecipeToChange)` if the factory has no recipe
+    pub fn clear_recipe(
+        &mut self,
+        id: FactoryId,
+        buffers: &mut ConnectionBufferArrays,
+    ) -> Result<RecipeChangeResult, RecipeChangeError> {
+        if !self.is_valid(id) {
+            return Err(RecipeChangeError::InvalidFactory);
+        }
+        let idx = id.idx();
+
+        // Check that factory currently has a recipe
+        if self.configs[idx].recipe.is_none() {
+            return Err(RecipeChangeError::NoRecipeToChange);
+        }
+
+        let mut result = RecipeChangeResult::default();
+
+        // Displace items from input buffers and remove them
+        for &buffer_id in &self.input_buffer_ids[idx] {
+            if let Some(buf) = buffers.get_mut(buffer_id)
+                && let Some(input_buf) = buf.as_input_item_mut()
+                && let Some(item_type) = input_buf.current_item_type()
+            {
+                let count = input_buf.buffered_item_count();
+                if count > 0 {
+                    result.displaced_inputs.push(DisplacedStack {
+                        item_type,
+                        count: count as u32,
+                        buffer_id,
+                    });
+                }
+            }
+            result.removed_inputs.push(buffer_id);
+            buffers.remove(buffer_id);
+        }
+
+        // Displace items from output buffers and remove them
+        for &buffer_id in &self.output_buffer_ids[idx] {
+            if let Some(buf) = buffers.get(buffer_id)
+                && let Some(output_buf) = buf.as_output_item()
+                && let Some(stack) = output_buf.buffer()
+                && stack.item_count > 0
+            {
+                result.displaced_outputs.push(DisplacedStack {
+                    item_type: stack.item_type,
+                    count: u32::from(stack.item_count),
+                    buffer_id,
+                });
+            }
+            result.removed_outputs.push(buffer_id);
+            buffers.remove(buffer_id);
+        }
+
+        // Clear buffer ID lists
+        self.input_buffer_ids[idx].clear();
+        self.output_buffer_ids[idx].clear();
+
+        // Clear the recipe
+        self.configs[idx].recipe = None;
+
+        // Reset factory state
+        self.ticks_per_cycle_stored[idx] = 1; // Placeholder, unused until recipe set
+        self.remaining_ticks_in_cycle[idx] = 0;
+        self.last_computed_tick[idx] = 0;
+        self.last_observed_power[idx] = 0;
+        self.wake_at_tick[idx] = TICK_NEVER;
+
+        // Mark as offline if it was online
+        if self.is_online[idx] {
+            self.is_online[idx] = false;
+        }
+
+        Ok(result)
     }
 }
 
@@ -1766,6 +2072,9 @@ fn process_output_buffers(
 /// requirements, enabling batch processing for cache-efficient execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryBatchClassification {
+    /// Factory has no recipe configured - completely idle.
+    NoRecipe,
+
     /// No effective progress this tick (zero satisfaction).
     NoPower,
 
@@ -1786,6 +2095,8 @@ pub enum FactoryBatchClassification {
 /// Result of batch factory classification.
 #[derive(Debug, Default)]
 pub struct FactoryClassificationResult {
+    /// Factories with no recipe configured (skip).
+    pub no_recipe: Vec<FactoryId>,
     /// Factories with no power or in brownout (skip).
     pub no_power: Vec<FactoryId>,
     /// Mid-cycle factories with their satisfaction values.
@@ -1824,6 +2135,11 @@ impl FactoryArrays {
         buffers: &ConnectionBufferArrays,
     ) -> FactoryBatchClassification {
         use FactoryBatchClassification::*;
+
+        // 0. Check for no recipe - factory is completely idle
+        if self.configs[fid.idx()].is_no_recipe() {
+            return NoRecipe;
+        }
 
         // 1. True zero power - absolutely no progress possible
         if satisfaction == 0 {
@@ -1881,6 +2197,7 @@ impl FactoryArrays {
         for &fid in factory_ids {
             let satisfaction = satisfaction_fn(fid);
             match self.classify_single(fid, current_tick, satisfaction, buffers) {
+                FactoryBatchClassification::NoRecipe => result.no_recipe.push(fid),
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
                 FactoryBatchClassification::CycleTransition => result.cycle_transition.push(fid),
                 FactoryBatchClassification::MidCycle => result.mid_cycle.push((fid, satisfaction)),
@@ -1906,8 +2223,8 @@ impl FactoryArrays {
         };
         self.can_start_cycle(
             fid,
-            &config.input_requirements,
-            &config.output_products,
+            config.input_requirements(),
+            config.output_products(),
             buffers,
         )
     }
@@ -2185,7 +2502,7 @@ impl FactoryArrays {
             let _scalar_span = tracing::trace_span!("scalar_emit_outputs").entered();
             for &fid in factories {
                 if let Some(config) = self.config(fid).cloned() {
-                    self.emit_outputs(fid, &config.output_products, buffers);
+                    self.emit_outputs(fid, config.output_products(), buffers);
                     produced.push(fid);
                 }
             }
@@ -2236,7 +2553,7 @@ impl FactoryArrays {
             };
 
             // Consume inputs from buffers
-            self.consume_inputs(fid, &config.input_requirements, buffers);
+            self.consume_inputs(fid, config.input_requirements(), buffers);
 
             // Start cycle - always use full ticks_per_cycle (atomic emit+start)
             let remaining = self.ticks_per_cycle(fid);
@@ -2312,14 +2629,16 @@ mod tests {
     fn sample_factory_legacy(arrays: &mut FactoryArrays, ticks_per_cycle: Ticks) -> FactoryId {
         arrays.add_from_config(
             FactoryConfig {
-                input_requirements: vec![ItemBatch {
-                    item_type: INPUT_TYPE,
-                    quantity: 2,
-                }],
-                output_products: vec![ItemBatch {
-                    item_type: OUTPUT_TYPE,
-                    quantity: 3,
-                }],
+                recipe: Some(Recipe::new(
+                    vec![ItemBatch {
+                        item_type: INPUT_TYPE,
+                        quantity: 2,
+                    }],
+                    vec![ItemBatch {
+                        item_type: OUTPUT_TYPE,
+                        quantity: 3,
+                    }],
+                )),
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
@@ -2449,8 +2768,7 @@ mod tests {
         // Simulate deserialization with past wake_at_tick
         // In real usage, segment loads at the same tick it was saved, so the bucket matches
         let config = FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![],
+            recipe: Some(Recipe::new(vec![], vec![])),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -2478,8 +2796,7 @@ mod tests {
         // Processing tick 105 (also bucket 105) would miss it
         // But processing tick 4196 (also bucket 100) catches it with <= filter
         let config = FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![],
+            recipe: Some(Recipe::new(vec![], vec![])),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -2771,8 +3088,7 @@ mod tests {
         // Create factory with NO input/output requirements so it can always start
         let fid = arrays.add_from_config(
             FactoryConfig {
-                input_requirements: vec![], // No inputs required
-                output_products: vec![],    // No outputs either (just testing timing)
+                recipe: Some(Recipe::new(vec![], vec![])), // Empty recipe - can always start
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,

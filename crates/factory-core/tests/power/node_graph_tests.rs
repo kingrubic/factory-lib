@@ -1,7 +1,7 @@
 //! Integration tests for power node graph API.
 
 use factory_core::production::FactoryArrays;
-use factory_core::production::factory::FactoryConfig;
+use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::{factories_only_segment, powered_source_factory};
 use factory_core::world::World;
 use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId};
@@ -10,8 +10,7 @@ use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId
 fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, watts: u64) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![],
+            recipe: Some(Recipe::new(vec![], vec![])),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: None,
@@ -576,8 +575,7 @@ fn reject_power_independent_factory_attachment() {
     let mut factory_arrays = FactoryArrays::new();
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![],
+            recipe: Some(Recipe::new(vec![], vec![])),
             power_role: PowerRole::None, // No participation in power
             power_node_id: None,
             network_id: None,

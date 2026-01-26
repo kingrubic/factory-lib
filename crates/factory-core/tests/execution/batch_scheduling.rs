@@ -11,7 +11,7 @@ use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
 };
 use factory_core::production::FactoryArrays;
-use factory_core::production::factory::FactoryConfig;
+use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
 };
@@ -29,11 +29,13 @@ fn create_linear_chain() -> Segment {
     // Source factory (produces item type 1)
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -44,14 +46,16 @@ fn create_linear_chain() -> Segment {
     // Processor factory (consumes type 1, produces type 2)
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -119,11 +123,13 @@ fn create_parallel_chains() -> Segment {
     // Chain 1: Factory0 -> Belt0 -> Storage0
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -134,11 +140,13 @@ fn create_parallel_chains() -> Segment {
     // Chain 2: Factory1 -> Belt1 -> Storage1
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 2,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -205,11 +213,13 @@ fn create_independent_belts() -> Segment {
     // Factory0 -> Belt0 -> Storage0
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -220,11 +230,13 @@ fn create_independent_belts() -> Segment {
     // Factory1 -> Belt1 -> Storage1
     factory_arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: 1,
-                quantity: 1,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,

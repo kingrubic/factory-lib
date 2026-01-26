@@ -550,12 +550,12 @@ impl Segment {
                 if self.factory_arrays.can_start_cycle(
                     fid,
                     &[], // No input check needed
-                    &config.output_products,
+                    config.output_products(),
                     &self.connection_buffers,
                 ) {
                     self.factory_arrays.emit_outputs(
                         fid,
-                        &config.output_products,
+                        config.output_products(),
                         &mut self.connection_buffers,
                     );
                     actually_emitted.push(fid);

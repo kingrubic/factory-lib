@@ -345,7 +345,7 @@ fn fuel_generator_increases_capacity_headroom() {
 #[test]
 fn consumer_without_network_is_no_power() {
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
-    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus};
+    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus, Recipe};
     use factory_core::world::Segment;
     use factory_types::{ItemBatch, PowerRole};
 
@@ -360,11 +360,13 @@ fn consumer_without_network_is_no_power() {
     );
 
     let config = FactoryConfig {
-        input_requirements: vec![],
-        output_products: vec![ItemBatch {
-            item_type: ITEM_A,
-            quantity: 1,
-        }],
+        recipe: Some(Recipe::new(
+            vec![],
+            vec![ItemBatch {
+                item_type: ITEM_A,
+                quantity: 1,
+            }],
+        )),
         power_role: PowerRole::consumer(100), // Is a consumer
         power_node_id: None,                  // But has no power node
         network_id: None,                     // And no network
@@ -415,7 +417,7 @@ fn consumer_without_network_is_no_power() {
 #[test]
 fn power_role_none_runs_at_full_speed() {
     use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
-    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus};
+    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus, Recipe};
     use factory_core::world::Segment;
     use factory_types::{ItemBatch, PowerRole};
 
@@ -430,11 +432,13 @@ fn power_role_none_runs_at_full_speed() {
     );
 
     let config = FactoryConfig {
-        input_requirements: vec![],
-        output_products: vec![ItemBatch {
-            item_type: ITEM_A,
-            quantity: 1,
-        }],
+        recipe: Some(Recipe::new(
+            vec![],
+            vec![ItemBatch {
+                item_type: ITEM_A,
+                quantity: 1,
+            }],
+        )),
         power_role: PowerRole::None, // Not a consumer
         power_node_id: None,
         network_id: None,

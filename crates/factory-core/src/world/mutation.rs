@@ -434,9 +434,12 @@ impl FactorySpec {
     /// Note: `network_id` is normally set by World during power node attachment,
     /// but can be set explicitly via `FactorySpec` for tests that bypass World.
     pub(crate) fn to_config(&self) -> FactoryConfig {
+        use crate::production::factory::Recipe;
         FactoryConfig {
-            input_requirements: self.input_requirements.clone(),
-            output_products: self.output_products.clone(),
+            recipe: Some(Recipe::new(
+                self.input_requirements.clone(),
+                self.output_products.clone(),
+            )),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: self.network_id,

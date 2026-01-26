@@ -8,7 +8,7 @@ use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBuff
 use crate::logistics::{Belt, RouterArrays, Storage};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
-use crate::production::factory::FactoryConfig;
+use crate::production::factory::{FactoryConfig, Recipe};
 use crate::world::World;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::Segment;
@@ -174,8 +174,7 @@ impl FactoryBuilder {
             .collect();
 
         FactoryConfig {
-            input_requirements,
-            output_products,
+            recipe: Some(Recipe::new(input_requirements, output_products)),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: self.network_id, // Normally set by World, can be set explicitly for tests
@@ -1239,11 +1238,13 @@ pub fn source_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -1261,11 +1262,13 @@ pub fn sink_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: input_type,
-                quantity,
-            }],
-            output_products: vec![],
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: input_type,
+                    quantity,
+                }],
+                vec![],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -1285,14 +1288,16 @@ pub fn processor_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: input_type,
-                quantity: input_qty,
-            }],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: output_qty,
-            }],
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: input_type,
+                    quantity: input_qty,
+                }],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity: output_qty,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -1315,20 +1320,22 @@ pub fn dual_input_processor_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![
-                ItemBatch {
-                    item_type: input1_type,
-                    quantity: input1_qty,
-                },
-                ItemBatch {
-                    item_type: input2_type,
-                    quantity: input2_qty,
-                },
-            ],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: output_qty,
-            }],
+            recipe: Some(Recipe::new(
+                vec![
+                    ItemBatch {
+                        item_type: input1_type,
+                        quantity: input1_qty,
+                    },
+                    ItemBatch {
+                        item_type: input2_type,
+                        quantity: input2_qty,
+                    },
+                ],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity: output_qty,
+                }],
+            )),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -1348,11 +1355,13 @@ pub fn powered_source_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity,
+                }],
+            )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1375,14 +1384,16 @@ pub fn powered_processor_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: input_type,
-                quantity: input_qty,
-            }],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: output_qty,
-            }],
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: input_type,
+                    quantity: input_qty,
+                }],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity: output_qty,
+                }],
+            )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1402,11 +1413,13 @@ pub fn powered_sink_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: input_type,
-                quantity,
-            }],
-            output_products: vec![],
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: input_type,
+                    quantity,
+                }],
+                vec![],
+            )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1431,20 +1444,22 @@ pub fn powered_dual_input_processor_factory(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![
-                ItemBatch {
-                    item_type: input1_type,
-                    quantity: input1_qty,
-                },
-                ItemBatch {
-                    item_type: input2_type,
-                    quantity: input2_qty,
-                },
-            ],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: output_qty,
-            }],
+            recipe: Some(Recipe::new(
+                vec![
+                    ItemBatch {
+                        item_type: input1_type,
+                        quantity: input1_qty,
+                    },
+                    ItemBatch {
+                        item_type: input2_type,
+                        quantity: input2_qty,
+                    },
+                ],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity: output_qty,
+                }],
+            )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1466,11 +1481,13 @@ pub fn source_factory_dual_output(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity,
-            }],
+            recipe: Some(Recipe::new(
+                vec![],
+                vec![ItemBatch {
+                    item_type: output_type,
+                    quantity,
+                }],
+            )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1493,20 +1510,22 @@ pub fn processor_factory_dual_input(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![
-                ItemBatch {
-                    item_type: input1_type,
+            recipe: Some(Recipe::new(
+                vec![
+                    ItemBatch {
+                        item_type: input1_type,
+                        quantity: 1,
+                    },
+                    ItemBatch {
+                        item_type: input2_type,
+                        quantity: 1,
+                    },
+                ],
+                vec![ItemBatch {
+                    item_type: output_type,
                     quantity: 1,
-                },
-                ItemBatch {
-                    item_type: input2_type,
-                    quantity: 1,
-                },
-            ],
-            output_products: vec![ItemBatch {
-                item_type: output_type,
-                quantity: 1,
-            }],
+                }],
+            )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1531,11 +1550,13 @@ pub fn fuel_generator(
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
-            input_requirements: vec![ItemBatch {
-                item_type: fuel_type,
-                quantity,
-            }],
-            output_products: vec![], // No item outputs - just power
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: fuel_type,
+                    quantity,
+                }],
+                vec![], // No item outputs - just power
+            )),
             power_role: PowerRole::producer(watts),
             power_node_id: None,
             network_id: Some(network_id),
@@ -1684,8 +1705,14 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
                 .map(|config| {
                     (
                         fid,
-                        config.input_requirements.len(),
-                        config.output_products.len(),
+                        config
+                            .recipe
+                            .as_ref()
+                            .map_or(0, |r| r.input_requirements.len()),
+                        config
+                            .recipe
+                            .as_ref()
+                            .map_or(0, |r| r.output_products.len()),
                     )
                 })
                 .unwrap_or((fid, 0, 0))
@@ -1824,8 +1851,8 @@ mod tests {
         let spec = FactoryBuilder::processor(vec![(1, 2), (2, 3)], vec![(3, 1)], 5);
         let config = spec.to_config();
 
-        assert_eq!(config.input_requirements.len(), 2);
-        assert_eq!(config.output_products.len(), 1);
+        assert_eq!(config.input_requirements().len(), 2);
+        assert_eq!(config.output_products().len(), 1);
         assert_eq!(config.power_role, PowerRole::None);
         assert!(config.network_id.is_none());
     }
