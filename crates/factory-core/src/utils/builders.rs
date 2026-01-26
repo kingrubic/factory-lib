@@ -224,8 +224,8 @@ impl FactoryBuilder {
         let num_outputs = self.output_connection_count.unwrap_or(self.outputs.len());
 
         MutationFactorySpec {
-            input_requirements,
-            output_products,
+            input_requirements: Some(input_requirements),
+            output_products: Some(output_products),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: self.network_id,

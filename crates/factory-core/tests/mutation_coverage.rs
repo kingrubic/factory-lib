@@ -582,3 +582,266 @@ fn test_compaction_result_has_remaps() {
         .insert(FactoryId::new(0, 0), FactoryId::new(1, 0));
     assert!(result.has_remaps());
 }
+
+// =============================================================================
+// No-Recipe Factory Operations
+// =============================================================================
+
+#[test]
+fn test_factory_spec_without_recipe() {
+    use factory_types::PowerRole;
+
+    // Create a no-recipe factory spec with power consumer role
+    let spec = FactorySpec::without_recipe(PowerRole::consumer(1000), 1, 1);
+
+    assert!(spec.is_no_recipe());
+    assert_eq!(spec.power_role, PowerRole::consumer(1000));
+}
+
+#[test]
+fn test_create_no_recipe_factory() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::PowerRole;
+
+    let mut segment = empty_segment();
+
+    // Create a factory without a recipe
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Verify factory exists but has no recipe
+    assert!(segment.factory_arrays().is_valid(factory_id));
+    assert!(
+        segment
+            .factory_arrays()
+            .config(factory_id)
+            .unwrap()
+            .is_no_recipe()
+    );
+
+    // Factory should report NoRecipe status
+    assert_eq!(
+        segment.factory_status(factory_id),
+        Some(FactoryStatus::NoRecipe)
+    );
+}
+
+#[test]
+fn test_set_factory_recipe_via_mutation() {
+    use factory_core::production::Recipe;
+    use factory_core::world::mutation::RecipeChangeInfo;
+    use factory_types::{ItemBatch, PowerRole};
+
+    let mut segment = empty_segment();
+
+    // Create a factory without a recipe
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Verify factory has no recipe
+    assert!(
+        segment
+            .factory_arrays()
+            .config(factory_id)
+            .unwrap()
+            .is_no_recipe()
+    );
+
+    // Set a recipe
+    let recipe = Recipe {
+        input_requirements: vec![ItemBatch {
+            item_type: 1,
+            quantity: 2,
+        }],
+        output_products: vec![ItemBatch {
+            item_type: 2,
+            quantity: 1,
+        }],
+    };
+
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.set_factory_recipe(factory_id, recipe.clone(), 10);
+        let result = mutation.commit().unwrap();
+
+        // Check recipe change was reported
+        assert_eq!(result.recipe_changes.len(), 1);
+        match &result.recipe_changes[0] {
+            RecipeChangeInfo::Set {
+                factory,
+                input_buffers,
+                output_buffers,
+            } => {
+                assert_eq!(*factory, factory_id);
+                assert_eq!(input_buffers.len(), 1);
+                assert_eq!(output_buffers.len(), 1);
+            }
+            _ => panic!("Expected RecipeChangeInfo::Set"),
+        }
+    }
+
+    // Verify factory now has a recipe
+    let config = segment.factory_arrays().config(factory_id).unwrap();
+    assert!(!config.is_no_recipe());
+    assert_eq!(config.input_requirements().len(), 1);
+    assert_eq!(config.output_products().len(), 1);
+}
+
+#[test]
+fn test_clear_factory_recipe_via_mutation() {
+    use factory_core::world::mutation::RecipeChangeInfo;
+    use factory_types::ItemBatch;
+
+    let mut segment = empty_segment();
+
+    // Create a factory with a recipe
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            10,
+            1,
+            1,
+        ));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Verify factory has a recipe
+    assert!(
+        !segment
+            .factory_arrays()
+            .config(factory_id)
+            .unwrap()
+            .is_no_recipe()
+    );
+
+    // Clear the recipe
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.clear_factory_recipe(factory_id);
+        let result = mutation.commit().unwrap();
+
+        // Check recipe change was reported
+        assert_eq!(result.recipe_changes.len(), 1);
+        match &result.recipe_changes[0] {
+            RecipeChangeInfo::Clear {
+                factory,
+                removed_input_buffers,
+                removed_output_buffers,
+            } => {
+                assert_eq!(*factory, factory_id);
+                assert_eq!(removed_input_buffers.len(), 1);
+                assert_eq!(removed_output_buffers.len(), 1);
+            }
+            _ => panic!("Expected RecipeChangeInfo::Clear"),
+        }
+    }
+
+    // Verify factory now has no recipe
+    assert!(
+        segment
+            .factory_arrays()
+            .config(factory_id)
+            .unwrap()
+            .is_no_recipe()
+    );
+}
+
+#[test]
+fn test_change_factory_recipe_via_mutation() {
+    use factory_core::production::Recipe;
+    use factory_core::world::mutation::RecipeChangeInfo;
+    use factory_types::ItemBatch;
+
+    let mut segment = empty_segment();
+
+    // Create a factory with a recipe
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            10,
+            1,
+            1,
+        ));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Change to a different recipe (more inputs/outputs)
+    let new_recipe = Recipe {
+        input_requirements: vec![
+            ItemBatch {
+                item_type: 10,
+                quantity: 2,
+            },
+            ItemBatch {
+                item_type: 11,
+                quantity: 1,
+            },
+        ],
+        output_products: vec![
+            ItemBatch {
+                item_type: 20,
+                quantity: 1,
+            },
+            ItemBatch {
+                item_type: 21,
+                quantity: 1,
+            },
+        ],
+    };
+
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.change_factory_recipe(factory_id, new_recipe.clone(), 20);
+        let result = mutation.commit().unwrap();
+
+        // Check recipe change was reported
+        assert_eq!(result.recipe_changes.len(), 1);
+        match &result.recipe_changes[0] {
+            RecipeChangeInfo::Change {
+                factory,
+                new_input_buffers,
+                new_output_buffers,
+                ..
+            } => {
+                assert_eq!(*factory, factory_id);
+                // Recipe went from 1 input to 2, so 1 new buffer
+                assert_eq!(new_input_buffers.len(), 1);
+                // Recipe went from 1 output to 2, so 1 new buffer
+                assert_eq!(new_output_buffers.len(), 1);
+            }
+            _ => panic!("Expected RecipeChangeInfo::Change"),
+        }
+    }
+
+    // Verify factory has the new recipe
+    let config = segment.factory_arrays().config(factory_id).unwrap();
+    assert!(!config.is_no_recipe());
+    assert_eq!(config.input_requirements().len(), 2);
+    assert_eq!(config.output_products().len(), 2);
+}

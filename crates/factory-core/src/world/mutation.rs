@@ -28,10 +28,40 @@
 //! // Apply all changes atomically
 //! let result = mutation.commit()?;
 //! ```
+//!
+//! # No-Recipe Factories
+//!
+//! Factories can be created without a recipe using [`FactorySpec::without_recipe`].
+//! These factories remain completely idle until a recipe is set via the mutation API.
+//!
+//! ```ignore
+//! // Create factory without recipe (idle until recipe is set)
+//! let mut mutation = segment.begin_mutation();
+//! let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1));
+//! let result = mutation.commit()?;
+//! let factory_id = result.factory(pending).unwrap();
+//!
+//! // Later, set a recipe to activate the factory
+//! let mut mutation = segment.begin_mutation();
+//! mutation.set_factory_recipe(factory_id, recipe, ticks_per_cycle);
+//! let result = mutation.commit()?;
+//! // result.recipe_changes contains info about allocated buffers
+//! ```
+//!
+//! # Recipe Modification
+//!
+//! The mutation API supports three recipe operations:
+//!
+//! - [`SegmentMutation::set_factory_recipe`] - Set recipe on a no-recipe factory
+//! - [`SegmentMutation::clear_factory_recipe`] - Clear recipe, returning factory to idle
+//! - [`SegmentMutation::change_factory_recipe`] - Change recipe on a factory that has one
+//!
+//! Recipe changes are reported in [`CommitResult::recipe_changes`] with details about
+//! allocated/removed buffers and any displaced items.
 
-use crate::logistics::{Belt, BufferRef, MultiStack, Stack, Storage};
-use crate::production::FactoryConfig;
+use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
 use crate::production::factory::FactoryBufferConfig;
+use crate::production::{BufferParams, FactoryConfig, Recipe};
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
@@ -243,6 +273,35 @@ impl ItemLossReport {
 }
 
 // =============================================================================
+// Recipe Change Info
+// =============================================================================
+
+/// Information about a recipe change applied during mutation commit.
+#[derive(Debug, Clone)]
+pub enum RecipeChangeInfo {
+    /// Recipe was set on a factory that had no recipe.
+    Set {
+        factory: FactoryId,
+        input_buffers: Vec<ConnectionBufferId>,
+        output_buffers: Vec<ConnectionBufferId>,
+    },
+    /// Recipe was cleared from a factory.
+    Clear {
+        factory: FactoryId,
+        removed_input_buffers: Vec<ConnectionBufferId>,
+        removed_output_buffers: Vec<ConnectionBufferId>,
+    },
+    /// Recipe was changed on a factory.
+    Change {
+        factory: FactoryId,
+        new_input_buffers: Vec<ConnectionBufferId>,
+        new_output_buffers: Vec<ConnectionBufferId>,
+        removed_input_buffers: Vec<ConnectionBufferId>,
+        removed_output_buffers: Vec<ConnectionBufferId>,
+    },
+}
+
+// =============================================================================
 // Commit Result
 // =============================================================================
 
@@ -266,6 +325,8 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_output).
     /// The caller (World) should call `report_capacity_offline` for each.
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
+    /// Recipe changes applied during this mutation.
+    pub recipe_changes: Vec<RecipeChangeInfo>,
 }
 
 impl CommitResult {
@@ -326,10 +387,10 @@ impl CompactionResult {
 /// Specification for creating a new factory.
 #[derive(Debug, Clone)]
 pub struct FactorySpec {
-    /// Items consumed per production cycle.
-    pub input_requirements: Vec<ItemBatch>,
-    /// Items produced per production cycle.
-    pub output_products: Vec<ItemBatch>,
+    /// Items consumed per production cycle. None means no recipe (idle factory).
+    pub input_requirements: Option<Vec<ItemBatch>>,
+    /// Items produced per production cycle. None means no recipe (idle factory).
+    pub output_products: Option<Vec<ItemBatch>>,
     /// How this factory interacts with the power network.
     pub power_role: PowerRole,
     /// Power node this factory attaches to.
@@ -340,7 +401,7 @@ pub struct FactorySpec {
     /// Normally set by World during power node attachment, but can be set
     /// explicitly for tests that bypass World.add_segment().
     pub network_id: Option<PowerNetworkId>,
-    /// Ticks per production cycle (must be >= 1).
+    /// Ticks per production cycle (must be >= 1). Ignored if no recipe.
     pub ticks_per_cycle: Ticks,
     /// Number of input connection slots.
     pub num_inputs: usize,
@@ -359,8 +420,8 @@ pub struct FactorySpec {
 impl Default for FactorySpec {
     fn default() -> Self {
         Self {
-            input_requirements: vec![],
-            output_products: vec![],
+            input_requirements: Some(vec![]),
+            output_products: Some(vec![]),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
@@ -385,13 +446,33 @@ impl FactorySpec {
         num_outputs: usize,
     ) -> Self {
         Self {
-            input_requirements,
-            output_products,
+            input_requirements: Some(input_requirements),
+            output_products: Some(output_products),
             ticks_per_cycle,
             num_inputs,
             num_outputs,
             ..Default::default()
         }
+    }
+
+    /// Creates a factory spec without a recipe (idle factory).
+    ///
+    /// The factory will not execute until a recipe is set via mutation API.
+    /// Power role and connections are preserved for when recipe is set.
+    pub fn without_recipe(power_role: PowerRole, num_inputs: usize, num_outputs: usize) -> Self {
+        Self {
+            input_requirements: None,
+            output_products: None,
+            power_role,
+            num_inputs,
+            num_outputs,
+            ..Default::default()
+        }
+    }
+
+    /// Returns true if this spec creates a factory without a recipe.
+    pub fn is_no_recipe(&self) -> bool {
+        self.input_requirements.is_none() || self.output_products.is_none()
     }
 
     /// Sets input buffer capacity for all input connections.
@@ -435,15 +516,26 @@ impl FactorySpec {
     /// but can be set explicitly via `FactorySpec` for tests that bypass World.
     pub(crate) fn to_config(&self) -> FactoryConfig {
         use crate::production::factory::Recipe;
+        let recipe = match (&self.input_requirements, &self.output_products) {
+            (Some(inputs), Some(outputs)) => Some(Recipe::new(inputs.clone(), outputs.clone())),
+            _ => None,
+        };
         FactoryConfig {
-            recipe: Some(Recipe::new(
-                self.input_requirements.clone(),
-                self.output_products.clone(),
-            )),
+            recipe,
             power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: self.network_id,
         }
+    }
+
+    /// Returns the number of recipe input slots (0 if no recipe).
+    pub(crate) fn recipe_input_count(&self) -> usize {
+        self.input_requirements.as_ref().map_or(0, |v| v.len())
+    }
+
+    /// Returns the number of recipe output slots (0 if no recipe).
+    pub(crate) fn recipe_output_count(&self) -> usize {
+        self.output_products.as_ref().map_or(0, |v| v.len())
     }
 }
 
@@ -531,6 +623,20 @@ pub(crate) enum PendingOperation {
         belt: BeltId,
         new_from: Option<NodeRef>,
         new_to: Option<NodeRef>,
+    },
+    /// Set a recipe on a factory that has no recipe.
+    SetFactoryRecipe {
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
+    },
+    /// Clear a factory's recipe (returns it to idle state).
+    ClearFactoryRecipe { id: FactoryId },
+    /// Change a factory's recipe (for factories that already have a recipe).
+    ChangeFactoryRecipe {
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
     },
 }
 
@@ -690,6 +796,54 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
+    // Recipe Modification
+    // =========================================================================
+
+    /// Queues setting a recipe on a factory that currently has no recipe.
+    ///
+    /// This activates the factory, allocating buffers and scheduling execution.
+    /// Use `change_factory_recipe` for factories that already have a recipe.
+    pub fn set_factory_recipe(
+        &mut self,
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::SetFactoryRecipe {
+            id,
+            recipe,
+            ticks_per_cycle,
+        });
+        self
+    }
+
+    /// Queues clearing a factory's recipe, returning it to idle state.
+    ///
+    /// Power role and connections are preserved. Any items in buffers are displaced.
+    pub fn clear_factory_recipe(&mut self, id: FactoryId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::ClearFactoryRecipe { id });
+        self
+    }
+
+    /// Queues changing a factory's recipe (for factories that already have one).
+    ///
+    /// Use `set_factory_recipe` for factories without a recipe.
+    pub fn change_factory_recipe(
+        &mut self,
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ChangeFactoryRecipe {
+            id,
+            recipe,
+            ticks_per_cycle,
+        });
+        self
+    }
+
+    // =========================================================================
     // Commit / Discard
     // =========================================================================
 
@@ -733,6 +887,7 @@ impl<'a> SegmentMutation<'a> {
         let mut router_adds = Vec::new();
         let mut removals = Vec::new();
         let mut reconnects = Vec::new();
+        let mut recipe_ops = Vec::new();
 
         for op in pending {
             match op {
@@ -767,6 +922,23 @@ impl<'a> SegmentMutation<'a> {
                 } => {
                     reconnects.push((belt, new_from, new_to));
                 }
+                PendingOperation::SetFactoryRecipe {
+                    id,
+                    recipe,
+                    ticks_per_cycle,
+                } => {
+                    recipe_ops.push(RecipeOp::Set(id, recipe, ticks_per_cycle));
+                }
+                PendingOperation::ClearFactoryRecipe { id } => {
+                    recipe_ops.push(RecipeOp::Clear(id));
+                }
+                PendingOperation::ChangeFactoryRecipe {
+                    id,
+                    recipe,
+                    ticks_per_cycle,
+                } => {
+                    recipe_ops.push(RecipeOp::Change(id, recipe, ticks_per_cycle));
+                }
             }
         }
 
@@ -787,8 +959,8 @@ impl<'a> SegmentMutation<'a> {
             );
 
             // Allocate additional buffers if num_inputs/num_outputs exceeds recipe slot count
-            let recipe_inputs = spec.input_requirements.len();
-            let recipe_outputs = spec.output_products.len();
+            let recipe_inputs = spec.recipe_input_count();
+            let recipe_outputs = spec.recipe_output_count();
             if spec.num_inputs > recipe_inputs {
                 let extra_count = spec.num_inputs - recipe_inputs;
                 let mut extra_ids: Vec<_> = (0..extra_count)
@@ -941,6 +1113,116 @@ impl<'a> SegmentMutation<'a> {
                 spec.rr_outputs.len(),
             );
             result.router_id_map.insert(pending_id, router_id);
+        }
+
+        // Step 5: Apply recipe modifications
+        for recipe_op in recipe_ops {
+            match recipe_op {
+                RecipeOp::Set(id, recipe, ticks_per_cycle) => {
+                    if !segment.factory_arrays().is_valid(id) {
+                        continue; // Skip invalid factories
+                    }
+                    // Use set_recipe to set recipe on a no-recipe factory
+                    let set_result = segment.set_factory_recipe(
+                        id,
+                        recipe,
+                        ticks_per_cycle,
+                        BufferParams::default(),
+                    );
+                    if let Ok(r) = set_result {
+                        result.recipe_changes.push(RecipeChangeInfo::Set {
+                            factory: id,
+                            input_buffers: r.input_buffers,
+                            output_buffers: r.output_buffers,
+                        });
+                    }
+                }
+                RecipeOp::Clear(id) => {
+                    if !segment.factory_arrays().is_valid(id) {
+                        continue; // Skip invalid factories
+                    }
+                    // Use clear_recipe to clear recipe from a factory
+                    let clear_result = segment.clear_factory_recipe(id);
+                    if let Ok(r) = clear_result {
+                        // Add displaced items to loss report
+                        for ds in r.displaced_inputs {
+                            result.item_loss.factory_buffers.push((
+                                id,
+                                vec![Stack {
+                                    item_type: ds.item_type,
+                                    item_count: ds.count as u16,
+                                }],
+                            ));
+                        }
+                        for ds in r.displaced_outputs {
+                            result.item_loss.factory_buffers.push((
+                                id,
+                                vec![Stack {
+                                    item_type: ds.item_type,
+                                    item_count: ds.count as u16,
+                                }],
+                            ));
+                        }
+                        result.recipe_changes.push(RecipeChangeInfo::Clear {
+                            factory: id,
+                            removed_input_buffers: r.removed_inputs,
+                            removed_output_buffers: r.removed_outputs,
+                        });
+                    }
+                }
+                RecipeOp::Change(id, recipe, ticks_per_cycle) => {
+                    if !segment.factory_arrays().is_valid(id) {
+                        continue; // Skip invalid factories
+                    }
+                    // Use change_recipe for recipe-to-recipe transitions
+                    // Build the new config preserving power settings
+                    let (power_role, power_node_id, network_id) = segment
+                        .factory_arrays()
+                        .config(id)
+                        .map(|c| (c.power_role, c.power_node_id, c.network_id))
+                        .unwrap_or((PowerRole::None, None, None));
+                    let config = FactoryConfig {
+                        recipe: Some(recipe),
+                        power_role,
+                        power_node_id,
+                        network_id,
+                    };
+                    let change_result = segment.change_factory_recipe(
+                        id,
+                        config,
+                        ticks_per_cycle,
+                        BufferParams::default(),
+                    );
+                    if let Ok(r) = change_result {
+                        // Add displaced items to loss report
+                        for ds in r.displaced_inputs {
+                            result.item_loss.factory_buffers.push((
+                                id,
+                                vec![Stack {
+                                    item_type: ds.item_type,
+                                    item_count: ds.count as u16,
+                                }],
+                            ));
+                        }
+                        for ds in r.displaced_outputs {
+                            result.item_loss.factory_buffers.push((
+                                id,
+                                vec![Stack {
+                                    item_type: ds.item_type,
+                                    item_count: ds.count as u16,
+                                }],
+                            ));
+                        }
+                        result.recipe_changes.push(RecipeChangeInfo::Change {
+                            factory: id,
+                            new_input_buffers: r.new_input_buffers,
+                            new_output_buffers: r.new_output_buffers,
+                            removed_input_buffers: r.removed_inputs,
+                            removed_output_buffers: r.removed_outputs,
+                        });
+                    }
+                }
+            }
         }
 
         // Phase 2: Apply removals
@@ -1135,6 +1417,14 @@ enum RemovalOp {
     Storage(StorageId, bool),
     Router(RouterId, bool),
     Belt(BeltId),
+}
+
+/// Internal enum for tracking recipe modification operations.
+#[derive(Debug, Clone)]
+enum RecipeOp {
+    Set(FactoryId, Recipe, Ticks),
+    Clear(FactoryId),
+    Change(FactoryId, Recipe, Ticks),
 }
 
 #[cfg(test)]

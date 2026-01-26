@@ -10,8 +10,8 @@ use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Stora
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, FactoryBufferConfig, FactoryBufferState, FactoryConfig, FactoryStatus,
-    RecipeChangeError,
+    BufferParams, FactoryBufferConfig, FactoryBufferState, FactoryConfig, FactoryStatus, Recipe,
+    RecipeChangeError, RecipeChangeResult, SetRecipeResult,
 };
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
@@ -1127,6 +1127,13 @@ impl Segment {
             return None;
         }
 
+        // Check no-recipe first - factory is completely idle
+        if let Some(config) = self.factory_arrays.config(factory_id)
+            && config.is_no_recipe()
+        {
+            return Some(FactoryStatus::NoRecipe);
+        }
+
         // Check power first
         let satisfaction = self.factory_satisfaction(factory_id);
         if satisfaction == 0 {
@@ -1212,7 +1219,7 @@ impl Segment {
         new_config: FactoryConfig,
         ticks_per_cycle: Ticks,
         buffer_params: BufferParams,
-    ) -> Result<DisplacedItems, RecipeChangeError> {
+    ) -> Result<RecipeChangeResult, RecipeChangeError> {
         let result = self.factory_arrays.change_recipe(
             id,
             new_config,
@@ -1224,10 +1231,57 @@ impl Segment {
         // Wake factory for next tick
         self.factory_arrays.wake(id, self.current_tick + 1);
 
-        Ok(DisplacedItems {
-            inputs: result.displaced_inputs,
-            outputs: result.displaced_outputs,
-        })
+        Ok(result)
+    }
+
+    /// Sets a recipe on a factory that currently has no recipe.
+    ///
+    /// This "activates" the factory, allocating buffers and scheduling a wake.
+    /// For factories that already have a recipe, use `change_factory_recipe()` instead.
+    ///
+    /// # Arguments
+    /// * `id` - Factory to set the recipe on
+    /// * `recipe` - The recipe to set
+    /// * `ticks_per_cycle` - Production cycle duration
+    /// * `buffer_params` - Parameters for buffer allocation
+    ///
+    /// # Returns
+    /// - `Ok(SetRecipeResult)` containing the allocated buffer IDs
+    /// - `Err(RecipeChangeError)` if the operation fails
+    pub fn set_factory_recipe(
+        &mut self,
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
+        buffer_params: BufferParams,
+    ) -> Result<SetRecipeResult, RecipeChangeError> {
+        self.factory_arrays.set_recipe(
+            id,
+            recipe,
+            ticks_per_cycle,
+            &mut self.connection_buffers,
+            buffer_params,
+            self.current_tick,
+        )
+    }
+
+    /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
+    ///
+    /// Power role and node are preserved. Any items in buffers are displaced
+    /// and returned in the result.
+    ///
+    /// # Arguments
+    /// * `id` - Factory to clear the recipe from
+    ///
+    /// # Returns
+    /// - `Ok(RecipeChangeResult)` containing displaced items and removed buffer IDs
+    /// - `Err(RecipeChangeError)` if the operation fails
+    pub fn clear_factory_recipe(
+        &mut self,
+        id: FactoryId,
+    ) -> Result<RecipeChangeResult, RecipeChangeError> {
+        self.factory_arrays
+            .clear_recipe(id, &mut self.connection_buffers)
     }
 
     /// Returns a reference to the segment's belt sleep arrays (SoA execution state).

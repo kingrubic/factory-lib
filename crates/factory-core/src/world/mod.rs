@@ -21,7 +21,7 @@ pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode
 pub use mutation::{
     CommitResult, CompactionResult, FactorySpec, ItemLossReport, MutationError, NodeRef,
     PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingRouterId, PendingStorageId,
-    RouterSpec, SegmentMutation, StorageSpec,
+    RecipeChangeInfo, RouterSpec, SegmentMutation, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, World};
 pub use segment::{EntitiesToSync, Segment};
