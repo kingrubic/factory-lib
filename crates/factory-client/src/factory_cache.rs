@@ -55,13 +55,7 @@ impl FactoryCacheEntry {
     ///
     /// Call this when the factory is woken (executed) to update cached values.
     /// The `factory_id` parameter should match the ID this entry was created for.
-    pub fn sync(
-        &mut self,
-        factory_id: FactoryId,
-        segment: &Segment,
-        power_satisfactions: &[u64],
-        tick: Ticks,
-    ) {
+    pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
         // Update factory_id in case entry was created via Default
         self.factory_id = factory_id;
         self.sync_tick = tick;
@@ -73,13 +67,11 @@ impl FactoryCacheEntry {
         let status_from_segment = segment.factory_status(factory_id);
         self.status = status_from_segment.unwrap_or(FactoryStatus::Ready);
 
-        // Get power satisfaction from network
-        self.power_satisfaction = segment
-            .factory_arrays()
-            .config(factory_id)
-            .and_then(|c| c.network_id)
-            .and_then(|net_id| power_satisfactions.get(net_id.0).copied())
-            .unwrap_or(1024);
+        // Use segment's authoritative power satisfaction logic.
+        // - Consumer factories: uses network satisfaction (0 if no network/generators)
+        // - Producer factories: always 100% (they produce power, don't consume it)
+        // - PowerRole::None: always 100% (no power requirements)
+        self.power_satisfaction = segment.factory_satisfaction(factory_id);
     }
 
     /// Returns the factory ID.

@@ -28,7 +28,7 @@ pub type ItemType = u16;
 /// Energy measured in Joules (J).
 pub type Energy = u64;
 
-/// Power measured in Watts (W) = Joules per tick in simulation terms.
+/// Power measured in Watts (W).
 pub type Power = u64;
 
 /// Number of simulation ticks.

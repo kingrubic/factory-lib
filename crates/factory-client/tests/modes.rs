@@ -1206,3 +1206,236 @@ fn factory_status_processor_transitions() {
         storage_count
     );
 }
+
+// =========================================================================
+// Power Status Tests
+// =========================================================================
+
+/// Tests that a consumer factory without power correctly reports NoPower status.
+///
+/// A consumer attached to a power network with no generators should have:
+/// - 0% power satisfaction
+/// - FactoryStatus::NoPower
+#[test]
+fn factory_status_no_power_when_network_empty() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    let mut client = ClientSubsystem::new_offline();
+
+    // Create power node with NO generators
+    let power_node_id = client.world_mut().add_power_node();
+
+    // Build segment with consumer factory attached to the powerless network
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node_id, 100))
+        .storage(100)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let segment_id = client.world_mut().add_segment(segment).unwrap();
+    let factory_id = FactoryId::new(0, 0);
+
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+
+    assert_eq!(
+        entry.status(),
+        FactoryStatus::NoPower,
+        "consumer with no power should have NoPower status"
+    );
+    assert_eq!(
+        entry.power_satisfaction(),
+        0,
+        "consumer with no power should have 0 satisfaction"
+    );
+}
+
+/// Tests that a producer factory always has 100% satisfaction.
+///
+/// Producer factories (fuel generators) produce power, they don't consume it.
+/// They should always have full satisfaction regardless of network state.
+#[test]
+fn factory_status_producer_has_full_satisfaction() {
+    use factory_core::power::POWER_SCALE;
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    const FUEL: u16 = 50;
+
+    let mut client = ClientSubsystem::new_offline();
+    let power_node_id = client.world_mut().add_power_node();
+
+    // Producer factory (fuel generator) with fuel input
+    let segment = SegmentBuilder::new()
+        .storage_with_items(FUEL, 100) // Fuel source
+        .factory(FactoryBuilder::sink(vec![(FUEL, 1)], 5).with_power_producer(power_node_id, 200))
+        .storage(100) // Not used but keeps structure consistent
+        .connect_storage_to_factory(0, 0, 0)
+        .build();
+
+    let segment_id = client.world_mut().add_segment(segment).unwrap();
+    let producer_id = FactoryId::new(0, 0);
+
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[producer_id]);
+
+    // Run enough ticks for fuel to transfer and factory to start
+    let mut saw_in_cycle = false;
+    for _ in 0..20 {
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(producer_id).unwrap();
+
+        // Verify satisfaction is always 100% for a producer
+        assert_eq!(
+            entry.power_satisfaction(),
+            POWER_SCALE,
+            "producer should have 100% satisfaction ({}), got {}",
+            POWER_SCALE,
+            entry.power_satisfaction()
+        );
+
+        // Producer should never be NoPower
+        assert_ne!(
+            entry.status(),
+            FactoryStatus::NoPower,
+            "producer should never be NoPower"
+        );
+
+        if entry.status() == FactoryStatus::InCycle {
+            saw_in_cycle = true;
+        }
+    }
+
+    assert!(
+        saw_in_cycle,
+        "producer with fuel should eventually be InCycle"
+    );
+}
+
+/// Tests factory transitions from NoPower to InCycle when power becomes available.
+///
+/// Setup:
+/// - Fuel generator + consumer on same network
+/// - Initially no fuel → no power → consumer is NoPower
+/// - Fuel arrives → generator runs → network has power → consumer becomes InCycle
+#[test]
+fn factory_status_transitions_no_power_to_in_cycle() {
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    const FUEL: u16 = 50;
+    const ITEM_A: u16 = 1;
+
+    let mut client = ClientSubsystem::new_offline();
+    let power_node_id = client.world_mut().add_power_node();
+
+    let segment = SegmentBuilder::new()
+        // Storage 0: fuel source (starts with fuel)
+        .storage_with_items(FUEL, 100)
+        // Factory 0: fuel generator (consumes fuel, produces power)
+        .factory(FactoryBuilder::sink(vec![(FUEL, 1)], 3).with_power_producer(power_node_id, 500))
+        // Factory 1: consumer (produces items, needs power)
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
+        // Storage 1: output collection
+        .storage(100)
+        // Connect: Storage0 → FuelGenerator
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Consumer → Storage1
+        .connect_factory_to_storage(1, 1)
+        .build();
+
+    let segment_id = client.world_mut().add_segment(segment).unwrap();
+    let consumer_id = FactoryId::new(1, 0);
+
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[consumer_id]);
+
+    let mut saw_no_power = false;
+    let mut saw_in_cycle_after_no_power = false;
+
+    // Run enough ticks for power to come online and consumer to start
+    for _ in 0..30 {
+        client.tick();
+
+        let status = client
+            .services()
+            .factory_cache(segment_id)
+            .unwrap()
+            .get(consumer_id)
+            .unwrap()
+            .status();
+
+        if status == FactoryStatus::NoPower {
+            saw_no_power = true;
+        }
+        if saw_no_power && status == FactoryStatus::InCycle {
+            saw_in_cycle_after_no_power = true;
+        }
+    }
+
+    assert!(
+        saw_no_power,
+        "consumer should have been NoPower initially (before generator started)"
+    );
+    assert!(
+        saw_in_cycle_after_no_power,
+        "consumer should transition to InCycle after power becomes available"
+    );
+}
+
+/// Tests that an unpowered factory (PowerRole::None) has 100% satisfaction.
+///
+/// Factories without power requirements should:
+/// - Have 100% power satisfaction
+/// - Never report NoPower status
+#[test]
+fn factory_status_unpowered_has_full_satisfaction() {
+    use factory_core::power::POWER_SCALE;
+    use factory_core::production::FactoryStatus;
+    use factory_types::FactoryId;
+
+    // Factory with no power configuration (default PowerRole::None)
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3))
+        .storage(100)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0, 0);
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    client.tick();
+
+    let entry = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap();
+
+    assert_eq!(
+        entry.power_satisfaction(),
+        POWER_SCALE,
+        "unpowered factory should have 100% satisfaction"
+    );
+    assert_eq!(
+        entry.status(),
+        FactoryStatus::InCycle,
+        "unpowered factory should be InCycle (not NoPower)"
+    );
+}

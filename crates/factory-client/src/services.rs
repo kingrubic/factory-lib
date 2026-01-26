@@ -101,13 +101,7 @@ impl ClientServices {
     ///
     /// Only syncs factories that are both woken AND observed.
     /// Call this after `segment.run()` to update factory caches.
-    pub fn sync_woken_factories(
-        &mut self,
-        woken: &WokenEntities,
-        segment: &Segment,
-        power_satisfactions: &[u64],
-        tick: Ticks,
-    ) {
+    pub fn sync_woken_factories(&mut self, woken: &WokenEntities, segment: &Segment, tick: Ticks) {
         let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
         };
@@ -116,7 +110,7 @@ impl ClientServices {
         for &id in &woken.factories {
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
-                entry.sync(id, segment, power_satisfactions, tick);
+                entry.sync(id, segment, tick);
             }
         }
     }
@@ -160,13 +154,7 @@ impl ClientServices {
     /// Syncs all caches for woken entities after a tick runs.
     ///
     /// Call this after `segment.run()` to update all caches in one call.
-    pub fn sync_woken(
-        &mut self,
-        woken: &WokenEntities,
-        segment: &Segment,
-        power_satisfactions: &[u64],
-        tick: Ticks,
-    ) {
+    pub fn sync_woken(&mut self, woken: &WokenEntities, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
 
         // Sync belts
@@ -178,7 +166,7 @@ impl ClientServices {
             for &id in &woken.factories {
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
-                    entry.sync(id, segment, power_satisfactions, tick);
+                    entry.sync(id, segment, tick);
                 }
             }
         }

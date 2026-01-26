@@ -423,20 +423,14 @@ impl ClientSubsystem {
         let all_woken = self.world.run();
         world_run_span.exit();
 
-        // Build power satisfaction array for factory sync
-        let power_satisfactions = self.build_power_satisfactions();
-
         // Sync woken entities to caches for rendering
+        // Power satisfaction is now read directly from segment's network_satisfactions
         let sync_woken_span = tracing::info_span!("sync_woken").entered();
         for (segment_id, woken) in &all_woken {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
-                self.services.sync_woken(
-                    woken,
-                    &segment,
-                    &power_satisfactions,
-                    segment.current_tick(),
-                );
+                self.services
+                    .sync_woken(woken, &segment, segment.current_tick());
             }
         }
         sync_woken_span.exit();
@@ -446,13 +440,6 @@ impl ClientSubsystem {
             tick,
             woken: all_woken,
         }]
-    }
-
-    fn build_power_satisfactions(&self) -> Vec<u64> {
-        let max_network_id = self.world.power_network_count();
-        (0..max_network_id)
-            .map(|i| self.world.power_satisfaction(PowerNetworkId(i)))
-            .collect()
     }
 }
 
