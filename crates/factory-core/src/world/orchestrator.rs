@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info_span, trace_span};
 
 use super::drone_coord::NetworkOutputs;
-use super::segment::{Segment, WokenEntities};
+use super::segment::{EntitiesToSync, Segment};
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
 
@@ -388,14 +388,20 @@ impl World {
             if online_consumption_moving > 0 {
                 // Remove from old network
                 if let Some(old_net) = self.power_networks.get(&result.network_a) {
-                    old_net.read().unwrap().report_consumer_offline(online_consumption_moving);
+                    old_net
+                        .read()
+                        .unwrap()
+                        .report_consumer_offline(online_consumption_moving);
                 }
                 // Add to new network (create it if needed)
                 self.power_networks
                     .entry(result.network_b)
                     .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(&result.network_b) {
-                    new_net.read().unwrap().report_consumer_online(online_consumption_moving);
+                    new_net
+                        .read()
+                        .unwrap()
+                        .report_consumer_online(online_consumption_moving);
                 }
             }
         }
@@ -501,11 +507,17 @@ impl World {
         if old_online_consumption > 0 {
             // Add to new network
             if let Some(new_net) = self.power_networks.get(&new_network) {
-                new_net.read().unwrap().report_consumer_online(old_online_consumption);
+                new_net
+                    .read()
+                    .unwrap()
+                    .report_consumer_online(old_online_consumption);
             }
             // Remove from old network
             if let Some(old_net) = self.power_networks.get(&old_network) {
-                old_net.read().unwrap().report_consumer_offline(old_online_consumption);
+                old_net
+                    .read()
+                    .unwrap()
+                    .report_consumer_offline(old_online_consumption);
             }
         }
 
@@ -1048,12 +1060,14 @@ impl World {
     /// 3. Sync barrier: swap outgoing -> pending queues
     ///
     /// Returns the woken entities for each segment, for client cache synchronization.
-    pub fn run(&mut self) -> HashMap<SegmentId, WokenEntities> {
+    pub fn run(&mut self) -> HashMap<SegmentId, EntitiesToSync> {
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation
         // =====================================================================
+        // Collect networks whose satisfaction changed (for cache sync)
+        let networks_with_changed_satisfaction: Vec<_>;
         {
             let _span = info_span!("power_phase").entered();
             self.update_power_networks();
@@ -1070,6 +1084,16 @@ impl World {
             for network_id in networks_to_wake {
                 self.broadcast_power_wake(network_id);
             }
+
+            // Collect networks with ANY satisfaction change (up or down) for cache sync.
+            // This is separate from wake events - we need to sync the cache even when
+            // satisfaction decreases, so the client renders correct progress bars.
+            networks_with_changed_satisfaction = self
+                .power_networks
+                .iter()
+                .filter(|(_, n)| n.read().unwrap().satisfaction_changed())
+                .map(|(&id, _)| id)
+                .collect();
         }
 
         // =====================================================================
@@ -1092,10 +1116,29 @@ impl World {
         self.current_tick = self.current_tick.wrapping_add(1);
 
         let _span = trace_span!("woken_results_extract").entered();
-        Arc::try_unwrap(results)
+        let mut results = Arc::try_unwrap(results)
             .expect("results should have single owner")
             .into_inner()
-            .unwrap()
+            .unwrap();
+
+        // Add satisfaction_changed_factories for networks whose satisfaction changed.
+        // This allows clients to sync factory caches even if the factory didn't execute.
+        if !networks_with_changed_satisfaction.is_empty() {
+            for segment_arc in self.segments.values() {
+                let segment = segment_arc.lock().unwrap();
+                let segment_id = segment.id();
+                let affected =
+                    segment.consumer_factories_on_networks(&networks_with_changed_satisfaction);
+                if !affected.is_empty() {
+                    results
+                        .entry(segment_id)
+                        .or_default()
+                        .satisfaction_changed_factories = affected;
+                }
+            }
+        }
+
+        results
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -1117,7 +1160,7 @@ impl World {
     /// Woken entities from segment execution are collected into `results`.
     fn run_phase2_parallel(
         &mut self,
-        results: &Arc<Mutex<HashMap<SegmentId, WokenEntities>>>,
+        results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
     ) -> NetworkOutputs {
         let _span = info_span!("phase2_parallel").entered();
 
@@ -1180,7 +1223,7 @@ impl World {
         &mut self,
         satisfactions: &[u64],
         power_delivered: &[u64],
-        results: &Arc<Mutex<HashMap<SegmentId, WokenEntities>>>,
+        results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
     ) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
@@ -1255,7 +1298,7 @@ impl World {
         wave: &[SegmentId],
         satisfactions: &[u64],
         power_delivered: &[u64],
-        results: &Arc<Mutex<HashMap<SegmentId, WokenEntities>>>,
+        results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
     ) {
         // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
         let satisfactions: Arc<[u64]> = satisfactions.into();
@@ -1309,7 +1352,7 @@ impl World {
         satisfactions: &[u64],
         power_delivered: &[u64],
         networks: &[&PowerNetwork],
-    ) -> WokenEntities {
+    ) -> EntitiesToSync {
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
 

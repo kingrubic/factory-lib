@@ -55,8 +55,7 @@ fn factory_produces_at_partial_satisfaction() {
     world.run();
     let initial_satisfaction = world.power_satisfaction(network_id);
     assert_eq!(
-        initial_satisfaction,
-        POWER_SCALE,
+        initial_satisfaction, POWER_SCALE,
         "Initial satisfaction should be 100% (idle factory doesn't consume), got {}",
         initial_satisfaction
     );
@@ -400,7 +399,9 @@ fn consumer_without_network_is_no_power() {
 
     // Factory should NOT have started a cycle (remaining = 0 means no cycle started)
     // With NoPower, the factory never calls start_cycle(), so remaining stays at initial 0
-    let remaining = segment.factory_arrays().remaining_ticks_in_cycle(factory_id);
+    let remaining = segment
+        .factory_arrays()
+        .remaining_ticks_in_cycle(factory_id);
     assert_eq!(
         remaining, 0,
         "consumer without power should not have started a cycle"

@@ -22,18 +22,24 @@ use factory_types::{
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
 
-/// Entities that were woken (executed) during a tick.
+/// Entities that need cache synchronization after a tick.
+///
+/// Contains:
+/// - Entities that executed (woken) this tick
+/// - Factories whose power satisfaction changed (even if not executed)
 ///
 /// Used by clients to sync rendering state only for entities that changed.
-/// For belt observation, the client should sync its `LocalBeltCache` for woken belts.
 #[derive(Debug, Clone, Default)]
-pub struct WokenEntities {
+pub struct EntitiesToSync {
     /// Belt IDs that were executed this tick.
     pub belts: Vec<BeltId>,
     /// Factory IDs that were executed this tick.
     pub factories: Vec<FactoryId>,
     /// Router IDs that were executed this tick.
     pub routers: Vec<RouterId>,
+    /// Factory IDs whose power satisfaction changed (may overlap with `factories`).
+    /// Used to sync cache with updated satisfaction values.
+    pub satisfaction_changed_factories: Vec<FactoryId>,
 }
 
 // Re-export DisplacedStack for use in DisplacedItems
@@ -694,10 +700,10 @@ impl Segment {
     /// online/offline transitions atomically during execution.
     /// Executes one tick of simulation, returning which entities were executed.
     ///
-    /// The returned [`WokenEntities`] can be used by clients to sync rendering state
+    /// The returned [`EntitiesToSync`] can be used by clients to sync rendering state
     /// only for entities that changed. This is particularly useful for belt position
     /// caching - sync `LocalBeltCache` for the returned belt IDs.
-    pub fn run(&mut self, networks: &[&PowerNetwork]) -> WokenEntities {
+    pub fn run(&mut self, networks: &[&PowerNetwork]) -> EntitiesToSync {
         let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
         if self.compiled_state.is_some() {
@@ -724,16 +730,16 @@ impl Segment {
     ///
     /// External I/O is processed directly with storage (bypassing belts).
     ///
-    /// Returns Ok(WokenEntities) on success, Err(reason) if decompilation is needed.
+    /// Returns Ok(EntitiesToSync) on success, Err(reason) if decompilation is needed.
     fn run_compiled(
         &mut self,
         networks: &[&PowerNetwork],
-    ) -> Result<WokenEntities, super::compiled_state::DecompileReason> {
+    ) -> Result<EntitiesToSync, super::compiled_state::DecompileReason> {
         let _phase = tracing::trace_span!("run_compiled").entered();
 
         let compiled = match self.compiled_state.as_ref() {
             Some(c) => c,
-            None => return Ok(WokenEntities::default()),
+            None => return Ok(EntitiesToSync::default()),
         };
 
         // 1. Advance global tick counter
@@ -810,10 +816,12 @@ impl Segment {
         }
 
         // In compiled mode, only factories are executed (no belts/routers)
-        Ok(WokenEntities {
+        // satisfaction_changed_factories is populated by World::run() after segment execution
+        Ok(EntitiesToSync {
             factories: executed_factories,
             belts: Vec::new(),
             routers: Vec::new(),
+            satisfaction_changed_factories: Vec::new(),
         })
     }
 
@@ -823,7 +831,7 @@ impl Segment {
     /// is not compiled or has been decompiled.
     ///
     /// Returns the entities that were executed this tick.
-    fn run_interpreted(&mut self, networks: &[&PowerNetwork]) -> WokenEntities {
+    fn run_interpreted(&mut self, networks: &[&PowerNetwork]) -> EntitiesToSync {
         let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
@@ -849,10 +857,12 @@ impl Segment {
         self.run_batched(networks, &due_factories, &due_belts, &due_routers);
 
         // Return woken entities for client sync
-        WokenEntities {
+        // satisfaction_changed_factories is populated by World::run() after segment execution
+        EntitiesToSync {
             factories: due_factories,
             belts: due_belts,
             routers: due_routers,
+            satisfaction_changed_factories: Vec::new(),
         }
     }
 
@@ -1008,6 +1018,29 @@ impl Segment {
             }
         }
         POWER_SCALE // Not a consumer (None or Producer) = 100% satisfied
+    }
+
+    /// Returns consumer factory IDs that are on any of the given power networks.
+    ///
+    /// Used to find factories that need cache sync when network satisfaction changes.
+    pub fn consumer_factories_on_networks(&self, networks: &[PowerNetworkId]) -> Vec<FactoryId> {
+        if networks.is_empty() {
+            return Vec::new();
+        }
+        let network_set: HashSet<PowerNetworkId> = networks.iter().copied().collect();
+        let mut result = Vec::new();
+        for i in 0..self.factory_arrays.len() {
+            let fid = FactoryId::new(i as u32, 0);
+            if let Some(config) = self.factory_arrays.config(fid)
+                && config.power_role.is_consumer()
+                && config
+                    .network_id
+                    .is_some_and(|id| network_set.contains(&id))
+            {
+                result.push(fid);
+            }
+        }
+        result
     }
 
     /// Sets the network power_delivered values for this segment.

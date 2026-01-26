@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 
 use factory_core::world::World;
-use factory_core::world::segment::WokenEntities;
+use factory_core::world::segment::EntitiesToSync;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{SegmentId, Ticks};
 use tracing::{debug, info, warn};
@@ -73,7 +73,7 @@ pub enum FactoryOutput {
     /// A tick has completed.
     TickCompleted {
         tick: Ticks,
-        woken: HashMap<SegmentId, WokenEntities>,
+        woken: HashMap<SegmentId, EntitiesToSync>,
     },
 }
 

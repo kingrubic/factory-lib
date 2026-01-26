@@ -668,9 +668,10 @@ impl Segment {
         // 4. Report power participation for factories that started
         for &fid in &started {
             // Extract config info first to avoid borrow conflicts
-            let power_info = self.factory_arrays.config(fid).and_then(|config| {
-                config.network_id.map(|nid| (nid, config.power_role))
-            });
+            let power_info = self
+                .factory_arrays
+                .config(fid)
+                .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
             if let Some((network_id, power_role)) = power_info
                 && !self.factory_arrays.is_online(fid)
             {
@@ -691,9 +692,10 @@ impl Segment {
         for &fid in &classified.cycle_transition {
             if !started_set.contains(&fid) {
                 // Extract config info first to avoid borrow conflicts
-                let power_info = self.factory_arrays.config(fid).and_then(|config| {
-                    config.network_id.map(|nid| (nid, config.power_role))
-                });
+                let power_info = self
+                    .factory_arrays
+                    .config(fid)
+                    .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
                 if let Some((network_id, power_role)) = power_info
                     && self.factory_arrays.is_online(fid)
                 {

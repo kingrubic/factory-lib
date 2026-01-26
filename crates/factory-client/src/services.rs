@@ -7,10 +7,10 @@
 //! Used by all game modes that have a local player (single player, remote client,
 //! listen server host).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use factory_core::logistics::Belt;
-use factory_core::world::WokenEntities;
+use factory_core::world::EntitiesToSync;
 use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, SegmentId, Ticks};
 
@@ -101,7 +101,7 @@ impl ClientServices {
     ///
     /// Only syncs factories that are both woken AND observed.
     /// Call this after `segment.run()` to update factory caches.
-    pub fn sync_woken_factories(&mut self, woken: &WokenEntities, segment: &Segment, tick: Ticks) {
+    pub fn sync_woken_factories(&mut self, woken: &EntitiesToSync, segment: &Segment, tick: Ticks) {
         let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
         };
@@ -141,7 +141,7 @@ impl ClientServices {
     pub fn sync_woken_belts(
         &mut self,
         segment_id: SegmentId,
-        woken: &WokenEntities,
+        woken: &EntitiesToSync,
         belts: &[Belt],
         tick: Ticks,
     ) {
@@ -151,20 +151,38 @@ impl ClientServices {
 
     // === Combined Sync ===
 
-    /// Syncs all caches for woken entities after a tick runs.
+    /// Syncs all caches for entities that need updating after a tick runs.
+    ///
+    /// Syncs:
+    /// - Belt caches for woken belts
+    /// - Factory caches for woken factories (observed only)
+    /// - Factory caches for factories with satisfaction changes (observed only)
     ///
     /// Call this after `segment.run()` to update all caches in one call.
-    pub fn sync_woken(&mut self, woken: &WokenEntities, segment: &Segment, tick: Ticks) {
+    pub fn sync_entities(&mut self, entities: &EntitiesToSync, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
 
         // Sync belts
         let belt_cache = self.belt_caches.entry(segment_id).or_default();
-        belt_cache.sync_woken(&woken.belts, segment.belts(), tick);
+        belt_cache.sync_woken(&entities.belts, segment.belts(), tick);
 
         // Sync factories (only observed ones)
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
-            for &id in &woken.factories {
+            // Track which factories we've synced to avoid duplicates
+            let mut synced: HashSet<FactoryId> = HashSet::new();
+
+            // Sync executed factories
+            for &id in &entities.factories {
                 if factory_cache.is_observed(id) {
+                    let entry = factory_cache.get_or_create(id);
+                    entry.sync(id, segment, tick);
+                    synced.insert(id);
+                }
+            }
+
+            // Sync factories with satisfaction changes (skip if already synced)
+            for &id in &entities.satisfaction_changed_factories {
+                if factory_cache.is_observed(id) && !synced.contains(&id) {
                     let entry = factory_cache.get_or_create(id);
                     entry.sync(id, segment, tick);
                 }

@@ -89,7 +89,7 @@ pub use services::ClientServices;
 
 // Re-export types from factory-core for convenience
 pub use factory_core::world::AddSegmentError;
-pub use factory_core::world::segment::WokenEntities;
+pub use factory_core::world::segment::EntitiesToSync;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -154,7 +154,7 @@ pub enum ClientOutput {
     /// Tick completed locally.
     TickCompleted {
         tick: Ticks,
-        woken: HashMap<SegmentId, WokenEntities>,
+        woken: HashMap<SegmentId, EntitiesToSync>,
     },
 }
 
@@ -423,17 +423,17 @@ impl ClientSubsystem {
         let all_woken = self.world.run();
         world_run_span.exit();
 
-        // Sync woken entities to caches for rendering
-        // Power satisfaction is now read directly from segment's network_satisfactions
-        let sync_woken_span = tracing::info_span!("sync_woken").entered();
-        for (segment_id, woken) in &all_woken {
+        // Sync entities to caches for rendering
+        // Includes executed entities and factories with satisfaction changes
+        let sync_span = tracing::info_span!("sync_entities").entered();
+        for (segment_id, entities) in &all_woken {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
                 self.services
-                    .sync_woken(woken, &segment, segment.current_tick());
+                    .sync_entities(entities, &segment, segment.current_tick());
             }
         }
-        sync_woken_span.exit();
+        sync_span.exit();
 
         let tick = self.current_tick();
         vec![ClientOutput::TickCompleted {

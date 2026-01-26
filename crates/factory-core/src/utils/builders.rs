@@ -9,9 +9,9 @@ use crate::logistics::{Belt, RouterArrays, Storage};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
 use crate::production::factory::FactoryConfig;
+use crate::world::World;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use crate::world::segment::Segment;
-use crate::world::World;
 use factory_types::{
     BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
     PowerRole, SegmentId, StorageId, Ticks,

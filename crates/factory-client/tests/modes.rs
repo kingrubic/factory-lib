@@ -7,10 +7,10 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::{BeltId, ITEM_SIZE, SegmentId};
 
-/// Extract the woken entities map from ClientOutput::TickCompleted.
-fn extract_woken(
+/// Extract the entities to sync map from ClientOutput::TickCompleted.
+fn extract_entities(
     outputs: Vec<ClientOutput>,
-) -> std::collections::HashMap<SegmentId, factory_core::world::segment::WokenEntities> {
+) -> std::collections::HashMap<SegmentId, factory_core::world::segment::EntitiesToSync> {
     for output in outputs {
         if let ClientOutput::TickCompleted { woken, .. } = output {
             return woken;
@@ -43,7 +43,7 @@ fn offline_client_runs_ticks() {
     // Run 100 ticks without any networking
     for i in 0..100 {
         let outputs = client.tick();
-        let woken = extract_woken(outputs);
+        let woken = extract_entities(outputs);
 
         // Should have one segment's woken entities
         assert_eq!(woken.len(), 1);
@@ -75,7 +75,7 @@ fn offline_client_multiple_segments() {
 
     // Run a tick
     let outputs = client.tick();
-    let woken = extract_woken(outputs);
+    let woken = extract_entities(outputs);
 
     // Should have woken entities for all segments
     assert_eq!(woken.len(), 3);
