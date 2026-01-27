@@ -11,3 +11,110 @@ mod segments;
 
 pub use assertions::*;
 pub use segments::*;
+
+use factory_core::world::{Segment, World};
+use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId};
+
+// =============================================================================
+// Test Item Constants
+// =============================================================================
+
+/// Standard test item type A.
+pub const ITEM_A: ItemType = 1;
+/// Standard test item type B.
+pub const ITEM_B: ItemType = 2;
+/// Standard test item type C.
+pub const ITEM_C: ItemType = 3;
+/// Standard test item type D.
+pub const ITEM_D: ItemType = 4;
+
+/// Default production cycle duration in ticks.
+pub const DEFAULT_CYCLE_TICKS: u64 = 60;
+/// Default power generation in watts.
+pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
+
+// =============================================================================
+// Power Network Setup Helpers
+// =============================================================================
+
+/// Creates a World with a single power node and constant generator.
+///
+/// Returns the world, power node ID, and network ID for use in tests.
+///
+/// # Example
+///
+/// ```ignore
+/// let (mut world, power_node, network) = setup_powered_world(1000);
+/// // Build segment using power_node...
+/// let segment_id = world.add_segment(segment).unwrap();
+/// ```
+pub fn setup_powered_world(watts: Power) -> (World, PowerNodeId, PowerNetworkId) {
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world
+        .network_for_node(power_node)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network, watts)
+        .expect("network should exist");
+    (world, power_node, network)
+}
+
+/// Creates a World with a single power node and constant generator (sequential mode).
+///
+/// Same as [`setup_powered_world`] but uses `World::new_sequential()`.
+pub fn setup_powered_world_sequential(watts: Power) -> (World, PowerNodeId, PowerNetworkId) {
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    let network = world
+        .network_for_node(power_node)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network, watts)
+        .expect("network should exist");
+    (world, power_node, network)
+}
+
+/// Adds a power network to an existing world.
+///
+/// Returns the power node ID and network ID.
+pub fn add_power_network(world: &mut World, watts: Power) -> (PowerNodeId, PowerNetworkId) {
+    let power_node = world.add_power_node();
+    let network = world
+        .network_for_node(power_node)
+        .expect("power node should have network");
+    world
+        .add_constant_generator(network, watts)
+        .expect("network should exist");
+    (power_node, network)
+}
+
+// =============================================================================
+// Segment Access Helpers
+// =============================================================================
+
+/// Executes a closure with read access to a segment.
+///
+/// Handles the `.segment().unwrap().lock().unwrap()` chain for you.
+///
+/// # Example
+///
+/// ```ignore
+/// let count = with_segment(&world, segment_id, |seg| {
+///     seg.storages()[0].total_item_count()
+/// });
+/// ```
+pub fn with_segment<R>(world: &World, id: SegmentId, f: impl FnOnce(&Segment) -> R) -> R {
+    let seg = world.segment(id).expect("segment should exist");
+    let guard = seg.lock().expect("segment should not be poisoned");
+    f(&guard)
+}
+
+/// Executes a closure with mutable access to a segment.
+///
+/// Handles the `.segment().unwrap().lock().unwrap()` chain for you.
+pub fn with_segment_mut<R>(world: &World, id: SegmentId, f: impl FnOnce(&mut Segment) -> R) -> R {
+    let seg = world.segment(id).expect("segment should exist");
+    let mut guard = seg.lock().expect("segment should not be poisoned");
+    f(&mut guard)
+}

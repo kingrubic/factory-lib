@@ -4,11 +4,9 @@
 //! This was a bug where belts connected to storage outputs were not woken
 //! when items arrived in storage.
 
+use super::super::common::{ITEM_A, add_power_network, with_segment};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::ItemType;
-
-const ITEM_A: ItemType = 1;
 
 /// Tests that a belt can pull items from storage to feed a factory.
 /// Layout: Source Factory -> Belt -> Storage -> Belt -> Sink Factory
@@ -17,13 +15,7 @@ fn storage_to_factory_flow() {
     let mut world = World::new();
 
     // Add power node and network
-    let power_node_id = world.add_power_node();
-    let network_id = world
-        .network_for_node(power_node_id)
-        .expect("power node should have network");
-    world
-        .add_constant_generator(network_id, 1000)
-        .expect("network should exist");
+    let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
 
     // Build segment: source -> storage -> sink
     let segment = SegmentBuilder::new()
@@ -48,13 +40,9 @@ fn storage_to_factory_flow() {
     // Verify items have flowed through the system
     // The sink factory should have consumed items (observable via storage count)
     // If items don't flow from storage, they would pile up there
-    let storage_count = world
-        .segment(segment_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .storages()[0]
-        .total_item_count();
+    let storage_count = with_segment(&world, segment_id, |seg| {
+        seg.storages()[0].total_item_count()
+    });
 
     // After 100 ticks with 5-tick cycles:
     // - Source produces 20 items (100/5 cycles)
@@ -80,13 +68,7 @@ fn storage_buffers_between_factories() {
     let mut world = World::new();
 
     // Add power node and network
-    let power_node_id = world.add_power_node();
-    let network_id = world
-        .network_for_node(power_node_id)
-        .expect("power node should have network");
-    world
-        .add_constant_generator(network_id, 1000)
-        .expect("network should exist");
+    let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
 
     // Build segment: fast source -> storage -> slow sink
     let segment = SegmentBuilder::new()
@@ -110,13 +92,9 @@ fn storage_buffers_between_factories() {
         world.run();
     }
 
-    let storage_count = world
-        .segment(segment_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .storages()[0]
-        .total_item_count();
+    let storage_count = with_segment(&world, segment_id, |seg| {
+        seg.storages()[0].total_item_count()
+    });
 
     // Producer: 200/5 * 2 = 80 items produced
     // Consumer: 200/10 * 1 = 20 items consumed

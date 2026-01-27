@@ -7,15 +7,11 @@
 //!
 //! All factories are powered by a constant generator.
 
-use super::super::common::build_dual_source_dual_processor_segment;
+use super::super::common::{
+    ITEM_A, ITEM_B, ITEM_C, add_power_network, build_dual_source_dual_processor_segment,
+};
 use factory_core::power::POWER_SCALE;
 use factory_core::world::World;
-use factory_types::ItemType;
-
-// Item type constants
-const ITEM_A: ItemType = 1;
-const ITEM_B: ItemType = 2;
-const ITEM_C: ItemType = 3;
 
 // Factory timing
 const CYCLE_TICKS: u64 = 5;
@@ -26,13 +22,7 @@ fn production_chain_produces_items() {
     let mut world = World::new();
 
     // Create a power node (4 factories at 100 energy each = 400 J/tick)
-    let power_node_id = world.add_power_node();
-    let network_id = world
-        .network_for_node(power_node_id)
-        .expect("power node should have network");
-    world
-        .add_constant_generator(network_id, ENERGY_PER_TICK * 4)
-        .expect("network should exist");
+    let (power_node_id, network_id) = add_power_network(&mut world, ENERGY_PER_TICK * 4);
 
     // Build and add segment
     let segment = build_dual_source_dual_processor_segment(
