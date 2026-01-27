@@ -62,6 +62,7 @@
 use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
 use crate::production::factory::FactoryBufferConfig;
 use crate::production::{BufferParams, FactoryConfig, Recipe};
+use crate::utils::TombstonedArrays;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{

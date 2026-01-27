@@ -161,6 +161,7 @@
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{BeltId, ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
 use std::collections::VecDeque;
 use std::fmt;
@@ -3112,21 +3113,15 @@ impl BeltSleepArrays {
     }
 
     // === Tombstone Methods ===
-
-    /// Returns whether a belt ID is valid (alive with matching generation).
-    #[inline]
-    pub fn is_valid(&self, id: BeltId) -> bool {
-        let idx = id.idx();
-        if idx >= self.generations.len() {
-            return false;
-        }
-        self.is_alive.get(idx) && self.generations[idx] == id.generation
-    }
+    // Note: is_valid(), dead_count(), alive_count() provided by TombstonedArrays trait
+    // Note: wake(), clear_scheduled_wake(), get_wake_at_tick(), drain_due() provided by WakeableArrays trait
 
     /// Removes a belt, marking it as a tombstone.
     ///
     /// Returns `true` if the belt was removed, `false` if the ID was invalid.
     /// Note: The actual Belt in Segment::belts must also be handled separately.
+    ///
+    /// This method also clears the wake schedule, unlike the generic `mark_removed()`.
     pub fn remove(&mut self, id: BeltId) -> bool {
         if !self.is_valid(id) {
             return false;
@@ -3139,77 +3134,12 @@ impl BeltSleepArrays {
         true
     }
 
-    /// Returns the number of tombstoned (dead) slots.
-    #[inline]
-    pub fn dead_count(&self) -> usize {
-        self.dead_count
-    }
-
-    /// Returns the number of alive belts.
-    #[inline]
-    pub fn alive_count(&self) -> usize {
-        self.len().saturating_sub(self.dead_count)
-    }
-
     /// Returns the generation for a belt slot by index.
     ///
     /// Used for constructing valid BeltIds when iterating.
     #[inline]
     pub fn generation(&self, idx: usize) -> u32 {
         self.generations.get(idx).copied().unwrap_or(0)
-    }
-
-    /// Returns the wake_at_tick for a belt.
-    /// Returns `TICK_NEVER` if no wake is scheduled.
-    #[inline]
-    pub fn wake_at_tick(&self, id: BeltId) -> Ticks {
-        self.wake_at_tick
-            .get(id.idx())
-            .copied()
-            .unwrap_or(TICK_NEVER)
-    }
-
-    /// Schedules a belt to run at the given tick.
-    /// If already scheduled for an earlier tick, keeps the earlier wake.
-    #[inline]
-    pub fn wake(&mut self, id: BeltId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            // Keep earlier wake if already scheduled
-            if *slot > tick {
-                *slot = tick;
-            }
-        }
-    }
-
-    /// Clears a scheduled wake for a belt.
-    #[inline]
-    pub fn clear_scheduled_wake(&mut self, id: BeltId) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            *slot = TICK_NEVER;
-        }
-    }
-
-    /// Drains belts that should run at the current tick.
-    /// Uses O(n) linear scan. Clears wake_at_tick for due wakes (one-shot).
-    pub fn drain_due_belts(&mut self, current_tick: Ticks) -> Vec<BeltId> {
-        let mut result = Vec::new();
-
-        for i in 0..self.len() {
-            if !self.is_alive.get(i) {
-                continue;
-            }
-            let timed_wake_due = self.wake_at_tick[i] <= current_tick;
-
-            if timed_wake_due {
-                self.wake_at_tick[i] = TICK_NEVER; // One-shot: clear after firing
-                let bid = BeltId {
-                    index: i as u32,
-                    generation: self.generations[i],
-                };
-                result.push(bid);
-            }
-        }
-        result
     }
 
     /// Returns the last computed tick for a belt.
@@ -3372,12 +3302,68 @@ impl BeltSleepArrays {
 }
 
 // =============================================================================
+// TombstonedArrays + WakeableArrays Trait Implementations
+// =============================================================================
+
+impl TombstonedArrays for BeltSleepArrays {
+    type Id = BeltId;
+
+    #[inline]
+    fn is_alive(&self) -> &PackedBitmap {
+        &self.is_alive
+    }
+
+    #[inline]
+    fn is_alive_mut(&mut self) -> &mut PackedBitmap {
+        &mut self.is_alive
+    }
+
+    #[inline]
+    fn generations(&self) -> &[u32] {
+        &self.generations
+    }
+
+    #[inline]
+    fn generations_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.generations
+    }
+
+    #[inline]
+    fn dead_count(&self) -> usize {
+        self.dead_count
+    }
+
+    #[inline]
+    fn set_dead_count(&mut self, count: usize) {
+        self.dead_count = count;
+    }
+
+    #[inline]
+    fn free_list_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.free_list
+    }
+}
+
+impl WakeableArrays for BeltSleepArrays {
+    #[inline]
+    fn wake_at_tick_slice(&self) -> &[Ticks] {
+        &self.wake_at_tick
+    }
+
+    #[inline]
+    fn wake_at_tick_slice_mut(&mut self) -> &mut [Ticks] {
+        &mut self.wake_at_tick
+    }
+}
+
+// =============================================================================
 // Belt Classification Tests
 // =============================================================================
 
 #[cfg(test)]
 mod classification_tests {
     use super::*;
+    use crate::utils::WakeableArrays;
 
     /// Helper to create a belt with a certain number of slots.
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -3612,7 +3598,7 @@ mod classification_tests {
         arrays.wake(BeltId::new(0, 0), 10); // Schedule belt 0 for tick 10
 
         // At tick 5, only belt 1 is due (belt 0 is at tick 10)
-        let due = arrays.drain_due_belts(5);
+        let due = arrays.drain_due(5);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0], BeltId::new(1, 0));
 
@@ -3620,12 +3606,12 @@ mod classification_tests {
         arrays.wake(BeltId::new(1, 0), 15);
 
         // At tick 10, belt 0 is due
-        let due = arrays.drain_due_belts(10);
+        let due = arrays.drain_due(10);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0], BeltId::new(0, 0));
 
         // At tick 15, belt 1 is due
-        let due = arrays.drain_due_belts(15);
+        let due = arrays.drain_due(15);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0], BeltId::new(1, 0));
     }
@@ -3657,10 +3643,10 @@ mod classification_tests {
 
         arrays.apply_advance_results(&results, 10);
 
-        assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), 15);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0, 0)), 15);
         assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 10);
 
-        assert_eq!(arrays.wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
         assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 10);
     }
 
@@ -3674,8 +3660,8 @@ mod classification_tests {
 
         arrays.set_sleeping_batch(&[BeltId::new(0, 0), BeltId::new(1, 0)], 50);
 
-        assert_eq!(arrays.wake_at_tick(BeltId::new(0, 0)), TICK_NEVER);
-        assert_eq!(arrays.wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0, 0)), TICK_NEVER);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
         assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 50);
         assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 50);
     }

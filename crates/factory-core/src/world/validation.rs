@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use factory_types::{BeltId, FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
 
+use crate::utils::TombstonedArrays;
+
 use super::graph::GraphNode;
 use super::segment::NodeId;
 

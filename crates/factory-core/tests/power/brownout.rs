@@ -6,6 +6,7 @@
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::{FactoryArrays, FactoryConfig, Recipe};
+use factory_core::utils::WakeableArrays;
 use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
 // =========================================================================

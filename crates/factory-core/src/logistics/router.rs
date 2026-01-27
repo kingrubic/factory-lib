@@ -121,6 +121,7 @@
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, MultiStack, Stack};
 use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{RouterId, TICK_NEVER, Ticks};
 
 // =============================================================================
@@ -191,6 +192,7 @@ pub struct RouterClassificationResult {
 ///
 /// ```
 /// use factory_core::logistics::RouterArrays;
+/// use factory_core::utils::WakeableArrays;
 ///
 /// let mut router_arrays = RouterArrays::new();
 ///
@@ -419,22 +421,16 @@ impl RouterArrays {
     }
 
     // === Tombstone Methods ===
-
-    /// Returns whether a router ID is valid (alive with matching generation).
-    #[inline]
-    pub fn is_valid(&self, id: RouterId) -> bool {
-        let idx = id.idx();
-        if idx >= self.generations.len() {
-            return false;
-        }
-        self.is_alive.get(idx) && self.generations[idx] == id.generation
-    }
+    // Note: is_valid(), dead_count(), alive_count() provided by TombstonedArrays trait
+    // Note: wake(), drain_due() provided by WakeableArrays trait
 
     /// Removes a router, marking it as a tombstone.
     ///
     /// Returns the connection buffer IDs if the router was removed (so the caller
     /// can remove them from the pool), or `None` if the ID was invalid.
     /// The slot will be reused by future `add()` calls.
+    ///
+    /// This method also clears connection lists, unlike the generic `mark_removed()`.
     pub fn remove(&mut self, id: RouterId) -> Option<Vec<ConnectionBufferId>> {
         if !self.is_valid(id) {
             return None;
@@ -459,57 +455,6 @@ impl RouterArrays {
         self.dead_count += 1;
         self.free_list.push(id.index);
         Some(buffer_ids)
-    }
-
-    /// Returns the number of tombstoned (dead) slots.
-    #[inline]
-    pub fn dead_count(&self) -> usize {
-        self.dead_count
-    }
-
-    /// Returns the number of alive routers.
-    #[inline]
-    pub fn alive_count(&self) -> usize {
-        self.len().saturating_sub(self.dead_count)
-    }
-
-    // === Sleep State Methods ===
-
-    /// Schedules a router to run at the given tick.
-    /// If already scheduled for an earlier tick, keeps the earlier wake.
-    #[inline]
-    pub fn wake(&mut self, id: RouterId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx())
-            && *slot > tick
-        {
-            *slot = tick;
-        }
-    }
-
-    /// Collects routers due to run at the given tick.
-    ///
-    /// Returns router IDs where `wake_at_tick <= current_tick`.
-    /// Clears the wake (one-shot) for returned routers.
-    ///
-    /// Uses bitmap-accelerated O(n) scan over all routers, skipping dead slots.
-    pub fn drain_due_routers(&mut self, current_tick: Ticks) -> Vec<RouterId> {
-        let mut result = Vec::new();
-
-        // Scan using is_alive bitmap to skip dead slots efficiently
-        for i in self.is_alive.iter_set_bits() {
-            let timed_wake_due = self.wake_at_tick[i] <= current_tick;
-
-            if timed_wake_due {
-                self.wake_at_tick[i] = TICK_NEVER; // One-shot: clear after firing
-                let rid = RouterId {
-                    index: i as u32,
-                    generation: self.generations[i],
-                };
-                result.push(rid);
-            }
-        }
-
-        result
     }
 
     // === Connection Buffer Accessors ===
@@ -1015,6 +960,61 @@ impl RouterArrays {
             }
         }
         false
+    }
+}
+
+// =============================================================================
+// TombstonedArrays + WakeableArrays Trait Implementations
+// =============================================================================
+
+impl TombstonedArrays for RouterArrays {
+    type Id = RouterId;
+
+    #[inline]
+    fn is_alive(&self) -> &PackedBitmap {
+        &self.is_alive
+    }
+
+    #[inline]
+    fn is_alive_mut(&mut self) -> &mut PackedBitmap {
+        &mut self.is_alive
+    }
+
+    #[inline]
+    fn generations(&self) -> &[u32] {
+        &self.generations
+    }
+
+    #[inline]
+    fn generations_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.generations
+    }
+
+    #[inline]
+    fn dead_count(&self) -> usize {
+        self.dead_count
+    }
+
+    #[inline]
+    fn set_dead_count(&mut self, count: usize) {
+        self.dead_count = count;
+    }
+
+    #[inline]
+    fn free_list_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.free_list
+    }
+}
+
+impl WakeableArrays for RouterArrays {
+    #[inline]
+    fn wake_at_tick_slice(&self) -> &[Ticks] {
+        &self.wake_at_tick
+    }
+
+    #[inline]
+    fn wake_at_tick_slice_mut(&mut self) -> &mut [Ticks] {
+        &mut self.wake_at_tick
     }
 }
 

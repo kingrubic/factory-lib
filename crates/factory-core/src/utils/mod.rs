@@ -5,11 +5,16 @@
 //! - `metrics`: Batch execution metrics printing for benchmarks
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
 //! - `simd`: Portable SIMD wrappers for batch operations (AVX2 on x86_64)
+//! - `soa_lifecycle`: Traits for SoA tombstone and wake/sleep management
 
 pub mod builders;
 pub mod metrics;
 pub mod packed_bitmap;
 pub mod simd;
+pub mod soa_lifecycle;
+
+// Re-export SoA lifecycle traits
+pub use soa_lifecycle::{GenerationalId, TombstonedArrays, WakeableArrays};
 
 // Re-export builder types
 pub use builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterBuilder, RouterPort, SegmentBuilder};

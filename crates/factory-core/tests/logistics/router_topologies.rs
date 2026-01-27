@@ -22,6 +22,7 @@
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
 use factory_core::logistics::{Belt, Stack, Storage};
+use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPort, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
 

@@ -7,6 +7,7 @@
 //! - Error paths (InvalidEdgeEndpoint, StorageNotFound, etc.)
 
 use factory_core::logistics::Stack;
+use factory_core::utils::TombstonedArrays;
 use factory_core::world::Segment;
 use factory_core::world::mutation::{
     FactorySpec, MutationError, NodeRef, PendingEdgeSpec, RouterSpec, StorageSpec,

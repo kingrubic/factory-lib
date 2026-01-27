@@ -7,6 +7,7 @@
 //! - Router input priority with starvation fallback
 
 use factory_core::logistics::Storage;
+use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPort, SegmentBuilder,
 };

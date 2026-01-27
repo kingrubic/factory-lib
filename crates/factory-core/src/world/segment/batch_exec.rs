@@ -6,6 +6,7 @@
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
 use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
+use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, TICK_NEVER, Ticks};
 use fixedbitset::FixedBitSet;

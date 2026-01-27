@@ -1829,6 +1829,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
 #[allow(deprecated)] // Tests cover deprecated API for backwards compatibility
 mod tests {
     use super::*;
+    use crate::utils::TombstonedArrays;
 
     #[test]
     fn factory_builder_source() {

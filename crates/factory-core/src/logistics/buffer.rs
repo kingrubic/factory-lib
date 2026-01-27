@@ -22,6 +22,7 @@
 
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{ItemType, StorageId};
 
 // =============================================================================
@@ -1168,6 +1169,8 @@ pub struct ConnectionBufferArrays {
     is_alive: PackedBitmap,
     /// Free list for slot reuse.
     free_list: Vec<u32>,
+    /// Number of dead (tombstoned) slots.
+    dead_count: usize,
 }
 
 impl Default for ConnectionBufferArrays {
@@ -1184,6 +1187,7 @@ impl ConnectionBufferArrays {
             generations: Vec::new(),
             is_alive: PackedBitmap::new(0),
             free_list: Vec::new(),
+            dead_count: 0,
         }
     }
 
@@ -1194,6 +1198,7 @@ impl ConnectionBufferArrays {
             generations: Vec::with_capacity(capacity),
             is_alive: PackedBitmap::new(capacity),
             free_list: Vec::new(),
+            dead_count: 0,
         }
     }
 
@@ -1273,15 +1278,12 @@ impl ConnectionBufferArrays {
         }
 
         self.is_alive.clear_bit(idx);
+        self.dead_count += 1;
         self.free_list.push(id.index);
         true
     }
 
-    /// Returns true if the buffer ID is valid and alive.
-    pub fn is_valid(&self, id: ConnectionBufferId) -> bool {
-        let idx = id.idx();
-        idx < self.buffers.len() && self.is_alive.get(idx) && self.generations[idx] == id.generation
-    }
+    // Note: is_valid() is provided by TombstonedArrays trait
 
     /// Gets an immutable reference to a buffer by ID.
     pub fn get(&self, id: ConnectionBufferId) -> Option<&ConnectionBuffer> {
@@ -1358,6 +1360,49 @@ impl ConnectionBufferArrays {
     /// Returns the total capacity (including dead slots).
     pub fn capacity(&self) -> usize {
         self.buffers.len()
+    }
+}
+
+// =============================================================================
+// TombstonedArrays Trait Implementation
+// =============================================================================
+
+impl TombstonedArrays for ConnectionBufferArrays {
+    type Id = ConnectionBufferId;
+
+    #[inline]
+    fn is_alive(&self) -> &PackedBitmap {
+        &self.is_alive
+    }
+
+    #[inline]
+    fn is_alive_mut(&mut self) -> &mut PackedBitmap {
+        &mut self.is_alive
+    }
+
+    #[inline]
+    fn generations(&self) -> &[u32] {
+        &self.generations
+    }
+
+    #[inline]
+    fn generations_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.generations
+    }
+
+    #[inline]
+    fn dead_count(&self) -> usize {
+        self.dead_count
+    }
+
+    #[inline]
+    fn set_dead_count(&mut self, count: usize) {
+        self.dead_count = count;
+    }
+
+    #[inline]
+    fn free_list_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.free_list
     }
 }
 

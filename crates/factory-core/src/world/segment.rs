@@ -13,6 +13,7 @@ use crate::production::factory::{
     BufferParams, FactoryBufferConfig, FactoryBufferState, FactoryConfig, FactoryStatus, Recipe,
     RecipeChangeError, RecipeChangeResult, SetRecipeResult,
 };
+use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
@@ -941,36 +942,35 @@ impl Segment {
         }
     }
 
-    /// Process factory timed wakes using drain_due_factories.
+    /// Process factory timed wakes using WakeableArrays::drain_due.
     ///
     /// Returns factories with wake_at_tick <= current_tick.
-    /// Uses O(n) scan over the wake_at_tick array.
+    /// Uses bitmap-accelerated scan over live slots.
     pub(super) fn process_factory_timed_wakes(&mut self) -> Vec<FactoryId> {
         let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
-        self.factory_arrays.drain_due_factories(current_tick)
+        self.factory_arrays.drain_due(current_tick)
     }
 
-    /// Process belt timed wakes using drain_due_belts.
+    /// Process belt timed wakes using WakeableArrays::drain_due.
     ///
     /// Returns belts with wake_at_tick <= current_tick.
-    /// Uses O(n) linear scan over belt sleep state.
+    /// Uses bitmap-accelerated scan over live slots.
     pub(super) fn process_belt_timed_wakes(&mut self) -> Vec<BeltId> {
         let _span = trace_span!("process_belt_timed_wakes").entered();
         let current_tick = self.current_tick;
-        self.belt_sleep_arrays.drain_due_belts(current_tick)
+        self.belt_sleep_arrays.drain_due(current_tick)
     }
 
-    /// Process router timed wakes using drain_due_routers.
+    /// Process router timed wakes using WakeableArrays::drain_due.
     ///
     /// Returns routers with wake_at_tick <= current_tick.
-    /// Uses the wake wheel for O(k) performance in large segments.
+    /// Uses bitmap-accelerated scan over live slots.
     pub(super) fn process_router_timed_wakes(&mut self) -> Vec<RouterId> {
         let _span = trace_span!("process_router_timed_wakes").entered();
         let current_tick = self.current_tick;
 
-        // drain_due_routers returns routers due to wake using bitmap scan
-        self.router_arrays.drain_due_routers(current_tick)
+        self.router_arrays.drain_due(current_tick)
     }
 
     /// Returns a reference to the segment's power buffers.

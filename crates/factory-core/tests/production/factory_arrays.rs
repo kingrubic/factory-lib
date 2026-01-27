@@ -6,6 +6,7 @@
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::{FactoryArrays, FactoryBatchClassification, FactoryConfig, Recipe};
+use factory_core::utils::WakeableArrays;
 use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
 // =========================================================================
@@ -440,7 +441,7 @@ fn consume_start_batch_consumes_inputs() {
     assert_eq!(arrays.remaining_ticks_in_cycle(fid), 5);
 
     // Wake scheduled for tick 105 (current_tick + ticks_per_cycle)
-    assert_eq!(arrays.wake_at_tick(fid), 105);
+    assert_eq!(arrays.get_wake_at_tick(fid), 105);
 }
 
 #[test]
@@ -485,7 +486,7 @@ fn consume_start_batch_one_tick_cycle() {
     assert_eq!(output_buffer.buffered_item_count(), 0);
 
     // Wake scheduled for tick 101 (current_tick + ticks_per_cycle)
-    assert_eq!(arrays.wake_at_tick(fid), 101);
+    assert_eq!(arrays.get_wake_at_tick(fid), 101);
 }
 
 // =========================================================================
@@ -506,7 +507,7 @@ fn factory_without_recipe_never_wakes() {
     assert!(arrays.config(fid).unwrap().is_no_recipe());
 
     // Verify wake_at_tick is TICK_NEVER
-    assert_eq!(arrays.wake_at_tick(fid), TICK_NEVER);
+    assert_eq!(arrays.get_wake_at_tick(fid), TICK_NEVER);
 }
 
 #[test]
@@ -534,7 +535,7 @@ fn set_recipe_activates_factory() {
     // Create factory without recipe
     let fid = fixture.arrays.add_without_recipe(PowerRole::None, None);
     assert!(fixture.arrays.config(fid).unwrap().is_no_recipe());
-    assert_eq!(fixture.arrays.wake_at_tick(fid), TICK_NEVER);
+    assert_eq!(fixture.arrays.get_wake_at_tick(fid), TICK_NEVER);
 
     // Set a recipe
     let recipe = Recipe::new(
@@ -567,7 +568,7 @@ fn set_recipe_activates_factory() {
     assert!(!fixture.arrays.config(fid).unwrap().is_no_recipe());
 
     // Verify wake is scheduled for next tick
-    assert_eq!(fixture.arrays.wake_at_tick(fid), 101);
+    assert_eq!(fixture.arrays.get_wake_at_tick(fid), 101);
 }
 
 #[test]
@@ -637,7 +638,7 @@ fn clear_recipe_stops_factory() {
     assert!(fixture.arrays.config(fid).unwrap().is_no_recipe());
 
     // Verify wake is TICK_NEVER
-    assert_eq!(fixture.arrays.wake_at_tick(fid), TICK_NEVER);
+    assert_eq!(fixture.arrays.get_wake_at_tick(fid), TICK_NEVER);
 }
 
 #[test]

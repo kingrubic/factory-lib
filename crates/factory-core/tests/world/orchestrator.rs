@@ -15,6 +15,7 @@ use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
+use factory_core::utils::WakeableArrays;
 use factory_core::utils::{factories_only_segment, powered_source_factory, source_factory};
 use factory_core::world::World;
 use factory_core::world::mutation::FactorySpec;
@@ -221,7 +222,7 @@ fn factory_wakes_when_power_becomes_available() {
             .lock()
             .unwrap()
             .factory_arrays()
-            .wake_at_tick(fid)
+            .get_wake_at_tick(fid)
             == TICK_NEVER,
         "Factory should be sleeping when starved of power"
     );
