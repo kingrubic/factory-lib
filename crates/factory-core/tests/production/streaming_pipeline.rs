@@ -71,9 +71,10 @@ fn factory_does_not_consume_when_output_blocked() {
     //
     // Processor cycle=10, 300 ticks → up to ~29 completions (first at tick ~13+10=23).
     // With pipeline delays, expect at least 20 items in storage.
+    // Processor cycle=10, 300 ticks → ~27 completions after pipeline fill.
     assert!(
-        storage_count >= 15,
-        "Expected at least 15 items in storage (no silent drops), got {}",
+        storage_count >= 25,
+        "Expected at least 25 items in storage (no silent drops), got {}",
         storage_count
     );
 }
@@ -117,10 +118,11 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
     // Source: 20-tick cycle, 200 ticks → ~9-10 completions.
     // Each ITEM_A is processed in 5 ticks and emitted as ITEM_B.
     let storage_count = world.storage_item_count(segment_id, 0).unwrap();
+    // Source cycle=20, 200 ticks → ~9 completions after pipeline fill.
     assert!(
-        storage_count >= 5,
+        storage_count >= 8,
         "Processor should emit outputs even when waiting for next input. \
-         Expected >= 5 items after 200 ticks, got {}",
+         Expected >= 8 items after 200 ticks, got {}",
         storage_count
     );
 }

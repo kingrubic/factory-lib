@@ -172,8 +172,6 @@ fn power_fluctuation_during_sleep_uses_accumulated_power() {
     //
     // With accumulator: power_received = (50 × 1024) + (50 × 512) = 76800
     //                   effective_ticks = 76800 >> 10 = 75
-    //
-    // Old approach (current satisfaction only): would give 50 or 100 depending on timing
 
     let mut fixture = TestFixture::new();
     let (fid, _, _) = sample_factory(&mut fixture, 200); // 200-tick cycle

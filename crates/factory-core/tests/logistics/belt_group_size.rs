@@ -1,7 +1,10 @@
-//! Test to demonstrate the belt group_size bug
+//! Tests for the belt group_size HEAD/TAIL invariant.
 //!
-//! When adding items to extend a group, intermediate items don't get their
-//! group_size updated, leading to stale values that can cause underflows.
+//! Belt only maintains accurate `group_size` on HEAD and TAIL items of a group.
+//! Intermediate items retain stale values — they are never read during normal
+//! operation, so clearing them would be wasted work (similar to how reading
+//! uninitialized memory is meaningless). These tests verify that HEAD and TAIL
+//! always reflect the true group size as items are added.
 
 use factory_core::logistics::{Belt, OutputItemBuffer, Stack};
 use factory_types::ITEM_SIZE;
@@ -33,7 +36,7 @@ fn test_group_size_intermediate_items() {
 
     assert_eq!(group_sizes[0], 3, "Head should have group_size=3");
     assert_eq!(group_sizes[2], 3, "Tail should have group_size=3");
-    // Note: group_sizes[1] (middle item) can have a stale value - that's OK!
+    // group_sizes[1] (middle item) has a stale value — only HEAD and TAIL are maintained.
 }
 
 #[test]
@@ -48,7 +51,7 @@ fn test_group_size_after_many_additions() {
         // Move belt one slot to make empty_space_back = ITEM_SIZE (spacing = 0 for next item)
         belt.run_with_endpoints(1, factory_core::logistics::BeltEndpoints::disconnected());
 
-        // Check the invariant: HEAD and TAIL must be correct (intermediate items can be stale)
+        // Only HEAD and TAIL are maintained; intermediate values are stale
         let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
         let expected_group_size = (i + 1) as u32;
         let head_group_size = group_sizes[0];
@@ -69,7 +72,7 @@ fn test_group_size_after_many_additions() {
 
 #[test]
 fn test_potential_underflow_with_stale_group_size() {
-    // This test tries to trigger an underflow due to stale group_size values
+    // Verify that stale intermediate group_size values don't cause issues during belt operations
     use factory_core::logistics::BeltEndpoints;
 
     let mut belt = Belt::new(ITEM_SIZE * 50, ITEM_SIZE);

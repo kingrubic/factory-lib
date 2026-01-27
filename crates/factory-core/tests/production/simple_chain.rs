@@ -49,20 +49,11 @@ fn production_chain_produces_items() {
 
     // Verify storage has accumulated C items
     let storage_items = world.storage_item_count(segment_id, 0).unwrap();
+    // With 5-tick cycles and 2 processors, after pipeline fill (~tick 15),
+    // each processor completes ~1 cycle per 5 ticks → ~18 items over 100 ticks.
     assert!(
-        storage_items > 0,
-        "Storage should contain items after 100 ticks, got {}",
+        storage_items >= 15,
+        "Storage should have accumulated items after 100 ticks, got {}",
         storage_items
-    );
-
-    // With 5-tick cycles, we expect:
-    // - Sources produce every 5 ticks: 100/5 = 20 production cycles
-    // - Each production cycle produces 2 items total (1 per output)
-    // - Processors need 1 A and 1 B, and sources each produce 1 per output
-    // - So processors should produce 1 C each per cycle after initial pipeline fill
-    // After pipeline stabilizes (around tick 10-15), we should see steady production
-    assert!(
-        storage_items > 0,
-        "Storage should have accumulated items after 100 ticks"
     );
 }

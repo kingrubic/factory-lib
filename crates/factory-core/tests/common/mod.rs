@@ -6,10 +6,8 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
-mod assertions;
 mod segments;
 
-pub use assertions::*;
 pub use segments::*;
 
 use factory_core::world::{Segment, World};

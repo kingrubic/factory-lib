@@ -1,12 +1,9 @@
-//! Test for densely connected segments to reproduce belt bug.
+//! Stress test for high fan-in belt configurations.
 //!
-//! This test creates:
-//! - 50 source factories (producers) producing 50 different raw materials
-//! - 1 processor factory that requires all 50 inputs
-//! - Large storage to collect outputs
-//!
-//! Factories have no power requirements - they run freely.
-//! This should trigger a bug in the belt code under certain conditions.
+//! 50 source factories each producing a different item type all converge on a
+//! single processor factory that requires all 50 inputs per cycle. This creates
+//! heavy contention on connection buffers and exercises belt scheduling under
+//! extreme convergence ratios (50:1). Factories run without power requirements.
 
 use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::production::FactoryArrays;
@@ -33,7 +30,7 @@ fn dense_connection_50_inputs() {
     let segment = build_dense_segment();
     let segment_id = world.add_segment(segment).unwrap();
 
-    // Run for many ticks to trigger potential bugs
+    // Run for many ticks to exercise belt scheduling under high fan-in
     for _ in 0..SIMULATION_TICKS {
         world.run();
     }
@@ -57,7 +54,7 @@ fn dense_connection_50_inputs() {
     );
 }
 
-/// Creates a test with different belt speeds to see if that triggers the bug
+/// Same high fan-in scenario with mixed belt speeds to exercise timing edge cases
 #[test]
 fn dense_connection_various_belt_speeds() {
     let mut world = World::new();

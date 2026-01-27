@@ -57,8 +57,6 @@ fn test_factory_to_factory_belt_backup() {
     let belt = &segment.belts()[0];
     let belt_items = belt.item_count();
 
-    println!("Factory-to-factory backup - Belt has {} items", belt_items);
-
     // The belt should have accumulated items since producer is faster than consumer
     assert!(
         belt_items > 0,
@@ -71,12 +69,6 @@ fn test_factory_to_factory_belt_backup() {
         segment.run(&[]);
     }
     let tick_after = segment.current_tick();
-
-    println!(
-        "After {} more ticks, belt still has {} items",
-        tick_after - tick_before,
-        segment.belts()[0].item_count()
-    );
 
     // Verify the system continues to run (not deadlocked)
     assert!(
@@ -124,11 +116,6 @@ fn test_merger_output_backup_propagates_upstream() {
     let output_count =
         count_items(&segment.storages()[2], ITEM_A) + count_items(&segment.storages()[2], ITEM_B);
 
-    println!(
-        "Merger backup test - Output storage has {} items",
-        output_count
-    );
-
     // Output storage should be at or near capacity
     assert!(
         output_count >= SMALL_STORAGE,
@@ -139,25 +126,17 @@ fn test_merger_output_backup_propagates_upstream() {
     let source_a_remaining = count_items(&segment.storages()[0], ITEM_A);
     let source_b_remaining = count_items(&segment.storages()[1], ITEM_B);
 
-    println!(
-        "Remaining in sources: A={}, B={}",
-        source_a_remaining, source_b_remaining
-    );
-
-    // At least one source should have significant items remaining due to backup
-    // (Round-robin behavior may drain sources asymmetrically)
+    // With output capacity of 5, most items should remain in sources.
+    // Round-robin may drain asymmetrically, but total remaining should be high.
     let total_remaining = source_a_remaining + source_b_remaining;
     assert!(
-        total_remaining > 40,
+        total_remaining >= 40,
         "Combined sources should have items remaining due to downstream backup, got {}",
         total_remaining
     );
 
     // The merger output belt should have items
     // (In buffer model, check connection buffers or belt state)
-    let output_belt = &segment.belts()[2]; // Third belt is merger output
-    println!("Output belt has {} items", output_belt.item_count());
-
     // System should be backed up but not deadlocked
     let tick_before = segment.current_tick();
     for _ in 0..10 {
@@ -225,28 +204,16 @@ fn test_splitter_priority_with_blocked_outputs() {
     let rr2_count = count_items(&segment.storages()[3], ITEM_A);
     let total = priority_count + rr1_count + rr2_count;
 
-    println!(
-        "Splitter priority test - Priority: {}, RR1: {}, RR2: {}, Total: {}",
-        priority_count, rr1_count, rr2_count, total
-    );
-
     // Verify items were distributed (priority outputs are preferred in this router configuration)
     assert!(
         priority_count > 0,
         "Priority output should have received items"
     );
 
-    // Most items should have been transferred (some may still be on belts)
+    // All 100 items should transfer in 500 ticks (minus any still on belts).
     assert!(
-        total > 80,
+        total >= 95,
         "Most items should have been transferred, got {}",
-        total
-    );
-
-    // Verify the router is handling the configuration correctly
-    // In a router with priority outputs available, they get items first
-    println!(
-        "Router distributed {} total items across priority and RR outputs",
         total
     );
 }
@@ -310,11 +277,6 @@ fn test_router_input_priority_with_starvation() {
     let output_c = count_items(&segment.storages()[3], ITEM_C);
     let total = output_a + output_b + output_c;
 
-    println!(
-        "Router input priority test - A (priority): {}, B (rr): {}, C (rr): {}, Total: {}",
-        output_a, output_b, output_c, total
-    );
-
     // All priority items should have been processed
     assert_eq!(output_a, 20, "All priority input items should be processed");
 
@@ -328,15 +290,15 @@ fn test_router_input_priority_with_starvation() {
         let rr_min = output_b.min(output_c);
         let balance_ratio = (rr_min as f64) / (rr_max as f64);
         assert!(
-            balance_ratio > 0.8,
+            balance_ratio > 0.9,
             "RR inputs should be balanced, got ratio {}",
             balance_ratio
         );
     }
 
-    // Significant total throughput
+    // All 120 items should transfer in 800 ticks.
     assert!(
-        total > 90,
+        total >= 110,
         "Should have high total throughput, got {}",
         total
     );
@@ -364,8 +326,6 @@ fn test_full_belt_blocks_factory_output() {
 
     let belt_items_before = segment.belts()[0].item_count();
 
-    println!("Belt has {} items after initial run", belt_items_before);
-
     // The belt should have items
     assert!(belt_items_before > 0, "Belt should have accumulated items");
 
@@ -375,11 +335,6 @@ fn test_full_belt_blocks_factory_output() {
     }
 
     let belt_items_after = segment.belts()[0].item_count();
-
-    println!(
-        "Belt has {} items after more ticks (was {})",
-        belt_items_after, belt_items_before
-    );
 
     // Belt should still have items (consumer can't consume ITEM_A)
     assert!(

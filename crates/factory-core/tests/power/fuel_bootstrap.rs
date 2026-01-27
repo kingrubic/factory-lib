@@ -116,8 +116,9 @@ fn fuel_generator_enables_powered_factories() {
         .unwrap()
         .storages()[1]
         .total_item_count();
+    // Consumer cycle=5, ~19 completions after generator bootstraps power (~tick 7).
     assert!(
-        storage_items > 0,
+        storage_items >= 15,
         "Consumer should have produced items once power was available, got {}",
         storage_items
     );
