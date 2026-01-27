@@ -19,6 +19,183 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 // =============================================================================
+// ID Type Macros
+// =============================================================================
+
+/// Defines a generational ID type with u32 index and generation fields.
+///
+/// Generates:
+/// - Struct with `index: u32` and `generation: u32` fields (pub)
+/// - `new(index, generation)` constructor
+/// - `idx()` method returning `usize`
+/// - `generation()` method returning `u32`
+///
+/// # Usage
+///
+/// ```ignore
+/// define_generational_id!(BeltId);
+/// define_generational_id!(FactoryId, ord);  // Also derives PartialOrd, Ord
+/// ```
+macro_rules! define_generational_id {
+    ($name:ident) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            Default,
+            Serialize,
+            Deserialize,
+            Archive,
+            RkyvDeserialize,
+            RkyvSerialize,
+        )]
+        pub struct $name {
+            /// Slot index into arrays.
+            pub index: u32,
+            /// Generation counter for stale ID detection.
+            pub generation: u32,
+        }
+
+        impl $name {
+            /// Creates a new ID with the given index and generation.
+            #[inline]
+            pub const fn new(index: u32, generation: u32) -> Self {
+                Self { index, generation }
+            }
+
+            /// Returns the slot index as usize for array indexing.
+            #[inline]
+            pub const fn idx(&self) -> usize {
+                self.index as usize
+            }
+
+            /// Returns the generation counter.
+            #[inline]
+            pub const fn generation(&self) -> u32 {
+                self.generation
+            }
+        }
+    };
+    ($name:ident, ord) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            Default,
+            Serialize,
+            Deserialize,
+            Archive,
+            RkyvDeserialize,
+            RkyvSerialize,
+        )]
+        pub struct $name {
+            /// Slot index into arrays.
+            pub index: u32,
+            /// Generation counter for stale ID detection.
+            pub generation: u32,
+        }
+
+        impl $name {
+            /// Creates a new ID with the given index and generation.
+            #[inline]
+            pub const fn new(index: u32, generation: u32) -> Self {
+                Self { index, generation }
+            }
+
+            /// Returns the slot index as usize for array indexing.
+            #[inline]
+            pub const fn idx(&self) -> usize {
+                self.index as usize
+            }
+
+            /// Returns the generation counter.
+            #[inline]
+            pub const fn generation(&self) -> u32 {
+                self.generation
+            }
+        }
+    };
+}
+
+/// Defines a simple wrapper ID type (newtype pattern).
+///
+/// Generates a tuple struct with derives for serialization.
+///
+/// # Usage
+///
+/// ```ignore
+/// define_simple_id!(PowerNetworkId, usize);
+/// define_simple_id!(RequestId, u64);
+/// ```
+macro_rules! define_simple_id {
+    ($name:ident, $inner:ty) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            Default,
+            Serialize,
+            Deserialize,
+            Archive,
+            RkyvDeserialize,
+            RkyvSerialize,
+        )]
+        pub struct $name(pub $inner);
+    };
+}
+
+/// Defines a cross-segment reference type.
+///
+/// Generates a struct with `segment: SegmentId` and `local: $local` fields.
+///
+/// # Usage
+///
+/// ```ignore
+/// define_ref_type!(FactoryRef, FactoryId);
+/// define_ref_type!(StationRef, SegmentLocalStationId);
+/// ```
+macro_rules! define_ref_type {
+    ($name:ident, $local:ty) => {
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            Serialize,
+            Deserialize,
+            Archive,
+            RkyvDeserialize,
+            RkyvSerialize,
+        )]
+        pub struct $name {
+            pub segment: SegmentId,
+            pub local: $local,
+        }
+
+        impl $name {
+            /// Creates a new cross-segment reference.
+            #[inline]
+            pub const fn new(segment: SegmentId, local: $local) -> Self {
+                Self { segment, local }
+            }
+        }
+    };
+}
+
+// =============================================================================
 // Primitive Type Aliases
 // =============================================================================
 
@@ -116,291 +293,26 @@ impl SegmentId {
 // Logistics IDs (Segment-Local - require SegmentId for cross-segment use)
 // =============================================================================
 
-/// Unique identifier for a belt within a segment.
-///
-/// Uses generational indexing for stable IDs across removals:
-/// - `index`: Slot index into belt arrays
-/// - `generation`: Incremented on slot reuse to detect stale IDs
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct BeltId {
-    /// Slot index into belt arrays.
-    pub index: u32,
-    /// Generation counter for stale ID detection.
-    pub generation: u32,
-}
+define_generational_id!(BeltId, ord);
 
-impl BeltId {
-    /// Creates a new belt ID with the given index and generation.
-    #[inline]
-    pub const fn new(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
+define_generational_id!(RouterId, ord);
 
-    /// Returns the slot index as usize for array indexing.
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.index as usize
-    }
-}
-
-/// Unique identifier for a router within a segment.
-///
-/// Uses generational indexing for stable IDs across removals:
-/// - `index`: Slot index into router arrays
-/// - `generation`: Incremented on slot reuse to detect stale IDs
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct RouterId {
-    /// Slot index into router arrays.
-    pub index: u32,
-    /// Generation counter for stale ID detection.
-    pub generation: u32,
-}
-
-impl RouterId {
-    /// Creates a new router ID with the given index and generation.
-    #[inline]
-    pub const fn new(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-
-    /// Returns the slot index as usize for array indexing.
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.index as usize
-    }
-}
-
-/// Unique identifier for a storage within a segment.
-///
-/// Uses generational indexing for stable IDs across removals:
-/// - `index`: Slot index into storage arrays
-/// - `generation`: Incremented on slot reuse to detect stale IDs
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct StorageId {
-    /// Slot index into storage arrays.
-    pub index: u32,
-    /// Generation counter for stale ID detection.
-    pub generation: u32,
-}
-
-impl StorageId {
-    /// Creates a new storage ID with the given index and generation.
-    #[inline]
-    pub const fn new(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-
-    /// Returns the slot index as usize for array indexing.
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.index as usize
-    }
-}
+define_generational_id!(StorageId);
 
 // =============================================================================
 // Production IDs (Segment-Local)
 // =============================================================================
 
-/// Unique identifier for a factory within a segment.
-///
-/// Uses generational indexing for stable IDs across removals:
-/// - `index`: Slot index into SoA arrays
-/// - `generation`: Incremented on slot reuse to detect stale IDs
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct FactoryId {
-    /// Slot index into SoA arrays.
-    pub index: u32,
-    /// Generation counter for stale ID detection.
-    pub generation: u32,
-}
-
-impl FactoryId {
-    /// Creates a new factory ID with the given index and generation.
-    #[inline]
-    pub const fn new(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-
-    /// Returns the slot index as usize for array indexing.
-    #[inline]
-    pub const fn idx(&self) -> usize {
-        self.index as usize
-    }
-}
+define_generational_id!(FactoryId, ord);
 
 // =============================================================================
 // Cross-Segment Reference Types
 // =============================================================================
 
-/// Reference to a factory in a specific segment.
-///
-/// Used by world-level systems (power networks, drone networks) that need to
-/// reference entities across segment boundaries. Segment-internal code uses
-/// the simpler `FactoryId` directly.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct FactoryRef {
-    pub segment: SegmentId,
-    pub local: FactoryId,
-}
-
-impl FactoryRef {
-    /// Creates a new factory reference.
-    #[inline]
-    pub const fn new(segment: SegmentId, local: FactoryId) -> Self {
-        Self { segment, local }
-    }
-}
-
-/// Reference to a storage in a specific segment.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct StorageRef {
-    pub segment: SegmentId,
-    pub local: StorageId,
-}
-
-impl StorageRef {
-    /// Creates a new storage reference.
-    #[inline]
-    pub const fn new(segment: SegmentId, local: StorageId) -> Self {
-        Self { segment, local }
-    }
-}
-
-/// Reference to a belt in a specific segment.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct BeltRef {
-    pub segment: SegmentId,
-    pub local: BeltId,
-}
-
-impl BeltRef {
-    /// Creates a new belt reference.
-    #[inline]
-    pub const fn new(segment: SegmentId, local: BeltId) -> Self {
-        Self { segment, local }
-    }
-}
-
-/// Reference to a router in a specific segment.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct RouterRef {
-    pub segment: SegmentId,
-    pub local: RouterId,
-}
-
-impl RouterRef {
-    /// Creates a new router reference.
-    #[inline]
-    pub const fn new(segment: SegmentId, local: RouterId) -> Self {
-        Self { segment, local }
-    }
-}
+define_ref_type!(FactoryRef, FactoryId);
+define_ref_type!(StorageRef, StorageId);
+define_ref_type!(BeltRef, BeltId);
+define_ref_type!(RouterRef, RouterId);
 
 // =============================================================================
 // Node IDs (for segment topology)
@@ -438,95 +350,11 @@ pub enum NodeId {
 // Power IDs (Globally Unique - no segment qualifier needed)
 // =============================================================================
 
-/// Unique identifier for a power network.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct PowerNetworkId(pub usize);
-
-/// Globally unique identifier for a power node (abstract connection point in power graph).
-///
-/// Unlike segment-scoped IDs (e.g., [`FactoryId`], [`BeltId`]), this ID is globally unique
-/// and does not require a [`SegmentId`] qualifier. It doesn't follow the `*Ref` naming
-/// convention because power nodes exist outside the segment hierarchy - they're managed
-/// by the world-level `PowerNodeGraph`.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct PowerNodeId(pub usize);
-
-/// Unique identifier for a power consumer within a segment.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct PowerConsumerId(pub usize);
-
-/// Unique identifier for a constant generator within a power network.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct ConstantGeneratorId(pub usize);
-
-/// Unique identifier for a fuel generator within a power network.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct FuelGeneratorId(pub usize);
+define_simple_id!(PowerNetworkId, usize);
+define_simple_id!(PowerNodeId, usize);
+define_simple_id!(PowerConsumerId, usize);
+define_simple_id!(ConstantGeneratorId, usize);
+define_simple_id!(FuelGeneratorId, usize);
 
 // =============================================================================
 // Power Role
@@ -649,138 +477,13 @@ pub enum PoweredEntityId {
 // Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================
 
-/// Unique identifier for a logistics station (world-level).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct StationId(pub usize);
-
-/// Segment-local station identifier (compact storage).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct SegmentLocalStationId(pub u32);
-
-/// Reference to a station in a specific segment.
-///
-/// Used by world-level systems (drone networks) that need to reference
-/// stations across segment boundaries. Segment-internal code uses
-/// `SegmentLocalStationId` directly.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct StationRef {
-    pub segment: SegmentId,
-    pub local: SegmentLocalStationId,
-}
-
-impl StationRef {
-    /// Creates a new station reference.
-    #[inline]
-    pub const fn new(segment: SegmentId, local: SegmentLocalStationId) -> Self {
-        Self { segment, local }
-    }
-}
-
-/// Request identifier for tracking pending logistics requests.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct RequestId(pub u64);
-
-/// Unique identifier for a drone logistics network.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct DroneNetworkId(pub usize);
-
-/// Unique identifier for an in-flight drone.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct FlightId(pub usize);
-
-/// Unique identifier for a slot within a logistics station.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct StationSlotId(pub usize);
+define_simple_id!(StationId, usize);
+define_simple_id!(SegmentLocalStationId, u32);
+define_ref_type!(StationRef, SegmentLocalStationId);
+define_simple_id!(RequestId, u64);
+define_simple_id!(DroneNetworkId, usize);
+define_simple_id!(FlightId, usize);
+define_simple_id!(StationSlotId, usize);
 
 /// Globally unique identifier for a station slot.
 /// Combines station identity with slot index for self-contained slot references.
@@ -823,22 +526,7 @@ impl GlobalSlotId {
 // Execution IDs
 // =============================================================================
 
-/// Unique identifier for a cross-segment edge.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct CrossSegmentEdgeId(pub usize);
+define_simple_id!(CrossSegmentEdgeId, usize);
 
 // =============================================================================
 // Spatial Types
