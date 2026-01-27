@@ -2017,8 +2017,10 @@ fn process_output_buffers(
 
 /// Factory execution state for batch classification.
 ///
-/// Factories are classified each tick to group those with the same execution
-/// requirements, enabling batch processing for cache-efficient execution.
+/// Classification for mid-cycle factories during batch execution.
+///
+/// Completed factories (remaining == 0) are handled by the streaming pipeline
+/// in `process_completed_factories` and are not classified here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryBatchClassification {
     /// Factory has no recipe configured - completely idle.
@@ -2027,21 +2029,15 @@ pub enum FactoryBatchClassification {
     /// No effective progress this tick (zero satisfaction).
     NoPower,
 
-    /// Cycle transition: emit outputs AND start new cycle atomically.
-    /// Conditions: (remaining <= tick_progress OR remaining == 0) AND can_start_cycle() == true.
-    CycleTransition,
-
     /// Mid-cycle factory that just needs wake rescheduling.
     /// Power accounting has already updated remaining_ticks_in_cycle.
     /// Conditions: remaining > tick_progress.
     MidCycle,
-
-    /// Blocked on I/O: waiting for inputs or output space.
-    /// Conditions: remaining <= tick_progress but can't start new cycle.
-    IOBlocked,
 }
 
-/// Result of batch factory classification.
+/// Result of batch factory classification for mid-cycle factories.
+///
+/// Completed factories are handled separately by the streaming pipeline.
 #[derive(Debug, Default)]
 pub struct FactoryClassificationResult {
     /// Factories with no recipe configured (skip).
@@ -2050,10 +2046,6 @@ pub struct FactoryClassificationResult {
     pub no_power: Vec<FactoryId>,
     /// Mid-cycle factories with their satisfaction values.
     pub mid_cycle: Vec<(FactoryId, u64)>,
-    /// Factories transitioning: emit outputs AND start new cycle atomically.
-    pub cycle_transition: Vec<FactoryId>,
-    /// Factories blocked on I/O (waiting for inputs/outputs).
-    pub io_blocked: Vec<FactoryId>,
 }
 
 /// Result of mid-cycle batch execution (for metrics tracking).
@@ -2072,16 +2064,20 @@ pub struct MidCycleBatchResult {
 impl FactoryArrays {
     // === Batch Classification API ===
 
-    /// Classify a single factory for batch execution.
+    /// Classify a single mid-cycle factory for batch execution.
     ///
     /// The `satisfaction` parameter is a fixed-point fraction (0-POWER_SCALE)
     /// representing the power network's satisfaction ratio for this factory.
+    ///
+    /// # Panics (debug)
+    ///
+    /// Debug-asserts that the factory has `remaining > 0`. Completed factories
+    /// should be handled by the streaming pipeline, not classified here.
     pub fn classify_single(
         &self,
         fid: FactoryId,
         current_tick: Ticks,
         satisfaction: u64,
-        buffers: &ConnectionBufferArrays,
     ) -> FactoryBatchClassification {
         use FactoryBatchClassification::*;
 
@@ -2095,62 +2091,54 @@ impl FactoryArrays {
             return NoPower;
         }
 
-        // 2. Calculate instantaneous tick progress
-        let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
-
-        // 3. Check remaining ticks
+        // 2. Check remaining ticks
         let remaining = self.remaining_ticks_in_cycle(fid);
 
-        // 4. Check for fast-forward case (multiple ticks elapsed since last run)
+        debug_assert!(
+            remaining > 0,
+            "Factory {:?} has remaining=0 but was passed to classify_single. \
+             Completed factories should use the streaming pipeline.",
+            fid,
+        );
+
+        // 3. Check for fast-forward case (multiple ticks elapsed since last run)
         // After fast-forward, this should never happen - all mid-cycle factories
         // that need fast-forward are processed by fast_forward_mid_cycle_batch.
-        if remaining > 0 {
-            let last_computed = self.last_computed_tick(fid);
-            debug_assert!(
-                current_tick.saturating_sub(last_computed) <= 1,
-                "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
-                 last_computed={}, current_tick={}",
-                fid,
-                last_computed,
-                current_tick
-            );
-        }
+        let last_computed = self.last_computed_tick(fid);
+        debug_assert!(
+            current_tick.saturating_sub(last_computed) <= 1,
+            "Factory {:?} needs fast-forward but wasn't handled by power accounting. \
+             last_computed={}, current_tick={}",
+            fid,
+            last_computed,
+            current_tick
+        );
 
-        // 5. Check if cycle completes this tick (or already complete)
-        if remaining <= tick_progress {
-            // Cycle completes - can we start a new one?
-            if self.can_start_cycle_from_config(fid, buffers) {
-                return CycleTransition; // Atomic emit + start
-            }
-            return IOBlocked; // Waiting for inputs or output space
-        }
-
-        // 6. Mid-cycle - just needs wake rescheduling
+        // 4. Mid-cycle - just needs wake rescheduling
         MidCycle
     }
 
-    /// Classify a set of factories for batch execution.
+    /// Classify a set of mid-cycle factories for batch execution.
     /// Returns grouped factory IDs by their execution state.
     ///
-    /// Caller is responsible for filtering to only awake factories (e.g., via wake_bitmap).
-    /// This method does not check is_awake since it may have been cleared by drain_due_factories.
+    /// Caller is responsible for:
+    /// - Filtering to only awake factories (e.g., via wake_bitmap)
+    /// - Only passing mid-cycle factories (remaining > 0); completed factories
+    ///   should be handled by the streaming pipeline
     pub fn classify_batch(
         &self,
         factory_ids: &[FactoryId],
         current_tick: Ticks,
         satisfaction_fn: impl Fn(FactoryId) -> u64,
-        buffers: &ConnectionBufferArrays,
     ) -> FactoryClassificationResult {
         let mut result = FactoryClassificationResult::default();
 
         for &fid in factory_ids {
             let satisfaction = satisfaction_fn(fid);
-            match self.classify_single(fid, current_tick, satisfaction, buffers) {
+            match self.classify_single(fid, current_tick, satisfaction) {
                 FactoryBatchClassification::NoRecipe => result.no_recipe.push(fid),
                 FactoryBatchClassification::NoPower => result.no_power.push(fid),
-                FactoryBatchClassification::CycleTransition => result.cycle_transition.push(fid),
                 FactoryBatchClassification::MidCycle => result.mid_cycle.push((fid, satisfaction)),
-                FactoryBatchClassification::IOBlocked => result.io_blocked.push(fid),
             }
         }
 
@@ -2176,6 +2164,36 @@ impl FactoryArrays {
             config.output_products(),
             buffers,
         )
+    }
+
+    /// Check if output buffers have space for this factory's products.
+    ///
+    /// Returns false for factories with no recipe configured.
+    /// Used by the streaming pipeline to gate emission independently of input checks.
+    pub fn has_output_space(&self, fid: FactoryId, buffers: &ConnectionBufferArrays) -> bool {
+        let config = match self.config(fid) {
+            Some(c) => c,
+            None => return false,
+        };
+        if config.is_no_recipe() {
+            return false;
+        }
+        self.can_start_cycle(fid, &[], config.output_products(), buffers)
+    }
+
+    /// Check if input buffers have sufficient items for this factory's recipe.
+    ///
+    /// Returns false for factories with no recipe configured.
+    /// Used by the streaming pipeline to gate consumption independently of output checks.
+    pub fn has_inputs_available(&self, fid: FactoryId, buffers: &ConnectionBufferArrays) -> bool {
+        let config = match self.config(fid) {
+            Some(c) => c,
+            None => return false,
+        };
+        if config.is_no_recipe() {
+            return false;
+        }
+        self.can_start_cycle(fid, config.input_requirements(), &[], buffers)
     }
 
     // === Batch Execution API ===
@@ -3034,14 +3052,13 @@ mod tests {
     fn classify_no_power() {
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state but zero power
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99);
 
         // True zero satisfaction -> NoPower
-        let classification = arrays.classify_single(fid, 100, 0, &buffers);
+        let classification = arrays.classify_single(fid, 100, 0);
         assert_eq!(classification, FactoryBatchClassification::NoPower);
     }
 
@@ -3051,7 +3068,6 @@ mod tests {
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state with partial power
         arrays.set_remaining_ticks_in_cycle(fid, 5);
@@ -3060,11 +3076,11 @@ mod tests {
         // Partial satisfaction (50%) -> MidCycle (power accounting handles accumulation)
         // At 50% satisfaction, tick_progress = 512 >> 10 = 0. These factories
         // go to mid_cycle for wake rescheduling based on remaining and satisfaction.
-        let partial_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2, &buffers);
+        let partial_classification = arrays.classify_single(fid, 100, POWER_SCALE / 2);
         assert_eq!(partial_classification, FactoryBatchClassification::MidCycle);
 
         // Even lower satisfaction (just above zero) -> still MidCycle
-        let low_classification = arrays.classify_single(fid, 100, 1, &buffers);
+        let low_classification = arrays.classify_single(fid, 100, 1);
         assert_eq!(low_classification, FactoryBatchClassification::MidCycle);
     }
 
@@ -3074,45 +3090,89 @@ mod tests {
 
         let mut arrays = FactoryArrays::new();
         let fid = sample_factory_legacy(&mut arrays, 10);
-        let buffers = ConnectionBufferArrays::new();
 
         // Set up mid-cycle state: remaining = 5, full power
         // No fast-forward needed, so goes to MidCycle for wake rescheduling
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 99); // Last computed was tick 99, now is tick 100
 
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
+        let classification = arrays.classify_single(fid, 100, POWER_SCALE);
         assert_eq!(classification, FactoryBatchClassification::MidCycle);
     }
 
     #[test]
-    fn classify_cycle_transition() {
-        use crate::power::POWER_SCALE;
-
+    fn has_output_space_checks_output_buffers() {
         let mut arrays = FactoryArrays::new();
-        // Create factory with NO input/output requirements so it can always start
+        let mut buffers = ConnectionBufferArrays::new();
+
         let fid = arrays.add_from_config(
             FactoryConfig {
-                recipe: Some(Recipe::new(vec![], vec![])), // Empty recipe - can always start
+                recipe: Some(Recipe::new(
+                    vec![],
+                    vec![ItemBatch {
+                        item_type: 1,
+                        quantity: 1,
+                    }],
+                )),
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
             },
             10,
         );
-        let buffers = ConnectionBufferArrays::new();
 
-        // Set up transition state: remaining = 1, full power (tick_progress = 1)
-        arrays.set_remaining_ticks_in_cycle(fid, 1);
-        arrays.mark_computed(fid, 99);
+        // Allocate output buffer with capacity 1
+        let output_buf = buffers.allocate_output_item(1, 1, None);
+        arrays.set_output_buffer_ids(fid, vec![output_buf]);
 
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE, &buffers);
-        assert_eq!(classification, FactoryBatchClassification::CycleTransition);
+        // Empty buffer → has space
+        assert!(arrays.has_output_space(fid, &buffers));
 
-        // Also test when remaining == tick_progress
-        arrays.set_remaining_ticks_in_cycle(fid, 2);
-        let classification = arrays.classify_single(fid, 100, POWER_SCALE * 2, &buffers);
-        assert_eq!(classification, FactoryBatchClassification::CycleTransition);
+        // Fill buffer → no space
+        buffers
+            .get_mut(output_buf)
+            .unwrap()
+            .as_output_item_mut()
+            .unwrap()
+            .inc_item_count(1, 1);
+        assert!(!arrays.has_output_space(fid, &buffers));
+    }
+
+    #[test]
+    fn has_inputs_available_checks_input_buffers() {
+        let mut arrays = FactoryArrays::new();
+        let mut buffers = ConnectionBufferArrays::new();
+
+        let fid = arrays.add_from_config(
+            FactoryConfig {
+                recipe: Some(Recipe::new(
+                    vec![ItemBatch {
+                        item_type: 1,
+                        quantity: 2,
+                    }],
+                    vec![],
+                )),
+                power_role: PowerRole::None,
+                power_node_id: None,
+                network_id: None,
+            },
+            10,
+        );
+
+        let input_buf = buffers.allocate_input_item(20, Some(vec![1]));
+        arrays.set_input_buffer_ids(fid, vec![input_buf]);
+
+        // No inputs → false
+        assert!(!arrays.has_inputs_available(fid, &buffers));
+
+        // Add inputs → true
+        buffers
+            .get_mut(input_buf)
+            .unwrap()
+            .as_input_item_mut()
+            .unwrap()
+            .inc_item_count(1, 2);
+        assert!(arrays.has_inputs_available(fid, &buffers));
     }
 
     #[test]
@@ -3120,7 +3180,6 @@ mod tests {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let buffers = ConnectionBufferArrays::new(); // Empty buffers - we're testing mid-cycle, not I/O
         let fid = sample_factory_legacy(&mut arrays, 10);
 
         // Set up mid-cycle state but factory is asleep
@@ -3131,14 +3190,12 @@ mod tests {
         arrays.clear_scheduled_wake(fid);
 
         let factory_ids = vec![fid];
-        let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE, &buffers);
+        let result = arrays.classify_batch(&factory_ids, 100, |_| POWER_SCALE);
 
         // Factory is classified based on state, regardless of is_awake flag
         // With remaining=5 and full power, it's mid-cycle without fast-forward -> MidCycle
         assert_eq!(result.mid_cycle.len(), 1);
         assert_eq!(result.mid_cycle[0].0, fid);
-        assert!(result.cycle_transition.is_empty());
-        assert!(result.io_blocked.is_empty());
         assert!(result.no_power.is_empty());
     }
 

@@ -248,15 +248,34 @@ fn runs_multiple_cycles_when_resources_allow() {
 // =========================================================================
 
 #[test]
-fn classify_cycle_transition_with_inputs() {
+fn has_output_space_with_fixture() {
+    let mut fixture = TestFixture::new();
+    let (fid, _, output_buf) = sample_factory(&mut fixture, 10);
+
+    // Output buffer starts empty → has space
+    assert!(fixture.arrays.has_output_space(fid, &fixture.buffers));
+
+    // Fill the output buffer → no space
+    // OUTPUT_TYPE and capacity depend on the fixture setup
+    fixture
+        .buffers
+        .get_mut(output_buf)
+        .unwrap()
+        .as_output_item_mut()
+        .unwrap()
+        .inc_item_count(OUTPUT_TYPE, 20); // Fill to capacity
+    assert!(!fixture.arrays.has_output_space(fid, &fixture.buffers));
+}
+
+#[test]
+fn has_inputs_available_with_fixture() {
     let mut fixture = TestFixture::new();
     let (fid, input_buf, _) = sample_factory(&mut fixture, 10);
 
-    // Set up transition state: remaining = 0, has inputs
-    fixture.arrays.set_remaining_ticks_in_cycle(fid, 0);
-    fixture.arrays.mark_computed(fid, 99);
+    // No inputs → false
+    assert!(!fixture.arrays.has_inputs_available(fid, &fixture.buffers));
 
-    // Add inputs to satisfy requirements (using connection buffer)
+    // Add inputs → true
     fixture
         .buffers
         .get_mut(input_buf)
@@ -264,102 +283,42 @@ fn classify_cycle_transition_with_inputs() {
         .as_input_item_mut()
         .unwrap()
         .inc_item_count(INPUT_TYPE, 2);
-
-    let classification = fixture
-        .arrays
-        .classify_single(fid, 100, POWER_SCALE, &fixture.buffers);
-    assert_eq!(classification, FactoryBatchClassification::CycleTransition);
+    assert!(fixture.arrays.has_inputs_available(fid, &fixture.buffers));
 }
 
 #[test]
-fn classify_io_blocked_no_inputs() {
-    let mut fixture = TestFixture::new();
-    let (fid, _, _) = sample_factory(&mut fixture, 10);
-
-    // Set up I/O blocked state: remaining = 0, no inputs
-    fixture.arrays.set_remaining_ticks_in_cycle(fid, 0);
-    fixture.arrays.mark_computed(fid, 99);
-
-    let classification = fixture
-        .arrays
-        .classify_single(fid, 100, POWER_SCALE, &fixture.buffers);
-    assert_eq!(classification, FactoryBatchClassification::IOBlocked);
-}
-
-#[test]
-fn batch_classification_groups_correctly() {
+fn batch_classification_groups_mid_cycle() {
     let mut fixture = TestFixture::new();
 
-    // Create multiple factories in different states
-    let (fid0, _, _) = sample_factory(&mut fixture, 10); // Will be mid-cycle
-    let (fid1, input_buf1, _) = sample_factory(&mut fixture, 10); // Will be cycle transition (completing+starting)
-    let (fid2, _, _) = sample_factory(&mut fixture, 10); // Will be I/O blocked
+    // Create factories in mid-cycle and no-power states
+    let (fid0, _, _) = sample_factory(&mut fixture, 10); // mid-cycle with power
+    let (fid1, _, _) = sample_factory(&mut fixture, 10); // mid-cycle no power
 
-    // Set up fid0: mid-cycle
+    // Set up fid0: mid-cycle with power
     fixture.arrays.set_remaining_ticks_in_cycle(fid0, 5);
     fixture.arrays.mark_computed(fid0, 99);
     fixture.arrays.wake(fid0, 100);
 
-    // Set up fid1: cycle transition (remaining = 1, has inputs for next cycle)
-    fixture.arrays.set_remaining_ticks_in_cycle(fid1, 1);
+    // Set up fid1: mid-cycle but no power
+    fixture.arrays.set_remaining_ticks_in_cycle(fid1, 3);
     fixture.arrays.mark_computed(fid1, 99);
     fixture.arrays.wake(fid1, 100);
-    fixture
-        .buffers
-        .get_mut(input_buf1)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(INPUT_TYPE, 2);
 
-    // Set up fid2: I/O blocked (remaining = 0, no inputs)
-    fixture.arrays.set_remaining_ticks_in_cycle(fid2, 0);
-    fixture.arrays.mark_computed(fid2, 99);
-    fixture.arrays.wake(fid2, 100);
-
-    let factory_ids = vec![fid0, fid1, fid2];
+    let factory_ids = vec![fid0, fid1];
     let result =
-        fixture
-            .arrays
-            .classify_batch(&factory_ids, 100, |_| POWER_SCALE, &fixture.buffers);
+        fixture.arrays.classify_batch(
+            &factory_ids,
+            100,
+            |fid| {
+                if fid == fid0 { POWER_SCALE } else { 0 }
+            },
+        );
 
-    // fid0 is mid-cycle without fast-forward, goes to mid_cycle for wake rescheduling
     assert_eq!(result.mid_cycle.len(), 1);
     assert_eq!(result.mid_cycle[0].0, fid0);
 
-    // fid1 is cycle transition (completes and can start)
-    assert_eq!(result.cycle_transition.len(), 1);
-    assert_eq!(result.cycle_transition[0], fid1);
-
-    assert_eq!(result.io_blocked.len(), 1);
-    assert_eq!(result.io_blocked[0], fid2);
-
-    assert!(result.no_power.is_empty());
-}
-
-#[test]
-fn classify_batch_blocks_if_cannot_start() {
-    let mut arrays = FactoryArrays::new();
-    let mut buffers = ConnectionBufferArrays::new();
-    let fid = sample_factory_legacy(&mut arrays, 5);
-
-    // Allocate input and output buffers (but don't add inputs)
-    let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
-    let output_buffer_id = buffers.allocate_output_item(20, 1, None);
-    arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
-    arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
-
-    // Set up starting state but without inputs
-    arrays.set_remaining_ticks_in_cycle(fid, 0);
-    arrays.mark_computed(fid, 99);
-    // No inputs added to buffer!
-
-    let result = arrays.classify_batch(&[fid], 100, |_| POWER_SCALE, &buffers);
-
-    // Should be io_blocked, not cycle_transition (no inputs available)
-    assert!(result.cycle_transition.is_empty());
-    assert_eq!(result.io_blocked.len(), 1);
-    assert!(result.io_blocked.contains(&fid));
+    assert_eq!(result.no_power.len(), 1);
+    assert_eq!(result.no_power[0], fid1);
 }
 
 // =========================================================================
@@ -522,7 +481,6 @@ fn factory_without_recipe_classifies_as_no_recipe() {
         fid,
         100,         // current_tick
         POWER_SCALE, // full power
-        &fixture.buffers,
     );
 
     assert_eq!(classification, FactoryBatchClassification::NoRecipe);

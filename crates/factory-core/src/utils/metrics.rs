@@ -21,7 +21,7 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
     let mut total_simd_factories = 0u64;
     let mut total_scalar_factories = 0u64;
     let mut total_factories_mid_cycle = 0u64;
-    let mut total_factories_completing = 0u64;
+    let mut total_factories_emitted = 0u64;
     let mut total_factories_starting = 0u64;
     let mut total_factories_no_power = 0u64;
     let mut total_factories_io_blocked = 0u64;
@@ -55,7 +55,7 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
             total_simd_factories += m.simd_factories_processed;
             total_scalar_factories += m.scalar_factories_processed;
             total_factories_mid_cycle += m.factories_mid_cycle;
-            total_factories_completing += m.factories_completing;
+            total_factories_emitted += m.factories_emitted;
             total_factories_starting += m.factories_starting;
             total_factories_no_power += m.factories_no_power;
             total_factories_io_blocked += m.factories_io_blocked;
@@ -115,7 +115,7 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
     eprintln!("    Via scalar: {} factories", total_scalar_factories);
     eprintln!("  Factory Classification:");
     eprintln!("    Mid-cycle: {}", total_factories_mid_cycle);
-    eprintln!("    Completing: {}", total_factories_completing);
+    eprintln!("    Emitted: {}", total_factories_emitted);
     eprintln!("    Starting: {}", total_factories_starting);
     eprintln!("    No power: {}", total_factories_no_power);
     eprintln!("    I/O blocked: {}", total_factories_io_blocked);

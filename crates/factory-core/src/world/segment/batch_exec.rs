@@ -14,6 +14,25 @@ use fixedbitset::FixedBitSet;
 use super::Segment;
 use super::endpoints_for_graph_edge;
 
+/// Result of processing completed factories through the streaming pipeline.
+#[derive(Debug, Default)]
+struct CompletedFactoriesResult {
+    /// Factories that successfully emitted outputs.
+    emitted: Vec<FactoryId>,
+    /// Factories that started a new cycle.
+    started: Vec<FactoryId>,
+    /// Factories blocked on outputs or inputs (need to report offline).
+    idle: Vec<FactoryId>,
+}
+
+impl CompletedFactoriesResult {
+    fn merge(&mut self, other: CompletedFactoriesResult) {
+        self.emitted.extend(other.emitted);
+        self.started.extend(other.started);
+        self.idle.extend(other.idle);
+    }
+}
+
 impl Segment {
     /// Layer-by-layer batched execution.
     ///
@@ -498,7 +517,11 @@ impl Segment {
         results
     }
 
-    /// Execute a factory batch with runtime classification.
+    /// Execute a factory batch using a streaming pipeline for completed factories.
+    ///
+    /// The streaming pipeline processes completed factories in sequence:
+    /// check outputs → emit → check inputs → consume. This ensures output space
+    /// is verified immediately before consumption, avoiding stale classification state.
     pub(super) fn execute_factory_batch(
         &mut self,
         batch: &BatchGroup<FactoryId>,
@@ -507,6 +530,7 @@ impl Segment {
         due_factory_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
+
         // Filter to only due factories (from drain_due_factories at tick start)
         let filter_due_span = tracing::trace_span!("filter_due_factories").entered();
         let due_factories: Vec<FactoryId> = batch
@@ -523,7 +547,6 @@ impl Segment {
 
         // === Phase 0: Fast-forward mid-cycle factories ===
         // Catch up factories that have been sleeping by advancing their remaining ticks.
-        // This handles both powered (SIMD) and power-independent (simple decrement) cases.
         let fast_forward_span = tracing::trace_span!("fast_forward_mid_cycle").entered();
         let network_power_delivered: Vec<u64> = networks
             .iter()
@@ -539,136 +562,130 @@ impl Segment {
         }
         fast_forward_span.exit();
 
-        // === Phase 0b: Immediately emit outputs for completed factories (if possible) ===
-        // Only emit if output space is available. Factories that can't emit will go
-        // through classification as IO blocked.
-        // Track which factories actually emitted for timing adjustment later.
-        let emit_span = tracing::trace_span!("immediate_emit").entered();
-        let mut actually_emitted: Vec<FactoryId> = Vec::new();
-        for &fid in &ff_result.completed {
-            if let Some(config) = self.factory_arrays.config(fid).cloned() {
-                // Check if outputs are available (can_start_cycle with empty inputs)
-                if self.factory_arrays.can_start_cycle(
-                    fid,
-                    &[], // No input check needed
-                    config.output_products(),
-                    &self.connection_buffers,
-                ) {
-                    self.factory_arrays.emit_outputs(
-                        fid,
-                        config.output_products(),
-                        &mut self.connection_buffers,
-                    );
-                    actually_emitted.push(fid);
+        // === Phase 1: Partition factories into three groups ===
+        //
+        // 1. already_idle: remaining == 0 (never started, or previously IOBlocked).
+        //    These have NOT produced output this tick — skip emission, just try to consume+start.
+        //
+        // 2. completing_this_tick: remaining > 0 but remaining <= tick_progress.
+        //    These complete their cycle this tick — emit outputs, then try to consume+start.
+        //    Note: ff_result.completed are already at remaining=0 from fast-forward and
+        //    are included in already_idle, BUT they DID just produce — they need emission.
+        //    We track them separately.
+        //
+        // 3. mid_cycle: remaining > tick_progress. Reschedule wake.
+        let partition_span = tracing::trace_span!("partition_factories").entered();
+        let mut completing_this_tick: Vec<FactoryId> = Vec::new();
+        let mut already_idle: Vec<FactoryId> = Vec::new();
+        let mut mid_cycle: Vec<FactoryId> = Vec::new();
+        let mut no_power: Vec<FactoryId> = Vec::new();
+        let mut mid_cycle_with_sat: Vec<(FactoryId, u64)> = Vec::new();
+
+        // ff_result.completed are factories that fast-forwarded from remaining>0 to 0.
+        // They need emission even though remaining is now 0.
+        let ff_completed_set: std::collections::HashSet<FactoryId> =
+            ff_result.completed.iter().copied().collect();
+
+        for &fid in &due_factories {
+            let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
+
+            // Check recipe and power first (applies to all states)
+            if self
+                .factory_arrays
+                .config(fid)
+                .is_some_and(|c| c.is_no_recipe())
+            {
+                continue;
+            }
+
+            let satisfaction = self.factory_satisfaction(fid);
+
+            if remaining == 0 {
+                if satisfaction == 0 {
+                    no_power.push(fid);
+                } else if ff_completed_set.contains(&fid) {
+                    // Just completed via fast-forward — needs emission
+                    completing_this_tick.push(fid);
+                } else {
+                    // Was already at 0 (never started, or previously blocked)
+                    already_idle.push(fid);
                 }
-                // If outputs not available, factory will be classified as IO blocked
+                continue;
+            }
+
+            // remaining > 0
+            if satisfaction == 0 {
+                no_power.push(fid);
+                continue;
+            }
+
+            let tick_progress = (satisfaction >> crate::power::POWER_SHIFT) as Ticks;
+
+            if remaining <= tick_progress {
+                // Completes this tick — needs emission
+                completing_this_tick.push(fid);
+            } else {
+                // Mid-cycle — reschedule wake
+                mid_cycle.push(fid);
+                mid_cycle_with_sat.push((fid, satisfaction));
             }
         }
-        // Wake downstream belts for factories that actually emitted
-        {
-            let factory_to_downstream = &self.factory_to_downstream_belts;
-            let belt_sleep = &mut self.belt_sleep_arrays;
-            let metrics = &mut self.batch_metrics;
-            let next_tick = current_tick + 1;
-            for &fid in &actually_emitted {
-                if let Some(belts) = factory_to_downstream.get(fid.idx()) {
-                    for &belt in belts {
-                        belt_sleep.wake(belt, next_tick);
-                        metrics.wake_events_emitted += 1;
-                        metrics.belts_event_wakes += 1;
-                    }
-                }
-            }
-        }
-        emit_span.exit();
+        partition_span.exit();
 
-        // === Phase 1: Classify ALL due factories (no exclusion needed) ===
-        // Since we emitted immediately above, remaining = 0 now means "ready to start"
-        let classify_factories_span = tracing::trace_span!("classify_factories").entered();
-        let classified = self.factory_arrays.classify_batch(
-            &due_factories,
-            current_tick,
-            |fid| self.factory_satisfaction(fid),
-            &self.connection_buffers,
-        );
-        classify_factories_span.exit();
-
-        // Record metrics
-        self.batch_metrics.factories_mid_cycle += classified.mid_cycle.len() as u64;
-        self.batch_metrics.factories_completing += classified.cycle_transition.len() as u64;
-        self.batch_metrics.factories_io_blocked += classified.io_blocked.len() as u64;
-        self.batch_metrics.factories_no_power += classified.no_power.len() as u64;
-        self.batch_metrics.scalar_fallbacks += classified.io_blocked.len() as u64;
-
-        let batch_size = classified.mid_cycle.len() + classified.cycle_transition.len();
-        if batch_size > 0 {
-            self.batch_metrics.batches_executed += 1;
-            self.batch_metrics.total_batch_size += batch_size as u64;
-            self.batch_metrics.max_batch_size = self.batch_metrics.max_batch_size.max(batch_size);
-            if batch_size == 1 {
-                self.batch_metrics.single_element_batches += 1;
-            }
-        }
         self.batch_metrics.components_executed += due_factories.len() as u64;
+        self.batch_metrics.factories_no_power += no_power.len() as u64;
 
-        // === Phase 2: Execute by classification ===
+        // === Phase 2: Process completing factories (emit → try consume) ===
+        let mut result = self.process_completing_factories(&completing_this_tick, current_tick);
 
-        // 1. No power → these factories will wake when power is available
-        //    (handled by wake_factories_on_network when power is restored)
+        // === Phase 2b: Process already-idle factories (skip emit → try consume) ===
+        let idle_result = self.process_idle_factories(&already_idle, current_tick);
+        result.merge(idle_result);
 
-        // 2. Mid-cycle → batch reschedule via FactoryArrays::reschedule_wakes_batch()
-        let mid_cycle_result = self
-            .factory_arrays
-            .reschedule_wakes_batch(&classified.mid_cycle, current_tick);
+        self.batch_metrics.factories_emitted += result.emitted.len() as u64;
+        self.batch_metrics.factories_starting += result.started.len() as u64;
+        self.batch_metrics.factories_io_blocked += result.idle.len() as u64;
 
-        // Record SIMD path metrics
-        if mid_cycle_result.simd_uniform {
-            self.batch_metrics.simd_uniform_batches += 1;
-            self.batch_metrics.simd_factories_processed +=
-                mid_cycle_result.factories_processed as u64;
-        } else if mid_cycle_result.simd_variable {
-            self.batch_metrics.simd_variable_batches += 1;
-            self.batch_metrics.simd_factories_processed +=
-                mid_cycle_result.factories_processed as u64;
-        } else if mid_cycle_result.factories_processed > 0 {
-            self.batch_metrics.scalar_small_batches += 1;
-            self.batch_metrics.scalar_factories_processed +=
-                mid_cycle_result.factories_processed as u64;
+        // === Phase 3: Process mid-cycle factories ===
+        if !mid_cycle.is_empty() {
+            self.batch_metrics.factories_mid_cycle += mid_cycle_with_sat.len() as u64;
+
+            let batch_size = mid_cycle_with_sat.len();
+            if batch_size > 0 {
+                self.batch_metrics.batches_executed += 1;
+                self.batch_metrics.total_batch_size += batch_size as u64;
+                self.batch_metrics.max_batch_size =
+                    self.batch_metrics.max_batch_size.max(batch_size);
+                if batch_size == 1 {
+                    self.batch_metrics.single_element_batches += 1;
+                }
+            }
+
+            // Mid-cycle → batch reschedule via FactoryArrays::reschedule_wakes_batch()
+            let mid_cycle_result = self
+                .factory_arrays
+                .reschedule_wakes_batch(&mid_cycle_with_sat, current_tick);
+
+            if mid_cycle_result.simd_uniform {
+                self.batch_metrics.simd_uniform_batches += 1;
+                self.batch_metrics.simd_factories_processed +=
+                    mid_cycle_result.factories_processed as u64;
+            } else if mid_cycle_result.simd_variable {
+                self.batch_metrics.simd_variable_batches += 1;
+                self.batch_metrics.simd_factories_processed +=
+                    mid_cycle_result.factories_processed as u64;
+            } else if mid_cycle_result.factories_processed > 0 {
+                self.batch_metrics.scalar_small_batches += 1;
+                self.batch_metrics.scalar_factories_processed +=
+                    mid_cycle_result.factories_processed as u64;
+            }
         }
 
-        // 3. Cycle transition → atomic emit + start
-        // Filter to factories that need to emit (remaining > 0, not already emitted in Phase 0b)
-        let need_emit: Vec<FactoryId> = classified
-            .cycle_transition
-            .iter()
-            .filter(|&&fid| self.factory_arrays.remaining_ticks_in_cycle(fid) > 0)
-            .copied()
-            .collect();
+        // === Phase 4: Power reporting + wake propagation ===
+        let next_tick = current_tick + 1;
 
-        // Emit outputs for factories completing this tick (those with remaining > 0)
-        let emitted = self.factory_arrays.emit_outputs_batch(
-            &need_emit,
-            current_tick,
-            &mut self.connection_buffers,
-        );
-
-        // Start new cycle for all cycle_transition factories
-        let started = self.factory_arrays.consume_start_batch(
-            &classified.cycle_transition,
-            current_tick,
-            &mut self.connection_buffers,
-        );
-
-        // Combine all factories that emitted (Phase 0b + Phase 2)
-        let all_emitted: Vec<FactoryId> = actually_emitted
-            .iter()
-            .chain(emitted.iter())
-            .copied()
-            .collect();
-
-        // 4. Report power participation for factories that started
-        for &fid in &started {
-            // Extract config info first to avoid borrow conflicts
+        // Report power online for factories that started
+        for &fid in &result.started {
             let power_info = self
                 .factory_arrays
                 .config(fid)
@@ -687,43 +704,34 @@ impl Segment {
             }
         }
 
-        // 5. Report power participation offline for factories that went idle
-        // These are factories in cycle_transition that couldn't start (not in started set)
-        let started_set: std::collections::HashSet<_> = started.iter().copied().collect();
-        for &fid in &classified.cycle_transition {
-            if !started_set.contains(&fid) {
-                // Extract config info first to avoid borrow conflicts
-                let power_info = self
-                    .factory_arrays
-                    .config(fid)
-                    .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
-                if let Some((network_id, power_role)) = power_info
-                    && self.factory_arrays.is_online(fid)
-                {
-                    self.factory_arrays.set_online(fid, false);
-                    if let Some(network) = networks.get(network_id.0) {
-                        match power_role {
-                            PowerRole::Producer { watts } => network.report_capacity_offline(watts),
-                            PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
-                            PowerRole::None => {}
-                        }
+        // Report power offline for idle factories (output-blocked or input-blocked)
+        for &fid in &result.idle {
+            let power_info = self
+                .factory_arrays
+                .config(fid)
+                .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
+            if let Some((network_id, power_role)) = power_info
+                && self.factory_arrays.is_online(fid)
+            {
+                self.factory_arrays.set_online(fid, false);
+                if let Some(network) = networks.get(network_id.0) {
+                    match power_role {
+                        PowerRole::Producer { watts } => network.report_capacity_offline(watts),
+                        PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                        PowerRole::None => {}
                     }
                 }
             }
         }
 
-        // === Phase 3: Wake downstream belts for factories that produced ===
-        // Schedule wakes for next tick (deferred wakes only)
-        let next_tick = current_tick + 1;
+        // Wake downstream belts for factories that emitted
         let wake_downstream_span = tracing::trace_span!("wake_downstream_belts").entered();
-
-        // Split borrows to avoid .to_vec() allocation
         let factory_to_downstream = &self.factory_to_downstream_belts;
         let factory_to_upstream = &self.factory_to_upstream_belts;
         let belt_sleep = &mut self.belt_sleep_arrays;
         let metrics = &mut self.batch_metrics;
 
-        for fid in all_emitted {
+        for &fid in &result.emitted {
             if let Some(belts) = factory_to_downstream.get(fid.idx()) {
                 for &belt in belts {
                     belt_sleep.wake(belt, next_tick);
@@ -736,7 +744,7 @@ impl Segment {
 
         // Wake upstream belts for factories that started (may pull more items)
         let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
-        for fid in &started {
+        for &fid in &result.started {
             if let Some(belts) = factory_to_upstream.get(fid.idx()) {
                 for &belt in belts {
                     belt_sleep.wake(belt, next_tick);
@@ -746,6 +754,136 @@ impl Segment {
             }
         }
         wake_upstream_span.exit();
+    }
+
+    /// Process factories that just completed their cycle this tick.
+    ///
+    /// These factories have remaining > 0 that will reach 0 (or already reached 0
+    /// via fast-forward). They need to emit their produced outputs, then optionally
+    /// start a new cycle if inputs are available.
+    ///
+    /// Steps: check output space → emit → check inputs → consume+start
+    fn process_completing_factories(
+        &mut self,
+        completing: &[FactoryId],
+        current_tick: Ticks,
+    ) -> CompletedFactoriesResult {
+        let _span = tracing::trace_span!("process_completing_factories").entered();
+
+        if completing.is_empty() {
+            return CompletedFactoriesResult::default();
+        }
+
+        // Step A: Check output space and partition
+        let mut can_emit: Vec<FactoryId> = Vec::with_capacity(completing.len());
+        let mut output_blocked: Vec<FactoryId> = Vec::new();
+
+        for &fid in completing {
+            // has_output_space returns false for NoRecipe, so they land in output_blocked
+            if self
+                .factory_arrays
+                .has_output_space(fid, &self.connection_buffers)
+            {
+                can_emit.push(fid);
+            } else {
+                output_blocked.push(fid);
+            }
+        }
+
+        // Step B: Emit outputs for factories with space
+        let emitted = if !can_emit.is_empty() {
+            self.factory_arrays.emit_outputs_batch(
+                &can_emit,
+                current_tick,
+                &mut self.connection_buffers,
+            )
+        } else {
+            Vec::new()
+        };
+
+        // Step C: Check input availability on emitted factories
+        let mut can_start: Vec<FactoryId> = Vec::with_capacity(emitted.len());
+        let mut input_blocked: Vec<FactoryId> = Vec::new();
+
+        for &fid in &emitted {
+            if self
+                .factory_arrays
+                .has_inputs_available(fid, &self.connection_buffers)
+            {
+                can_start.push(fid);
+            } else {
+                input_blocked.push(fid);
+            }
+        }
+
+        // Step D: Consume inputs and start new cycle
+        let started = if !can_start.is_empty() {
+            self.factory_arrays.consume_start_batch(
+                &can_start,
+                current_tick,
+                &mut self.connection_buffers,
+            )
+        } else {
+            Vec::new()
+        };
+
+        // Combine all idle factories
+        let mut idle = output_blocked;
+        idle.extend(input_blocked);
+
+        CompletedFactoriesResult {
+            emitted,
+            started,
+            idle,
+        }
+    }
+
+    /// Process factories that were already idle (remaining == 0 from a previous tick).
+    ///
+    /// These are factories that either never started or were previously IOBlocked.
+    /// They should NOT emit (they have no new outputs to deliver). Just try to
+    /// consume inputs and start a new cycle.
+    fn process_idle_factories(
+        &mut self,
+        idle_factories: &[FactoryId],
+        current_tick: Ticks,
+    ) -> CompletedFactoriesResult {
+        let _span = tracing::trace_span!("process_idle_factories").entered();
+
+        if idle_factories.is_empty() {
+            return CompletedFactoriesResult::default();
+        }
+
+        // Check if factory can start (both inputs and outputs for the new cycle)
+        let mut can_start: Vec<FactoryId> = Vec::with_capacity(idle_factories.len());
+        let mut still_blocked: Vec<FactoryId> = Vec::new();
+
+        for &fid in idle_factories {
+            if self
+                .factory_arrays
+                .can_start_cycle_from_config(fid, &self.connection_buffers)
+            {
+                can_start.push(fid);
+            } else {
+                still_blocked.push(fid);
+            }
+        }
+
+        let started = if !can_start.is_empty() {
+            self.factory_arrays.consume_start_batch(
+                &can_start,
+                current_tick,
+                &mut self.connection_buffers,
+            )
+        } else {
+            Vec::new()
+        };
+
+        CompletedFactoriesResult {
+            emitted: Vec::new(),
+            started,
+            idle: still_blocked,
+        }
     }
 
     /// Execute a router batch with runtime classification.

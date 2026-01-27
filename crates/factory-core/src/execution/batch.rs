@@ -197,7 +197,7 @@ pub struct BatchExecutionMetrics {
 
     // Classification breakdown (factories)
     pub factories_mid_cycle: u64,
-    pub factories_completing: u64,
+    pub factories_emitted: u64,
     pub factories_starting: u64,
     pub factories_io_blocked: u64,
     pub factories_no_power: u64,
