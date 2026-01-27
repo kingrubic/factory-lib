@@ -91,7 +91,7 @@ impl FactoryCacheEntry {
     /// Progress rate is scaled by power satisfaction (at 50% power, progress advances
     /// at half the rate).
     pub fn progress(&self, render: RenderTick) -> f32 {
-        if self.ticks_per_cycle == 0 {
+        if self.ticks_per_cycle == 0 || self.status == FactoryStatus::NoRecipe {
             return 0.0;
         }
 

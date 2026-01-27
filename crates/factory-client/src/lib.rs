@@ -316,13 +316,21 @@ impl ClientSubsystem {
     }
 
     /// Sets the factories to observe for a segment (replaces current set).
+    ///
+    /// Immediately syncs cache entries for all observed factories from the segment,
+    /// so that factories which never wake (e.g. no-recipe) have correct state.
     pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
         self.services.set_observed_factories(segment, ids);
+        self.sync_observed_factories(segment);
     }
 
     /// Adds a factory to the observation set.
+    ///
+    /// Immediately syncs the cache entry from the segment so the factory has
+    /// correct state even if it never wakes (e.g. no-recipe).
     pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
         self.services.observe_factory(segment, id);
+        self.sync_observed_factories(segment);
     }
 
     /// Removes a factory from the observation set.
@@ -341,6 +349,27 @@ impl ClientSubsystem {
     }
 
     // === Private Implementation ===
+
+    /// Syncs all observed factory cache entries from the segment.
+    ///
+    /// Ensures every observed factory has a cache entry populated with real
+    /// segment data, not defaults. This is important for factories that never
+    /// wake (e.g. no-recipe), which would otherwise never get synced.
+    fn sync_observed_factories(&mut self, segment_id: SegmentId) {
+        let Some(segment_arc) = self.world.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().unwrap();
+        let tick = segment.current_tick();
+
+        if let Some(cache) = self.services.factory_cache_mut(segment_id) {
+            let observed: Vec<FactoryId> = cache.observed().to_vec();
+            for id in observed {
+                let entry = cache.get_or_create(id);
+                entry.sync(id, &segment, tick);
+            }
+        }
+    }
 
     fn handle_welcome(&mut self, assigned_segments: Vec<SegmentId>) -> Vec<ClientOutput> {
         self.pending_segments = assigned_segments;

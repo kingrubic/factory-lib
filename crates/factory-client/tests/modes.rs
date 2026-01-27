@@ -1439,3 +1439,47 @@ fn factory_status_unpowered_has_full_satisfaction() {
         "unpowered factory should be InCycle (not NoPower)"
     );
 }
+
+/// Verifies that observing a no-recipe factory immediately syncs correct state
+/// without requiring a tick. No-recipe factories never wake, so observation
+/// must populate the cache entry eagerly.
+#[test]
+fn no_recipe_factory_syncs_on_observation() {
+    use factory_core::production::FactoryStatus;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::PowerRole;
+
+    // Create a segment with a no-recipe factory via mutation
+    let mut segment = empty_segment();
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, segment).unwrap();
+
+    // Observe the factory WITHOUT ticking — this should eagerly sync the entry
+    client.set_observed_factories(segment_id, &[factory_id]);
+
+    let entry = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .expect("cache entry should exist after observation without ticking");
+
+    assert_eq!(
+        entry.status(),
+        FactoryStatus::NoRecipe,
+        "no-recipe factory should have NoRecipe status immediately after observation"
+    );
+    assert_eq!(
+        entry.progress(RenderTick::at_tick(0)),
+        0.0,
+        "no-recipe factory should have 0% progress"
+    );
+}
