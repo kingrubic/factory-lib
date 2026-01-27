@@ -3,11 +3,11 @@
 //! These tests verify that factories correctly scale their progress based on
 //! power satisfaction levels, including partial power and power fluctuations.
 
-use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
-use factory_core::power::POWER_SCALE;
+use factory_core::logistics::{Buffer, ConnectionBufferArrays, ConnectionBufferId};
+use factory_core::power::{POWER_SCALE, PowerNetwork};
 use factory_core::production::{FactoryArrays, FactoryConfig, Recipe};
 use factory_core::utils::WakeableArrays;
-use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerRole, Ticks};
 
 // =========================================================================
 // Test Fixtures and Helpers
@@ -215,5 +215,249 @@ fn power_fluctuation_during_sleep_uses_accumulated_power() {
         fixture.arrays.last_observed_power(fid),
         power_delivered,
         "last_observed_power should be updated to current network power_delivered"
+    );
+}
+
+// =========================================================================
+// Consumer Online/Offline Reporting Tests
+// =========================================================================
+
+/// Creates a consumer factory attached to network index 0.
+/// Returns (factory_id, input_buffer_id, output_buffer_id).
+fn consumer_factory(
+    fixture: &mut TestFixture,
+    ticks_per_cycle: Ticks,
+    watts: u64,
+) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
+    let config = FactoryConfig {
+        recipe: Some(Recipe::new(
+            vec![ItemBatch {
+                item_type: INPUT_TYPE,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: OUTPUT_TYPE,
+                quantity: 3,
+            }],
+        )),
+        power_role: PowerRole::Consumer { watts },
+        power_node_id: None,
+        network_id: Some(PowerNetworkId(0)),
+    };
+
+    let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
+
+    let input_buf = fixture.buffers.allocate_input_item(10, None);
+    let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+
+    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+
+    (fid, input_buf, output_buf)
+}
+
+/// Creates a producer factory attached to network index 0.
+/// Returns (factory_id, input_buffer_id, output_buffer_id).
+fn producer_factory(
+    fixture: &mut TestFixture,
+    ticks_per_cycle: Ticks,
+    watts: u64,
+) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
+    let config = FactoryConfig {
+        recipe: Some(Recipe::new(
+            vec![ItemBatch {
+                item_type: INPUT_TYPE,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: OUTPUT_TYPE,
+                quantity: 3,
+            }],
+        )),
+        power_role: PowerRole::Producer { watts },
+        power_node_id: None,
+        network_id: Some(PowerNetworkId(0)),
+    };
+
+    let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
+
+    let input_buf = fixture.buffers.allocate_input_item(10, None);
+    let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+
+    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+
+    (fid, input_buf, output_buf)
+}
+
+#[test]
+fn consumer_reports_online_when_starting_cycle() {
+    let mut fixture = TestFixture::new();
+    let network = PowerNetwork::new();
+    let networks: Vec<&PowerNetwork> = vec![&network];
+
+    let (fid, input_buf, _output_buf) = consumer_factory(&mut fixture, 10, 100);
+
+    // Provide inputs so the factory can start
+    fixture
+        .buffers
+        .get_mut(input_buf)
+        .unwrap()
+        .as_input_item_mut()
+        .unwrap()
+        .buffer_push(INPUT_TYPE, 2);
+
+    assert!(!fixture.arrays.is_online(fid));
+    assert_eq!(network.online_consumption(), 0);
+
+    // Wake and run
+    fixture.arrays.wake(fid, 1);
+    fixture.arrays.run_lazy(
+        fid,
+        1,
+        POWER_SCALE,
+        POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+
+    assert!(
+        fixture.arrays.is_online(fid),
+        "consumer should be online after starting cycle"
+    );
+    assert_eq!(
+        network.online_consumption(),
+        100,
+        "network should reflect consumer's watts"
+    );
+}
+
+#[test]
+fn consumer_reports_offline_when_going_idle() {
+    let mut fixture = TestFixture::new();
+    let network = PowerNetwork::new();
+    let networks: Vec<&PowerNetwork> = vec![&network];
+
+    let (fid, input_buf, _output_buf) = consumer_factory(&mut fixture, 1, 100);
+
+    // Provide inputs for exactly one cycle
+    fixture
+        .buffers
+        .get_mut(input_buf)
+        .unwrap()
+        .as_input_item_mut()
+        .unwrap()
+        .buffer_push(INPUT_TYPE, 2);
+
+    // Start cycle at tick 1
+    fixture.arrays.wake(fid, 1);
+    fixture.arrays.run_lazy(
+        fid,
+        1,
+        POWER_SCALE,
+        POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+    assert!(fixture.arrays.is_online(fid));
+    assert_eq!(network.online_consumption(), 100);
+
+    // Tick 2: cycle completes, emits outputs, wakes for tick 3
+    fixture.arrays.run_lazy(
+        fid,
+        2,
+        POWER_SCALE,
+        2 * POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+    assert!(
+        fixture.arrays.is_online(fid),
+        "consumer still online after completing cycle"
+    );
+
+    // Tick 3: tries to start new cycle but no inputs → goes idle
+    fixture.arrays.run_lazy(
+        fid,
+        3,
+        POWER_SCALE,
+        3 * POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+
+    assert!(
+        !fixture.arrays.is_online(fid),
+        "consumer should be offline after going idle"
+    );
+    assert_eq!(
+        network.online_consumption(),
+        0,
+        "network should reflect consumer went offline"
+    );
+}
+
+#[test]
+fn producer_reports_offline_when_going_idle() {
+    let mut fixture = TestFixture::new();
+    let network = PowerNetwork::new();
+    let networks: Vec<&PowerNetwork> = vec![&network];
+
+    let (fid, input_buf, _output_buf) = producer_factory(&mut fixture, 1, 500);
+
+    // Provide inputs for exactly one cycle
+    fixture
+        .buffers
+        .get_mut(input_buf)
+        .unwrap()
+        .as_input_item_mut()
+        .unwrap()
+        .buffer_push(INPUT_TYPE, 2);
+
+    // Start cycle at tick 1
+    fixture.arrays.wake(fid, 1);
+    fixture.arrays.run_lazy(
+        fid,
+        1,
+        POWER_SCALE,
+        POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+    assert!(fixture.arrays.is_online(fid));
+    assert_eq!(network.online_fuel_capacity(), 500);
+
+    // Tick 2: cycle completes, emits outputs, wakes for tick 3
+    fixture.arrays.run_lazy(
+        fid,
+        2,
+        POWER_SCALE,
+        2 * POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+    assert!(
+        fixture.arrays.is_online(fid),
+        "producer still online after completing cycle"
+    );
+
+    // Tick 3: tries to start new cycle but no inputs → goes idle
+    fixture.arrays.run_lazy(
+        fid,
+        3,
+        POWER_SCALE,
+        3 * POWER_SCALE,
+        &networks,
+        &mut fixture.buffers,
+    );
+
+    assert!(
+        !fixture.arrays.is_online(fid),
+        "producer should be offline after going idle"
+    );
+    assert_eq!(
+        network.online_fuel_capacity(),
+        0,
+        "network should reflect producer went offline"
     );
 }

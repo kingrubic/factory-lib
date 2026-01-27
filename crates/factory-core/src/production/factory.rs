@@ -1205,15 +1205,18 @@ impl FactoryArrays {
             config.output_products(),
             buffers,
         ) {
-            // Going IDLE - report offline if power generator was online
+            // Going IDLE - report offline if powered factory was online
             let idx = id.idx();
-            if let PowerRole::Producer { watts } = config.power_role
-                && let Some(network_id) = config.network_id
+            if let Some(network_id) = config.network_id
                 && self.is_online[idx]
             {
                 self.is_online[idx] = false;
                 if let Some(network) = networks.get(network_id.0) {
-                    network.report_capacity_offline(watts);
+                    match config.power_role {
+                        PowerRole::Producer { watts } => network.report_capacity_offline(watts),
+                        PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                        PowerRole::None => {}
+                    }
                 }
             }
             // Sleep until woken by input arrival or output drain
@@ -1224,15 +1227,18 @@ impl FactoryArrays {
 
         self.consume_inputs(id, config.input_requirements(), buffers);
 
-        // Starting cycle - report online if power generator was offline
+        // Starting cycle - report online if powered factory was offline
         let idx = id.idx();
-        if let PowerRole::Producer { watts } = config.power_role
-            && let Some(network_id) = config.network_id
+        if let Some(network_id) = config.network_id
             && !self.is_online[idx]
         {
             self.is_online[idx] = true;
             if let Some(network) = networks.get(network_id.0) {
-                network.report_capacity_online(watts);
+                match config.power_role {
+                    PowerRole::Producer { watts } => network.report_capacity_online(watts),
+                    PowerRole::Consumer { watts } => network.report_consumer_online(watts),
+                    PowerRole::None => {}
+                }
             }
         }
 
