@@ -617,6 +617,147 @@ impl StationConfig {
 }
 
 // =============================================================================
+// StationSlotOps Trait
+// =============================================================================
+
+/// Trait for station types that provide slot operations.
+///
+/// This trait abstracts over the common slot operation methods shared by
+/// `StationArrays` and `SegmentStationArrays`. Both types have identical
+/// slot operation logic, differing only in their station ID type.
+///
+/// # Required Methods
+///
+/// Implementors must provide:
+/// - `station_idx(id)`: Convert station ID to usize for indexing
+/// - `slot_states()` / `slot_states_mut()`: Access to underlying SlotStateArrays
+///
+/// # Default Implementations
+///
+/// All slot query and mutation methods are provided as defaults.
+pub trait StationSlotOps {
+    /// The station ID type (StationId or SegmentLocalStationId).
+    type StationId: Copy;
+
+    /// Converts the station ID to a usize index.
+    fn station_idx(&self, id: Self::StationId) -> usize;
+
+    /// Returns a reference to the slot state arrays.
+    fn slot_states(&self) -> &SlotStateArrays;
+
+    /// Returns a mutable reference to the slot state arrays.
+    fn slot_states_mut(&mut self) -> &mut SlotStateArrays;
+
+    // === Default Implementations ===
+
+    /// Returns the flat index for a (station, slot) pair.
+    #[inline]
+    fn slot_flat_idx(&self, station_id: Self::StationId, slot_id: StationSlotId) -> Option<usize> {
+        self.slot_states()
+            .try_flat_idx(self.station_idx(station_id), slot_id.0)
+    }
+
+    /// Returns items available to supply for a slot.
+    #[inline]
+    fn slot_available_to_supply(
+        &self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+    ) -> Option<u32> {
+        self.slot_states()
+            .available_to_supply(self.station_idx(station_id), slot_id.0)
+    }
+
+    /// Returns space available to receive for a slot.
+    #[inline]
+    fn slot_available_to_receive(
+        &self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        capacity: u32,
+    ) -> Option<u32> {
+        self.slot_states()
+            .available_to_receive(self.station_idx(station_id), slot_id.0, capacity)
+    }
+
+    /// Returns space needed for a slot.
+    #[inline]
+    fn slot_space_needed(
+        &self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        capacity: u32,
+    ) -> Option<u32> {
+        self.slot_states()
+            .space_needed(self.station_idx(station_id), slot_id.0, capacity)
+    }
+
+    /// Reserves items for an outbound flight.
+    #[inline]
+    fn slot_reserve_outgoing(
+        &mut self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        let idx = self.station_idx(station_id);
+        self.slot_states_mut()
+            .reserve_outgoing(idx, slot_id.0, quantity);
+    }
+
+    /// Reserves space for an inbound flight.
+    #[inline]
+    fn slot_reserve_incoming(
+        &mut self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        let idx = self.station_idx(station_id);
+        self.slot_states_mut()
+            .reserve_incoming(idx, slot_id.0, quantity);
+    }
+
+    /// Clears incoming reservation (after drone delivers).
+    #[inline]
+    fn slot_clear_incoming_reservation(
+        &mut self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        let idx = self.station_idx(station_id);
+        self.slot_states_mut()
+            .clear_incoming_reservation(idx, slot_id.0, quantity);
+    }
+
+    /// Adds items to a station slot.
+    #[inline]
+    fn slot_add_items(
+        &mut self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        let idx = self.station_idx(station_id);
+        self.slot_states_mut().add_items(idx, slot_id.0, quantity);
+    }
+
+    /// Removes items from a station slot.
+    #[inline]
+    fn slot_remove_items(
+        &mut self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        quantity: u32,
+    ) {
+        let idx = self.station_idx(station_id);
+        self.slot_states_mut()
+            .remove_items(idx, slot_id.0, quantity);
+    }
+}
+
+// =============================================================================
 // StationArrays - SoA Storage
 // =============================================================================
 
@@ -863,6 +1004,33 @@ impl StationArrays {
         }
     }
 
+    /// Returns mutable references to (available, in_flight) drone arrays for a mode.
+    #[inline]
+    fn drone_arrays_for_mode_mut(&mut self, mode: TransportMode) -> (&mut Vec<u16>, &mut Vec<u16>) {
+        match mode {
+            TransportMode::Regular => (
+                &mut self.available_regular_drones,
+                &mut self.in_flight_regular_drones,
+            ),
+            TransportMode::Warp => (
+                &mut self.available_warp_drones,
+                &mut self.in_flight_warp_drones,
+            ),
+        }
+    }
+
+    /// Returns references to (available, in_flight) drone arrays for a mode.
+    #[inline]
+    fn drone_arrays_for_mode(&self, mode: TransportMode) -> (&Vec<u16>, &Vec<u16>) {
+        match mode {
+            TransportMode::Regular => (
+                &self.available_regular_drones,
+                &self.in_flight_regular_drones,
+            ),
+            TransportMode::Warp => (&self.available_warp_drones, &self.in_flight_warp_drones),
+        }
+    }
+
     /// Returns the number of available regular drones at a station.
     /// For backwards compatibility, defaults to regular drones.
     #[inline]
@@ -876,14 +1044,8 @@ impl StationArrays {
     /// Returns the number of available drones for a specific transport mode.
     #[inline]
     pub fn available_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
-        match mode {
-            TransportMode::Regular => self
-                .available_regular_drones
-                .get(id.0)
-                .copied()
-                .unwrap_or(0),
-            TransportMode::Warp => self.available_warp_drones.get(id.0).copied().unwrap_or(0),
-        }
+        let (available, _) = self.drone_arrays_for_mode(mode);
+        available.get(id.0).copied().unwrap_or(0)
     }
 
     /// Dispatches a regular drone from a station (moves from available to in-flight).
@@ -895,16 +1057,7 @@ impl StationArrays {
     /// Dispatches a drone for a specific transport mode.
     pub fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
         let idx = id.0;
-        let (available, in_flight) = match mode {
-            TransportMode::Regular => (
-                &mut self.available_regular_drones,
-                &mut self.in_flight_regular_drones,
-            ),
-            TransportMode::Warp => (
-                &mut self.available_warp_drones,
-                &mut self.in_flight_warp_drones,
-            ),
-        };
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= available.len() {
             return false;
         }
@@ -925,16 +1078,7 @@ impl StationArrays {
     /// Returns a drone for a specific transport mode.
     pub fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
         let idx = id.0;
-        let (available, in_flight) = match mode {
-            TransportMode::Regular => (
-                &mut self.available_regular_drones,
-                &mut self.in_flight_regular_drones,
-            ),
-            TransportMode::Warp => (
-                &mut self.available_warp_drones,
-                &mut self.in_flight_warp_drones,
-            ),
-        };
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= in_flight.len() {
             return;
         }
@@ -1145,103 +1289,6 @@ impl StationArrays {
         self.configs.get(station_id.0)?.slots.get(slot_id.0)
     }
 
-    /// Returns the flat index for direct slot state access, or None if invalid.
-    /// Use this for single bounds check before multiple field accesses.
-    #[inline]
-    pub fn slot_flat_idx(&self, station_id: StationId, slot_id: StationSlotId) -> Option<usize> {
-        self.slot_states.try_flat_idx(station_id.0, slot_id.0)
-    }
-
-    /// Returns items available to supply for a slot.
-    #[inline]
-    pub fn slot_available_to_supply(
-        &self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-    ) -> Option<u32> {
-        self.slot_states
-            .available_to_supply(station_id.0, slot_id.0)
-    }
-
-    /// Returns space available to receive for a slot.
-    #[inline]
-    pub fn slot_available_to_receive(
-        &self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-        capacity: u32,
-    ) -> Option<u32> {
-        self.slot_states
-            .available_to_receive(station_id.0, slot_id.0, capacity)
-    }
-
-    /// Returns space needed for a slot.
-    #[inline]
-    pub fn slot_space_needed(
-        &self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-        capacity: u32,
-    ) -> Option<u32> {
-        self.slot_states
-            .space_needed(station_id.0, slot_id.0, capacity)
-    }
-
-    /// Reserves items for an outbound flight.
-    #[inline]
-    pub fn slot_reserve_outgoing(
-        &mut self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .reserve_outgoing(station_id.0, slot_id.0, quantity);
-    }
-
-    /// Reserves space for an inbound flight.
-    #[inline]
-    pub fn slot_reserve_incoming(
-        &mut self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .reserve_incoming(station_id.0, slot_id.0, quantity);
-    }
-
-    /// Clears incoming reservation (after drone delivers).
-    #[inline]
-    pub fn slot_clear_incoming_reservation(
-        &mut self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .clear_incoming_reservation(station_id.0, slot_id.0, quantity);
-    }
-
-    /// Adds items to a station slot.
-    #[inline]
-    pub fn slot_add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u32) {
-        self.slot_states
-            .add_items(station_id.0, slot_id.0, quantity);
-    }
-
-    /// Removes items from a station slot.
-    #[inline]
-    pub fn slot_remove_items(
-        &mut self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .remove_items(station_id.0, slot_id.0, quantity);
-    }
-
     /// Returns a reference to the slot state arrays for direct access.
     #[inline]
     pub fn slot_states(&self) -> &SlotStateArrays {
@@ -1415,10 +1462,7 @@ impl StationArrays {
         network_id: DroneNetworkId,
         mode: TransportMode,
     ) -> Vec<StationId> {
-        let available = match mode {
-            TransportMode::Regular => &self.available_regular_drones,
-            TransportMode::Warp => &self.available_warp_drones,
-        };
+        let (available, _) = self.drone_arrays_for_mode(mode);
         self.network_ids
             .iter()
             .enumerate()
@@ -1444,6 +1488,29 @@ impl StationArrays {
             })
             .map(|(i, _)| StationId(i))
             .collect()
+    }
+}
+
+// =============================================================================
+// StationSlotOps Implementation for StationArrays
+// =============================================================================
+
+impl StationSlotOps for StationArrays {
+    type StationId = StationId;
+
+    #[inline]
+    fn station_idx(&self, id: Self::StationId) -> usize {
+        id.0
+    }
+
+    #[inline]
+    fn slot_states(&self) -> &SlotStateArrays {
+        &self.slot_states
+    }
+
+    #[inline]
+    fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
+        &mut self.slot_states
     }
 }
 
@@ -1784,6 +1851,33 @@ impl SegmentStationArrays {
         }
     }
 
+    /// Returns mutable references to (available, in_flight) drone arrays for a mode.
+    #[inline]
+    fn drone_arrays_for_mode_mut(&mut self, mode: TransportMode) -> (&mut Vec<u16>, &mut Vec<u16>) {
+        match mode {
+            TransportMode::Regular => (
+                &mut self.available_regular_drones,
+                &mut self.in_flight_regular_drones,
+            ),
+            TransportMode::Warp => (
+                &mut self.available_warp_drones,
+                &mut self.in_flight_warp_drones,
+            ),
+        }
+    }
+
+    /// Returns references to (available, in_flight) drone arrays for a mode.
+    #[inline]
+    fn drone_arrays_for_mode(&self, mode: TransportMode) -> (&Vec<u16>, &Vec<u16>) {
+        match mode {
+            TransportMode::Regular => (
+                &self.available_regular_drones,
+                &self.in_flight_regular_drones,
+            ),
+            TransportMode::Warp => (&self.available_warp_drones, &self.in_flight_warp_drones),
+        }
+    }
+
     /// Returns the number of available regular drones.
     /// For backwards compatibility, defaults to regular drones.
     #[inline]
@@ -1797,11 +1891,8 @@ impl SegmentStationArrays {
     /// Returns the number of available drones for a specific transport mode.
     #[inline]
     pub fn available_drones_for_mode(&self, id: SegmentLocalStationId, mode: TransportMode) -> u16 {
-        let idx = id.0 as usize;
-        match mode {
-            TransportMode::Regular => self.available_regular_drones.get(idx).copied().unwrap_or(0),
-            TransportMode::Warp => self.available_warp_drones.get(idx).copied().unwrap_or(0),
-        }
+        let (available, _) = self.drone_arrays_for_mode(mode);
+        available.get(id.0 as usize).copied().unwrap_or(0)
     }
 
     /// Dispatches a regular drone (decrements available, increments in-flight).
@@ -1819,16 +1910,7 @@ impl SegmentStationArrays {
         mode: TransportMode,
     ) -> bool {
         let idx = id.0 as usize;
-        let (available, in_flight) = match mode {
-            TransportMode::Regular => (
-                &mut self.available_regular_drones,
-                &mut self.in_flight_regular_drones,
-            ),
-            TransportMode::Warp => (
-                &mut self.available_warp_drones,
-                &mut self.in_flight_warp_drones,
-            ),
-        };
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= available.len() {
             return false;
         }
@@ -1851,16 +1933,7 @@ impl SegmentStationArrays {
     #[inline]
     pub fn return_drone_for_mode(&mut self, id: SegmentLocalStationId, mode: TransportMode) {
         let idx = id.0 as usize;
-        let (available, in_flight) = match mode {
-            TransportMode::Regular => (
-                &mut self.available_regular_drones,
-                &mut self.in_flight_regular_drones,
-            ),
-            TransportMode::Warp => (
-                &mut self.available_warp_drones,
-                &mut self.in_flight_warp_drones,
-            ),
-        };
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= available.len() {
             return;
         }
@@ -1918,89 +1991,6 @@ impl SegmentStationArrays {
     /// Returns a reference to the station config.
     pub fn config(&self, id: SegmentLocalStationId) -> Option<&StationConfig> {
         self.configs.get(id.0 as usize)
-    }
-
-    /// Returns the flat index for direct slot state access, or None if invalid.
-    /// Use this for single bounds check before multiple field accesses.
-    #[inline]
-    pub fn slot_flat_idx(
-        &self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-    ) -> Option<usize> {
-        self.slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0)
-    }
-
-    /// Returns items available to supply for a slot.
-    #[inline]
-    pub fn slot_available_to_supply(
-        &self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-    ) -> Option<u32> {
-        self.slot_states
-            .available_to_supply(station_id.0 as usize, slot_id.0)
-    }
-
-    /// Returns space available to receive for a slot.
-    #[inline]
-    pub fn slot_available_to_receive(
-        &self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        capacity: u32,
-    ) -> Option<u32> {
-        self.slot_states
-            .available_to_receive(station_id.0 as usize, slot_id.0, capacity)
-    }
-
-    /// Returns space needed for a slot.
-    #[inline]
-    pub fn slot_space_needed(
-        &self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        capacity: u32,
-    ) -> Option<u32> {
-        self.slot_states
-            .space_needed(station_id.0 as usize, slot_id.0, capacity)
-    }
-
-    /// Reserves items for an outbound flight.
-    #[inline]
-    pub fn slot_reserve_outgoing(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .reserve_outgoing(station_id.0 as usize, slot_id.0, quantity);
-    }
-
-    /// Reserves space for an inbound flight.
-    #[inline]
-    pub fn slot_reserve_incoming(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .reserve_incoming(station_id.0 as usize, slot_id.0, quantity);
-    }
-
-    /// Clears incoming reservation (after drone delivers).
-    #[inline]
-    pub fn slot_clear_incoming_reservation(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        quantity: u32,
-    ) {
-        self.slot_states
-            .clear_incoming_reservation(station_id.0 as usize, slot_id.0, quantity);
     }
 
     /// Returns a reference to the slot state arrays for direct access.
@@ -2247,5 +2237,28 @@ impl SegmentStationArrays {
             }
         }
         result
+    }
+}
+
+// =============================================================================
+// StationSlotOps Implementation for SegmentStationArrays
+// =============================================================================
+
+impl StationSlotOps for SegmentStationArrays {
+    type StationId = SegmentLocalStationId;
+
+    #[inline]
+    fn station_idx(&self, id: Self::StationId) -> usize {
+        id.0 as usize
+    }
+
+    #[inline]
+    fn slot_states(&self) -> &SlotStateArrays {
+        &self.slot_states
+    }
+
+    #[inline]
+    fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
+        &mut self.slot_states
     }
 }

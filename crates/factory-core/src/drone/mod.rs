@@ -107,7 +107,7 @@ use factory_types::{
     DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, SegmentLocalStationId,
     StationRef, StationSlotId, Ticks, TransportMode,
 };
-use station::StationConfig;
+use station::{StationConfig, StationSlotOps};
 
 pub use cache::{CachedCapacity, SupplierCache};
 pub use flight::{DroneFlightState, FlightArrays, ObservedFlightState};
