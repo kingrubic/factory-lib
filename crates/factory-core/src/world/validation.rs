@@ -129,6 +129,16 @@ impl ThroughputRate {
     }
 }
 
+impl std::fmt::Display for ThroughputRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.per_ticks == 1 {
+            write!(f, "{} items/tick", self.items)
+        } else {
+            write!(f, "{} items/{} ticks", self.items, self.per_ticks)
+        }
+    }
+}
+
 /// Computes the greatest common divisor using Euclidean algorithm.
 pub fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -278,6 +288,148 @@ pub enum ValidationWarning {
     DeadEndOutput { node: NodeId, output_index: usize },
     /// Node has no upstream producers (external input expected).
     ExternalInputRequired { node: NodeId, input_index: usize },
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSourceNodes { cycle_sccs } => {
+                write!(
+                    f,
+                    "segment has no source nodes; {} cycle(s) found",
+                    cycle_sccs.len()
+                )
+            }
+            Self::NoDestNodes { cycle_sccs } => {
+                write!(
+                    f,
+                    "segment has no destination nodes; {} cycle(s) found",
+                    cycle_sccs.len()
+                )
+            }
+            Self::InsufficientInputConnections {
+                factory,
+                required,
+                available,
+            } => {
+                write!(
+                    f,
+                    "factory {:?} has insufficient input connections: required {:?}, available {:?}",
+                    factory, required, available
+                )
+            }
+            Self::InsufficientOutputConnections {
+                factory,
+                products,
+                available,
+            } => {
+                write!(
+                    f,
+                    "factory {:?} has insufficient output connections: products {:?}, available {:?}",
+                    factory, products, available
+                )
+            }
+            Self::BeltSpeedInsufficient {
+                belt,
+                required,
+                capacity,
+            } => {
+                write!(
+                    f,
+                    "belt {:?} speed insufficient: requires {}, capacity {}",
+                    belt, required, capacity
+                )
+            }
+            Self::ProductionDeficit {
+                consumer,
+                item_type,
+                required,
+                available,
+            } => {
+                write!(
+                    f,
+                    "production deficit at {:?}: item {} requires {}, available {}",
+                    consumer, item_type, required, available
+                )
+            }
+            Self::RouterBottleneck {
+                router,
+                input_capacity,
+                output_capacity,
+                required_throughput,
+            } => {
+                write!(
+                    f,
+                    "router {:?} bottleneck: input {}, output {}, required {}",
+                    router, input_capacity, output_capacity, required_throughput
+                )
+            }
+            Self::RouterInputOverflow {
+                router,
+                belt,
+                upstream_rate,
+                belt_capacity,
+            } => {
+                write!(
+                    f,
+                    "router {:?} input overflow on belt {:?}: upstream {}, belt capacity {}",
+                    router, belt, upstream_rate, belt_capacity
+                )
+            }
+            Self::MultipleNetworksInCompiledSegment { network_ids } => {
+                write!(
+                    f,
+                    "compiled segment contains factories on {} different power networks",
+                    network_ids.len()
+                )
+            }
+            Self::ExitFactoryNotReady {
+                factory,
+                missing_inputs,
+            } => {
+                write!(
+                    f,
+                    "exit factory {:?} not ready: {} input type(s) missing",
+                    factory,
+                    missing_inputs.len()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+impl std::fmt::Display for ValidationWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OversizedBelt {
+                belt,
+                used_capacity,
+                total_capacity,
+            } => {
+                write!(
+                    f,
+                    "belt {:?} oversized: using {}, capacity {}",
+                    belt, used_capacity, total_capacity
+                )
+            }
+            Self::DeadEndOutput { node, output_index } => {
+                write!(
+                    f,
+                    "node {:?} output {} has no downstream consumers",
+                    node, output_index
+                )
+            }
+            Self::ExternalInputRequired { node, input_index } => {
+                write!(
+                    f,
+                    "node {:?} input {} has no upstream producers",
+                    node, input_index
+                )
+            }
+        }
+    }
 }
 
 // =============================================================================

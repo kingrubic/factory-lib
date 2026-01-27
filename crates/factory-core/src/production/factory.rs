@@ -400,6 +400,22 @@ pub enum RecipeChangeError {
     NoRecipeToChange,
 }
 
+impl std::fmt::Display for RecipeChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidFactory => write!(f, "invalid factory ID"),
+            Self::AlreadyHasRecipe => {
+                write!(f, "factory already has a recipe, use change_recipe()")
+            }
+            Self::NoRecipeToChange => {
+                write!(f, "factory has no recipe to change, use set_recipe()")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RecipeChangeError {}
+
 /// Parameters for creating new buffers when a recipe needs more slots.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferParams {
