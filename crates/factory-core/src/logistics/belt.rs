@@ -1090,6 +1090,20 @@ impl Belt {
         }
     }
 
+    /// Returns true if items have gaps that need compacting.
+    ///
+    /// A belt needs compaction when items are not fully packed at the front.
+    /// This occurs when any item has a non-zero distance to the next item
+    /// (`next_item_dist > 0`), meaning there's a gap between items.
+    ///
+    /// Used to determine if a belt with an item at front should continue
+    /// running (to compact) or can sleep (already fully compacted).
+    pub fn needs_compaction(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.next_item_dist.is_some_and(|d| d > 0))
+    }
+
     /// Classify belt for batch execution based on state and endpoint availability.
     ///
     /// This is the core classification logic shared by batch and single classification.
@@ -1112,7 +1126,11 @@ impl Belt {
             BeltBasicState::ItemAtFront => {
                 if has_output {
                     BeltBatchClassification::NeedsOutputDrain
+                } else if self.needs_compaction() {
+                    // Items have gaps - continue running to compact them
+                    BeltBatchClassification::CanAdvanceInternal
                 } else {
+                    // Fully compacted with no output - stall
                     BeltBatchClassification::StalledNoOutput
                 }
             }
@@ -3664,5 +3682,131 @@ mod classification_tests {
         assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
         assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 50);
         assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 50);
+    }
+
+    // =========================================================================
+    // Compaction Tests
+    // =========================================================================
+
+    #[test]
+    fn needs_compaction_empty_belt() {
+        let belt = belt_with_slots(10, ITEM_SIZE);
+        assert!(!belt.needs_compaction());
+    }
+
+    #[test]
+    fn needs_compaction_single_item() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // Single item has no next_item_dist (None), so no compaction needed
+        assert!(!belt.needs_compaction());
+    }
+
+    #[test]
+    fn needs_compaction_items_with_gaps() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        // Add first item
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // Advance to create gap
+        belt.advance_without_connections(ITEM_SIZE * 2);
+        // Add second item at back (now there's a gap between them)
+        assert!(belt.add_item(Stack::new(1, 1)));
+
+        // There's a gap between items, so compaction is needed
+        assert!(belt.needs_compaction());
+    }
+
+    #[test]
+    fn needs_compaction_adjacent_items() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        // Add first item
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // Advance by one item slot to make room for another
+        belt.advance_without_connections(ITEM_SIZE);
+        // Add second item immediately behind (adjacent, no gap)
+        assert!(belt.add_item(Stack::new(2, 1))); // Different type so they don't merge
+
+        // Adjacent items have next_item_dist = 0, so no compaction needed
+        assert!(!belt.needs_compaction());
+    }
+
+    #[test]
+    fn classify_item_at_front_with_gaps_continues_running() {
+        // Belt with gaps should classify as CanAdvanceInternal, not StalledNoOutput
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+
+        // Add first item
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // Advance so it reaches front
+        while belt.empty_space_front() > 0 {
+            belt.advance_without_connections(ITEM_SIZE);
+        }
+        assert_eq!(belt.basic_state(), BeltBasicState::ItemAtFront);
+
+        // Add second item with a gap behind the first
+        assert!(belt.add_item(Stack::new(1, 1)));
+
+        // Now we have gaps that need compacting
+        assert!(belt.needs_compaction());
+
+        // With no output but gaps exist, should classify as CanAdvanceInternal
+        let classification = belt.classify(false, false);
+        assert_eq!(classification, BeltBatchClassification::CanAdvanceInternal);
+    }
+
+    #[test]
+    fn classify_item_at_front_fully_compacted_stalls() {
+        // Belt that's fully compacted should stall when no output
+        let mut belt = belt_with_slots(3, ITEM_SIZE);
+
+        // Add single item and advance to front
+        assert!(belt.add_item(Stack::new(1, 1)));
+        while belt.empty_space_front() > 0 {
+            belt.advance_without_connections(ITEM_SIZE);
+        }
+
+        assert_eq!(belt.basic_state(), BeltBasicState::ItemAtFront);
+        assert!(!belt.needs_compaction()); // Single item, no gaps
+
+        // With no output and no gaps, should stall
+        let classification = belt.classify(false, false);
+        assert_eq!(classification, BeltBatchClassification::StalledNoOutput);
+    }
+
+    #[test]
+    fn belt_compacts_items_before_stalling() {
+        // Simulate a belt with gaps that should run until compacted, then stall
+        let mut belt = belt_with_slots(6, ITEM_SIZE);
+
+        // Create a belt like: x _ x _ x _ (items with gaps)
+        // Add first item, advance, add second, advance, add third
+        assert!(belt.add_item(Stack::new(1, 1)));
+        belt.advance_without_connections(ITEM_SIZE * 2); // gap of ITEM_SIZE
+        assert!(belt.add_item(Stack::new(1, 1)));
+        belt.advance_without_connections(ITEM_SIZE * 2); // gap of ITEM_SIZE
+        assert!(belt.add_item(Stack::new(1, 1)));
+
+        // Advance until first item at front
+        while belt.empty_space_front() > 0 {
+            belt.advance_without_connections(ITEM_SIZE);
+        }
+
+        assert_eq!(belt.basic_state(), BeltBasicState::ItemAtFront);
+        assert!(belt.needs_compaction()); // Gaps exist
+
+        // Keep running until fully compacted
+        let mut ticks = 0;
+        while belt.needs_compaction() && ticks < 100 {
+            belt.advance_without_connections(ITEM_SIZE);
+            ticks += 1;
+        }
+
+        // Should be fully compacted now (no gaps between items)
+        assert!(!belt.needs_compaction());
+        // Now should classify as stalled (no output, fully compacted)
+        assert_eq!(
+            belt.classify(false, false),
+            BeltBatchClassification::StalledNoOutput
+        );
     }
 }
