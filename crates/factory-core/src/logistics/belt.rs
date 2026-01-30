@@ -1436,8 +1436,7 @@ impl Belt {
                     // div_ceil consumed the entire item — handle predecessor gap
                     self.empty_space_back = overhang;
                     if let Some(new_last) = self.items.back_mut() {
-                        self.empty_space_back +=
-                            new_last.next_item_dist.take().unwrap_or(0);
+                        self.empty_space_back += new_last.next_item_dist.take().unwrap_or(0);
                     } else {
                         self.empty_space_front = self.length;
                         self.empty_space_back = self.length;
@@ -4087,7 +4086,6 @@ mod classification_tests {
             BeltBatchClassification::StalledNoOutput
         );
     }
-
 }
 
 #[cfg(test)]
@@ -4173,8 +4171,8 @@ mod extend_shrink_tests {
         let mut belt = Belt::with_state(
             ITEM_SIZE * 6,
             ITEM_SIZE,
-            0,              // empty_space_front
-            ITEM_SIZE * 3,  // empty_space_back
+            0,             // empty_space_front
+            ITEM_SIZE * 3, // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
         );
 
@@ -4189,8 +4187,8 @@ mod extend_shrink_tests {
         let mut belt = Belt::with_state(
             ITEM_SIZE * 6,
             ITEM_SIZE,
-            ITEM_SIZE * 3,  // empty_space_front
-            0,              // empty_space_back
+            ITEM_SIZE * 3, // empty_space_front
+            0,             // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
         );
 
@@ -4236,8 +4234,8 @@ mod extend_shrink_tests {
         let mut belt = Belt::with_state(
             ITEM_SIZE * 6,
             ITEM_SIZE,
-            ITEM_SIZE * 2,  // empty_space_front
-            0,              // empty_space_back
+            ITEM_SIZE * 2, // empty_space_front
+            0,             // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
         );
 
@@ -4275,8 +4273,8 @@ mod extend_shrink_tests {
         let mut belt = Belt::with_state(
             ITEM_SIZE * 4,
             ITEM_SIZE,
-            ITEM_SIZE,     // 1 slot front
-            0,             // 0 back
+            ITEM_SIZE, // 1 slot front
+            0,         // 0 back
             vec![
                 (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // first item, gap of ITEM_SIZE
                 (MultiStack::new(2, 1), None, 1),            // second item at back
@@ -4298,8 +4296,8 @@ mod extend_shrink_tests {
         let mut belt = Belt::with_state(
             ITEM_SIZE * 3,
             ITEM_SIZE,
-            0,             // 0 front
-            0,             // 0 back
+            0, // 0 front
+            0, // 0 back
             vec![
                 (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // front item, gap
                 (MultiStack::new(2, 1), None, 1),            // back item

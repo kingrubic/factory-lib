@@ -1020,10 +1020,7 @@ fn shrink_belt_displaces_items() {
         }
     );
     assert_eq!(result.belt_modifications[0].displaced_items.len(), 1);
-    assert_eq!(
-        result.belt_modifications[0].displaced_items[0].item_type,
-        1
-    );
+    assert_eq!(result.belt_modifications[0].displaced_items[0].item_type, 1);
     assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 3);
 }
 
@@ -1045,8 +1042,5 @@ fn shrink_exceeds_length_errors() {
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 2);
     let err = mutation.commit().unwrap_err();
-    assert!(matches!(
-        err,
-        MutationError::ShrinkExceedsBeltLength { .. }
-    ));
+    assert!(matches!(err, MutationError::ShrinkExceedsBeltLength { .. }));
 }

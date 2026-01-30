@@ -225,11 +225,7 @@ impl GraphEdge {
     /// Creates an edge with only the sink connected (dangling source).
     ///
     /// Items have nowhere to come from but can exit at the front.
-    pub fn dangling_to_sink(
-        belt: BeltId,
-        to: GraphConnectionHandle,
-        to_buffer: BufferRef,
-    ) -> Self {
+    pub fn dangling_to_sink(belt: BeltId, to: GraphConnectionHandle, to_buffer: BufferRef) -> Self {
         Self {
             belt,
             from: None,

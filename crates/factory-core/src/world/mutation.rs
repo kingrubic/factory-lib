@@ -970,11 +970,8 @@ impl<'a> SegmentMutation<'a> {
     ///
     /// The specified end must be dangling (not connected to a node).
     pub fn extend_belt(&mut self, belt: BeltId, end: BeltEnd, amount: u32) -> &mut Self {
-        self.pending.push(PendingOperation::ExtendBelt {
-            belt,
-            end,
-            amount,
-        });
+        self.pending
+            .push(PendingOperation::ExtendBelt { belt, end, amount });
         self
     }
 
@@ -983,11 +980,8 @@ impl<'a> SegmentMutation<'a> {
     /// The amount must be less than the belt's current length.
     /// Returns displaced items in the commit result.
     pub fn shrink_belt(&mut self, belt: BeltId, end: BeltEnd, amount: u32) -> &mut Self {
-        self.pending.push(PendingOperation::ShrinkBelt {
-            belt,
-            end,
-            amount,
-        });
+        self.pending
+            .push(PendingOperation::ShrinkBelt { belt, end, amount });
         self
     }
 
@@ -1267,10 +1261,8 @@ impl<'a> SegmentMutation<'a> {
             let belt_id = segment.add_belt(belt);
 
             // Resolve each endpoint
-            let from_resolved =
-                resolve_belt_endpoint(segment, &spec.from, &result, false)?;
-            let to_resolved =
-                resolve_belt_endpoint(segment, &spec.to, &result, true)?;
+            let from_resolved = resolve_belt_endpoint(segment, &spec.from, &result, false)?;
+            let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true)?;
 
             let graph_edge = match (from_resolved, to_resolved) {
                 (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => {

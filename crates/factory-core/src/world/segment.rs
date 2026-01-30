@@ -2527,11 +2527,7 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Router(RouterId::new(1, 0));
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(
-                from_node,
-                GraphConnectionKind::RouterPriorityOutput,
-                0,
-            ),
+            GraphConnectionHandle::new(from_node, GraphConnectionKind::RouterPriorityOutput, 0),
             GraphConnectionHandle::new(to_node, GraphConnectionKind::RouterPriorityInput, 0),
             BufferRef::Buffer(from_id),
             BufferRef::Buffer(to_id),
@@ -2630,8 +2626,14 @@ mod buffer_endpoint_tests {
         let mut storages: Vec<Storage> = vec![];
         let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
 
-        assert!(endpoints.input.is_none(), "disconnected source should be None");
-        assert!(endpoints.output.is_none(), "disconnected sink should be None");
+        assert!(
+            endpoints.input.is_none(),
+            "disconnected source should be None"
+        );
+        assert!(
+            endpoints.output.is_none(),
+            "disconnected sink should be None"
+        );
     }
 
     #[test]
