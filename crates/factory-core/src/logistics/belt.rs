@@ -269,7 +269,6 @@ pub struct BeltItemPosition {
 pub struct Belt {
     length: u32,
     speed: u32,
-    // Consider moving from VecDeque to YCQueue
     items: VecDeque<BeltItem>,
     // how many empty spaces in the queue until we hit a stack
     empty_space_front: u32,

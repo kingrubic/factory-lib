@@ -85,33 +85,31 @@
 //! let mut factory_arrays = FactoryArrays::new();
 //!
 //! // Create a smelter: 1 ore → 1 ingot, 100 ticks per cycle
-//! let config = FactoryConfig {
-//!     input_requirements: vec![ItemBatch { item_type: 1, quantity: 1 }],  // 1 ore
-//!     output_products: vec![ItemBatch { item_type: 2, quantity: 1 }],     // 1 ingot
-//!     energy_per_tick: 0,  // Unpowered
-//!     power_node_id: None,
-//! };
+//! let config = FactoryConfig::with_recipe(
+//!     vec![ItemBatch { item_type: 1, quantity: 1 }],  // 1 ore
+//!     vec![ItemBatch { item_type: 2, quantity: 1 }],  // 1 ingot
+//! );
 //!
-//! let factory_id = factory_arrays.add(config, 100);
+//! let factory_id = factory_arrays.add_from_config(config, 100);
 //! ```
 //!
 //! ## Creating a Powered Factory
 //!
 //! ```ignore
 //! use factory_core::production::{FactoryArrays, FactoryConfig};
-//! use factory_types::{ItemBatch, PowerNetworkId};
+//! use factory_types::{ItemBatch, PowerNetworkId, PowerRole};
 //!
 //! let mut factory_arrays = FactoryArrays::new();
 //!
 //! // Create a powered constructor: 2 iron → 1 frame, 40 ticks, 4 MW
-//! let config = FactoryConfig {
-//!     input_requirements: vec![ItemBatch { item_type: 1, quantity: 2 }],
-//!     output_products: vec![ItemBatch { item_type: 3, quantity: 1 }],
-//!     energy_per_tick: 4_000_000,  // 4 MW (4 million Joules per tick)
-//!     network_id: Some(PowerNetworkId::new(0, 0)),
-//! };
+//! let config = FactoryConfig::with_recipe_and_power(
+//!     vec![ItemBatch { item_type: 1, quantity: 2 }],
+//!     vec![ItemBatch { item_type: 3, quantity: 1 }],
+//!     PowerRole::Consumer { watts: 4_000_000 },
+//!     Some(PowerNetworkId::new(0, 0)),
+//! );
 //!
-//! let factory_id = factory_arrays.add(config, 40);
+//! let factory_id = factory_arrays.add_from_config(config, 40);
 //! ```
 //!
 //! ## Multi-Input/Output Factory
@@ -123,19 +121,17 @@
 //! let mut factory_arrays = FactoryArrays::new();
 //!
 //! // Assembler: 2 iron plate + 1 copper wire → 1 circuit
-//! let config = FactoryConfig {
-//!     input_requirements: vec![
+//! let config = FactoryConfig::with_recipe(
+//!     vec![
 //!         ItemBatch { item_type: 1, quantity: 2 },  // Iron plate
 //!         ItemBatch { item_type: 2, quantity: 1 },  // Copper wire
 //!     ],
-//!     output_products: vec![
+//!     vec![
 //!         ItemBatch { item_type: 3, quantity: 1 },  // Circuit
 //!     ],
-//!     energy_per_tick: 0,
-//!     power_node_id: None,
-//! };
+//! );
 //!
-//! let factory_id = factory_arrays.add(config, 60);
+//! let factory_id = factory_arrays.add_from_config(config, 60);
 //! ```
 //!
 //! ## Adding Input/Output Connections
@@ -1440,13 +1436,10 @@ impl FactoryArrays {
     /// let mut factory_arrays = FactoryArrays::new();
     /// let mut buffers = ConnectionBufferArrays::new();
     ///
-    /// let config = FactoryConfig {
-    ///     input_requirements: vec![ItemBatch { item_type: 1, quantity: 2 }],
-    ///     output_products: vec![ItemBatch { item_type: 2, quantity: 3 }],
-    ///     energy_per_tick: 0,
-    ///     power_node_id: None,
-    ///     power_output_per_tick: None,
-    /// };
+    /// let config = FactoryConfig::with_recipe(
+    ///     vec![ItemBatch { item_type: 1, quantity: 2 }],
+    ///     vec![ItemBatch { item_type: 2, quantity: 3 }],
+    /// );
     /// let id = factory_arrays.add_from_config(config, 10);
     ///
     /// // Allocate connection buffers and set IDs
