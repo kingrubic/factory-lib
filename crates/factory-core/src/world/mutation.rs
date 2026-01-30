@@ -161,6 +161,41 @@ pub struct PendingEdgeSpec {
 }
 
 // =============================================================================
+// Dangling Belt Types
+// =============================================================================
+
+/// Reference to a belt endpoint, which may be connected or dangling.
+#[derive(Debug, Clone, Copy)]
+pub enum BeltEndpointRef {
+    /// Connected to a node at a specific port index.
+    Connected { node: NodeRef, index: usize },
+    /// Unconnected endpoint.
+    Dangling,
+}
+
+/// Spec for creating a belt with optional endpoints.
+#[derive(Debug, Clone)]
+pub struct DanglingBeltSpec {
+    /// Source endpoint (where items enter the belt).
+    pub from: BeltEndpointRef,
+    /// Destination endpoint (where items leave the belt).
+    pub to: BeltEndpointRef,
+    /// Belt length in distance units.
+    pub belt_length: u32,
+    /// Belt speed (distance units per tick).
+    pub belt_speed: u32,
+}
+
+/// Which end of a belt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeltEnd {
+    /// The front (sink/output) end of the belt.
+    Front,
+    /// The back (source/input) end of the belt.
+    Back,
+}
+
+// =============================================================================
 // Mutation Errors
 // =============================================================================
 
@@ -189,6 +224,14 @@ pub enum MutationError {
     DanglingEdge { belt: BeltId },
     /// Cannot remove node with active connections (use cascade removal).
     NodeHasConnections { node: NodeRef },
+    /// Cannot extend a belt end that is connected to a node.
+    CannotExtendConnectedEnd { belt: BeltId, end: BeltEnd },
+    /// Shrink amount exceeds belt length.
+    ShrinkExceedsBeltLength {
+        belt: BeltId,
+        amount: u32,
+        length: u32,
+    },
 }
 
 impl std::fmt::Display for MutationError {
@@ -219,6 +262,24 @@ impl std::fmt::Display for MutationError {
             }
             Self::NodeHasConnections { node } => {
                 write!(f, "Cannot remove {:?}: has active connections", node)
+            }
+            Self::CannotExtendConnectedEnd { belt, end } => {
+                write!(
+                    f,
+                    "Cannot extend {:?} end of belt {:?}: end is connected",
+                    end, belt
+                )
+            }
+            Self::ShrinkExceedsBeltLength {
+                belt,
+                amount,
+                length,
+            } => {
+                write!(
+                    f,
+                    "Cannot shrink belt {:?} by {} when length is {}",
+                    belt, amount, length
+                )
             }
         }
     }
@@ -303,6 +364,30 @@ pub enum RecipeChangeInfo {
 }
 
 // =============================================================================
+// Belt Modification Result
+// =============================================================================
+
+/// The operation performed on a belt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeltModificationOp {
+    /// Belt was extended.
+    Extended { end: BeltEnd, amount: u32 },
+    /// Belt was shrunk.
+    Shrunk { end: BeltEnd, amount: u32 },
+}
+
+/// Information about a belt modification that was applied.
+#[derive(Debug, Clone)]
+pub struct BeltModificationInfo {
+    /// The belt that was modified.
+    pub belt: BeltId,
+    /// The operation that was applied.
+    pub operation: BeltModificationOp,
+    /// Items displaced by the operation (empty for extend operations).
+    pub displaced_items: Vec<MultiStack>,
+}
+
+// =============================================================================
 // Commit Result
 // =============================================================================
 
@@ -328,6 +413,8 @@ pub struct CommitResult {
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
     /// Recipe changes applied during this mutation.
     pub recipe_changes: Vec<RecipeChangeInfo>,
+    /// Belt modifications applied during this mutation.
+    pub belt_modifications: Vec<BeltModificationInfo>,
 }
 
 impl CommitResult {
@@ -639,6 +726,23 @@ pub(crate) enum PendingOperation {
         recipe: Recipe,
         ticks_per_cycle: Ticks,
     },
+    /// Add a belt with optional endpoints (supports dangling).
+    AddDanglingBelt {
+        pending_id: PendingBeltId,
+        spec: DanglingBeltSpec,
+    },
+    /// Extend a belt from the specified end.
+    ExtendBelt {
+        belt: BeltId,
+        end: BeltEnd,
+        amount: u32,
+    },
+    /// Shrink a belt from the specified end.
+    ShrinkBelt {
+        belt: BeltId,
+        end: BeltEnd,
+        amount: u32,
+    },
 }
 
 // =============================================================================
@@ -845,6 +949,49 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
+    // Dangling Belt / Extend / Shrink
+    // =========================================================================
+
+    /// Queues a belt with optional endpoints to be added.
+    ///
+    /// Each endpoint can be `Connected` to a node or `Dangling` (unconnected).
+    /// Returns a pending belt ID.
+    pub fn add_dangling_belt(&mut self, spec: DanglingBeltSpec) -> PendingBeltId {
+        let id = PendingBeltId(self.pending_belt_count);
+        self.pending_belt_count += 1;
+        self.pending.push(PendingOperation::AddDanglingBelt {
+            pending_id: id,
+            spec,
+        });
+        id
+    }
+
+    /// Queues a belt extension from the specified end.
+    ///
+    /// The specified end must be dangling (not connected to a node).
+    pub fn extend_belt(&mut self, belt: BeltId, end: BeltEnd, amount: u32) -> &mut Self {
+        self.pending.push(PendingOperation::ExtendBelt {
+            belt,
+            end,
+            amount,
+        });
+        self
+    }
+
+    /// Queues a belt shrink from the specified end.
+    ///
+    /// The amount must be less than the belt's current length.
+    /// Returns displaced items in the commit result.
+    pub fn shrink_belt(&mut self, belt: BeltId, end: BeltEnd, amount: u32) -> &mut Self {
+        self.pending.push(PendingOperation::ShrinkBelt {
+            belt,
+            end,
+            amount,
+        });
+        self
+    }
+
+    // =========================================================================
     // Commit / Discard
     // =========================================================================
 
@@ -885,10 +1032,12 @@ impl<'a> SegmentMutation<'a> {
         let mut factory_adds = Vec::new();
         let mut storage_adds = Vec::new();
         let mut edge_adds = Vec::new();
+        let mut dangling_belt_adds = Vec::new();
         let mut router_adds = Vec::new();
         let mut removals = Vec::new();
         let mut reconnects = Vec::new();
         let mut recipe_ops = Vec::new();
+        let mut belt_modifications = Vec::new();
 
         for op in pending {
             match op {
@@ -939,6 +1088,15 @@ impl<'a> SegmentMutation<'a> {
                     ticks_per_cycle,
                 } => {
                     recipe_ops.push(RecipeOp::Change(id, recipe, ticks_per_cycle));
+                }
+                PendingOperation::AddDanglingBelt { pending_id, spec } => {
+                    dangling_belt_adds.push((pending_id, spec));
+                }
+                PendingOperation::ExtendBelt { belt, end, amount } => {
+                    belt_modifications.push((belt, end, amount, true)); // true = extend
+                }
+                PendingOperation::ShrinkBelt { belt, end, amount } => {
+                    belt_modifications.push((belt, end, amount, false)); // false = shrink
                 }
             }
         }
@@ -1103,6 +1261,34 @@ impl<'a> SegmentMutation<'a> {
             result.belt_id_map.insert(pending_id, belt_id);
         }
 
+        // Step 3b: Add dangling belts
+        for (pending_id, spec) in dangling_belt_adds {
+            let belt = Belt::new(spec.belt_length, spec.belt_speed);
+            let belt_id = segment.add_belt(belt);
+
+            // Resolve each endpoint
+            let from_resolved =
+                resolve_belt_endpoint(segment, &spec.from, &result, false)?;
+            let to_resolved =
+                resolve_belt_endpoint(segment, &spec.to, &result, true)?;
+
+            let graph_edge = match (from_resolved, to_resolved) {
+                (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => {
+                    GraphEdge::new(belt_id, from_handle, to_handle, from_buf, to_buf)
+                }
+                (Some((from_handle, from_buf)), None) => {
+                    GraphEdge::dangling_from_source(belt_id, from_handle, from_buf)
+                }
+                (None, Some((to_handle, to_buf))) => {
+                    GraphEdge::dangling_to_sink(belt_id, to_handle, to_buf)
+                }
+                (None, None) => GraphEdge::disconnected(belt_id),
+            };
+
+            segment.add_graph_edge(graph_edge);
+            result.belt_id_map.insert(pending_id, belt_id);
+        }
+
         // Step 4: Add routers
         for (pending_id, spec) in router_adds {
             // Create buffer-model router with connection counts
@@ -1223,6 +1409,71 @@ impl<'a> SegmentMutation<'a> {
                         });
                     }
                 }
+            }
+        }
+
+        // Step 6: Apply belt modifications (extend/shrink)
+        for (belt_id, end, amount, is_extend) in belt_modifications {
+            // Validate belt exists
+            if segment.belts().get(belt_id.idx()).is_none() {
+                return Err(MutationError::BeltNotFound(belt_id));
+            }
+
+            if is_extend {
+                // Validate the end is dangling (read-only check first)
+                if let Some(&edge_idx) = segment.belt_to_graph_edge.get(&belt_id) {
+                    let edge: &GraphEdge = &segment.graph_edges[edge_idx];
+                    match end {
+                        BeltEnd::Back => {
+                            if edge.has_source() {
+                                return Err(MutationError::CannotExtendConnectedEnd {
+                                    belt: belt_id,
+                                    end,
+                                });
+                            }
+                        }
+                        BeltEnd::Front => {
+                            if edge.has_sink() {
+                                return Err(MutationError::CannotExtendConnectedEnd {
+                                    belt: belt_id,
+                                    end,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Apply the extension
+                let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
+                match end {
+                    BeltEnd::Back => belt_obj.extend_back(amount),
+                    BeltEnd::Front => belt_obj.extend_front(amount),
+                }
+                result.belt_modifications.push(BeltModificationInfo {
+                    belt: belt_id,
+                    operation: BeltModificationOp::Extended { end, amount },
+                    displaced_items: vec![],
+                });
+            } else {
+                // Shrink - validate length first
+                let belt_length = segment.belts()[belt_id.idx()].length();
+                if amount >= belt_length {
+                    return Err(MutationError::ShrinkExceedsBeltLength {
+                        belt: belt_id,
+                        amount,
+                        length: belt_length,
+                    });
+                }
+                let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
+                let displaced = match end {
+                    BeltEnd::Back => belt_obj.shrink_from_back(amount),
+                    BeltEnd::Front => belt_obj.shrink_from_front(amount),
+                };
+                result.belt_modifications.push(BeltModificationInfo {
+                    belt: belt_id,
+                    operation: BeltModificationOp::Shrunk { end, amount },
+                    displaced_items: displaced,
+                });
             }
         }
 
@@ -1417,6 +1668,78 @@ fn resolve_node_ref(
                 edge_index: 0,
                 endpoint: node_ref,
             }),
+    }
+}
+
+/// Resolves a `BeltEndpointRef` to a graph connection handle and buffer ref.
+///
+/// Returns `Ok(None)` for dangling endpoints, `Ok(Some(...))` for connected ones.
+/// `is_sink` indicates whether this is the destination (input) side of the belt.
+fn resolve_belt_endpoint(
+    segment: &mut Segment,
+    endpoint: &BeltEndpointRef,
+    result: &CommitResult,
+    is_sink: bool,
+) -> Result<Option<(GraphConnectionHandle, BufferRef)>, MutationError> {
+    let &BeltEndpointRef::Connected { node, index } = endpoint else {
+        return Ok(None);
+    };
+
+    let node_id = resolve_node_ref(segment, node, result)?;
+    let graph_node: GraphNode = node_id.into();
+
+    if is_sink {
+        // Destination (input) side
+        let buffer = match node_id {
+            NodeId::Storage(id) => BufferRef::Storage(id),
+            NodeId::Factory(fid) => {
+                let input_ids = segment.factory_arrays().input_buffer_ids(fid);
+                let id = input_ids
+                    .get(index)
+                    .copied()
+                    .expect("factory input buffer at index should exist");
+                BufferRef::Buffer(id)
+            }
+            NodeId::StationSlot(_, _) => {
+                let id = segment
+                    .connection_buffers_mut()
+                    .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
+                BufferRef::Buffer(id)
+            }
+            NodeId::Router(_) => {
+                let id = segment.connection_buffers_mut().allocate_input_stack();
+                BufferRef::Buffer(id)
+            }
+        };
+        let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
+        Ok(Some((handle, buffer)))
+    } else {
+        // Source (output) side
+        let buffer = match node_id {
+            NodeId::Storage(id) => BufferRef::Storage(id),
+            NodeId::Factory(fid) => {
+                let output_ids = segment.factory_arrays().output_buffer_ids(fid);
+                let id = output_ids
+                    .get(index)
+                    .copied()
+                    .expect("factory output buffer at index should exist");
+                BufferRef::Buffer(id)
+            }
+            NodeId::StationSlot(_, _) => {
+                let id = segment.connection_buffers_mut().allocate_output_item(
+                    DEFAULT_BUFFER_LIMIT,
+                    DEFAULT_OUTPUT_STACK_SIZE,
+                    None,
+                );
+                BufferRef::Buffer(id)
+            }
+            NodeId::Router(_) => {
+                let id = segment.connection_buffers_mut().allocate_output_stack();
+                BufferRef::Buffer(id)
+            }
+        };
+        let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
+        Ok(Some((handle, buffer)))
     }
 }
 

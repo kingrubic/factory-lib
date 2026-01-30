@@ -1282,6 +1282,229 @@ impl Belt {
     }
 
     // ========================================================================
+    // Extend / Shrink
+    // ========================================================================
+
+    /// Extends the belt from the back (source end), adding empty space.
+    pub fn extend_back(&mut self, amount: u32) {
+        self.length += amount;
+        if self.items.is_empty() {
+            // Empty belt invariant: both equal length
+            self.empty_space_front = self.length;
+            self.empty_space_back = self.length;
+        } else {
+            self.empty_space_back += amount;
+        }
+    }
+
+    /// Extends the belt from the front (sink end), adding empty space.
+    pub fn extend_front(&mut self, amount: u32) {
+        self.length += amount;
+        if self.items.is_empty() {
+            self.empty_space_front = self.length;
+            self.empty_space_back = self.length;
+        } else {
+            self.empty_space_front += amount;
+        }
+    }
+
+    /// Shrinks the belt from the back (source end), displacing items that no longer fit.
+    ///
+    /// Any partial cut into an item removes the whole item.
+    /// Returns displaced items as `MultiStack`s.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `amount >= self.length` (would produce a zero-length belt).
+    pub fn shrink_from_back(&mut self, amount: u32) -> Vec<MultiStack> {
+        assert!(
+            amount < self.length,
+            "Cannot shrink belt by {} when length is {}",
+            amount,
+            self.length
+        );
+        self.length -= amount;
+
+        if amount <= self.empty_space_back {
+            self.empty_space_back -= amount;
+            return vec![];
+        }
+
+        let mut remaining = amount - self.empty_space_back;
+        self.empty_space_back = 0;
+        let mut displaced = Vec::new();
+
+        // Remove items from the back until we've consumed enough space
+        while remaining > 0 {
+            let Some(item) = self.items.pop_back() else {
+                // Belt is now empty
+                self.empty_space_front = self.length;
+                self.empty_space_back = self.length;
+                break;
+            };
+
+            let item_total_space = item.stack.multiplicity * ITEM_SIZE;
+
+            if remaining >= item_total_space {
+                // Remove entire item
+                remaining -= item_total_space;
+                displaced.push(item.stack);
+
+                // Also consume the gap (next_item_dist) of the item that was before this one
+                // The removed item's next_item_dist pointed forward, but since we're removing
+                // from back, we need to update the new last item's next_item_dist
+                if let Some(new_last) = self.items.back_mut() {
+                    if let Some(gap) = new_last.next_item_dist {
+                        if remaining >= gap {
+                            remaining -= gap;
+                            new_last.next_item_dist = None;
+                        } else {
+                            new_last.next_item_dist = Some(gap - remaining);
+                            remaining = 0;
+                        }
+                    }
+                } else {
+                    // No more items
+                    self.empty_space_front = self.length;
+                    self.empty_space_back = self.length;
+                    remaining = 0;
+                }
+            } else {
+                // Partial cut: remove enough stacks to cover remaining space
+                let stacks_to_remove = remaining.div_ceil(ITEM_SIZE);
+                let space_removed = stacks_to_remove * ITEM_SIZE;
+                let overhang = space_removed - remaining;
+
+                displaced.push(MultiStack::with_multiplicity(
+                    item.stack.item_type,
+                    item.stack.item_count,
+                    stacks_to_remove,
+                ));
+
+                let remaining_multiplicity = item.stack.multiplicity - stacks_to_remove;
+                if remaining_multiplicity > 0 {
+                    // Put back the surviving portion with no next_item_dist (it's now last)
+                    self.items.push_back(BeltItem {
+                        stack: MultiStack::with_multiplicity(
+                            item.stack.item_type,
+                            item.stack.item_count,
+                            remaining_multiplicity,
+                        ),
+                        next_item_dist: None,
+                        group_size: item.group_size.min(remaining_multiplicity),
+                    });
+                }
+
+                self.empty_space_back = overhang;
+                remaining = 0;
+            }
+        }
+
+        // If we consumed items but still have items left, the new last item
+        // should have next_item_dist = None and we need to set empty_space_back
+        if remaining == 0 && !self.items.is_empty() {
+            // Ensure last item has no next_item_dist
+            if let Some(last) = self.items.back_mut()
+                && last.next_item_dist.is_some()
+            {
+                // The remaining gap after consuming becomes empty_space_back
+                self.empty_space_back += last.next_item_dist.take().unwrap();
+            }
+        }
+
+        displaced
+    }
+
+    /// Shrinks the belt from the front (sink end), displacing items that no longer fit.
+    ///
+    /// Any partial cut into an item removes the whole item.
+    /// Returns displaced items as `MultiStack`s.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `amount >= self.length` (would produce a zero-length belt).
+    pub fn shrink_from_front(&mut self, amount: u32) -> Vec<MultiStack> {
+        assert!(
+            amount < self.length,
+            "Cannot shrink belt by {} when length is {}",
+            amount,
+            self.length
+        );
+        self.length -= amount;
+
+        if amount <= self.empty_space_front {
+            self.empty_space_front -= amount;
+            return vec![];
+        }
+
+        let mut remaining = amount - self.empty_space_front;
+        self.empty_space_front = 0;
+        let mut displaced = Vec::new();
+
+        // Remove items from the front until we've consumed enough space
+        while remaining > 0 {
+            let Some(item) = self.items.pop_front() else {
+                self.empty_space_front = self.length;
+                self.empty_space_back = self.length;
+                break;
+            };
+
+            let item_total_space = item.stack.multiplicity * ITEM_SIZE;
+
+            if remaining >= item_total_space {
+                // Remove entire item
+                remaining -= item_total_space;
+                displaced.push(item.stack);
+
+                // Also consume the gap after this item
+                if let Some(gap) = item.next_item_dist {
+                    if remaining >= gap {
+                        remaining -= gap;
+                    } else {
+                        self.empty_space_front = gap - remaining;
+                        remaining = 0;
+                    }
+                } else {
+                    // This was the last item
+                    self.empty_space_front = self.length;
+                    self.empty_space_back = self.length;
+                    remaining = 0;
+                }
+            } else {
+                // Partial cut: remove enough stacks to cover remaining space
+                let stacks_to_remove = remaining.div_ceil(ITEM_SIZE);
+                let space_removed = stacks_to_remove * ITEM_SIZE;
+                let overhang = space_removed - remaining;
+
+                displaced.push(MultiStack::with_multiplicity(
+                    item.stack.item_type,
+                    item.stack.item_count,
+                    stacks_to_remove,
+                ));
+
+                let remaining_multiplicity = item.stack.multiplicity - stacks_to_remove;
+                if remaining_multiplicity > 0 {
+                    // Put back the surviving portion
+                    self.items.push_front(BeltItem {
+                        stack: MultiStack::with_multiplicity(
+                            item.stack.item_type,
+                            item.stack.item_count,
+                            remaining_multiplicity,
+                        ),
+                        next_item_dist: item.next_item_dist,
+                        group_size: item.group_size.min(remaining_multiplicity),
+                    });
+                }
+
+                self.empty_space_front = overhang;
+                remaining = 0;
+            }
+        }
+
+        displaced
+    }
+
+    // ========================================================================
     // Display
     // ========================================================================
 
@@ -3808,5 +4031,289 @@ mod classification_tests {
             belt.classify(false, false),
             BeltBatchClassification::StalledNoOutput
         );
+    }
+
+}
+
+#[cfg(test)]
+mod extend_shrink_tests {
+    use super::*;
+
+    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
+        Belt::new(slots * ITEM_SIZE, speed)
+    }
+
+    fn run_distance(belt: &mut Belt, distance: u32) {
+        let ticks = if distance == 0 {
+            0
+        } else {
+            Ticks::from(distance.div_ceil(belt.speed()))
+        };
+        if ticks > 0 {
+            belt.run_with_endpoints(ticks, BeltEndpoints::disconnected());
+        }
+    }
+
+    // =========================================================================
+    // Extend / Shrink Tests
+    // =========================================================================
+
+    #[test]
+    fn extend_back_increases_length_and_empty_space() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        assert_eq!(belt.length(), ITEM_SIZE * 4);
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 4);
+
+        belt.extend_back(ITEM_SIZE * 2);
+        assert_eq!(belt.length(), ITEM_SIZE * 6);
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 6);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 6); // empty belt: both equal length
+    }
+
+    #[test]
+    fn extend_front_increases_length_and_empty_space() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        belt.extend_front(ITEM_SIZE * 2);
+        assert_eq!(belt.length(), ITEM_SIZE * 6);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 6);
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 6);
+    }
+
+    #[test]
+    fn extend_back_with_items() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // Item at back: empty_space_front=3*ITEM_SIZE, empty_space_back=0
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 3);
+        assert_eq!(belt.empty_space_back(), 0);
+
+        belt.extend_back(ITEM_SIZE * 2);
+        assert_eq!(belt.length(), ITEM_SIZE * 6);
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 2);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 3); // unchanged
+    }
+
+    #[test]
+    fn extend_front_with_items() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // Move item to front
+        run_distance(&mut belt, ITEM_SIZE * 3);
+        assert_eq!(belt.empty_space_front(), 0);
+
+        belt.extend_front(ITEM_SIZE * 2);
+        assert_eq!(belt.length(), ITEM_SIZE * 6);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 2);
+    }
+
+    #[test]
+    fn shrink_back_only_empty_space() {
+        let mut belt = belt_with_slots(6, ITEM_SIZE);
+        assert!(belt.add_item(Stack::new(1, 1)));
+        // empty_space_back = 0 initially after add, but belt is 6 slots with 1 item at back
+        // Actually: add_item puts item at back, so empty_space_front=5*ITEM_SIZE, empty_space_back=0
+
+        // Let's use a belt with items at front and space at back
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 6,
+            ITEM_SIZE,
+            0,              // empty_space_front
+            ITEM_SIZE * 3,  // empty_space_back
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 3)],
+        );
+
+        let displaced = belt.shrink_from_back(ITEM_SIZE * 2);
+        assert!(displaced.is_empty());
+        assert_eq!(belt.length(), ITEM_SIZE * 4);
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE);
+    }
+
+    #[test]
+    fn shrink_front_only_empty_space() {
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 6,
+            ITEM_SIZE,
+            ITEM_SIZE * 3,  // empty_space_front
+            0,              // empty_space_back
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 3)],
+        );
+
+        let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
+        assert!(displaced.is_empty());
+        assert_eq!(belt.length(), ITEM_SIZE * 4);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE);
+    }
+
+    #[test]
+    fn shrink_back_displaces_single_item() {
+        // Belt: [_ _ _ x] (1 item at back, 3 slots empty in front)
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        assert!(belt.add_item(Stack::new(1, 1)));
+
+        let displaced = belt.shrink_from_back(ITEM_SIZE);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].item_type, 1);
+        assert_eq!(displaced[0].multiplicity, 1);
+        assert_eq!(belt.length(), ITEM_SIZE * 3);
+        assert!(belt.is_empty());
+    }
+
+    #[test]
+    fn shrink_front_displaces_single_item() {
+        // Belt: [x _ _ _] (1 item at front)
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        assert!(belt.add_item(Stack::new(1, 1)));
+        run_distance(&mut belt, ITEM_SIZE * 3);
+        assert_eq!(belt.empty_space_front(), 0);
+
+        let displaced = belt.shrink_from_front(ITEM_SIZE);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].item_type, 1);
+        assert_eq!(displaced[0].multiplicity, 1);
+        assert_eq!(belt.length(), ITEM_SIZE * 3);
+        assert!(belt.is_empty());
+    }
+
+    #[test]
+    fn shrink_back_fractional_into_multistack() {
+        // Belt: [_ _ x x x x] (4-multiplicity item, 2 slots empty at front)
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 6,
+            ITEM_SIZE,
+            ITEM_SIZE * 2,  // empty_space_front
+            0,              // empty_space_back
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 4)],
+        );
+
+        // Shrink by 64 (half an item slot) - should displace 1 item
+        let displaced = belt.shrink_from_back(ITEM_SIZE / 2);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].multiplicity, 1);
+        assert_eq!(belt.length(), ITEM_SIZE * 6 - ITEM_SIZE / 2);
+        assert_eq!(belt.item_count(), 3); // 3 stacks remain (was 4, removed 1)
+        // 3 items remain, overhang = ITEM_SIZE - ITEM_SIZE/2 = ITEM_SIZE/2
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE / 2);
+    }
+
+    #[test]
+    fn shrink_back_exactly_one_item_size() {
+        // Belt: [_ _ x x] (2-multiplicity item)
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 4,
+            ITEM_SIZE,
+            ITEM_SIZE * 2,
+            0,
+            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 2)],
+        );
+
+        let displaced = belt.shrink_from_back(ITEM_SIZE);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].multiplicity, 1);
+        assert_eq!(belt.length(), ITEM_SIZE * 3);
+        assert_eq!(belt.empty_space_back(), 0);
+    }
+
+    #[test]
+    fn shrink_back_through_multiple_items() {
+        // Belt: [_ x _ x] (2 items with gap between them)
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 4,
+            ITEM_SIZE,
+            ITEM_SIZE,     // 1 slot front
+            0,             // 0 back
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // first item, gap of ITEM_SIZE
+                (MultiStack::new(2, 1), None, 1),            // second item at back
+            ],
+        );
+
+        // Shrink by 2*ITEM_SIZE: removes back item + gap
+        let displaced = belt.shrink_from_back(ITEM_SIZE * 2);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].item_type, 2);
+        assert_eq!(belt.length(), ITEM_SIZE * 2);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE);
+        assert_eq!(belt.empty_space_back(), 0);
+    }
+
+    #[test]
+    fn shrink_front_through_gap() {
+        // Belt: [x _ x] (2 items with gap)
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 3,
+            ITEM_SIZE,
+            0,             // 0 front
+            0,             // 0 back
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // front item, gap
+                (MultiStack::new(2, 1), None, 1),            // back item
+            ],
+        );
+
+        // Shrink by 2*ITEM_SIZE from front: removes front item + gap
+        let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].item_type, 1);
+        assert_eq!(belt.length(), ITEM_SIZE);
+        assert_eq!(belt.empty_space_front(), 0);
+        assert_eq!(belt.empty_space_back(), 0);
+    }
+
+    #[test]
+    fn shrink_front_partial_gap_becomes_empty_space() {
+        // Belt: [x _ _ x] (2 items with 2-slot gap)
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 4,
+            ITEM_SIZE,
+            0,
+            0,
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2), 1),
+                (MultiStack::new(2, 1), None, 1),
+            ],
+        );
+
+        // Shrink by ITEM_SIZE + ITEM_SIZE/2: removes front item + half the gap
+        let displaced = belt.shrink_from_front(ITEM_SIZE + ITEM_SIZE / 2);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].item_type, 1);
+        assert_eq!(belt.length(), ITEM_SIZE * 4 - ITEM_SIZE - ITEM_SIZE / 2);
+        // Consumed: item(128) + 64 of gap. Remaining gap = 256 - 64 = 192
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 2 - ITEM_SIZE / 2);
+    }
+
+    #[test]
+    fn shrink_back_empties_belt() {
+        // Belt: [_ x] (1 item at back, 1 slot empty at front)
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 2,
+            ITEM_SIZE,
+            ITEM_SIZE, // 1 slot front
+            0,         // 0 back
+            vec![(MultiStack::new(1, 1), None, 1)],
+        );
+
+        // Shrink by ITEM_SIZE: removes the item entirely
+        let displaced = belt.shrink_from_back(ITEM_SIZE);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].item_type, 1);
+        assert!(belt.is_empty());
+        assert_eq!(belt.length(), ITEM_SIZE);
+        assert_eq!(belt.empty_space_front(), ITEM_SIZE);
+        assert_eq!(belt.empty_space_back(), ITEM_SIZE);
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot shrink belt")]
+    fn shrink_back_panics_on_full_length() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        belt.shrink_from_back(ITEM_SIZE * 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot shrink belt")]
+    fn shrink_front_panics_on_full_length() {
+        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        belt.shrink_from_front(ITEM_SIZE * 4);
     }
 }

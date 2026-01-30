@@ -846,3 +846,207 @@ fn test_change_factory_recipe_via_mutation() {
     assert_eq!(config.input_requirements().len(), 2);
     assert_eq!(config.output_products().len(), 2);
 }
+
+// =============================================================================
+// Dangling Belt Tests
+// =============================================================================
+
+use factory_core::world::mutation::{
+    BeltEnd, BeltEndpointRef, BeltModificationOp, DanglingBeltSpec,
+};
+use factory_types::{ITEM_SIZE, PowerRole};
+
+#[test]
+fn add_dangling_belt_fully_disconnected() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Dangling,
+        belt_length: ITEM_SIZE * 4,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+
+    let belt_id = result.belt(pending).unwrap();
+    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 4);
+    assert_eq!(segment.belt_count(), 1);
+}
+
+#[test]
+fn add_dangling_belt_from_factory() {
+    let mut segment = empty_segment();
+
+    // First add a factory
+    let mut mutation = segment.begin_mutation();
+    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
+    let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Connected {
+            node: NodeRef::PendingFactory(factory),
+            index: 0,
+        },
+        to: BeltEndpointRef::Dangling,
+        belt_length: ITEM_SIZE * 4,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+
+    let belt_id = result.belt(belt).unwrap();
+    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 4);
+
+    // The belt should have input (from factory) but no output
+    assert!(segment.belt_has_input(belt_id));
+    assert!(!segment.belt_has_output(belt_id));
+}
+
+#[test]
+fn add_dangling_belt_to_factory() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 0));
+    let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Connected {
+            node: NodeRef::PendingFactory(factory),
+            index: 0,
+        },
+        belt_length: ITEM_SIZE * 4,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+
+    let belt_id = result.belt(belt).unwrap();
+    assert!(!segment.belt_has_input(belt_id));
+    assert!(segment.belt_has_output(belt_id));
+}
+
+#[test]
+fn extend_dangling_belt_back() {
+    let mut segment = empty_segment();
+
+    // Create a disconnected belt
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Dangling,
+        belt_length: ITEM_SIZE * 4,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+    let belt_id = result.belt(pending).unwrap();
+
+    // Extend back
+    let mut mutation = segment.begin_mutation();
+    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE * 2);
+    let result = mutation.commit().unwrap();
+
+    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 6);
+    assert_eq!(result.belt_modifications.len(), 1);
+    assert_eq!(
+        result.belt_modifications[0].operation,
+        BeltModificationOp::Extended {
+            end: BeltEnd::Back,
+            amount: ITEM_SIZE * 2,
+        }
+    );
+}
+
+#[test]
+fn extend_connected_end_errors() {
+    let mut segment = empty_segment();
+
+    // Create a belt connected to a factory on the source side
+    let mut mutation = segment.begin_mutation();
+    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
+    let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Connected {
+            node: NodeRef::PendingFactory(factory),
+            index: 0,
+        },
+        to: BeltEndpointRef::Dangling,
+        belt_length: ITEM_SIZE * 4,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+    let belt_id = result.belt(belt).unwrap();
+
+    // Try to extend the connected (back/source) end — should error
+    let mut mutation = segment.begin_mutation();
+    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
+    let err = mutation.commit().unwrap_err();
+    assert!(matches!(
+        err,
+        MutationError::CannotExtendConnectedEnd { .. }
+    ));
+
+    // Extending the dangling (front) end should succeed
+    let mut mutation = segment.begin_mutation();
+    mutation.extend_belt(belt_id, BeltEnd::Front, ITEM_SIZE);
+    let result = mutation.commit().unwrap();
+    assert_eq!(result.belt_modifications.len(), 1);
+}
+
+#[test]
+fn shrink_belt_displaces_items() {
+    let mut segment = empty_segment();
+
+    // Create a disconnected belt and add items to it
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Dangling,
+        belt_length: ITEM_SIZE * 4,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+    let belt_id = result.belt(pending).unwrap();
+
+    // Add an item to the belt
+    segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1));
+
+    // Shrink from back — should displace the item
+    let mut mutation = segment.begin_mutation();
+    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
+    let result = mutation.commit().unwrap();
+
+    assert_eq!(result.belt_modifications.len(), 1);
+    assert_eq!(
+        result.belt_modifications[0].operation,
+        BeltModificationOp::Shrunk {
+            end: BeltEnd::Back,
+            amount: ITEM_SIZE,
+        }
+    );
+    assert_eq!(result.belt_modifications[0].displaced_items.len(), 1);
+    assert_eq!(
+        result.belt_modifications[0].displaced_items[0].item_type,
+        1
+    );
+    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 3);
+}
+
+#[test]
+fn shrink_exceeds_length_errors() {
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Dangling,
+        belt_length: ITEM_SIZE * 2,
+        belt_speed: ITEM_SIZE,
+    });
+    let result = mutation.commit().unwrap();
+    let belt_id = result.belt(pending).unwrap();
+
+    // Try to shrink more than belt length
+    let mut mutation = segment.begin_mutation();
+    mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 2);
+    let err = mutation.commit().unwrap_err();
+    assert!(matches!(
+        err,
+        MutationError::ShrinkExceedsBeltLength { .. }
+    ));
+}
