@@ -112,7 +112,11 @@ impl Segment {
                 let downstream_belts: Vec<BeltId> = self
                     .graph_edges
                     .iter()
-                    .filter(|edge| edge.from.node == graph_node && edge.from.kind.is_output())
+                    .filter(|edge| {
+                        edge.from
+                            .as_ref()
+                            .is_some_and(|f| f.node == graph_node && f.kind.is_output())
+                    })
                     .map(|edge| edge.belt)
                     .collect();
 
@@ -181,10 +185,12 @@ impl Segment {
             // Note: We use `transferred` rather than `item_newly_at_front` because
             // `transferred` indicates items were pushed to the sink (e.g., router buffer),
             // which is when the consumer should be woken.
-            if result.transferred {
-                match edge.to.node {
+            if result.transferred
+                && let Some(ref to) = edge.to
+            {
+                match to.node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
-                        self.wake_graph_node(edge.to.node, next_tick);
+                        self.wake_graph_node(to.node, next_tick);
                     }
                     GraphNode::StationSlot(_, _) => {} // Handled at World level
                 }
@@ -192,20 +198,24 @@ impl Segment {
 
             // If item newly at front, also wake downstream (redundant for most cases,
             // but needed for belts that advance items without pulling from a sink)
-            if result.item_newly_at_front {
-                match edge.wake_on_front_item {
+            if result.item_newly_at_front
+                && let Some(node) = edge.wake_on_front_item
+            {
+                match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
-                        self.wake_graph_node(edge.wake_on_front_item, next_tick);
+                        self.wake_graph_node(node, next_tick);
                     }
                     GraphNode::StationSlot(_, _) => {} // Handled at World level
                 }
             }
 
             // If space newly at back, wake upstream producer
-            if result.space_newly_at_back {
-                match edge.wake_on_back_space {
+            if result.space_newly_at_back
+                && let Some(node) = edge.wake_on_back_space
+            {
+                match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
-                        self.wake_graph_node(edge.wake_on_back_space, next_tick);
+                        self.wake_graph_node(node, next_tick);
                     }
                     GraphNode::StationSlot(_, _) => {} // Handled at World level
                 }
@@ -244,7 +254,8 @@ impl Segment {
             .graph_edges
             .iter()
             .filter_map(|edge| {
-                if let GraphNode::Router(rid) = edge.from.node
+                if let Some(ref from) = edge.from
+                    && let GraphNode::Router(rid) = from.node
                     && rid == router_id
                 {
                     return Some(edge.belt);

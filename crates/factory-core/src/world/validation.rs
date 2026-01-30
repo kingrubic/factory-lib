@@ -770,14 +770,17 @@ impl FlowGraph {
         }
 
         // 4. Add edges from the segment's graph edge list
+        // Skip dangling edges (edges without both endpoints) as they don't contribute to flow
         for graph_edge in segment.graph_edges() {
-            let capacity = compute_belt_capacity(segment, graph_edge.belt);
-            graph.add_edge(FlowEdge {
-                belt: graph_edge.belt,
-                from: graph_edge.from.node,
-                to: graph_edge.to.node,
-                throughput_capacity: capacity,
-            });
+            if let (Some(from), Some(to)) = (&graph_edge.from, &graph_edge.to) {
+                let capacity = compute_belt_capacity(segment, graph_edge.belt);
+                graph.add_edge(FlowEdge {
+                    belt: graph_edge.belt,
+                    from: from.node,
+                    to: to.node,
+                    throughput_capacity: capacity,
+                });
+            }
         }
 
         graph
@@ -1172,8 +1175,12 @@ fn build_external_io_maps(
 
     // Scan graph edges for factory-storage connections
     for edge in segment.graph_edges() {
+        let (Some(from), Some(to)) = (&edge.from, &edge.to) else {
+            continue;
+        };
+
         // Check for factory -> storage (external output)
-        if let (GraphNode::Factory(fid), GraphNode::Storage(sid)) = (edge.from.node, edge.to.node)
+        if let (GraphNode::Factory(fid), GraphNode::Storage(sid)) = (from.node, to.node)
             && executed_set.contains(&fid)
             && let Some(config) = segment.factory_arrays().config(fid)
         {
@@ -1190,7 +1197,7 @@ fn build_external_io_maps(
         }
 
         // Check for storage -> factory (external input)
-        if let (GraphNode::Storage(sid), GraphNode::Factory(fid)) = (edge.from.node, edge.to.node)
+        if let (GraphNode::Storage(sid), GraphNode::Factory(fid)) = (from.node, to.node)
             && executed_set.contains(&fid)
             && let Some(config) = segment.factory_arrays().config(fid)
         {

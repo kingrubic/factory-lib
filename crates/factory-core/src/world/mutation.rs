@@ -1240,7 +1240,10 @@ impl<'a> SegmentMutation<'a> {
                         let edges_to_remove: Vec<BeltId> = segment
                             .graph_edges()
                             .iter()
-                            .filter(|e| e.from.node == factory_node || e.to.node == factory_node)
+                            .filter(|e| {
+                                e.from.as_ref().is_some_and(|f| f.node == factory_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node == factory_node)
+                            })
                             .map(|e| e.belt)
                             .collect();
 
@@ -1281,7 +1284,10 @@ impl<'a> SegmentMutation<'a> {
                         let edges_to_remove: Vec<BeltId> = segment
                             .graph_edges()
                             .iter()
-                            .filter(|e| e.from.node == storage_node || e.to.node == storage_node)
+                            .filter(|e| {
+                                e.from.as_ref().is_some_and(|f| f.node == storage_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node == storage_node)
+                            })
                             .map(|e| e.belt)
                             .collect();
 
@@ -1318,7 +1324,10 @@ impl<'a> SegmentMutation<'a> {
                         let router_belts: Vec<BeltId> = segment
                             .graph_edges()
                             .iter()
-                            .filter(|e| e.from.node == router_node || e.to.node == router_node)
+                            .filter(|e| {
+                                e.from.as_ref().is_some_and(|f| f.node == router_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node == router_node)
+                            })
                             .map(|e| e.belt)
                             .collect();
 

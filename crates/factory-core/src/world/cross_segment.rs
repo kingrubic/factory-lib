@@ -121,9 +121,10 @@ impl World {
             let segment = segment_arc.lock().unwrap();
             let from_graph_node: GraphNode = from_node_id.into();
             for edge in segment.graph_edges() {
-                if edge.from.kind.is_output()
-                    && edge.from.node == from_graph_node
-                    && edge.from.index == from_output_idx
+                if let Some(ref from) = edge.from
+                    && from.kind.is_output()
+                    && from.node == from_graph_node
+                    && from.index == from_output_idx
                 {
                     return Err(CrossSegmentError::OutputConnectedToInternalBelt {
                         node: from_node,
@@ -140,9 +141,10 @@ impl World {
             let segment = segment_arc.lock().unwrap();
             let to_graph_node: GraphNode = to_node_id.into();
             for edge in segment.graph_edges() {
-                if edge.to.kind.is_input()
-                    && edge.to.node == to_graph_node
-                    && edge.to.index == to_input_idx
+                if let Some(ref to) = edge.to
+                    && to.kind.is_input()
+                    && to.node == to_graph_node
+                    && to.index == to_input_idx
                 {
                     return Err(CrossSegmentError::InputConnectedToInternalBelt {
                         node: to_node,
