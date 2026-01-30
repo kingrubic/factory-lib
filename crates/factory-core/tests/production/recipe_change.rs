@@ -262,36 +262,6 @@ fn expanding_recipe_adds_buffers() {
 }
 
 #[test]
-fn mid_cycle_resets_progress() {
-    // A factory mid-cycle should have its progress reset
-    let mut buffers = ConnectionBufferArrays::new();
-    let mut factory_arrays = FactoryArrays::new();
-    let buffer_params = BufferParams::default();
-
-    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
-    let factory_id = create_factory(
-        &mut factory_arrays,
-        &mut buffers,
-        config.clone(),
-        100,
-        buffer_params,
-    );
-
-    // Simulate mid-cycle by setting remaining ticks
-    factory_arrays.set_remaining_ticks_in_cycle(factory_id, 50);
-
-    // Change recipe
-    let result = factory_arrays
-        .change_recipe(factory_id, config, 100, &mut buffers, buffer_params)
-        .unwrap();
-
-    assert!(result.displaced_inputs.is_empty());
-
-    // Verify cycle was reset
-    assert_eq!(factory_arrays.remaining_ticks_in_cycle(factory_id), 0);
-}
-
-#[test]
 fn invalid_factory_returns_error() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();

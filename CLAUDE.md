@@ -35,11 +35,11 @@ Both must pass before commits succeed.
 
 ## Test Organization
 
-Tests are organized by scope:
+Tests are organized by API access level:
 
-### Integration Tests (`crates/factory-core/tests/`)
+### External tests (`crates/factory-core/tests/`)
 
-Integration tests exercise multiple components together and live in the `tests/` directory:
+Tests in `tests/` are compiled as a separate crate and can only use the **public API**. Both unit-style and integration-style tests belong here as long as they only need `pub` items.
 
 ```
 tests/
@@ -47,25 +47,17 @@ tests/
 ├── drone/               # Drone logistics (inter-segment, coordinates)
 ├── execution/           # Segment execution (batch scheduling, compiled mode, determinism)
 ├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
-├── power/               # Power systems (brownout, fuel bootstrap, partial satisfaction)
+├── power/               # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
 ├── world/               # World orchestration (cross_segment, orchestrator)
 └── *.rs                 # Entry point files declaring submodules
 ```
 
-**Move a test to `tests/` if it:**
-- Tests 2+ components interacting (e.g., Factory + Buffer, Belt + Router)
-- Simulates multiple ticks across component boundaries
-- Tests World or Segment orchestration
+### Internal tests (inline `#[cfg(test)]`)
 
-### Unit Tests (inline `#[cfg(test)]`)
+Tests that need `pub(crate)` methods, private fields, or internal helpers **must** live in inline `#[cfg(test)]` modules within `src/`. This includes integration-style tests that exercise multi-component flows but require internal APIs to set up specific scenarios (e.g., setting execution state directly, inspecting `pub(crate)` getters).
 
-Unit tests stay inline in their source files:
-
-**Keep a test inline if it:**
-- Tests a single struct or function in isolation
-- Uses only the public API of one component
-- Requires access to private fields or helper functions
+When an inline `#[cfg(test)]` module grows large, use named submodules within the existing `mod tests` block to group related tests (e.g., `mod brownout`, `mod batch_execution`).
 
 ### Section Comments
 

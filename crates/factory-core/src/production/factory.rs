@@ -802,32 +802,25 @@ impl FactoryArrays {
     /// Returns the remaining ticks in cycle for a factory.
     #[inline]
     pub fn remaining_ticks_in_cycle(&self, id: FactoryId) -> Ticks {
-        self.remaining_ticks_in_cycle
-            .get(id.idx())
-            .copied()
-            .unwrap_or(0)
+        self.remaining_ticks_in_cycle[id.idx()]
     }
 
     /// Sets the remaining ticks in cycle for a factory.
     #[inline]
-    pub fn set_remaining_ticks_in_cycle(&mut self, id: FactoryId, ticks: Ticks) {
-        if let Some(slot) = self.remaining_ticks_in_cycle.get_mut(id.idx()) {
-            *slot = ticks;
-        }
+    pub(crate) fn set_remaining_ticks_in_cycle(&mut self, id: FactoryId, ticks: Ticks) {
+        self.remaining_ticks_in_cycle[id.idx()] = ticks;
     }
 
     /// Returns the last computed tick for a factory.
     #[inline]
-    pub fn last_computed_tick(&self, id: FactoryId) -> Ticks {
-        self.last_computed_tick.get(id.idx()).copied().unwrap_or(0)
+    pub(crate) fn last_computed_tick(&self, id: FactoryId) -> Ticks {
+        self.last_computed_tick[id.idx()]
     }
 
     /// Marks a factory as computed at the given tick.
     #[inline]
-    pub fn mark_computed(&mut self, id: FactoryId, tick: Ticks) {
-        if let Some(slot) = self.last_computed_tick.get_mut(id.idx()) {
-            *slot = tick;
-        }
+    pub(crate) fn mark_computed(&mut self, id: FactoryId, tick: Ticks) {
+        self.last_computed_tick[id.idx()] = tick;
     }
 
     /// Returns the last observed power for a factory.
@@ -835,36 +828,32 @@ impl FactoryArrays {
     /// This is the network's cumulative power_delivered when the factory was
     /// last computed. Used to calculate exact power received during sleep.
     #[inline]
-    pub fn last_observed_power(&self, id: FactoryId) -> u64 {
-        self.last_observed_power.get(id.idx()).copied().unwrap_or(0)
+    pub(crate) fn last_observed_power(&self, id: FactoryId) -> u64 {
+        self.last_observed_power[id.idx()]
     }
 
     /// Updates the last observed power for a factory.
     ///
     /// Call this after factory execution with the network's current power_delivered.
     #[inline]
-    pub fn set_last_observed_power(&mut self, id: FactoryId, power: u64) {
-        if let Some(slot) = self.last_observed_power.get_mut(id.idx()) {
-            *slot = power;
-        }
+    pub(crate) fn set_last_observed_power(&mut self, id: FactoryId, power: u64) {
+        self.last_observed_power[id.idx()] = power;
     }
 
     /// Returns whether a power-generating factory is currently online.
     ///
     /// For non-power-generating factories, this always returns false.
     #[inline]
-    pub fn is_online(&self, id: FactoryId) -> bool {
-        self.is_online.get(id.idx()).copied().unwrap_or(false)
+    pub(crate) fn is_online(&self, id: FactoryId) -> bool {
+        self.is_online[id.idx()]
     }
 
     /// Sets whether a power-generating factory is currently online.
     ///
     /// Used by the batched execution path to track power generator state.
     #[inline]
-    pub fn set_online(&mut self, id: FactoryId, online: bool) {
-        if let Some(slot) = self.is_online.get_mut(id.idx()) {
-            *slot = online;
-        }
+    pub(crate) fn set_online(&mut self, id: FactoryId, online: bool) {
+        self.is_online[id.idx()] = online;
     }
 
     /// Calculate expected ticks to completion based on remaining work and power satisfaction.
@@ -886,10 +875,7 @@ impl FactoryArrays {
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
     pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
-        self.ticks_per_cycle_stored
-            .get(id.idx())
-            .copied()
-            .unwrap_or(1)
+        self.ticks_per_cycle_stored[id.idx()]
     }
 
     /// Returns the configuration for a factory.
@@ -1078,31 +1064,23 @@ impl FactoryArrays {
     /// Sets the input buffer IDs for a factory.
     /// Used by SegmentBuilder after allocating buffers in the buffer arrays.
     pub fn set_input_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
-        if let Some(slot) = self.input_buffer_ids.get_mut(id.idx()) {
-            *slot = ids;
-        }
+        self.input_buffer_ids[id.idx()] = ids;
     }
 
     /// Sets the output buffer IDs for a factory.
     /// Used by SegmentBuilder after allocating buffers in the buffer arrays.
     pub fn set_output_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
-        if let Some(slot) = self.output_buffer_ids.get_mut(id.idx()) {
-            *slot = ids;
-        }
+        self.output_buffer_ids[id.idx()] = ids;
     }
 
     /// Adds an input buffer ID to a factory's list.
     pub fn add_input_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
-        if let Some(ids) = self.input_buffer_ids.get_mut(id.idx()) {
-            ids.push(buffer_id);
-        }
+        self.input_buffer_ids[id.idx()].push(buffer_id);
     }
 
     /// Adds an output buffer ID to a factory's list.
     pub fn add_output_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
-        if let Some(ids) = self.output_buffer_ids.get_mut(id.idx()) {
-            ids.push(buffer_id);
-        }
+        self.output_buffer_ids[id.idx()].push(buffer_id);
     }
 
     // Note: drain_due_factories() is now provided by WakeableArrays::drain_due()
@@ -1125,22 +1103,11 @@ impl FactoryArrays {
         networks: &[&PowerNetwork],
         buffers: &mut ConnectionBufferArrays,
     ) -> bool {
-        // All factories must have buffer IDs set.
-        // Factories should be created via SegmentBuilder, mutations with edges,
-        // or have buffer IDs populated manually after creation.
-        let has_buffer_ids =
-            !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty();
-
-        if !has_buffer_ids {
-            // Factory has no buffer IDs - this is a configuration error.
-            // Skip execution rather than panic to be graceful in production.
-            tracing::warn!(
-                factory = ?id,
-                "Factory has no buffer IDs, skipping execution. \
-                 Use SegmentBuilder or set buffer IDs manually."
-            );
-            return false;
-        }
+        debug_assert!(
+            !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty(),
+            "Factory {id:?} has no buffer IDs. \
+             Use SegmentBuilder or set buffer IDs manually."
+        );
 
         // Get state from SoA - component should already be scheduled via drain_due_factories
         let mut remaining = self.remaining_ticks_in_cycle(id);
@@ -2257,7 +2224,8 @@ impl FactoryArrays {
             // 1. Multiple ticks elapsed since last computation
             // 2. Mid-cycle (remaining > 0)
             let last_computed = self.last_computed_tick[idx];
-            let needs_fast_forward = current_tick.saturating_sub(last_computed) > 1;
+            debug_assert!(current_tick >= last_computed, "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}");
+            let needs_fast_forward = current_tick - last_computed > 1;
             let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
 
             if needs_fast_forward
@@ -2332,7 +2300,8 @@ impl FactoryArrays {
             let idx = fid.idx();
 
             let last_computed = self.last_computed_tick[idx];
-            let elapsed = current_tick.saturating_sub(last_computed);
+            debug_assert!(current_tick >= last_computed, "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}");
+            let elapsed = current_tick - last_computed;
             let remaining = self.remaining_ticks_in_cycle[idx].saturating_sub(elapsed);
 
             self.remaining_ticks_in_cycle[idx] = remaining;
@@ -3377,5 +3346,570 @@ mod tests {
         assert!(alive.contains(&fid0));
         assert!(!alive.contains(&fid1)); // Should be excluded
         assert!(alive.contains(&fid2));
+    }
+
+    // =========================================================================
+    // Brownout Tests (moved from tests/power/brownout.rs for pub(crate) access)
+    // =========================================================================
+
+    mod brownout {
+        use super::*;
+        use crate::logistics::{Buffer, ConnectionBufferId};
+        use crate::power::PowerNetwork;
+        use factory_types::PowerNetworkId;
+
+        struct TestFixture {
+            arrays: FactoryArrays,
+            buffers: ConnectionBufferArrays,
+        }
+
+        impl TestFixture {
+            fn new() -> Self {
+                Self {
+                    arrays: FactoryArrays::new(),
+                    buffers: ConnectionBufferArrays::new(),
+                }
+            }
+        }
+
+        fn sample_factory(
+            fixture: &mut TestFixture,
+            ticks_per_cycle: Ticks,
+        ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
+            let config = FactoryConfig {
+                recipe: Some(Recipe::new(
+                    vec![ItemBatch {
+                        item_type: INPUT_TYPE,
+                        quantity: 2,
+                    }],
+                    vec![ItemBatch {
+                        item_type: OUTPUT_TYPE,
+                        quantity: 3,
+                    }],
+                )),
+                power_role: PowerRole::None,
+                power_node_id: None,
+                network_id: None,
+            };
+
+            let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
+            let input_buf = fixture.buffers.allocate_input_item(10, None);
+            let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+            fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+            fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+            (fid, input_buf, output_buf)
+        }
+
+        fn consumer_factory(
+            fixture: &mut TestFixture,
+            ticks_per_cycle: Ticks,
+            watts: u64,
+        ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
+            let config = FactoryConfig {
+                recipe: Some(Recipe::new(
+                    vec![ItemBatch {
+                        item_type: INPUT_TYPE,
+                        quantity: 2,
+                    }],
+                    vec![ItemBatch {
+                        item_type: OUTPUT_TYPE,
+                        quantity: 3,
+                    }],
+                )),
+                power_role: PowerRole::Consumer { watts },
+                power_node_id: None,
+                network_id: Some(PowerNetworkId(0)),
+            };
+
+            let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
+            let input_buf = fixture.buffers.allocate_input_item(10, None);
+            let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+            fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+            fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+            (fid, input_buf, output_buf)
+        }
+
+        fn producer_factory(
+            fixture: &mut TestFixture,
+            ticks_per_cycle: Ticks,
+            watts: u64,
+        ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
+            let config = FactoryConfig {
+                recipe: Some(Recipe::new(
+                    vec![ItemBatch {
+                        item_type: INPUT_TYPE,
+                        quantity: 2,
+                    }],
+                    vec![ItemBatch {
+                        item_type: OUTPUT_TYPE,
+                        quantity: 3,
+                    }],
+                )),
+                power_role: PowerRole::Producer { watts },
+                power_node_id: None,
+                network_id: Some(PowerNetworkId(0)),
+            };
+
+            let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
+            let input_buf = fixture.buffers.allocate_input_item(10, None);
+            let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+            fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+            fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+            (fid, input_buf, output_buf)
+        }
+
+        #[test]
+        fn scales_factory_progress() {
+            let mut fixture = TestFixture::new();
+            let (fid, _, _) = sample_factory(&mut fixture, 100);
+
+            fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
+            fixture.arrays.mark_computed(fid, 0);
+            fixture.arrays.wake(fid, 1);
+
+            let power_delivered = 20 * (POWER_SCALE / 2);
+            let _ = fixture.arrays.run_lazy(
+                fid,
+                20,
+                POWER_SCALE / 2,
+                power_delivered,
+                &[],
+                &mut fixture.buffers,
+            );
+
+            assert_eq!(
+                fixture.arrays.remaining_ticks_in_cycle(fid),
+                70,
+                "At 50% power, 20 elapsed ticks should give 10 effective ticks of progress"
+            );
+        }
+
+        #[test]
+        fn truncation_at_low_elapsed() {
+            let mut fixture = TestFixture::new();
+            let (fid, _, _) = sample_factory(&mut fixture, 100);
+
+            fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
+            fixture.arrays.mark_computed(fid, 0);
+            fixture.arrays.wake(fid, 1);
+
+            let power_delivered = POWER_SCALE / 4;
+            let _ = fixture.arrays.run_lazy(
+                fid,
+                1,
+                POWER_SCALE / 4,
+                power_delivered,
+                &[],
+                &mut fixture.buffers,
+            );
+
+            assert_eq!(
+                fixture.arrays.remaining_ticks_in_cycle(fid),
+                80,
+                "At 25% power, 1 elapsed tick should give 0 effective ticks (truncation)"
+            );
+        }
+
+        #[test]
+        fn accumulates_over_elapsed_time() {
+            let mut fixture = TestFixture::new();
+            let (fid, _, _) = sample_factory(&mut fixture, 100);
+
+            fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
+            fixture.arrays.mark_computed(fid, 0);
+            fixture.arrays.wake(fid, 1);
+
+            let power_delivered = 4 * (POWER_SCALE / 4);
+            let _ = fixture.arrays.run_lazy(
+                fid,
+                4,
+                POWER_SCALE / 4,
+                power_delivered,
+                &[],
+                &mut fixture.buffers,
+            );
+
+            assert_eq!(
+                fixture.arrays.remaining_ticks_in_cycle(fid),
+                79,
+                "At 25% power, 4 elapsed ticks should give 1 effective tick"
+            );
+        }
+
+        #[test]
+        fn power_fluctuation_during_sleep_uses_accumulated_power() {
+            let mut fixture = TestFixture::new();
+            let (fid, _, _) = sample_factory(&mut fixture, 200);
+
+            fixture.arrays.set_remaining_ticks_in_cycle(fid, 100);
+            fixture.arrays.mark_computed(fid, 0);
+            fixture.arrays.set_last_observed_power(fid, 0);
+            fixture.arrays.wake(fid, 1);
+
+            let power_delivered = 50 * POWER_SCALE + 50 * (POWER_SCALE / 2);
+            assert_eq!(power_delivered, 76800);
+
+            let current_satisfaction = POWER_SCALE / 2;
+            let _ = fixture.arrays.run_lazy(
+                fid,
+                100,
+                current_satisfaction,
+                power_delivered,
+                &[],
+                &mut fixture.buffers,
+            );
+
+            assert_eq!(
+                fixture.arrays.remaining_ticks_in_cycle(fid),
+                25,
+                "Factory should receive 75 effective ticks (accumulated from fluctuating power)"
+            );
+            assert_eq!(
+                fixture.arrays.last_observed_power(fid),
+                power_delivered,
+                "last_observed_power should be updated to current network power_delivered"
+            );
+        }
+
+        #[test]
+        fn consumer_reports_online_when_starting_cycle() {
+            let mut fixture = TestFixture::new();
+            let network = PowerNetwork::new();
+            let networks: Vec<&PowerNetwork> = vec![&network];
+
+            let (fid, input_buf, _) = consumer_factory(&mut fixture, 10, 100);
+
+            fixture
+                .buffers
+                .get_mut(input_buf)
+                .unwrap()
+                .as_input_item_mut()
+                .unwrap()
+                .buffer_push(INPUT_TYPE, 2);
+
+            assert!(!fixture.arrays.is_online(fid));
+            assert_eq!(network.online_consumption(), 0);
+
+            fixture.arrays.wake(fid, 1);
+            fixture.arrays.run_lazy(
+                fid,
+                1,
+                POWER_SCALE,
+                POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+
+            assert!(
+                fixture.arrays.is_online(fid),
+                "consumer should be online after starting cycle"
+            );
+            assert_eq!(network.online_consumption(), 100);
+        }
+
+        #[test]
+        fn consumer_reports_offline_when_going_idle() {
+            let mut fixture = TestFixture::new();
+            let network = PowerNetwork::new();
+            let networks: Vec<&PowerNetwork> = vec![&network];
+
+            let (fid, input_buf, _) = consumer_factory(&mut fixture, 1, 100);
+
+            fixture
+                .buffers
+                .get_mut(input_buf)
+                .unwrap()
+                .as_input_item_mut()
+                .unwrap()
+                .buffer_push(INPUT_TYPE, 2);
+
+            fixture.arrays.wake(fid, 1);
+            fixture.arrays.run_lazy(
+                fid,
+                1,
+                POWER_SCALE,
+                POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+            assert!(fixture.arrays.is_online(fid));
+            assert_eq!(network.online_consumption(), 100);
+
+            fixture.arrays.run_lazy(
+                fid,
+                2,
+                POWER_SCALE,
+                2 * POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+            assert!(fixture.arrays.is_online(fid));
+
+            fixture.arrays.run_lazy(
+                fid,
+                3,
+                POWER_SCALE,
+                3 * POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+
+            assert!(!fixture.arrays.is_online(fid));
+            assert_eq!(network.online_consumption(), 0);
+        }
+
+        #[test]
+        fn producer_reports_offline_when_going_idle() {
+            let mut fixture = TestFixture::new();
+            let network = PowerNetwork::new();
+            let networks: Vec<&PowerNetwork> = vec![&network];
+
+            let (fid, input_buf, _) = producer_factory(&mut fixture, 1, 500);
+
+            fixture
+                .buffers
+                .get_mut(input_buf)
+                .unwrap()
+                .as_input_item_mut()
+                .unwrap()
+                .buffer_push(INPUT_TYPE, 2);
+
+            fixture.arrays.wake(fid, 1);
+            fixture.arrays.run_lazy(
+                fid,
+                1,
+                POWER_SCALE,
+                POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+            assert!(fixture.arrays.is_online(fid));
+            assert_eq!(network.online_fuel_capacity(), 500);
+
+            fixture.arrays.run_lazy(
+                fid,
+                2,
+                POWER_SCALE,
+                2 * POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+            assert!(fixture.arrays.is_online(fid));
+
+            fixture.arrays.run_lazy(
+                fid,
+                3,
+                POWER_SCALE,
+                3 * POWER_SCALE,
+                &networks,
+                &mut fixture.buffers,
+            );
+
+            assert!(!fixture.arrays.is_online(fid));
+            assert_eq!(network.online_fuel_capacity(), 0);
+        }
+    }
+
+    // =========================================================================
+    // Batch Execution Tests (moved from tests/production/factory_arrays.rs)
+    // =========================================================================
+
+    mod batch_execution {
+        use super::*;
+
+        #[test]
+        fn classification_groups_mid_cycle() {
+            let mut arrays = FactoryArrays::new();
+            let mut buffers = ConnectionBufferArrays::new();
+
+            let fid0 = sample_factory_with_buffers(&mut arrays, &mut buffers, 10);
+            let fid1 = sample_factory_with_buffers(&mut arrays, &mut buffers, 10);
+
+            arrays.set_remaining_ticks_in_cycle(fid0, 5);
+            arrays.mark_computed(fid0, 99);
+            arrays.wake(fid0, 100);
+
+            arrays.set_remaining_ticks_in_cycle(fid1, 3);
+            arrays.mark_computed(fid1, 99);
+            arrays.wake(fid1, 100);
+
+            let factory_ids = vec![fid0, fid1];
+            let result = arrays.classify_batch(&factory_ids, 100, |fid| {
+                if fid == fid0 {
+                    POWER_SCALE
+                } else {
+                    0
+                }
+            });
+
+            assert_eq!(result.mid_cycle.len(), 1);
+            assert_eq!(result.mid_cycle[0].0, fid0);
+            assert_eq!(result.no_power.len(), 1);
+            assert_eq!(result.no_power[0], fid1);
+        }
+
+        #[test]
+        fn emit_outputs_batch_emits_outputs() {
+            let mut arrays = FactoryArrays::new();
+            let mut buffers = ConnectionBufferArrays::new();
+            let fid = sample_factory_legacy(&mut arrays, 10);
+
+            let output_buffer_id = buffers.allocate_output_item(20, 1, None);
+            arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+
+            arrays.set_remaining_ticks_in_cycle(fid, 1);
+            arrays.wake(fid, 100);
+
+            let produced = arrays.emit_outputs_batch(&[fid], 100, &mut buffers);
+
+            assert_eq!(produced.len(), 1);
+            assert_eq!(produced[0], fid);
+            assert_eq!(arrays.remaining_ticks_in_cycle(fid), 0);
+
+            let output_buffer = buffers
+                .get(output_buffer_id)
+                .unwrap()
+                .as_output_item()
+                .unwrap();
+            assert_eq!(output_buffer.buffered_item_count(), 3);
+        }
+
+        #[test]
+        fn consume_start_batch_consumes_inputs() {
+            let mut arrays = FactoryArrays::new();
+            let mut buffers = ConnectionBufferArrays::new();
+            let fid = sample_factory_legacy(&mut arrays, 5);
+
+            let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
+            let output_buffer_id = buffers.allocate_output_item(20, 1, None);
+            arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
+            arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+
+            arrays.set_remaining_ticks_in_cycle(fid, 0);
+            arrays.wake(fid, 100);
+            buffers
+                .get_mut(input_buffer_id)
+                .unwrap()
+                .as_input_item_mut()
+                .unwrap()
+                .inc_item_count(INPUT_TYPE, 2);
+
+            let started = arrays.consume_start_batch(&[fid], 100, &mut buffers);
+
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0], fid);
+
+            let input_buffer = buffers
+                .get(input_buffer_id)
+                .unwrap()
+                .as_input_item()
+                .unwrap();
+            assert_eq!(input_buffer.buffered_item_count(), 0);
+            assert_eq!(arrays.remaining_ticks_in_cycle(fid), 5);
+            assert_eq!(arrays.get_wake_at_tick(fid), 105);
+        }
+
+        #[test]
+        fn consume_start_batch_one_tick_cycle() {
+            let mut arrays = FactoryArrays::new();
+            let mut buffers = ConnectionBufferArrays::new();
+            let fid = sample_factory_legacy(&mut arrays, 1);
+
+            let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
+            let output_buffer_id = buffers.allocate_output_item(20, 1, None);
+            arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
+            arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+
+            arrays.set_remaining_ticks_in_cycle(fid, 0);
+            arrays.wake(fid, 100);
+            buffers
+                .get_mut(input_buffer_id)
+                .unwrap()
+                .as_input_item_mut()
+                .unwrap()
+                .inc_item_count(INPUT_TYPE, 2);
+
+            let started = arrays.consume_start_batch(&[fid], 100, &mut buffers);
+
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0], fid);
+            assert_eq!(arrays.remaining_ticks_in_cycle(fid), 1);
+
+            let output_buffer = buffers
+                .get(output_buffer_id)
+                .unwrap()
+                .as_output_item()
+                .unwrap();
+            assert_eq!(output_buffer.buffered_item_count(), 0);
+            assert_eq!(arrays.get_wake_at_tick(fid), 101);
+        }
+
+        /// Helper: creates a factory with buffers attached.
+        fn sample_factory_with_buffers(
+            arrays: &mut FactoryArrays,
+            buffers: &mut ConnectionBufferArrays,
+            ticks_per_cycle: Ticks,
+        ) -> FactoryId {
+            let fid = sample_factory_legacy(arrays, ticks_per_cycle);
+            let input_buf = buffers.allocate_input_item(10, None);
+            let output_buf = buffers.allocate_output_item(10, 3, None);
+            arrays.set_input_buffer_ids(fid, vec![input_buf]);
+            arrays.set_output_buffer_ids(fid, vec![output_buf]);
+            fid
+        }
+    }
+
+    // =========================================================================
+    // Recipe Change Mid-Cycle Test (moved from tests/production/recipe_change.rs)
+    // =========================================================================
+
+    #[test]
+    fn mid_cycle_resets_progress_on_recipe_change() {
+        let mut buffers = ConnectionBufferArrays::new();
+        let mut factory_arrays = FactoryArrays::new();
+        let buffer_params = BufferParams::default();
+
+        let config = FactoryConfig {
+            recipe: Some(Recipe::new(
+                vec![ItemBatch {
+                    item_type: INPUT_TYPE,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: OUTPUT_TYPE,
+                    quantity: 1,
+                }],
+            )),
+            power_role: PowerRole::None,
+            power_node_id: None,
+            network_id: None,
+        };
+
+        // Allocate buffers manually (matching the original test's create_factory helper)
+        let factory_id = factory_arrays.add_from_config(config.clone(), 100);
+        let input_buf = buffers.allocate_input_item(
+            buffer_params.item_limit,
+            Some(vec![INPUT_TYPE]),
+        );
+        let output_buf = buffers.allocate_output_item(
+            buffer_params.item_limit,
+            buffer_params.output_stack_size,
+            Some(vec![OUTPUT_TYPE]),
+        );
+        factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf]);
+        factory_arrays.set_output_buffer_ids(factory_id, vec![output_buf]);
+
+        // Simulate mid-cycle by setting remaining ticks
+        factory_arrays.set_remaining_ticks_in_cycle(factory_id, 50);
+
+        // Change recipe
+        let result = factory_arrays
+            .change_recipe(factory_id, config, 100, &mut buffers, buffer_params)
+            .unwrap();
+
+        assert!(result.displaced_inputs.is_empty());
+
+        // Verify cycle was reset
+        assert_eq!(factory_arrays.remaining_ticks_in_cycle(factory_id), 0);
     }
 }
