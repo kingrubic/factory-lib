@@ -53,11 +53,22 @@ tests/
 └── *.rs                 # Entry point files declaring submodules
 ```
 
-### Internal tests (inline `#[cfg(test)]`)
+### Internal tests (`crates/factory-core/src/tests/`)
 
-Tests that need `pub(crate)` methods, private fields, or internal helpers **must** live in inline `#[cfg(test)]` modules within `src/`. This includes integration-style tests that exercise multi-component flows but require internal APIs to set up specific scenarios (e.g., setting execution state directly, inspecting `pub(crate)` getters).
+Integration-style tests that need `pub(crate)` methods or internal helpers to set up specific scenarios live in `src/tests/`. These are compiled as part of the crate and have full access to `pub(crate)` items, but are kept separate from source files to avoid bloating them.
 
-When an inline `#[cfg(test)]` module grows large, use named submodules within the existing `mod tests` block to group related tests (e.g., `mod brownout`, `mod batch_execution`).
+```
+src/tests/
+├── mod.rs               # Declares submodules
+└── factory/             # Factory integration tests needing pub(crate) access
+    ├── brownout.rs      # Power brownout scenarios (factory + power network interaction)
+    ├── batch_execution.rs # Batch scheduling (classify, emit, consume-start)
+    └── recipe_change.rs # Mid-cycle recipe change behavior
+```
+
+### Inline tests (inline `#[cfg(test)]`)
+
+Simple, focused tests of a single struct or function stay inline in their source file. Keep inline tests limited to the type they're colocated with — if a test exercises multiple components or grows into a multi-scenario suite, move it to `src/tests/`.
 
 ### Section Comments
 

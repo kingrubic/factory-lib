@@ -20,3 +20,6 @@ pub mod world;
 
 // Re-export factory-types for convenience
 pub use factory_types;
+
+#[cfg(test)]
+mod tests;
