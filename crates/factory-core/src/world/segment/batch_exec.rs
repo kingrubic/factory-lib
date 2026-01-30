@@ -389,12 +389,13 @@ impl Segment {
                 }
             };
 
+            let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);
             let belt = match self.belts.get_mut(belt_id.idx()) {
                 Some(b) => b,
                 None => continue,
             };
 
-            let result = belt.run_lazy(endpoints, current_tick);
+            let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
             results.push((belt_id, result, edge_idx));
         }
 

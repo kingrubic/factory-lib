@@ -1,16 +1,20 @@
 //! Core logistics primitives and data structures for moving item stacks.
 
 pub mod belt;
+pub mod belt_endpoints;
+pub mod belt_sleep;
 pub mod buffer;
 pub mod router;
 pub mod stack;
 pub mod storage;
 
 // Re-export the main types for easier access
-pub use belt::{
-    Belt, BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltClassificationResult,
-    BeltEndpoints, BeltItemPosition, BeltRunResult, BeltSleepArrays,
+pub use belt::{Belt, BeltItemPosition};
+pub use belt_endpoints::{
+    BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltClassificationResult,
+    BeltEndpoints, BeltRunResult,
 };
+pub use belt_sleep::BeltSleepArrays;
 pub use buffer::{
     BeltSink, BeltSource, Buffer, BufferRef, ConnectionBuffer, ConnectionBufferArrays,
     ConnectionBufferId, InputItemBuffer, InputStackBuffer, OutputBatch, OutputItemBuffer,

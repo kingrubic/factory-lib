@@ -214,10 +214,10 @@ impl Segment {
         // Power buffers are used for stations only (factories use network satisfaction directly)
         let power_buffers = StationPowerBuffers::new();
 
-        // Initialize belt sleep arrays from belt wake state
+        // Initialize belt sleep arrays with default state (wake at tick 1)
         let mut belt_sleep_arrays = BeltSleepArrays::new();
-        for belt in &belts {
-            belt_sleep_arrays.add_with_state(belt.wake_at_tick(), belt.last_computed_tick());
+        for _belt in &belts {
+            belt_sleep_arrays.add();
         }
 
         let mut segment = Self {
@@ -388,12 +388,8 @@ impl Segment {
     /// Returns the belt ID.
     pub fn add_belt(&mut self, belt: Belt) -> BeltId {
         let belt_id = BeltId::new(self.belts.len() as u32, 0);
-        // Extract wake state before moving belt
-        let wake_at_tick = belt.wake_at_tick();
-        let last_computed_tick = belt.last_computed_tick();
         self.belts.push(belt);
-        self.belt_sleep_arrays
-            .add_with_state(wake_at_tick, last_computed_tick);
+        self.belt_sleep_arrays.add();
         self.order_dirty = true;
         belt_id
     }
@@ -2747,9 +2743,9 @@ mod dangling_wake_tests {
 
         // Belt has an output (factory input buffer) so item may have been transferred.
         // The key assertion is that no panic occurred from wake propagation on None source.
-        let belt = &segment.belts()[0];
+        let belt_id = factory_types::BeltId::new(0, 0);
         assert!(
-            belt.last_computed_tick() > 0,
+            segment.belt_sleep_arrays().last_computed_tick(belt_id) > 0,
             "belt should have been executed at least once"
         );
     }

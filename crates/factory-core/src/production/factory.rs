@@ -2224,7 +2224,10 @@ impl FactoryArrays {
             // 1. Multiple ticks elapsed since last computation
             // 2. Mid-cycle (remaining > 0)
             let last_computed = self.last_computed_tick[idx];
-            debug_assert!(current_tick >= last_computed, "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}");
+            debug_assert!(
+                current_tick >= last_computed,
+                "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}"
+            );
             let needs_fast_forward = current_tick - last_computed > 1;
             let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
 
@@ -2300,7 +2303,10 @@ impl FactoryArrays {
             let idx = fid.idx();
 
             let last_computed = self.last_computed_tick[idx];
-            debug_assert!(current_tick >= last_computed, "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}");
+            debug_assert!(
+                current_tick >= last_computed,
+                "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}"
+            );
             let elapsed = current_tick - last_computed;
             let remaining = self.remaining_ticks_in_cycle[idx].saturating_sub(elapsed);
 
@@ -3734,13 +3740,14 @@ mod tests {
             arrays.wake(fid1, 100);
 
             let factory_ids = vec![fid0, fid1];
-            let result = arrays.classify_batch(&factory_ids, 100, |fid| {
-                if fid == fid0 {
-                    POWER_SCALE
-                } else {
-                    0
-                }
-            });
+            let result =
+                arrays.classify_batch(
+                    &factory_ids,
+                    100,
+                    |fid| {
+                        if fid == fid0 { POWER_SCALE } else { 0 }
+                    },
+                );
 
             assert_eq!(result.mid_cycle.len(), 1);
             assert_eq!(result.mid_cycle[0].0, fid0);
@@ -3887,10 +3894,8 @@ mod tests {
 
         // Allocate buffers manually (matching the original test's create_factory helper)
         let factory_id = factory_arrays.add_from_config(config.clone(), 100);
-        let input_buf = buffers.allocate_input_item(
-            buffer_params.item_limit,
-            Some(vec![INPUT_TYPE]),
-        );
+        let input_buf =
+            buffers.allocate_input_item(buffer_params.item_limit, Some(vec![INPUT_TYPE]));
         let output_buf = buffers.allocate_output_item(
             buffer_params.item_limit,
             buffer_params.output_stack_size,

@@ -324,13 +324,18 @@ pub fn batch_power_accounting_scalar(
     power_delivered: u64,
 ) {
     for &idx in indices {
-        debug_assert!(idx < remaining.len() && idx < last_observed.len(),
+        debug_assert!(
+            idx < remaining.len() && idx < last_observed.len(),
             "index {idx} out of bounds (remaining: {}, last_observed: {})",
-            remaining.len(), last_observed.len());
+            remaining.len(),
+            last_observed.len()
+        );
         let last = last_observed[idx];
-        debug_assert!(power_delivered >= last,
+        debug_assert!(
+            power_delivered >= last,
             "power_delivered ({power_delivered}) < last_observed ({last}) — \
-             cumulative power must be monotonically increasing");
+             cumulative power must be monotonically increasing"
+        );
         let power_received = power_delivered - last;
         let work_done = power_received >> POWER_SHIFT;
         remaining[idx] = remaining[idx].saturating_sub(work_done);
@@ -425,12 +430,17 @@ unsafe fn batch_power_accounting_avx2(
     // Scalar remainder
     while i < len {
         let idx = unsafe { *indices.get_unchecked(i) };
-        debug_assert!(idx < remaining.len() && idx < last_observed.len(),
+        debug_assert!(
+            idx < remaining.len() && idx < last_observed.len(),
             "index {idx} out of bounds (remaining: {}, last_observed: {})",
-            remaining.len(), last_observed.len());
+            remaining.len(),
+            last_observed.len()
+        );
         let last = unsafe { *last_observed.get_unchecked(idx) };
-        debug_assert!(power_delivered >= last,
-            "power_delivered ({power_delivered}) < last_observed ({last})");
+        debug_assert!(
+            power_delivered >= last,
+            "power_delivered ({power_delivered}) < last_observed ({last})"
+        );
         let power_received = power_delivered - last;
         let work_done = power_received >> POWER_SHIFT;
         unsafe {
@@ -498,9 +508,12 @@ pub fn batch_compute_wake_times_scalar(
     let mut updated = 0;
 
     for &idx in indices {
-        debug_assert!(idx < remaining.len() && idx < wake_at_tick.len(),
+        debug_assert!(
+            idx < remaining.len() && idx < wake_at_tick.len(),
             "index {idx} out of bounds (remaining: {}, wake_at_tick: {})",
-            remaining.len(), wake_at_tick.len());
+            remaining.len(),
+            wake_at_tick.len()
+        );
 
         let rem = remaining[idx];
         if rem == 0 {
@@ -677,9 +690,12 @@ pub fn batch_compute_wake_times_variable_scalar(
     let mut updated = 0;
 
     for (i, &idx) in indices.iter().enumerate() {
-        debug_assert!(idx < remaining.len() && idx < wake_at_tick.len(),
+        debug_assert!(
+            idx < remaining.len() && idx < wake_at_tick.len(),
             "index {idx} out of bounds (remaining: {}, wake_at_tick: {})",
-            remaining.len(), wake_at_tick.len());
+            remaining.len(),
+            wake_at_tick.len()
+        );
 
         let rem = remaining[idx];
         if rem == 0 {

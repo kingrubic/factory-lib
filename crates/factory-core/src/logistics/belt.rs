@@ -158,123 +158,16 @@
 //! - `BeltSleepArrays`: SoA storage for belt sleep/wake state
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
+use crate::logistics::belt_endpoints::{
+    BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltEndpoints, BeltRunResult,
+};
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{MultiStack, Stack};
-use crate::utils::PackedBitmap;
-use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
-use factory_types::{BeltId, ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
+use factory_types::{ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
 use std::collections::VecDeque;
 use std::fmt;
 
-// ============================================================================
-// Belt Batch Classification
-// ============================================================================
-
-/// Quick belt state classification (no endpoint info needed).
-///
-/// Used as the first step in batch classification to quickly bucket belts
-/// before considering endpoint configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BeltBasicState {
-    /// Belt has no items.
-    Empty,
-    /// Belt has items, but none at the front (empty_space_front > 0).
-    HasItems,
-    /// Belt has an item at the front (empty_space_front == 0).
-    ItemAtFront,
-}
-
-/// Belt execution state for batch classification.
-///
-/// Belts are classified each tick to group those with the same execution
-/// requirements, enabling batch processing for cache-efficient execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BeltBatchClassification {
-    /// Empty belt, no input source → sleep immediately.
-    /// Conditions: items.is_empty() && no input endpoint && not a router input.
-    EmptyNoInput,
-
-    /// Empty belt, has input source → may receive items.
-    /// Conditions: items.is_empty() && has input endpoint (or router input).
-    EmptyWithInput,
-
-    /// Has items, can advance internally (no I/O this tick).
-    /// Conditions: has items, empty_space_front > 0, no endpoints or router connections.
-    CanAdvanceInternal,
-
-    /// Has endpoints (input/output/router) and needs full endpoint run.
-    /// Conditions: has items (not at front) OR empty with input endpoint.
-    NeedsEndpointRun,
-
-    /// Has items at front, needs output drain → I/O required.
-    /// Conditions: empty_space_front == 0 && has output endpoint.
-    NeedsOutputDrain,
-
-    /// Items at front but no output → stalled.
-    /// Conditions: empty_space_front == 0 && no output endpoint.
-    StalledNoOutput,
-
-    /// Complex state requiring scalar execution.
-    /// Conditions: SCC membership, router contention, endpoint conflicts.
-    NeedsScalar,
-}
-
-/// Result from advancing a belt internally (no endpoint I/O).
-#[derive(Debug, Clone, Copy)]
-pub struct BeltAdvanceResult {
-    /// Absolute tick when this belt should next run.
-    /// Uses `TICK_NEVER` if no wake is scheduled.
-    pub wake_at_tick: Ticks,
-    /// Whether an item newly reached the front (for downstream wake).
-    pub item_newly_at_front: bool,
-    /// Whether space newly opened at the back (for upstream wake).
-    pub space_newly_at_back: bool,
-}
-
-impl Default for BeltAdvanceResult {
-    fn default() -> Self {
-        Self {
-            wake_at_tick: TICK_NEVER,
-            item_newly_at_front: false,
-            space_newly_at_back: false,
-        }
-    }
-}
-
-/// Result of batch belt classification.
-#[derive(Debug, Default)]
-pub struct BeltClassificationResult {
-    /// Belts that are sleeping (not awake).
-    pub sleeping: Vec<BeltId>,
-    /// Empty belts with no input (can sleep).
-    pub empty_no_input: Vec<BeltId>,
-    /// Empty belts with input (may receive items).
-    pub empty_with_input: Vec<BeltId>,
-    /// Belts that can advance internally (batchable).
-    pub can_advance: Vec<BeltId>,
-    /// Belts that must run full endpoint logic (batchable if conflict-free).
-    pub needs_endpoint_run: Vec<BeltId>,
-    /// Belts needing output drain (I/O required).
-    pub needs_output: Vec<BeltId>,
-    /// Belts stalled at front (no output).
-    pub stalled: Vec<BeltId>,
-    /// Belts needing scalar execution.
-    pub scalar: Vec<BeltId>,
-}
-
-/// Result from running a belt with external sleep state (SoA pattern).
-#[derive(Debug, Clone, Copy)]
-pub struct BeltRunResult {
-    /// Whether the belt transferred items or changed state meaningfully.
-    pub transferred: bool,
-    /// Absolute tick when this belt should next run.
-    /// Uses `TICK_NEVER` if no wake is scheduled.
-    pub wake_at_tick: Ticks,
-    /// Whether an item newly reached the front (for downstream wake).
-    pub item_newly_at_front: bool,
-    /// Whether space newly opened at the back (for upstream wake).
-    pub space_newly_at_back: bool,
-}
+// Classification enums, result types, and BeltEndpoints are in belt_endpoints.rs
 
 /// Pre-execution state snapshot for detecting state transitions.
 ///
@@ -382,35 +275,6 @@ pub struct Belt {
     empty_space_front: u32,
     // how many trailing empty spaces in the belt
     empty_space_back: u32,
-    // Wake scheduling for initialization. Execution uses BeltSleepArrays instead.
-    // Uses TICK_NEVER to indicate no wake is scheduled.
-    wake_at_tick: Ticks,
-    last_computed_tick: Ticks,
-}
-
-/// Endpoints used when running a belt. Endpoints are borrowed from upstream/downstream
-/// components rather than owned by the belt.
-pub struct BeltEndpoints<'a> {
-    /// Source of items for the belt (where items come from).
-    pub input: Option<&'a mut dyn BeltSource>,
-    /// Sink for items from the belt (where items go to).
-    pub output: Option<&'a mut dyn BeltSink>,
-}
-
-impl<'a> BeltEndpoints<'a> {
-    pub fn new(
-        input: Option<&'a mut dyn BeltSource>,
-        output: Option<&'a mut dyn BeltSink>,
-    ) -> Self {
-        Self { input, output }
-    }
-
-    pub fn disconnected() -> Self {
-        Self {
-            input: None,
-            output: None,
-        }
-    }
 }
 
 impl Belt {
@@ -433,8 +297,6 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
-            wake_at_tick: 1,
-            last_computed_tick: 0,
         }
     }
 
@@ -503,6 +365,218 @@ impl Belt {
         }
 
         true
+    }
+
+    /// Places an item at a specific distance from the belt front.
+    ///
+    /// Unlike `add_item` which always appends to the back, this places an item at
+    /// an arbitrary position along the belt. If the new item is adjacent to an
+    /// existing item of the same type, they merge (matching `add_item` behavior).
+    ///
+    /// Returns `false` if the position would overlap with existing items or
+    /// exceed belt bounds. The item occupies `ITEM_SIZE` distance units starting
+    /// at `distance_from_front`.
+    ///
+    /// # Arguments
+    /// * `stack` - The item stack to place
+    /// * `distance_from_front` - Distance from the belt's front end (0 = at front)
+    pub fn place_item_at_position(&mut self, stack: Stack, distance_from_front: u32) -> bool {
+        // Validate bounds: item must fit within belt
+        if distance_from_front + ITEM_SIZE > self.length {
+            return false;
+        }
+
+        let new_item_start = distance_from_front;
+        let new_item_end = distance_from_front + ITEM_SIZE;
+        let ms: MultiStack = stack.into();
+
+        // Empty belt: simple placement
+        if self.items.is_empty() {
+            self.empty_space_front = distance_from_front;
+            self.empty_space_back = self.length - new_item_end;
+            self.items.push_back(BeltItem {
+                stack: ms,
+                next_item_dist: None,
+                group_size: 1,
+            });
+            self.sanity_check();
+            return true;
+        }
+
+        // Walk items front-to-back to find insertion point.
+        // Track the cumulative position of each item.
+        let mut cursor = self.empty_space_front;
+        let item_count = self.items.len();
+
+        // Case 1: Insert before all existing items (in the front gap)
+        if new_item_end <= cursor {
+            // New item fits entirely in the front empty space
+            let gap_after = cursor - new_item_end;
+
+            // Check for merge with front item
+            let front = &self.items[0];
+            let can_merge = gap_after == 0
+                && front.stack.item_type == ms.item_type
+                && front.stack.item_count == ms.item_count;
+
+            if can_merge {
+                self.items[0].stack.multiplicity += 1;
+            } else {
+                self.items.push_front(BeltItem {
+                    stack: ms,
+                    next_item_dist: Some(gap_after),
+                    group_size: 1,
+                });
+                // If adjacent (gap_after == 0), merge groups
+                if gap_after == 0 {
+                    let old_front_group_size = self.items[1].group_size;
+                    let new_group_size = old_front_group_size + 1;
+                    self.items[0].group_size = new_group_size;
+                    self.items[1].group_size = new_group_size;
+                    // Update the old group tail
+                    let old_tail_idx = old_front_group_size as usize; // 0-indexed: new[0] + old[0..old_gs-1], tail at old_gs
+                    if old_tail_idx < self.items.len() {
+                        self.items[old_tail_idx].group_size = new_group_size;
+                    }
+                }
+            }
+            self.empty_space_front = distance_from_front;
+            self.sanity_check();
+            return true;
+        }
+
+        // Case 2: Walk through items to find a gap
+        for i in 0..item_count {
+            let item_size = self.items[i].stack.multiplicity * ITEM_SIZE;
+            let item_end = cursor + item_size;
+
+            // Check overlap with this item
+            if new_item_start < item_end && new_item_end > cursor {
+                return false; // Overlaps with existing item
+            }
+
+            if let Some(gap) = self.items[i].next_item_dist {
+                let gap_start = item_end;
+                let gap_end = gap_start + gap;
+
+                // Check if new item fits in this gap
+                if new_item_start >= gap_start && new_item_end <= gap_end {
+                    let gap_before = new_item_start - gap_start;
+                    let gap_after = gap_end - new_item_end;
+
+                    // Check merge with predecessor (item i)
+                    let can_merge_prev = gap_before == 0
+                        && self.items[i].stack.item_type == ms.item_type
+                        && self.items[i].stack.item_count == ms.item_count;
+
+                    // Check merge with successor (item i+1)
+                    let can_merge_next = gap_after == 0
+                        && i + 1 < self.items.len()
+                        && self.items[i + 1].stack.item_type == ms.item_type
+                        && self.items[i + 1].stack.item_count == ms.item_count;
+
+                    if can_merge_prev && can_merge_next {
+                        // Merge with both: increase predecessor multiplicity, absorb successor
+                        self.items[i].stack.multiplicity +=
+                            1 + self.items[i + 1].stack.multiplicity;
+                        let succ_next_dist = self.items[i + 1].next_item_dist;
+                        self.items.remove(i + 1);
+                        self.items[i].next_item_dist = succ_next_dist;
+                        // group_size: both are now part of predecessor's group
+                        // Since we merged stacks (same type), multiplicity handles it
+                    } else if can_merge_prev {
+                        // Merge with predecessor
+                        self.items[i].stack.multiplicity += 1;
+                        self.items[i].next_item_dist = Some(gap_after);
+                    } else if can_merge_next {
+                        // Merge with successor
+                        self.items[i + 1].stack.multiplicity += 1;
+                        self.items[i].next_item_dist = Some(gap_before);
+                    } else {
+                        // Insert as new item between i and i+1
+                        self.items[i].next_item_dist = Some(gap_before);
+                        let new_belt_item = BeltItem {
+                            stack: ms,
+                            next_item_dist: Some(gap_after),
+                            group_size: 1,
+                        };
+                        self.items.insert(i + 1, new_belt_item);
+
+                        // Update group metadata for adjacency
+                        if gap_before == 0 {
+                            // New item is adjacent to predecessor - join its group
+                            let pred_group_size = self.items[i].group_size;
+                            let new_group_size = pred_group_size + 1;
+                            // Update head and new tail of the group
+                            let group_head = i + 1 - pred_group_size as usize;
+                            self.items[group_head].group_size = new_group_size;
+                            self.items[i + 1].group_size = new_group_size;
+                            self.items[i].group_size = new_group_size;
+                        }
+                        if gap_after == 0 && i + 2 < self.items.len() {
+                            // New item is adjacent to successor - join groups
+                            let new_idx = i + 1;
+                            let succ_group_size = self.items[i + 2].group_size;
+                            let my_group_size = self.items[new_idx].group_size;
+                            let merged_size = my_group_size + succ_group_size;
+                            // Update the merged group head and tail
+                            let group_head = new_idx + 1 - my_group_size as usize;
+                            let group_tail = new_idx + succ_group_size as usize;
+                            self.items[group_head].group_size = merged_size;
+                            if group_tail < self.items.len() {
+                                self.items[group_tail].group_size = merged_size;
+                            }
+                            self.items[new_idx].group_size = merged_size;
+                        }
+                    }
+
+                    self.sanity_check();
+                    return true;
+                }
+
+                cursor = gap_end;
+            } else {
+                // No gap after this item (it's the last item)
+                cursor = item_end;
+            }
+        }
+
+        // Case 3: Insert after all items (in the back space)
+        if new_item_start >= cursor && new_item_end <= self.length {
+            let gap_before = new_item_start - cursor;
+
+            // Check merge with last item
+            let last_idx = self.items.len() - 1;
+            let can_merge = gap_before == 0
+                && self.items[last_idx].stack.item_type == ms.item_type
+                && self.items[last_idx].stack.item_count == ms.item_count;
+
+            if can_merge {
+                self.items[last_idx].stack.multiplicity += 1;
+            } else {
+                self.items[last_idx].next_item_dist = Some(gap_before);
+                self.items.push_back(BeltItem {
+                    stack: ms,
+                    next_item_dist: None,
+                    group_size: 1,
+                });
+                // Update group if adjacent
+                if gap_before == 0 {
+                    let old_last_group_size = self.items[last_idx].group_size;
+                    let new_group_size = old_last_group_size + 1;
+                    let new_last_idx = self.items.len() - 1;
+                    let group_head = last_idx + 1 - old_last_group_size as usize;
+                    self.items[group_head].group_size = new_group_size;
+                    self.items[last_idx].group_size = new_group_size;
+                    self.items[new_last_idx].group_size = new_group_size;
+                }
+            }
+            self.empty_space_back = self.length - new_item_end;
+            self.sanity_check();
+            return true;
+        }
+
+        false
     }
 
     /// Removes and returns the next item that reached the front without simulating belt movement.
@@ -1074,26 +1148,9 @@ impl Belt {
     /// # Arguments
     /// * `ticks` - Number of ticks to advance (typically 1)
     #[inline]
-    pub fn is_freely_flowing(&self, ticks: Ticks) -> bool {
+    pub(crate) fn is_freely_flowing(&self, ticks: Ticks) -> bool {
         let distance = (ticks as u32) * self.speed;
         distance <= self.empty_space_front
-    }
-
-    /// Returns the distance items would move in the given number of ticks.
-    #[inline]
-    pub fn distance_per_ticks(&self, ticks: Ticks) -> u32 {
-        (ticks as u32) * self.speed
-    }
-
-    /// Returns the wake_at_tick for initialization.
-    /// Returns `TICK_NEVER` if no wake is scheduled.
-    pub fn wake_at_tick(&self) -> Ticks {
-        self.wake_at_tick
-    }
-
-    /// Returns the last_computed_tick for initialization.
-    pub fn last_computed_tick(&self) -> Ticks {
-        self.last_computed_tick
     }
 
     /// Calculates how many ticks until an item reaches the front of the belt.
@@ -1120,7 +1177,7 @@ impl Belt {
     ///
     /// Used as the first step in batch classification to quickly bucket belts
     /// before considering endpoint configuration.
-    pub fn basic_state(&self) -> BeltBasicState {
+    pub(crate) fn basic_state(&self) -> BeltBasicState {
         if self.items.is_empty() {
             BeltBasicState::Empty
         } else if self.empty_space_front == 0 {
@@ -1138,7 +1195,7 @@ impl Belt {
     ///
     /// Used to determine if a belt with an item at front should continue
     /// running (to compact) or can sleep (already fully compacted).
-    pub fn needs_compaction(&self) -> bool {
+    pub(crate) fn needs_compaction(&self) -> bool {
         self.items
             .iter()
             .any(|item| item.next_item_dist.is_some_and(|d| d > 0))
@@ -1147,7 +1204,7 @@ impl Belt {
     /// Classify belt for batch execution based on state and endpoint availability.
     ///
     /// This is the core classification logic shared by batch and single classification.
-    pub fn classify(&self, has_input: bool, has_output: bool) -> BeltBatchClassification {
+    pub(crate) fn classify(&self, has_input: bool, has_output: bool) -> BeltBatchClassification {
         match self.basic_state() {
             BeltBasicState::Empty => {
                 if has_input {
@@ -1204,7 +1261,7 @@ impl Belt {
     /// Caller must verify `is_freely_flowing(ticks)` before calling.
     /// Calling with `distance > empty_space_front` will produce incorrect results.
     #[inline]
-    pub fn advance_freely_flowing(
+    pub(crate) fn advance_freely_flowing(
         &mut self,
         ticks: Ticks,
         current_tick: Ticks,
@@ -1241,19 +1298,24 @@ impl Belt {
     /// Lazy execution with external sleep state (SoA pattern).
     ///
     /// Computes elapsed ticks since `last_computed_tick` and fast-forwards the belt
-    /// state accordingly. Updates `last_computed_tick` to `current_tick` after execution.
+    /// state accordingly.
+    ///
+    /// The caller is responsible for updating `last_computed_tick` in `BeltSleepArrays`
+    /// after calling this method.
     ///
     /// Returns updated state in BeltRunResult. Caller should use the event flags
     /// (item_newly_at_front, space_newly_at_back) to wake downstream/upstream components.
-    pub fn run_lazy(&mut self, endpoints: BeltEndpoints<'_>, current_tick: Ticks) -> BeltRunResult {
+    pub(crate) fn run_lazy(
+        &mut self,
+        endpoints: BeltEndpoints<'_>,
+        current_tick: Ticks,
+        last_computed_tick: Ticks,
+    ) -> BeltRunResult {
         // Compute elapsed ticks for lazy fast-forward
-        let elapsed_ticks = current_tick.saturating_sub(self.last_computed_tick).max(1);
+        let elapsed_ticks = current_tick.saturating_sub(last_computed_tick).max(1);
 
         let snapshot = BeltStateSnapshot::capture(self);
         let transferred = self.run_with_endpoints(elapsed_ticks, endpoints);
-
-        // Update last_computed_tick for next lazy evaluation
-        self.last_computed_tick = current_tick;
 
         snapshot.into_run_result(self, current_tick, transferred)
     }
@@ -1316,8 +1378,6 @@ impl Belt {
             items: belt_items,
             empty_space_front,
             empty_space_back,
-            wake_at_tick: 1,
-            last_computed_tick: 0,
         }
     }
 
@@ -3338,318 +3398,163 @@ mod tests {
         // cur_pos = 256 + 4*128 = 768 > 640 = belt.length
         belt.sanity_check();
     }
-}
 
-// =============================================================================
-// Belt Sleep Arrays (SoA storage for belt sleep/wake state)
-// =============================================================================
+    // =========================================================================
+    // place_item_at_position Tests
+    // =========================================================================
 
-/// SoA storage for belt sleep/wake state.
-/// Indexed by BeltId.0 (dense indices within segment).
-#[derive(Debug, Default, PartialEq)]
-pub struct BeltSleepArrays {
-    // === TOMBSTONE TRACKING ===
-    /// Whether each slot is alive (not removed). Used for validity checks.
-    is_alive: PackedBitmap,
-    /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u32>,
-    /// Number of dead (tombstoned) slots. Used to trigger compaction.
-    dead_count: usize,
-    /// Free list of reusable slot indices (from removed belts).
-    free_list: Vec<u32>,
-
-    // === HOT PATH ===
-    /// Scheduled wake tick - checked during drain_due_belts.
-    /// Uses `TICK_NEVER` to indicate no wake is scheduled.
-    wake_at_tick: Vec<Ticks>,
-
-    // === WARM PATH ===
-    /// Last computed tick - for lazy observation
-    last_computed_tick: Vec<Ticks>,
-}
-
-impl BeltSleepArrays {
-    /// Creates a new empty belt sleep arrays structure.
-    pub fn new() -> Self {
-        Self::default()
+    #[test]
+    fn place_item_empty_belt_at_front() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        assert!(belt.place_item_at_position(sample_stack(1), 0));
+        assert_eq!(belt.empty_space_front, 0);
+        assert_eq!(belt.empty_space_back, belt.length - ITEM_SIZE);
+        assert_eq!(belt.item_count(), 1);
+        belt.sanity_check();
     }
 
-    /// Returns the number of belts tracked.
-    pub fn len(&self) -> usize {
-        self.wake_at_tick.len()
+    #[test]
+    fn place_item_empty_belt_at_middle() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mid = slot_distance(2);
+        assert!(belt.place_item_at_position(sample_stack(1), mid));
+        assert_eq!(belt.empty_space_front, mid);
+        assert_eq!(belt.empty_space_back, belt.length - mid - ITEM_SIZE);
+        assert_eq!(belt.item_count(), 1);
+        belt.sanity_check();
     }
 
-    /// Returns true if there are no belts.
-    pub fn is_empty(&self) -> bool {
-        self.wake_at_tick.is_empty()
+    #[test]
+    fn place_item_empty_belt_at_back() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let back = belt.length - ITEM_SIZE;
+        assert!(belt.place_item_at_position(sample_stack(1), back));
+        assert_eq!(belt.empty_space_front, back);
+        assert_eq!(belt.empty_space_back, 0);
+        assert_eq!(belt.item_count(), 1);
+        belt.sanity_check();
     }
 
-    /// Adds a belt's sleep state (scheduled for tick 1).
-    ///
-    /// Note: Unlike FactoryArrays/RouterArrays, this doesn't do slot reuse
-    /// because Belt storage is managed separately in Segment::belts.
-    pub fn add(&mut self) {
-        let idx = self.wake_at_tick.len();
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(1); // Schedule for tick 1
-        self.last_computed_tick.push(0);
+    #[test]
+    fn place_item_rejects_out_of_bounds() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        // Past the end
+        assert!(!belt.place_item_at_position(sample_stack(1), belt.length));
+        // Partially past the end
+        assert!(!belt.place_item_at_position(sample_stack(1), belt.length - ITEM_SIZE + 1));
+        assert!(belt.is_empty());
     }
 
-    /// Adds a belt with initial state (for deserialization).
-    pub fn add_with_state(&mut self, wake_at_tick: Ticks, last_computed_tick: Ticks) {
-        let idx = self.wake_at_tick.len();
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(wake_at_tick);
-        self.last_computed_tick.push(last_computed_tick);
+    #[test]
+    fn place_item_rejects_overlap() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        // Place first item at slot 2
+        assert!(belt.place_item_at_position(sample_stack(1), slot_distance(2)));
+        // Try to place at overlapping position
+        assert!(!belt.place_item_at_position(sample_stack(2), slot_distance(2)));
+        assert_eq!(belt.item_count(), 1);
+        belt.sanity_check();
     }
 
-    // === Tombstone Methods ===
-    // Note: is_valid(), dead_count(), alive_count() provided by TombstonedArrays trait
-    // Note: wake(), clear_scheduled_wake(), get_wake_at_tick(), drain_due() provided by WakeableArrays trait
+    #[test]
+    fn place_item_between_two_existing() {
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            0, // item at front
+            0, // item at back
+            vec![
+                (MultiStack::new(1, 1), Some(slot_distance(3)), 1), // at pos 0, gap of 3 slots
+                (MultiStack::new(2, 1), None, 1),                   // at pos 4*ITEM_SIZE
+            ],
+        );
 
-    /// Removes a belt, marking it as a tombstone.
-    ///
-    /// Returns `true` if the belt was removed, `false` if the ID was invalid.
-    /// Note: The actual Belt in Segment::belts must also be handled separately.
-    ///
-    /// This method also clears the wake schedule, unlike the generic `mark_removed()`.
-    pub fn remove(&mut self, id: BeltId) -> bool {
-        if !self.is_valid(id) {
-            return false;
-        }
-        let idx = id.idx();
-        self.is_alive.clear_bit(idx);
-        self.wake_at_tick[idx] = TICK_NEVER;
-        self.dead_count += 1;
-        self.free_list.push(id.index);
-        true
+        // Place item in the gap at slot 2
+        assert!(belt.place_item_at_position(sample_stack(3), slot_distance(2)));
+        assert_eq!(belt.item_count(), 3);
+        belt.sanity_check();
     }
 
-    /// Returns the generation for a belt slot by index.
-    ///
-    /// Used for constructing valid BeltIds when iterating.
-    #[inline]
-    pub fn generation(&self, idx: usize) -> u32 {
-        self.generations.get(idx).copied().unwrap_or(0)
+    #[test]
+    fn place_item_merges_with_adjacent_same_type() {
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            0,
+            slot_distance(3),
+            vec![
+                (MultiStack::new(1, 1), None, 1), // at pos 0
+            ],
+        );
+
+        // Place same type adjacent to existing item
+        assert!(belt.place_item_at_position(sample_stack(1), ITEM_SIZE));
+        // Should merge: multiplicity becomes 2 instead of 2 separate items
+        assert_eq!(belt.items.len(), 1);
+        assert_eq!(belt.items[0].stack.multiplicity, 2);
+        belt.sanity_check();
     }
 
-    /// Returns the last computed tick for a belt.
-    #[inline]
-    pub fn last_computed_tick(&self, id: BeltId) -> Ticks {
-        self.last_computed_tick.get(id.idx()).copied().unwrap_or(0)
+    #[test]
+    fn place_item_before_first_item() {
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            slot_distance(3), // 3 empty slots at front
+            0,
+            vec![
+                (MultiStack::new(1, 1), Some(0), 2),
+                (MultiStack::new(1, 1), None, 2),
+            ],
+        );
+
+        // Place at front (slot 0)
+        assert!(belt.place_item_at_position(sample_stack(2), 0));
+        assert_eq!(belt.empty_space_front, 0);
+        belt.sanity_check();
     }
 
-    /// Marks a belt as computed at the given tick.
-    #[inline]
-    pub fn mark_computed(&mut self, id: BeltId, tick: Ticks) {
-        if let Some(slot) = self.last_computed_tick.get_mut(id.idx()) {
-            *slot = tick;
-        }
+    #[test]
+    fn place_item_after_last_item() {
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            0,
+            slot_distance(3), // 3 empty slots at back
+            vec![(MultiStack::new(1, 1), None, 1)],
+        );
+
+        // Place at last slot
+        let last_slot = belt.length - ITEM_SIZE;
+        assert!(belt.place_item_at_position(sample_stack(2), last_slot));
+        assert_eq!(belt.empty_space_back, 0);
+        assert_eq!(belt.item_count(), 2);
+        belt.sanity_check();
     }
 
-    // ========================================================================
-    // Batch Classification and Execution
-    // ========================================================================
+    #[test]
+    fn place_item_merge_with_both_neighbors() {
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 3,
+            ITEM_SIZE,
+            0,
+            0,
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at pos 0, gap of 1 slot
+                (MultiStack::new(1, 1), None, 1),            // at pos 2*ITEM_SIZE
+            ],
+        );
 
-    /// Classify a set of belts for batch execution.
-    ///
-    /// Returns grouped belt IDs by their execution state. Classifies belts that
-    /// have a timed wake due (wake_at_tick <= current_tick).
-    ///
-    /// # Arguments
-    /// * `belt_ids` - Belt IDs to classify
-    /// * `belts` - Belt data for state inspection
-    /// * `current_tick` - Current simulation tick (for timed wake check)
-    /// * `has_input_fn` - Returns true if belt has an input source (edge or router)
-    /// * `has_output_fn` - Returns true if belt has an output sink (edge or router)
-    /// * `is_batchable_fn` - Returns true if belt can be batched (not in SCC, no conflicts)
-    pub fn classify_batch(
-        &self,
-        belt_ids: &[BeltId],
-        belts: &[Belt],
-        _current_tick: Ticks,
-        has_input_fn: impl Fn(BeltId) -> bool,
-        has_output_fn: impl Fn(BeltId) -> bool,
-        is_batchable_fn: impl Fn(BeltId) -> bool,
-    ) -> BeltClassificationResult {
-        let mut result = BeltClassificationResult::default();
-
-        for &bid in belt_ids {
-            // Note: Caller is responsible for pre-filtering to due belts.
-            // drain_due_belts already cleared wake_at_tick for due belts (one-shot semantics).
-
-            let belt = match belts.get(bid.idx()) {
-                Some(b) => b,
-                None => continue,
-            };
-
-            // Batch-level policy gate (router contention, SCC, conflicts)
-            if !is_batchable_fn(bid) {
-                result.scalar.push(bid);
-                continue;
-            }
-
-            let has_input = has_input_fn(bid);
-            let has_output = has_output_fn(bid);
-
-            match belt.classify(has_input, has_output) {
-                BeltBatchClassification::EmptyNoInput => result.empty_no_input.push(bid),
-                BeltBatchClassification::EmptyWithInput => result.empty_with_input.push(bid),
-                BeltBatchClassification::CanAdvanceInternal => result.can_advance.push(bid),
-                BeltBatchClassification::NeedsEndpointRun => result.needs_endpoint_run.push(bid),
-                BeltBatchClassification::NeedsOutputDrain => result.needs_output.push(bid),
-                BeltBatchClassification::StalledNoOutput => result.stalled.push(bid),
-                BeltBatchClassification::NeedsScalar => result.scalar.push(bid),
-            }
-        }
-
-        result
-    }
-
-    /// Classify a single belt for batch execution.
-    ///
-    /// # Arguments
-    /// * `belt` - Belt data for state inspection
-    /// * `has_input` - Whether belt has an input source
-    /// * `has_output` - Whether belt has an output sink
-    /// * `is_batchable` - Whether belt can be batched
-    pub fn classify_single(
-        &self,
-        belt: &Belt,
-        has_input: bool,
-        has_output: bool,
-        is_batchable: bool,
-    ) -> BeltBatchClassification {
-        if !is_batchable {
-            return BeltBatchClassification::NeedsScalar;
-        }
-        belt.classify(has_input, has_output)
-    }
-
-    /// Apply batch results from belt advancement.
-    ///
-    /// Updates sleep state for all belts based on their advance results.
-    /// Note: wake_at_tick in BeltAdvanceResult is now an absolute tick, not relative.
-    pub fn apply_advance_results(
-        &mut self,
-        results: &[(BeltId, BeltAdvanceResult)],
-        current_tick: Ticks,
-    ) {
-        for &(bid, ref result) in results {
-            // Clear the one-shot wake that was just processed
-            self.clear_scheduled_wake(bid);
-
-            // Schedule the next wake if provided
-            if result.wake_at_tick != TICK_NEVER {
-                self.wake(bid, result.wake_at_tick);
-            }
-
-            self.mark_computed(bid, current_tick);
-        }
-    }
-
-    /// Batch set multiple belts to sleeping state.
-    ///
-    /// Used for empty belts with no input or stalled belts.
-    pub fn set_sleeping_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
-        for &bid in belt_ids {
-            self.clear_scheduled_wake(bid);
-            self.mark_computed(bid, current_tick);
-        }
-    }
-
-    /// Clear scheduled wake for a batch of belts.
-    ///
-    /// Used for belts that should skip execution entirely.
-    pub fn clear_wake_batch(&mut self, belt_ids: &[BeltId]) {
-        for &bid in belt_ids {
-            self.clear_scheduled_wake(bid);
-        }
-    }
-
-    // ========================================================================
-    // Slice Accessors for SIMD
-    // ========================================================================
-
-    /// Returns slice of wake_at_tick values for potential SIMD operations.
-    pub fn wake_at_tick_slice(&self) -> &[Ticks] {
-        &self.wake_at_tick
-    }
-
-    /// Returns mutable slice of wake_at_tick values for potential SIMD operations.
-    pub fn wake_at_tick_slice_mut(&mut self) -> &mut [Ticks] {
-        &mut self.wake_at_tick
-    }
-
-    /// Returns slice of last_computed_tick values for potential SIMD operations.
-    pub fn last_computed_tick_slice(&self) -> &[Ticks] {
-        &self.last_computed_tick
-    }
-
-    /// Returns mutable slice of last_computed_tick values for potential SIMD operations.
-    pub fn last_computed_tick_slice_mut(&mut self) -> &mut [Ticks] {
-        &mut self.last_computed_tick
+        // Place same type in the gap - should merge with both neighbors
+        assert!(belt.place_item_at_position(sample_stack(1), ITEM_SIZE));
+        // After merge: single entry with multiplicity 3
+        assert_eq!(belt.items.len(), 1);
+        assert_eq!(belt.items[0].stack.multiplicity, 3);
+        belt.sanity_check();
     }
 }
 
-// =============================================================================
-// TombstonedArrays + WakeableArrays Trait Implementations
-// =============================================================================
-
-impl TombstonedArrays for BeltSleepArrays {
-    type Id = BeltId;
-
-    #[inline]
-    fn is_alive(&self) -> &PackedBitmap {
-        &self.is_alive
-    }
-
-    #[inline]
-    fn is_alive_mut(&mut self) -> &mut PackedBitmap {
-        &mut self.is_alive
-    }
-
-    #[inline]
-    fn generations(&self) -> &[u32] {
-        &self.generations
-    }
-
-    #[inline]
-    fn generations_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.generations
-    }
-
-    #[inline]
-    fn dead_count(&self) -> usize {
-        self.dead_count
-    }
-
-    #[inline]
-    fn set_dead_count(&mut self, count: usize) {
-        self.dead_count = count;
-    }
-
-    #[inline]
-    fn free_list_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.free_list
-    }
-}
-
-impl WakeableArrays for BeltSleepArrays {
-    #[inline]
-    fn wake_at_tick_slice(&self) -> &[Ticks] {
-        &self.wake_at_tick
-    }
-
-    #[inline]
-    fn wake_at_tick_slice_mut(&mut self) -> &mut [Ticks] {
-        &mut self.wake_at_tick
-    }
-}
+// BeltSleepArrays has been moved to belt_sleep.rs
 
 // =============================================================================
 // Belt Classification Tests
@@ -3658,7 +3563,6 @@ impl WakeableArrays for BeltSleepArrays {
 #[cfg(test)]
 mod classification_tests {
     use super::*;
-    use crate::utils::WakeableArrays;
 
     /// Helper to create a belt with a certain number of slots.
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -3792,8 +3696,6 @@ mod classification_tests {
             },
         ];
 
-        let arrays = BeltSleepArrays::new();
-
         for (idx, case) in test_cases.iter().enumerate() {
             let belt = match case.state {
                 BeltState::Empty => belt_with_slots(10, ITEM_SIZE),
@@ -3812,8 +3714,11 @@ mod classification_tests {
                 }
             };
 
-            let class =
-                arrays.classify_single(&belt, case.has_input, case.has_output, case.batchable);
+            let class = if !case.batchable {
+                BeltBatchClassification::NeedsScalar
+            } else {
+                belt.classify(case.has_input, case.has_output)
+            };
             assert_eq!(
                 class,
                 case.expected,
@@ -3827,138 +3732,6 @@ mod classification_tests {
                 class
             );
         }
-    }
-
-    #[test]
-    fn classify_batch_groups_by_state() {
-        let mut belts = vec![
-            belt_with_slots(10, ITEM_SIZE), // Empty, no input -> empty_no_input
-            belt_with_slots(10, ITEM_SIZE), // Empty, has input -> empty_with_input
-            belt_with_slots(10, ITEM_SIZE), // Has items, no endpoints -> can_advance
-        ];
-        assert!(belts[2].add_item(Stack::new(1, 1)));
-
-        let mut arrays = BeltSleepArrays::new();
-        arrays.add(); // Belt 0 - wake_at_tick = 1
-        arrays.add(); // Belt 1 - wake_at_tick = 1
-        arrays.add(); // Belt 2 - wake_at_tick = 1
-
-        let belt_ids = vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)];
-        // Use current_tick = 1 so belts are due (wake_at_tick <= current_tick)
-        let result = arrays.classify_batch(
-            &belt_ids,
-            &belts,
-            1,                    // current_tick = 1, belts scheduled at tick 1 are due
-            |bid| bid.idx() == 1, // Belt 1 has input
-            |_| false,            // No outputs
-            |_| true,             // All batchable
-        );
-
-        assert_eq!(result.empty_no_input.len(), 1);
-        assert_eq!(result.empty_no_input[0], BeltId::new(0, 0));
-        assert_eq!(result.empty_with_input.len(), 1);
-        assert_eq!(result.empty_with_input[0], BeltId::new(1, 0));
-        assert_eq!(result.can_advance.len(), 1);
-        assert_eq!(result.can_advance[0], BeltId::new(2, 0));
-    }
-
-    #[test]
-    fn classify_batch_classifies_all_provided_belts() {
-        // classify_batch now assumes the caller has pre-filtered to due belts.
-        // It classifies ALL provided belts regardless of wake status.
-        let belts = vec![belt_with_slots(10, ITEM_SIZE)];
-        let mut arrays = BeltSleepArrays::new();
-        arrays.add();
-        arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Belt is sleeping
-
-        let belt_ids = vec![BeltId::new(0, 0)];
-        // Even though belt has no wake scheduled, it will be classified
-        // (caller is responsible for pre-filtering via drain_due_belts)
-        let result = arrays.classify_batch(&belt_ids, &belts, 0, |_| false, |_| false, |_| true);
-
-        // Belt is empty with no input, so classified as empty_no_input
-        assert_eq!(result.empty_no_input.len(), 1);
-        assert_eq!(result.empty_no_input[0], BeltId::new(0, 0));
-        assert!(result.sleeping.is_empty());
-    }
-
-    #[test]
-    fn drain_due_belts_returns_only_due_belts() {
-        // The wake filtering now happens in drain_due_belts, not classify_batch.
-        // This test verifies drain_due_belts correctly filters by wake_at_tick.
-        let mut arrays = BeltSleepArrays::new();
-        arrays.add(); // Belt 0: wake_at_tick = 1
-        arrays.add(); // Belt 1: wake_at_tick = 1
-        arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Clear belt 0's wake
-        arrays.wake(BeltId::new(0, 0), 10); // Schedule belt 0 for tick 10
-
-        // At tick 5, only belt 1 is due (belt 0 is at tick 10)
-        let due = arrays.drain_due(5);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], BeltId::new(1, 0));
-
-        // Belt 1's wake is now cleared (one-shot), reschedule it for tick 15
-        arrays.wake(BeltId::new(1, 0), 15);
-
-        // At tick 10, belt 0 is due
-        let due = arrays.drain_due(10);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], BeltId::new(0, 0));
-
-        // At tick 15, belt 1 is due
-        let due = arrays.drain_due(15);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0], BeltId::new(1, 0));
-    }
-
-    #[test]
-    fn apply_advance_results_updates_state() {
-        let mut arrays = BeltSleepArrays::new();
-        arrays.add();
-        arrays.add();
-
-        let results = vec![
-            (
-                BeltId::new(0, 0),
-                BeltAdvanceResult {
-                    wake_at_tick: 15, // Now absolute tick
-                    item_newly_at_front: false,
-                    space_newly_at_back: false,
-                },
-            ),
-            (
-                BeltId::new(1, 0),
-                BeltAdvanceResult {
-                    wake_at_tick: TICK_NEVER,
-                    item_newly_at_front: true,
-                    space_newly_at_back: false,
-                },
-            ),
-        ];
-
-        arrays.apply_advance_results(&results, 10);
-
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0, 0)), 15);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 10);
-
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 10);
-    }
-
-    #[test]
-    fn set_sleeping_batch_clears_wake_state() {
-        let mut arrays = BeltSleepArrays::new();
-        arrays.add();
-        arrays.add();
-        arrays.wake(BeltId::new(0, 0), 100);
-        arrays.wake(BeltId::new(1, 0), 200);
-
-        arrays.set_sleeping_batch(&[BeltId::new(0, 0), BeltId::new(1, 0)], 50);
-
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0, 0)), TICK_NEVER);
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 50);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 50);
     }
 
     // =========================================================================

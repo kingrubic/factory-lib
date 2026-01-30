@@ -1095,18 +1095,16 @@ fn dangling_belt_from_factory_receives_items() {
     // Add a source factory with an output belt that has no sink
     let commit = world
         .mutate_segment(segment_id, |mutation| {
-            let factory = mutation.add_factory(
-                FactorySpec::simple(
-                    vec![],
-                    vec![factory_types::ItemBatch {
-                        item_type: 1,
-                        quantity: 1,
-                    }],
-                    1, // 1 tick per cycle
-                    0,
-                    1,
-                ),
-            );
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![factory_types::ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                1, // 1 tick per cycle
+                0,
+                1,
+            ));
             mutation.add_dangling_belt(DanglingBeltSpec {
                 from: BeltEndpointRef::Connected {
                     node: NodeRef::PendingFactory(factory),
@@ -1120,7 +1118,9 @@ fn dangling_belt_from_factory_receives_items() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit.belt(factory_core::world::mutation::PendingBeltId(0)).unwrap();
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
 
     // Run enough ticks for factory to produce and items to flow onto belt
     for _ in 0..20 {
@@ -1150,21 +1150,19 @@ fn dangling_belt_to_factory_delivers_items() {
     // Add a consumer factory with an input belt that has no source
     let commit = world
         .mutate_segment(segment_id, |mutation| {
-            let factory = mutation.add_factory(
-                FactorySpec::simple(
-                    vec![factory_types::ItemBatch {
-                        item_type: 1,
-                        quantity: 1,
-                    }],
-                    vec![factory_types::ItemBatch {
-                        item_type: 2,
-                        quantity: 1,
-                    }],
-                    60, // long cycle so we can observe input consumption
-                    1,
-                    1,
-                ),
-            );
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![factory_types::ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                vec![factory_types::ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                60, // long cycle so we can observe input consumption
+                1,
+                1,
+            ));
             mutation.add_dangling_belt(DanglingBeltSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Connected {
@@ -1178,7 +1176,9 @@ fn dangling_belt_to_factory_delivers_items() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit.belt(factory_core::world::mutation::PendingBeltId(0)).unwrap();
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
 
     // Manually place items on the belt
     {
@@ -1235,9 +1235,7 @@ fn extend_belt_then_tick() {
     assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 6);
 
     // Wake belt and tick — should not panic, item should remain (stalled at front)
-    segment
-        .belt_sleep_arrays_mut()
-        .wake(belt_id, 0);
+    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
     for _ in 0..10 {
         segment.run(&[]);
     }
@@ -1276,9 +1274,7 @@ fn shrink_belt_then_tick() {
     assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 4);
 
     // Wake the belt and tick — should not panic regardless of item state
-    segment
-        .belt_sleep_arrays_mut()
-        .wake(belt_id, 0);
+    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
     for _ in 0..10 {
         segment.run(&[]);
     }
@@ -1306,9 +1302,7 @@ fn shrink_displaces_multiple_items() {
 
     // Add item, wake belt, advance, add another, repeat to spread items across belt
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1)));
-    segment
-        .belt_sleep_arrays_mut()
-        .wake(belt_id, 0);
+    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
     // Advance 2 ticks so item moves forward and frees back space
     segment.run(&[]);
     segment.run(&[]);
@@ -1383,9 +1377,7 @@ fn shrink_from_front_displaces_items() {
 
     // Add one item and advance it to the front
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1)));
-    segment
-        .belt_sleep_arrays_mut()
-        .wake(belt_id, 0);
+    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
 
     // Run belt until item reaches the front (stalls there since no output)
     for _ in 0..10 {
@@ -1393,7 +1385,10 @@ fn shrink_from_front_displaces_items() {
     }
 
     let items_before = segment.belts()[belt_id.idx()].item_count();
-    assert_eq!(items_before, 1, "Item should still be on belt (stalled at front)");
+    assert_eq!(
+        items_before, 1,
+        "Item should still be on belt (stalled at front)"
+    );
 
     // Shrink from front — should displace the item at the front
     let mut mutation = segment.begin_mutation();

@@ -161,13 +161,14 @@ impl Segment {
             }
         };
 
-        // Run the belt (computes elapsed ticks internally from last_computed_tick)
+        // Run the belt (computes elapsed ticks from BeltSleepArrays' last_computed_tick)
+        let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);
         let belt = match self.belts.get_mut(belt_id.idx()) {
             Some(b) => b,
             None => return,
         };
 
-        let result = belt.run_lazy(endpoints, current_tick);
+        let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
 
         // Schedule the next wake if provided (drain_due_belts already cleared the one-shot wake)
         if result.wake_at_tick != TICK_NEVER {
