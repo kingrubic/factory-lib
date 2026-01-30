@@ -584,13 +584,16 @@ impl Belt {
 
             // Update head (at len - new_group_size)
             // Indices don't shift when popping from back.
-            // Guard: group_size may be stale (larger than actual group),
-            // so only update if head_index is valid.
-            if (new_group_size as usize) <= len {
-                let head_index = len - new_group_size as usize;
-                if head_index < len.saturating_sub(1) {
-                    self.items[head_index].group_size = new_group_size;
-                }
+            debug_assert!(
+                (new_group_size as usize) <= len,
+                "group_size {} on popped tail exceeds remaining items {}",
+                item.group_size,
+                len
+            );
+            let head_index = len - new_group_size as usize;
+            // When new_group_size == 1, head == tail (already updated above)
+            if head_index < len.saturating_sub(1) {
+                self.items[head_index].group_size = new_group_size;
             }
         }
 
@@ -4172,7 +4175,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             0,              // empty_space_front
             ITEM_SIZE * 3,  // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 3)],
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
         );
 
         let displaced = belt.shrink_from_back(ITEM_SIZE * 2);
@@ -4188,7 +4191,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE * 3,  // empty_space_front
             0,              // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 3)],
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
         );
 
         let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
@@ -4235,7 +4238,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE * 2,  // empty_space_front
             0,              // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 4)],
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
         );
 
         // Shrink by 64 (half an item slot) - should displace 1 item
@@ -4256,7 +4259,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE * 2,
             0,
-            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 2)],
+            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 1)],
         );
 
         let displaced = belt.shrink_from_back(ITEM_SIZE);
