@@ -88,18 +88,25 @@ pub enum PoweredEntityId {
 
 ### Factory Recipe Change API
 
-Runtime recipe changes with displaced item handling and buffer management.
+Buffer management and recipe setting are independent operations. This gives the game
+layer full control over when buffers are allocated/deallocated vs when recipes are set.
 
 **Types**:
 ```rust
-/// Result of changing a factory's recipe.
-pub struct RecipeChangeResult {
+/// Result of resizing a factory's buffers.
+pub struct BufferResizeResult {
     pub displaced_inputs: Vec<DisplacedStack>,
     pub displaced_outputs: Vec<DisplacedStack>,
     pub removed_inputs: Vec<ConnectionBufferId>,
     pub removed_outputs: Vec<ConnectionBufferId>,
-    pub new_inputs: Vec<ConnectionBufferId>,
-    pub new_outputs: Vec<ConnectionBufferId>,
+    pub new_input_buffers: Vec<ConnectionBufferId>,
+    pub new_output_buffers: Vec<ConnectionBufferId>,
+}
+
+/// Result of setting a recipe (displaced items from filter changes).
+pub struct SetRecipeResult {
+    pub displaced_inputs: Vec<DisplacedStack>,
+    pub displaced_outputs: Vec<DisplacedStack>,
 }
 
 pub struct DisplacedStack {
@@ -112,66 +119,69 @@ pub struct BufferParams {
     pub item_limit: u16,
     pub output_stack_size: u16,
 }
-
-/// Segment-level result (no buffer IDs exposed).
-pub struct DisplacedItems {
-    pub inputs: Vec<DisplacedStack>,
-    pub outputs: Vec<DisplacedStack>,
-}
 ```
 
-**FactoryArrays API** (low-level, returns buffer changes):
+**FactoryArrays API** (low-level):
 ```rust
 impl FactoryArrays {
-    pub fn change_recipe(
-        &mut self,
-        id: FactoryId,
-        new_config: FactoryConfig,
-        ticks_per_cycle: Ticks,
-        buffers: &mut ConnectionBufferArrays,
-        buffer_params: BufferParams,
-    ) -> Result<RecipeChangeResult, RecipeChangeError>;
+    /// Allocates/deallocates buffers to reach target counts.
+    pub fn resize_buffers(
+        &mut self, id: FactoryId,
+        target_inputs: usize, target_outputs: usize,
+        buffers: &mut ConnectionBufferArrays, buffer_params: BufferParams,
+    ) -> Result<BufferResizeResult, RecipeChangeError>;
+
+    /// Sets recipe, validates sufficient buffers, updates filters, displaces incompatible items.
+    /// Works for both "no recipe → recipe" and "recipe → recipe" transitions.
+    pub fn set_recipe(
+        &mut self, id: FactoryId, recipe: Recipe, ticks_per_cycle: Ticks,
+        buffers: &mut ConnectionBufferArrays, current_tick: Ticks,
+    ) -> Result<SetRecipeResult, RecipeChangeError>;
+
+    /// Clears recipe only. Does NOT touch buffers, filters, or items.
+    pub fn clear_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError>;
 }
 ```
 
-**Segment API** (high-level, handles buffer management internally):
+**Segment API**:
 ```rust
 impl Segment {
-    pub fn change_factory_recipe(
-        &mut self,
-        id: FactoryId,
-        new_config: FactoryConfig,
-        ticks_per_cycle: Ticks,
+    pub fn resize_factory_buffers(
+        &mut self, id: FactoryId,
+        target_inputs: usize, target_outputs: usize,
         buffer_params: BufferParams,
-    ) -> Result<DisplacedItems, RecipeChangeError>;
+    ) -> Result<BufferResizeResult, RecipeChangeError>;
+
+    pub fn set_factory_recipe(
+        &mut self, id: FactoryId, recipe: Recipe, ticks_per_cycle: Ticks,
+    ) -> Result<SetRecipeResult, RecipeChangeError>;
+
+    pub fn clear_factory_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError>;
 }
 ```
 
 **Key behaviors**:
 - **Position-stable**: Buffer at slot N stays at slot N until removed
-- **Same-type preservation**: Items stay if buffer type unchanged between recipes
-- **Type change displaces**: Items returned to caller when buffer type changes
-- **Resize when empty**: Buffer capacity updated only when empty
-- **Cycle reset**: Factory cycle progress reset on recipe change
+- **Same-type preservation**: Items stay if buffer type unchanged when setting recipe
+- **Type change displaces**: Items returned to caller when buffer filter changes
+- **Buffer resize is independent**: Resize buffers before or after setting recipe
+- **Graph edge disconnect**: Removing buffers via resize disconnects graph edges referencing them
+- **Cycle reset**: Factory cycle progress reset on recipe set/clear
 
 **Example usage**:
 ```rust
 // Change a smelter from iron->plate to copper->wire
-let new_config = FactoryConfig {
-    input_requirements: vec![ItemBatch { item_type: COPPER, quantity: 1 }],
-    output_products: vec![ItemBatch { item_type: WIRE, quantity: 1 }],
-    ..Default::default()
-};
+let new_recipe = Recipe::new(
+    vec![ItemBatch { item_type: COPPER, quantity: 1 }],
+    vec![ItemBatch { item_type: WIRE, quantity: 1 }],
+);
 
-let displaced = segment.change_factory_recipe(
-    factory_id,
-    new_config,
-    100, // ticks per cycle
-    BufferParams::default(),
-)?;
+// Resize buffers if needed, then set recipe
+let resize = segment.resize_factory_buffers(factory_id, 1, 1, BufferParams::default())?;
+let set = segment.set_factory_recipe(factory_id, new_recipe, 100)?;
 
 // Handle displaced items (return to player inventory, drop, etc.)
-for stack in displaced.inputs.iter().chain(&displaced.outputs) {
+for stack in set.displaced_inputs.iter().chain(&set.displaced_outputs) {
     player_inventory.add(stack.item_type, stack.count);
 }
 ```

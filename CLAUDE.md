@@ -457,7 +457,10 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 **Factories own internal buffers based on recipe requirements:**
 - Buffer count = `max(num_inputs/num_outputs, recipe slot count)`
 - Buffers are allocated when factories are created via `add_with_buffers()` or mutation API
-- `change_recipe()` allocates new buffers on expansion, removes buffers on contraction
+- Buffer management and recipe setting are independent operations:
+  - `resize_buffers()` allocates/deallocates buffers, returns `BufferResizeResult`
+  - `set_recipe()` validates sufficient buffers exist, updates filters, displaces incompatible items, returns `SetRecipeResult`
+  - `clear_recipe()` clears the recipe without touching buffers
 - Belt connections reference existing factory buffers (at the specified port index)
 - Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
 - Item type matching happens at runtime via iteration (see `can_start_cycle`, `emit_outputs`)
@@ -466,8 +469,9 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 **Buffer allocation lifecycle:**
 - **Factory creation**: Allocates input/output buffers based on recipe
 - **Belt connection**: References existing factory buffer at `from_index`/`to_index`
-- **Recipe expansion**: Allocates additional buffers, returns new IDs in `RecipeChangeResult`
-- **Recipe contraction**: Removes excess buffers, displaces items, returns removed IDs
+- **Buffer resize**: `resize_buffers()` grows/shrinks buffer count, displaces items from removed buffers, disconnects graph edges referencing removed buffers
+- **Recipe set**: `set_recipe()` validates buffer counts, updates filters, displaces type-incompatible items
+- **Recipe clear**: `clear_recipe()` removes recipe only, buffers and items remain
 
 ## Breaking Changes Policy
 
