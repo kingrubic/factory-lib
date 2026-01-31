@@ -639,7 +639,7 @@ fn test_set_factory_recipe_via_mutation() {
 
     let mut segment = empty_segment();
 
-    // Create a factory without a recipe
+    // Create a factory without a recipe (but with 1 input + 1 output buffer slot)
     let factory_id = {
         let mut mutation = segment.begin_mutation();
         let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1));
@@ -656,7 +656,17 @@ fn test_set_factory_recipe_via_mutation() {
             .is_no_recipe()
     );
 
-    // Set a recipe
+    // Buffers were pre-allocated at creation (num_inputs=1, num_outputs=1)
+    assert_eq!(
+        segment.factory_arrays().input_buffer_ids(factory_id).len(),
+        1
+    );
+    assert_eq!(
+        segment.factory_arrays().output_buffer_ids(factory_id).len(),
+        1
+    );
+
+    // Set a recipe (buffers already exist)
     let recipe = Recipe {
         input_requirements: vec![ItemBatch {
             item_type: 1,
@@ -676,14 +686,8 @@ fn test_set_factory_recipe_via_mutation() {
         // Check recipe change was reported
         assert_eq!(result.recipe_changes.len(), 1);
         match &result.recipe_changes[0] {
-            RecipeChangeInfo::Set {
-                factory,
-                input_buffers,
-                output_buffers,
-            } => {
+            RecipeChangeInfo::Set { factory, .. } => {
                 assert_eq!(*factory, factory_id);
-                assert_eq!(input_buffers.len(), 1);
-                assert_eq!(output_buffers.len(), 1);
             }
             _ => panic!("Expected RecipeChangeInfo::Set"),
         }
@@ -732,7 +736,7 @@ fn test_clear_factory_recipe_via_mutation() {
             .is_no_recipe()
     );
 
-    // Clear the recipe
+    // Clear the recipe (buffers preserved)
     {
         let mut mutation = segment.begin_mutation();
         mutation.clear_factory_recipe(factory_id);
@@ -741,14 +745,8 @@ fn test_clear_factory_recipe_via_mutation() {
         // Check recipe change was reported
         assert_eq!(result.recipe_changes.len(), 1);
         match &result.recipe_changes[0] {
-            RecipeChangeInfo::Clear {
-                factory,
-                removed_input_buffers,
-                removed_output_buffers,
-            } => {
+            RecipeChangeInfo::Clear { factory } => {
                 assert_eq!(*factory, factory_id);
-                assert_eq!(removed_input_buffers.len(), 1);
-                assert_eq!(removed_output_buffers.len(), 1);
             }
             _ => panic!("Expected RecipeChangeInfo::Clear"),
         }
@@ -761,6 +759,16 @@ fn test_clear_factory_recipe_via_mutation() {
             .config(factory_id)
             .unwrap()
             .is_no_recipe()
+    );
+
+    // Verify buffers are preserved (not removed)
+    assert_eq!(
+        segment.factory_arrays().input_buffer_ids(factory_id).len(),
+        1
+    );
+    assert_eq!(
+        segment.factory_arrays().output_buffer_ids(factory_id).len(),
+        1
     );
 }
 
@@ -792,7 +800,7 @@ fn test_change_factory_recipe_via_mutation() {
         result.factory(pending).unwrap()
     };
 
-    // Change to a different recipe (more inputs/outputs)
+    // Change to a different recipe (more inputs/outputs) using convenience method
     let new_recipe = Recipe {
         input_requirements: vec![
             ItemBatch {
@@ -818,13 +826,15 @@ fn test_change_factory_recipe_via_mutation() {
 
     {
         let mut mutation = segment.begin_mutation();
-        mutation.change_factory_recipe(factory_id, new_recipe.clone(), 20);
+        mutation.set_factory_recipe_with_buffers(factory_id, new_recipe.clone(), 20);
         let result = mutation.commit().unwrap();
 
-        // Check recipe change was reported
-        assert_eq!(result.recipe_changes.len(), 1);
+        // Check both buffer resize and recipe set were reported
+        assert_eq!(result.recipe_changes.len(), 2);
+
+        // First: buffer resize
         match &result.recipe_changes[0] {
-            RecipeChangeInfo::Change {
+            RecipeChangeInfo::BufferResize {
                 factory,
                 new_input_buffers,
                 new_output_buffers,
@@ -836,7 +846,15 @@ fn test_change_factory_recipe_via_mutation() {
                 // Recipe went from 1 output to 2, so 1 new buffer
                 assert_eq!(new_output_buffers.len(), 1);
             }
-            _ => panic!("Expected RecipeChangeInfo::Change"),
+            _ => panic!("Expected RecipeChangeInfo::BufferResize"),
+        }
+
+        // Second: recipe set
+        match &result.recipe_changes[1] {
+            RecipeChangeInfo::Set { factory, .. } => {
+                assert_eq!(*factory, factory_id);
+            }
+            _ => panic!("Expected RecipeChangeInfo::Set"),
         }
     }
 

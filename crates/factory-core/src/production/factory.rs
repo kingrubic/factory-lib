@@ -339,27 +339,25 @@ pub struct FastForwardResult {
 // Recipe Change Types
 // ============================================================================
 
-/// Result of changing a factory's recipe (FactoryArrays level).
+/// Result of resizing a factory's buffers.
 ///
-/// Contains displaced items and buffer changes for the caller to handle.
-///
-/// Factories own internal buffers based on recipe requirements:
-/// - Recipe expansion allocates new buffers (returned in `new_*` fields)
-/// - Recipe contraction removes excess buffers (returned in `removed_*` fields)
-/// - Same slot count updates filters and may displace items
+/// Contains displaced items from removed buffers and the IDs of removed/new buffers.
+/// Buffer resize is independent of recipe — use `set_recipe` separately.
 #[derive(Debug, Clone, Default)]
-pub struct RecipeChangeResult {
-    /// Items displaced from input buffers (incompatible with new recipe).
+pub struct BufferResizeResult {
+    /// Items displaced from removed input buffers.
     pub displaced_inputs: Vec<DisplacedStack>,
-    /// Items displaced from output buffers (incompatible with new recipe).
+    /// Items displaced from removed output buffers.
     pub displaced_outputs: Vec<DisplacedStack>,
-    /// Buffer IDs that were removed (recipe contracted, fewer slots needed).
+    /// Input buffer IDs that were removed (shrinking).
     /// Caller should disconnect any belts connected to these.
     pub removed_inputs: Vec<ConnectionBufferId>,
+    /// Output buffer IDs that were removed (shrinking).
+    /// Caller should disconnect any belts connected to these.
     pub removed_outputs: Vec<ConnectionBufferId>,
-    /// New buffer IDs allocated for recipe expansion.
-    /// Caller may optionally connect belts to these.
+    /// New input buffer IDs allocated (growing).
     pub new_input_buffers: Vec<ConnectionBufferId>,
+    /// New output buffer IDs allocated (growing).
     pub new_output_buffers: Vec<ConnectionBufferId>,
 }
 
@@ -374,37 +372,52 @@ pub struct DisplacedStack {
     pub buffer_id: ConnectionBufferId,
 }
 
-/// Result of setting a recipe on a factory that previously had no recipe.
+/// Result of setting or changing a recipe on a factory.
+///
+/// Contains items displaced from buffers whose filter changed due to the new recipe.
 #[derive(Debug, Clone, Default)]
 pub struct SetRecipeResult {
-    /// Input buffer IDs allocated for the new recipe.
-    pub input_buffers: Vec<ConnectionBufferId>,
-    /// Output buffer IDs allocated for the new recipe.
-    pub output_buffers: Vec<ConnectionBufferId>,
+    /// Items displaced from input buffers (filter changed, incompatible items).
+    pub displaced_inputs: Vec<DisplacedStack>,
+    /// Items displaced from output buffers (filter changed, incompatible items).
+    pub displaced_outputs: Vec<DisplacedStack>,
 }
 
-/// Error returned when changing a factory's recipe.
+/// Error returned when modifying a factory's recipe or buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipeChangeError {
     /// The factory ID is invalid (wrong generation or out of range).
     InvalidFactory,
-    /// Tried to set a recipe on a factory that already has one.
-    /// Use `change_recipe()` instead.
-    AlreadyHasRecipe,
-    /// Tried to clear/change a recipe on a factory that has no recipe.
-    /// Use `set_recipe()` instead.
+    /// Tried to clear a recipe on a factory that has no recipe.
     NoRecipeToChange,
+    /// Factory does not have enough input buffers for this recipe.
+    InsufficientInputBuffers {
+        /// Number of input buffers the factory currently has.
+        have: usize,
+        /// Number of input buffers the recipe requires.
+        need: usize,
+    },
+    /// Factory does not have enough output buffers for this recipe.
+    InsufficientOutputBuffers {
+        /// Number of output buffers the factory currently has.
+        have: usize,
+        /// Number of output buffers the recipe requires.
+        need: usize,
+    },
 }
 
 impl std::fmt::Display for RecipeChangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidFactory => write!(f, "invalid factory ID"),
-            Self::AlreadyHasRecipe => {
-                write!(f, "factory already has a recipe, use change_recipe()")
-            }
             Self::NoRecipeToChange => {
-                write!(f, "factory has no recipe to change, use set_recipe()")
+                write!(f, "factory has no recipe to clear")
+            }
+            Self::InsufficientInputBuffers { have, need } => {
+                write!(f, "insufficient input buffers: have {have}, need {need}")
+            }
+            Self::InsufficientOutputBuffers { have, need } => {
+                write!(f, "insufficient output buffers: have {have}, need {need}")
             }
         }
     }
@@ -1555,184 +1568,39 @@ impl FactoryArrays {
         id
     }
 
-    /// Changes a factory's recipe, returning displaced items and buffer changes.
+    /// Resizes the factory's buffer arrays to the target counts.
     ///
-    /// This method:
-    /// 1. Processes existing buffers (displaces items if type changed, updates filter)
-    /// 2. Removes excess buffers if new recipe has fewer requirements (recipe contraction)
-    /// 3. Allocates new buffers if new recipe has more requirements (recipe expansion)
-    /// 4. Resets factory state (remaining ticks, power, etc.)
-    ///
-    /// Factories own internal buffers based on recipe requirements. When recipes expand,
-    /// new buffers are automatically allocated. Belts can optionally connect to these
-    /// new buffers.
-    ///
-    /// # Returns
-    /// - `Ok(RecipeChangeResult)` containing displaced items and buffer changes
-    /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
-    ///
-    /// # Caller Responsibilities
-    /// - Disconnect GraphEdges from removed buffers (`removed_inputs`/`removed_outputs`)
-    /// - Handle displaced items (return to player inventory, etc.)
-    /// - Optionally connect belts to new buffers (`new_input_buffers`/`new_output_buffers`)
-    pub fn change_recipe(
-        &mut self,
-        id: FactoryId,
-        new_config: FactoryConfig,
-        ticks_per_cycle: Ticks,
-        buffers: &mut ConnectionBufferArrays,
-        buffer_params: BufferParams,
-    ) -> Result<RecipeChangeResult, RecipeChangeError> {
-        if !self.is_valid(id) {
-            return Err(RecipeChangeError::InvalidFactory);
-        }
-        let idx = id.idx();
-
-        // Process input buffers
-        let input_result = process_input_buffers(
-            &mut self.input_buffer_ids[idx],
-            new_config.input_requirements(),
-            buffers,
-            buffer_params,
-        );
-
-        // Process output buffers
-        let output_result = process_output_buffers(
-            &mut self.output_buffer_ids[idx],
-            new_config.output_products(),
-            buffers,
-            buffer_params,
-        );
-
-        // Update factory state - full reset
-        self.configs[idx] = new_config;
-        self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
-        self.remaining_ticks_in_cycle[idx] = 0;
-        self.last_computed_tick[idx] = 0;
-        self.last_observed_power[idx] = 0;
-        if self.is_online[idx] {
-            self.is_online[idx] = false;
-        }
-
-        Ok(RecipeChangeResult {
-            displaced_inputs: input_result.displaced,
-            displaced_outputs: output_result.displaced,
-            removed_inputs: input_result.removed,
-            removed_outputs: output_result.removed,
-            new_input_buffers: input_result.new_buffers,
-            new_output_buffers: output_result.new_buffers,
-        })
-    }
-
-    /// Sets a recipe on a factory that currently has no recipe.
-    ///
-    /// This "activates" the factory, allocating buffers and scheduling a wake.
-    /// For factories that already have a recipe, use `change_recipe()` instead.
+    /// This is independent of the recipe. Buffers are removed from the tail
+    /// of the buffer ID list when shrinking, and new buffers (with no filter)
+    /// are appended when growing.
     ///
     /// # Arguments
-    /// * `id` - Factory to set the recipe on
-    /// * `recipe` - The recipe to set
-    /// * `ticks_per_cycle` - Duration of one production cycle
-    /// * `buffers` - Shared connection buffer pool to allocate from
-    /// * `buffer_params` - Buffer capacity settings
-    /// * `current_tick` - Current simulation tick (for scheduling wake)
+    /// * `id` - Factory to resize buffers on
+    /// * `target_inputs` - Desired number of input buffers
+    /// * `target_outputs` - Desired number of output buffers
+    /// * `buffers` - Connection buffer pool
+    /// * `buffer_params` - Parameters for newly allocated buffers
     ///
     /// # Returns
-    /// - `Ok(SetRecipeResult)` containing the allocated buffer IDs
+    /// - `Ok(BufferResizeResult)` with displaced items and buffer changes
     /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
-    /// - `Err(RecipeChangeError::AlreadyHasRecipe)` if the factory already has a recipe
-    pub fn set_recipe(
+    pub fn resize_buffers(
         &mut self,
         id: FactoryId,
-        recipe: Recipe,
-        ticks_per_cycle: Ticks,
+        target_inputs: usize,
+        target_outputs: usize,
         buffers: &mut ConnectionBufferArrays,
         buffer_params: BufferParams,
-        current_tick: Ticks,
-    ) -> Result<SetRecipeResult, RecipeChangeError> {
+    ) -> Result<BufferResizeResult, RecipeChangeError> {
         if !self.is_valid(id) {
             return Err(RecipeChangeError::InvalidFactory);
         }
         let idx = id.idx();
+        let mut result = BufferResizeResult::default();
 
-        // Check that factory currently has no recipe
-        if self.configs[idx].recipe.is_some() {
-            return Err(RecipeChangeError::AlreadyHasRecipe);
-        }
-
-        // Allocate input buffers
-        let input_buffers: Vec<ConnectionBufferId> = recipe
-            .input_requirements
-            .iter()
-            .map(|req| {
-                buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type]))
-            })
-            .collect();
-
-        // Allocate output buffers
-        let output_buffers: Vec<ConnectionBufferId> = recipe
-            .output_products
-            .iter()
-            .map(|_| {
-                buffers.allocate_output_item(
-                    buffer_params.item_limit,
-                    buffer_params.output_stack_size,
-                    None,
-                )
-            })
-            .collect();
-
-        // Set the buffer IDs on the factory
-        self.input_buffer_ids[idx] = input_buffers.clone();
-        self.output_buffer_ids[idx] = output_buffers.clone();
-
-        // Update factory state
-        self.configs[idx].recipe = Some(recipe);
-        self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
-        self.remaining_ticks_in_cycle[idx] = 0;
-        self.last_computed_tick[idx] = current_tick;
-        self.last_observed_power[idx] = 0;
-
-        // Schedule wake for next tick
-        self.wake_at_tick[idx] = current_tick.saturating_add(1);
-
-        Ok(SetRecipeResult {
-            input_buffers,
-            output_buffers,
-        })
-    }
-
-    /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
-    ///
-    /// Power role and node are preserved. Any items in buffers are displaced.
-    ///
-    /// # Arguments
-    /// * `id` - Factory to clear the recipe from
-    /// * `buffers` - Shared connection buffer pool to deallocate from
-    ///
-    /// # Returns
-    /// - `Ok(RecipeChangeResult)` containing displaced items and removed buffer IDs
-    /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
-    /// - `Err(RecipeChangeError::NoRecipeToChange)` if the factory has no recipe
-    pub fn clear_recipe(
-        &mut self,
-        id: FactoryId,
-        buffers: &mut ConnectionBufferArrays,
-    ) -> Result<RecipeChangeResult, RecipeChangeError> {
-        if !self.is_valid(id) {
-            return Err(RecipeChangeError::InvalidFactory);
-        }
-        let idx = id.idx();
-
-        // Check that factory currently has a recipe
-        if self.configs[idx].recipe.is_none() {
-            return Err(RecipeChangeError::NoRecipeToChange);
-        }
-
-        let mut result = RecipeChangeResult::default();
-
-        // Displace items from input buffers and remove them
-        for &buffer_id in &self.input_buffer_ids[idx] {
+        // Shrink input buffers (remove from end)
+        while self.input_buffer_ids[idx].len() > target_inputs {
+            let buffer_id = self.input_buffer_ids[idx].pop().unwrap();
             if let Some(buf) = buffers.get_mut(buffer_id)
                 && let Some(input_buf) = buf.as_input_item_mut()
                 && let Some(item_type) = input_buf.current_item_type()
@@ -1746,12 +1614,20 @@ impl FactoryArrays {
                     });
                 }
             }
-            result.removed_inputs.push(buffer_id);
             buffers.remove(buffer_id);
+            result.removed_inputs.push(buffer_id);
         }
 
-        // Displace items from output buffers and remove them
-        for &buffer_id in &self.output_buffer_ids[idx] {
+        // Grow input buffers (append new with no filter)
+        while self.input_buffer_ids[idx].len() < target_inputs {
+            let new_id = buffers.allocate_input_item(buffer_params.item_limit, None);
+            self.input_buffer_ids[idx].push(new_id);
+            result.new_input_buffers.push(new_id);
+        }
+
+        // Shrink output buffers (remove from end)
+        while self.output_buffer_ids[idx].len() > target_outputs {
+            let buffer_id = self.output_buffer_ids[idx].pop().unwrap();
             if let Some(buf) = buffers.get(buffer_id)
                 && let Some(output_buf) = buf.as_output_item()
                 && let Some(stack) = output_buf.buffer()
@@ -1763,13 +1639,169 @@ impl FactoryArrays {
                     buffer_id,
                 });
             }
-            result.removed_outputs.push(buffer_id);
             buffers.remove(buffer_id);
+            result.removed_outputs.push(buffer_id);
         }
 
-        // Clear buffer ID lists
-        self.input_buffer_ids[idx].clear();
-        self.output_buffer_ids[idx].clear();
+        // Grow output buffers (append new with no filter)
+        while self.output_buffer_ids[idx].len() < target_outputs {
+            let new_id = buffers.allocate_output_item(
+                buffer_params.item_limit,
+                buffer_params.output_stack_size,
+                None,
+            );
+            self.output_buffer_ids[idx].push(new_id);
+            result.new_output_buffers.push(new_id);
+        }
+
+        Ok(result)
+    }
+
+    /// Sets or changes the recipe on a factory.
+    ///
+    /// Requires that the factory already has enough input and output buffers
+    /// allocated (via `resize_buffers` or factory creation). The first N input
+    /// buffers get filters matching the recipe's input requirements. Items in
+    /// buffers whose filter changes are displaced and returned.
+    ///
+    /// Works for both "no recipe → recipe" and "recipe → recipe" transitions.
+    ///
+    /// # Arguments
+    /// * `id` - Factory to set the recipe on
+    /// * `recipe` - The recipe to set
+    /// * `ticks_per_cycle` - Duration of one production cycle
+    /// * `buffers` - Connection buffer pool (for updating filters and displacing items)
+    /// * `current_tick` - Current simulation tick (for scheduling wake)
+    ///
+    /// # Errors
+    /// - `InvalidFactory` if the factory ID is invalid
+    /// - `InsufficientInputBuffers` if input buffer count < recipe input count
+    /// - `InsufficientOutputBuffers` if output buffer count < recipe output count
+    pub fn set_recipe(
+        &mut self,
+        id: FactoryId,
+        recipe: Recipe,
+        ticks_per_cycle: Ticks,
+        buffers: &mut ConnectionBufferArrays,
+        current_tick: Ticks,
+    ) -> Result<SetRecipeResult, RecipeChangeError> {
+        if !self.is_valid(id) {
+            return Err(RecipeChangeError::InvalidFactory);
+        }
+        let idx = id.idx();
+
+        // Validate sufficient buffers
+        let have_inputs = self.input_buffer_ids[idx].len();
+        let need_inputs = recipe.input_requirements.len();
+        if have_inputs < need_inputs {
+            return Err(RecipeChangeError::InsufficientInputBuffers {
+                have: have_inputs,
+                need: need_inputs,
+            });
+        }
+
+        let have_outputs = self.output_buffer_ids[idx].len();
+        let need_outputs = recipe.output_products.len();
+        if have_outputs < need_outputs {
+            return Err(RecipeChangeError::InsufficientOutputBuffers {
+                have: have_outputs,
+                need: need_outputs,
+            });
+        }
+
+        let mut result = SetRecipeResult::default();
+
+        // Update input buffer filters and displace incompatible items
+        for (slot_idx, req) in recipe.input_requirements.iter().enumerate() {
+            let buffer_id = self.input_buffer_ids[idx][slot_idx];
+            let buf = buffers
+                .get_mut(buffer_id)
+                .expect("valid buffer id")
+                .as_input_item_mut()
+                .expect("input buffer");
+
+            // Displace items if type changed
+            if let Some(current_type) = buf.current_item_type()
+                && current_type != req.item_type
+            {
+                let count = buf.buffered_item_count();
+                if count > 0 {
+                    result.displaced_inputs.push(DisplacedStack {
+                        item_type: current_type,
+                        count: count as u32,
+                        buffer_id,
+                    });
+                    buf.dec_item_count(count);
+                }
+            }
+
+            buf.set_item_filter(Some(vec![req.item_type]));
+        }
+
+        // Update output buffer filters and displace incompatible items
+        for (slot_idx, product) in recipe.output_products.iter().enumerate() {
+            let buffer_id = self.output_buffer_ids[idx][slot_idx];
+            let buf = buffers
+                .get_mut(buffer_id)
+                .expect("valid buffer id")
+                .as_output_item_mut()
+                .expect("output buffer");
+
+            // Displace items if type changed
+            if let Some(current_type) = buf.current_item_type()
+                && current_type != product.item_type
+            {
+                let count = buf.buffered_item_count();
+                if count > 0 {
+                    result.displaced_outputs.push(DisplacedStack {
+                        item_type: current_type,
+                        count: count as u32,
+                        buffer_id,
+                    });
+                    buf.dec_item_count(count);
+                }
+            }
+
+            buf.set_item_filter(Some(vec![product.item_type]));
+        }
+
+        // Set recipe and reset factory state
+        self.configs[idx].recipe = Some(recipe);
+        self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
+        self.remaining_ticks_in_cycle[idx] = 0;
+        self.last_computed_tick[idx] = current_tick;
+        self.last_observed_power[idx] = 0;
+
+        // Mark as offline if it was online
+        if self.is_online[idx] {
+            self.is_online[idx] = false;
+        }
+
+        // Schedule wake for next tick
+        self.wake_at_tick[idx] = current_tick.saturating_add(1);
+
+        Ok(result)
+    }
+
+    /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
+    ///
+    /// Does NOT deallocate buffers or displace items. Buffers and their contents
+    /// are preserved. Use `resize_buffers` separately to remove buffers if needed.
+    ///
+    /// Power role and node are preserved.
+    ///
+    /// # Errors
+    /// - `InvalidFactory` if the factory ID is invalid
+    /// - `NoRecipeToChange` if the factory has no recipe
+    pub fn clear_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError> {
+        if !self.is_valid(id) {
+            return Err(RecipeChangeError::InvalidFactory);
+        }
+        let idx = id.idx();
+
+        if self.configs[idx].recipe.is_none() {
+            return Err(RecipeChangeError::NoRecipeToChange);
+        }
 
         // Clear the recipe
         self.configs[idx].recipe = None;
@@ -1786,189 +1818,8 @@ impl FactoryArrays {
             self.is_online[idx] = false;
         }
 
-        Ok(result)
+        Ok(())
     }
-}
-
-// ============================================================================
-// Buffer Processing Helpers (for recipe change)
-// ============================================================================
-
-/// Internal result from processing buffers during recipe change.
-#[derive(Default)]
-struct BufferProcessResult {
-    displaced: Vec<DisplacedStack>,
-    removed: Vec<ConnectionBufferId>,
-    /// New buffers allocated for recipe expansion.
-    new_buffers: Vec<ConnectionBufferId>,
-}
-
-/// Process input buffers for recipe change.
-fn process_input_buffers(
-    buffer_ids: &mut Vec<ConnectionBufferId>,
-    new_requirements: &[ItemBatch],
-    buffers: &mut ConnectionBufferArrays,
-    buffer_params: BufferParams,
-) -> BufferProcessResult {
-    let mut result = BufferProcessResult::default();
-    let old_count = buffer_ids.len();
-    let new_count = new_requirements.len();
-
-    // Step 1: Process slots that exist in both old and new
-    for slot_idx in 0..old_count.min(new_count) {
-        let buffer_id = buffer_ids[slot_idx];
-        let new_type = new_requirements[slot_idx].item_type;
-        let buf = buffers
-            .get_mut(buffer_id)
-            .expect("valid buffer id")
-            .as_input_item_mut()
-            .expect("input buffer");
-
-        // Displace items if type changed (same type preserves items in place)
-        if let Some(current_type) = buf.current_item_type()
-            && current_type != new_type
-        {
-            let count = buf.buffered_item_count();
-            if count > 0 {
-                result.displaced.push(DisplacedStack {
-                    item_type: current_type,
-                    count: count as u32,
-                    buffer_id,
-                });
-                buf.dec_item_count(count);
-            }
-        }
-
-        // Update filter
-        buf.set_item_filter(Some(vec![new_type]));
-
-        // Resize only if buffer is empty (items were displaced or never existed)
-        if buf.current_item_type().is_none() {
-            buf.resize(buffer_params.item_limit);
-        }
-    }
-
-    // Step 2: Remove excess buffers (shrinking)
-    while buffer_ids.len() > new_count {
-        let buffer_id = buffer_ids.pop().unwrap();
-        let buf = buffers
-            .get_mut(buffer_id)
-            .expect("valid buffer id")
-            .as_input_item_mut()
-            .expect("input buffer");
-
-        // Displace any items
-        if let Some(item_type) = buf.current_item_type() {
-            let count = buf.buffered_item_count();
-            if count > 0 {
-                result.displaced.push(DisplacedStack {
-                    item_type,
-                    count: count as u32,
-                    buffer_id,
-                });
-            }
-        }
-
-        buffers.remove(buffer_id);
-        result.removed.push(buffer_id);
-    }
-
-    // Step 3: Allocate new buffers if recipe is expanding
-    while buffer_ids.len() < new_count {
-        let slot_idx = buffer_ids.len();
-        let new_type = new_requirements[slot_idx].item_type;
-        let new_id = buffers.allocate_input_item(buffer_params.item_limit, Some(vec![new_type]));
-        buffer_ids.push(new_id);
-        result.new_buffers.push(new_id);
-    }
-
-    result
-}
-
-/// Process output buffers for recipe change.
-fn process_output_buffers(
-    buffer_ids: &mut Vec<ConnectionBufferId>,
-    new_products: &[ItemBatch],
-    buffers: &mut ConnectionBufferArrays,
-    buffer_params: BufferParams,
-) -> BufferProcessResult {
-    let mut result = BufferProcessResult::default();
-    let old_count = buffer_ids.len();
-    let new_count = new_products.len();
-
-    // Step 1: Process slots that exist in both old and new
-    for slot_idx in 0..old_count.min(new_count) {
-        let buffer_id = buffer_ids[slot_idx];
-        let new_type = new_products[slot_idx].item_type;
-        let buf = buffers
-            .get_mut(buffer_id)
-            .expect("valid buffer id")
-            .as_output_item_mut()
-            .expect("output buffer");
-
-        // Displace items if type changed (same type preserves items in place)
-        if let Some(current_type) = buf.current_item_type()
-            && current_type != new_type
-        {
-            let count = buf.buffered_item_count();
-            if count > 0 {
-                result.displaced.push(DisplacedStack {
-                    item_type: current_type,
-                    count: count as u32,
-                    buffer_id,
-                });
-                buf.dec_item_count(count);
-            }
-        }
-
-        // Update filter
-        buf.set_item_filter(Some(vec![new_type]));
-
-        // Resize only if buffer is empty (items were displaced or never existed)
-        if buf.current_item_type().is_none() {
-            buf.resize(buffer_params.item_limit, buffer_params.output_stack_size);
-        }
-    }
-
-    // Step 2: Remove excess buffers (shrinking)
-    while buffer_ids.len() > new_count {
-        let buffer_id = buffer_ids.pop().unwrap();
-        let buf = buffers
-            .get_mut(buffer_id)
-            .expect("valid buffer id")
-            .as_output_item_mut()
-            .expect("output buffer");
-
-        // Displace any items
-        if let Some(item_type) = buf.current_item_type() {
-            let count = buf.buffered_item_count();
-            if count > 0 {
-                result.displaced.push(DisplacedStack {
-                    item_type,
-                    count: count as u32,
-                    buffer_id,
-                });
-            }
-        }
-
-        buffers.remove(buffer_id);
-        result.removed.push(buffer_id);
-    }
-
-    // Step 3: Allocate new buffers if recipe is expanding
-    while buffer_ids.len() < new_count {
-        let slot_idx = buffer_ids.len();
-        let new_type = new_products[slot_idx].item_type;
-        let new_id = buffers.allocate_output_item(
-            buffer_params.item_limit,
-            buffer_params.output_stack_size,
-            Some(vec![new_type]),
-        );
-        buffer_ids.push(new_id);
-        result.new_buffers.push(new_id);
-    }
-
-    result
 }
 
 // ============================================================================

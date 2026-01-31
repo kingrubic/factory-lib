@@ -10,8 +10,8 @@ use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Stora
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, FactoryBufferConfig, FactoryBufferState, FactoryConfig, FactoryStatus, Recipe,
-    RecipeChangeError, RecipeChangeResult, SetRecipeResult,
+    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferState, FactoryConfig,
+    FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
@@ -1196,89 +1196,64 @@ impl Segment {
         )
     }
 
-    /// Changes a factory's recipe, returning displaced items.
+    /// Resizes factory buffers to the target counts.
     ///
-    /// This method:
-    /// 1. Updates the factory's configuration and cycle timing
-    /// 2. Adjusts input/output buffers to match the new recipe
-    /// 3. Displaces items from buffers that change type
-    /// 4. Wakes the factory for the next tick
-    ///
-    /// Buffer management is handled internally. The caller is responsible for:
-    /// - Handling displaced items (returning to player inventory, dropping, etc.)
-    /// - Updating any external references if buffer count changes
+    /// Independent of recipe. Removes buffers from the tail when shrinking
+    /// (displacing items), appends new buffers when growing.
     ///
     /// # Errors
     /// Returns `RecipeChangeError::InvalidFactory` if the factory ID is invalid.
-    pub fn change_factory_recipe(
+    pub fn resize_factory_buffers(
         &mut self,
         id: FactoryId,
-        new_config: FactoryConfig,
-        ticks_per_cycle: Ticks,
+        target_inputs: usize,
+        target_outputs: usize,
         buffer_params: BufferParams,
-    ) -> Result<RecipeChangeResult, RecipeChangeError> {
-        let result = self.factory_arrays.change_recipe(
+    ) -> Result<BufferResizeResult, RecipeChangeError> {
+        self.factory_arrays.resize_buffers(
             id,
-            new_config,
-            ticks_per_cycle,
+            target_inputs,
+            target_outputs,
             &mut self.connection_buffers,
             buffer_params,
-        )?;
-
-        // Wake factory for next tick
-        self.factory_arrays.wake(id, self.current_tick + 1);
-
-        Ok(result)
+        )
     }
 
-    /// Sets a recipe on a factory that currently has no recipe.
+    /// Sets or changes the recipe on a factory.
     ///
-    /// This "activates" the factory, allocating buffers and scheduling a wake.
-    /// For factories that already have a recipe, use `change_factory_recipe()` instead.
+    /// Requires that the factory already has enough input and output buffers
+    /// (via `resize_factory_buffers` or factory creation). Updates buffer filters
+    /// and displaces incompatible items.
     ///
-    /// # Arguments
-    /// * `id` - Factory to set the recipe on
-    /// * `recipe` - The recipe to set
-    /// * `ticks_per_cycle` - Production cycle duration
-    /// * `buffer_params` - Parameters for buffer allocation
-    ///
-    /// # Returns
-    /// - `Ok(SetRecipeResult)` containing the allocated buffer IDs
-    /// - `Err(RecipeChangeError)` if the operation fails
+    /// # Errors
+    /// - `InvalidFactory` if the factory ID is invalid
+    /// - `InsufficientInputBuffers` if not enough input buffers
+    /// - `InsufficientOutputBuffers` if not enough output buffers
     pub fn set_factory_recipe(
         &mut self,
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: Ticks,
-        buffer_params: BufferParams,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
         self.factory_arrays.set_recipe(
             id,
             recipe,
             ticks_per_cycle,
             &mut self.connection_buffers,
-            buffer_params,
             self.current_tick,
         )
     }
 
     /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
     ///
-    /// Power role and node are preserved. Any items in buffers are displaced
-    /// and returned in the result.
+    /// Does NOT remove buffers or displace items. Buffers and their contents
+    /// are preserved. Use `resize_factory_buffers` separately to remove buffers.
     ///
-    /// # Arguments
-    /// * `id` - Factory to clear the recipe from
-    ///
-    /// # Returns
-    /// - `Ok(RecipeChangeResult)` containing displaced items and removed buffer IDs
-    /// - `Err(RecipeChangeError)` if the operation fails
-    pub fn clear_factory_recipe(
-        &mut self,
-        id: FactoryId,
-    ) -> Result<RecipeChangeResult, RecipeChangeError> {
-        self.factory_arrays
-            .clear_recipe(id, &mut self.connection_buffers)
+    /// # Errors
+    /// - `InvalidFactory` if the factory ID is invalid
+    /// - `NoRecipeToChange` if the factory has no recipe
+    pub fn clear_factory_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError> {
+        self.factory_arrays.clear_recipe(id)
     }
 
     /// Returns a reference to the segment's belt sleep arrays (SoA execution state).

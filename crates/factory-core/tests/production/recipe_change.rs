@@ -3,7 +3,8 @@
 //! These tests verify that changing a factory's recipe at runtime correctly:
 //! - Displaces items from buffers that change type
 //! - Preserves items in buffers that keep the same type
-//! - Adds/removes buffers when input/output counts change
+//! - Adds/removes buffers when input/output counts change (via resize_buffers)
+//! - Validates buffer sufficiency when setting a recipe
 //! - Resets factory cycle state
 
 use factory_core::logistics::buffer::ConnectionBufferArrays;
@@ -20,24 +21,28 @@ const PLATE: ItemType = 4;
 const WIRE: ItemType = 5;
 const STEEL: ItemType = 6;
 
+fn make_recipe(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> Recipe {
+    Recipe::new(
+        inputs
+            .iter()
+            .map(|&(item_type, quantity)| ItemBatch {
+                item_type,
+                quantity,
+            })
+            .collect(),
+        outputs
+            .iter()
+            .map(|&(item_type, quantity)| ItemBatch {
+                item_type,
+                quantity,
+            })
+            .collect(),
+    )
+}
+
 fn make_config(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> FactoryConfig {
     FactoryConfig {
-        recipe: Some(Recipe::new(
-            inputs
-                .iter()
-                .map(|&(item_type, quantity)| ItemBatch {
-                    item_type,
-                    quantity,
-                })
-                .collect(),
-            outputs
-                .iter()
-                .map(|&(item_type, quantity)| ItemBatch {
-                    item_type,
-                    quantity,
-                })
-                .collect(),
-        )),
+        recipe: Some(make_recipe(inputs, outputs)),
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
@@ -78,20 +83,14 @@ fn create_factory(
 
 #[test]
 fn same_types_preserves_items() {
-    // Recipe: [iron] -> [plate], change to [iron] -> [plate]
+    // Recipe: [iron] -> [plate], set to [iron] -> [plate]
     // Items should stay in place
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
-    let factory_id = create_factory(
-        &mut factory_arrays,
-        &mut buffers,
-        config.clone(),
-        10,
-        buffer_params,
-    );
+    let factory_id = create_factory(&mut factory_arrays, &mut buffers, config, 10, buffer_params);
 
     // Add some items to the input buffer
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
@@ -100,16 +99,15 @@ fn same_types_preserves_items() {
         buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
     }
 
-    // Change to same recipe
+    // Set same recipe (same buffer count, no resize needed)
+    let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
     let result = factory_arrays
-        .change_recipe(factory_id, config, 10, &mut buffers, buffer_params)
+        .set_recipe(factory_id, recipe, 10, &mut buffers, 0)
         .unwrap();
 
     // No items displaced
     assert!(result.displaced_inputs.is_empty());
     assert!(result.displaced_outputs.is_empty());
-    assert!(result.removed_inputs.is_empty());
-    assert!(result.removed_outputs.is_empty());
 
     // Items still in buffer
     let buf = buffers.get(input_buffer_id).unwrap();
@@ -141,10 +139,10 @@ fn type_change_displaces_items() {
         buf.as_output_item_mut().unwrap().inc_item_count(PLATE, 3);
     }
 
-    // Change to different recipe
-    let new_config = make_config(&[(COPPER, 1)], &[(WIRE, 1)]);
+    // Change to different recipe (same buffer count, no resize needed)
+    let new_recipe = make_recipe(&[(COPPER, 1)], &[(WIRE, 1)]);
     let result = factory_arrays
-        .change_recipe(factory_id, new_config, 10, &mut buffers, buffer_params)
+        .set_recipe(factory_id, new_recipe, 10, &mut buffers, 0)
         .unwrap();
 
     // Iron and plate displaced
@@ -158,10 +156,6 @@ fn type_change_displaces_items() {
     assert_eq!(result.displaced_outputs[0].count, 3);
     assert_eq!(result.displaced_outputs[0].buffer_id, output_buffer_id);
 
-    // Buffer IDs unchanged
-    assert!(result.removed_inputs.is_empty());
-    assert!(result.removed_outputs.is_empty());
-
     // Buffers now empty with new filter
     let buf = buffers.get(input_buffer_id).unwrap();
     assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 0);
@@ -169,8 +163,8 @@ fn type_change_displaces_items() {
 
 #[test]
 fn shrinking_removes_buffers() {
-    // Recipe: [iron, coal] -> [steel], change to [copper] -> [wire]
-    // Should remove the coal input buffer
+    // Recipe: [iron, coal] -> [steel], resize to 1 input then set [copper] -> [wire]
+    // Should remove the coal input buffer via resize, then set_recipe updates filter
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
@@ -189,40 +183,36 @@ fn shrinking_removes_buffers() {
         buf.as_input_item_mut().unwrap().inc_item_count(COAL, 3);
     }
 
-    // Change to recipe with fewer inputs
-    let new_config = make_config(&[(COPPER, 1)], &[(WIRE, 1)]);
-    let result = factory_arrays
-        .change_recipe(factory_id, new_config, 10, &mut buffers, buffer_params)
+    // Resize: shrink from 2 inputs to 1
+    let resize_result = factory_arrays
+        .resize_buffers(factory_id, 1, 1, &mut buffers, buffer_params)
         .unwrap();
 
-    // Iron displaced (slot 0 changed type), coal displaced (slot 1 removed)
-    assert_eq!(result.displaced_inputs.len(), 2);
-    assert!(
-        result
-            .displaced_inputs
-            .iter()
-            .any(|d| d.item_type == IRON && d.count == 5)
-    );
-    assert!(
-        result
-            .displaced_inputs
-            .iter()
-            .any(|d| d.item_type == COAL && d.count == 3)
-    );
-
-    // Coal buffer removed
-    assert_eq!(result.removed_inputs.len(), 1);
-    assert_eq!(result.removed_inputs[0], input_ids[1]);
+    // Coal buffer removed with displaced items
+    assert_eq!(resize_result.removed_inputs.len(), 1);
+    assert_eq!(resize_result.removed_inputs[0], input_ids[1]);
+    assert_eq!(resize_result.displaced_inputs.len(), 1);
+    assert_eq!(resize_result.displaced_inputs[0].item_type, COAL);
+    assert_eq!(resize_result.displaced_inputs[0].count, 3);
 
     // Factory now has 1 input buffer
     assert_eq!(factory_arrays.input_buffer_ids(factory_id).len(), 1);
+
+    // Now set new recipe
+    let new_recipe = make_recipe(&[(COPPER, 1)], &[(WIRE, 1)]);
+    let set_result = factory_arrays
+        .set_recipe(factory_id, new_recipe, 10, &mut buffers, 0)
+        .unwrap();
+
+    // Iron displaced from set_recipe (type changed from IRON to COPPER)
+    assert_eq!(set_result.displaced_inputs.len(), 1);
+    assert_eq!(set_result.displaced_inputs[0].item_type, IRON);
+    assert_eq!(set_result.displaced_inputs[0].count, 5);
 }
 
 #[test]
 fn expanding_recipe_adds_buffers() {
-    // Recipe: [copper] -> [wire], change to [iron, coal] -> [steel]
-    // Factories own buffers based on recipe requirements.
-    // Recipe expansion allocates new buffers.
+    // Recipe: [copper] -> [wire], resize to 2 inputs then set [iron, coal] -> [steel]
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
@@ -237,28 +227,32 @@ fn expanding_recipe_adds_buffers() {
         buf.as_input_item_mut().unwrap().inc_item_count(COPPER, 5);
     }
 
-    // Change to recipe with more inputs
-    let new_config = make_config(&[(IRON, 1), (COAL, 1)], &[(STEEL, 1)]);
-    let result = factory_arrays
-        .change_recipe(factory_id, new_config, 10, &mut buffers, buffer_params)
+    // Resize: grow from 1 input to 2
+    let resize_result = factory_arrays
+        .resize_buffers(factory_id, 2, 1, &mut buffers, buffer_params)
+        .unwrap();
+
+    // New buffer allocated
+    assert_eq!(resize_result.new_input_buffers.len(), 1);
+    assert!(resize_result.removed_inputs.is_empty());
+    assert!(resize_result.displaced_inputs.is_empty());
+
+    // Factory now has 2 input buffers
+    let new_ids = factory_arrays.input_buffer_ids(factory_id);
+    assert_eq!(new_ids.len(), 2);
+    assert_eq!(new_ids[0], original_input_id);
+    assert_eq!(new_ids[1], resize_result.new_input_buffers[0]);
+
+    // Now set new recipe
+    let new_recipe = make_recipe(&[(IRON, 1), (COAL, 1)], &[(STEEL, 1)]);
+    let set_result = factory_arrays
+        .set_recipe(factory_id, new_recipe, 10, &mut buffers, 0)
         .unwrap();
 
     // Copper displaced (slot 0 changed type)
-    assert_eq!(result.displaced_inputs.len(), 1);
-    assert_eq!(result.displaced_inputs[0].item_type, COPPER);
-    assert_eq!(result.displaced_inputs[0].count, 5);
-
-    // No buffers removed (original buffer kept, new one added)
-    assert!(result.removed_inputs.is_empty());
-
-    // Factory now has 2 input buffers (original + new one for coal)
-    let new_ids = factory_arrays.input_buffer_ids(factory_id);
-    assert_eq!(new_ids.len(), 2);
-    assert_eq!(new_ids[0], original_input_id); // Original buffer kept
-
-    // New buffer was allocated
-    assert_eq!(result.new_input_buffers.len(), 1);
-    assert_eq!(new_ids[1], result.new_input_buffers[0]);
+    assert_eq!(set_result.displaced_inputs.len(), 1);
+    assert_eq!(set_result.displaced_inputs[0].item_type, COPPER);
+    assert_eq!(set_result.displaced_inputs[0].count, 5);
 }
 
 #[test]
@@ -268,10 +262,14 @@ fn invalid_factory_returns_error() {
     let buffer_params = BufferParams::default();
 
     let invalid_id = FactoryId::new(999, 0);
-    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
 
-    let result = factory_arrays.change_recipe(invalid_id, config, 10, &mut buffers, buffer_params);
+    // resize_buffers with invalid ID
+    let result = factory_arrays.resize_buffers(invalid_id, 1, 1, &mut buffers, buffer_params);
+    assert!(matches!(result, Err(RecipeChangeError::InvalidFactory)));
 
+    // set_recipe with invalid ID
+    let result = factory_arrays.set_recipe(invalid_id, recipe, 10, &mut buffers, 0);
     assert!(matches!(result, Err(RecipeChangeError::InvalidFactory)));
 }
 
@@ -287,10 +285,10 @@ fn empty_buffers_no_displacement() {
 
     // Don't add any items
 
-    // Change to different recipe
-    let new_config = make_config(&[(COPPER, 1)], &[(WIRE, 1)]);
+    // Change to different recipe (same buffer count)
+    let new_recipe = make_recipe(&[(COPPER, 1)], &[(WIRE, 1)]);
     let result = factory_arrays
-        .change_recipe(factory_id, new_config, 10, &mut buffers, buffer_params)
+        .set_recipe(factory_id, new_recipe, 10, &mut buffers, 0)
         .unwrap();
 
     // No displacement
@@ -320,10 +318,10 @@ fn position_stable_partial_match() {
         buf.as_input_item_mut().unwrap().inc_item_count(COAL, 3);
     }
 
-    // Change to recipe where slot 0 stays iron, slot 1 changes to copper
-    let new_config = make_config(&[(IRON, 1), (COPPER, 1)], &[(PLATE, 1)]);
+    // Change to recipe where slot 0 stays iron, slot 1 changes to copper (same buffer count)
+    let new_recipe = make_recipe(&[(IRON, 1), (COPPER, 1)], &[(PLATE, 1)]);
     let result = factory_arrays
-        .change_recipe(factory_id, new_config, 10, &mut buffers, buffer_params)
+        .set_recipe(factory_id, new_recipe, 10, &mut buffers, 0)
         .unwrap();
 
     // Only coal displaced (slot 1 changed)
@@ -335,7 +333,115 @@ fn position_stable_partial_match() {
     // Iron still in slot 0
     let buf = buffers.get(input_ids[0]).unwrap();
     assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
+}
 
-    // Buffer count unchanged
-    assert!(result.removed_inputs.is_empty());
+// =========================================================================
+// Buffer Sufficiency Validation Tests
+// =========================================================================
+
+#[test]
+fn set_recipe_fails_with_insufficient_input_buffers() {
+    let mut buffers = ConnectionBufferArrays::new();
+    let mut factory_arrays = FactoryArrays::new();
+    let buffer_params = BufferParams::default();
+
+    // Create factory with 1 input buffer
+    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let factory_id = create_factory(&mut factory_arrays, &mut buffers, config, 10, buffer_params);
+
+    // Try to set recipe needing 2 inputs
+    let recipe = make_recipe(&[(IRON, 1), (COAL, 1)], &[(STEEL, 1)]);
+    let result = factory_arrays.set_recipe(factory_id, recipe, 10, &mut buffers, 0);
+
+    assert!(matches!(
+        result,
+        Err(RecipeChangeError::InsufficientInputBuffers { have: 1, need: 2 })
+    ));
+}
+
+#[test]
+fn set_recipe_fails_with_insufficient_output_buffers() {
+    let mut buffers = ConnectionBufferArrays::new();
+    let mut factory_arrays = FactoryArrays::new();
+    let buffer_params = BufferParams::default();
+
+    // Create factory with 1 output buffer
+    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let factory_id = create_factory(&mut factory_arrays, &mut buffers, config, 10, buffer_params);
+
+    // Try to set recipe needing 2 outputs
+    let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1), (WIRE, 1)]);
+    let result = factory_arrays.set_recipe(factory_id, recipe, 10, &mut buffers, 0);
+
+    assert!(matches!(
+        result,
+        Err(RecipeChangeError::InsufficientOutputBuffers { have: 1, need: 2 })
+    ));
+}
+
+#[test]
+fn set_recipe_allows_extra_buffers() {
+    // Factory with 3 input buffers can accept recipe needing only 1
+    let mut buffers = ConnectionBufferArrays::new();
+    let mut factory_arrays = FactoryArrays::new();
+    let buffer_params = BufferParams::default();
+
+    let config = make_config(&[(IRON, 1), (COAL, 1), (COPPER, 1)], &[(STEEL, 1)]);
+    let factory_id = create_factory(&mut factory_arrays, &mut buffers, config, 10, buffer_params);
+
+    // Set recipe needing only 1 input (factory has 3)
+    let recipe = make_recipe(&[(WIRE, 1)], &[(PLATE, 1)]);
+    let result = factory_arrays.set_recipe(factory_id, recipe, 10, &mut buffers, 0);
+    assert!(result.is_ok());
+
+    // Factory still has 3 input buffers
+    assert_eq!(factory_arrays.input_buffer_ids(factory_id).len(), 3);
+}
+
+// =========================================================================
+// Clear Recipe Tests
+// =========================================================================
+
+#[test]
+fn clear_recipe_preserves_buffers() {
+    let mut buffers = ConnectionBufferArrays::new();
+    let mut factory_arrays = FactoryArrays::new();
+    let buffer_params = BufferParams::default();
+
+    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let factory_id = create_factory(&mut factory_arrays, &mut buffers, config, 10, buffer_params);
+
+    // Add items
+    let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
+    {
+        let buf = buffers.get_mut(input_buffer_id).unwrap();
+        buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
+    }
+
+    // Clear recipe
+    factory_arrays.clear_recipe(factory_id).unwrap();
+
+    // Recipe is gone
+    assert!(factory_arrays.config(factory_id).unwrap().recipe.is_none());
+
+    // But buffers and items are preserved
+    assert_eq!(factory_arrays.input_buffer_ids(factory_id).len(), 1);
+    assert_eq!(factory_arrays.output_buffer_ids(factory_id).len(), 1);
+    let buf = buffers.get(input_buffer_id).unwrap();
+    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
+}
+
+#[test]
+fn clear_recipe_on_no_recipe_factory_errors() {
+    let mut factory_arrays = FactoryArrays::new();
+    let config = FactoryConfig {
+        recipe: None,
+        power_role: PowerRole::None,
+        power_node_id: None,
+        network_id: None,
+    };
+    let factory_id = factory_arrays.add_from_config(config, 1);
+
+    let result = factory_arrays.clear_recipe(factory_id);
+    assert!(matches!(result, Err(RecipeChangeError::NoRecipeToChange)));
 }

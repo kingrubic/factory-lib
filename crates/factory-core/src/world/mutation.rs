@@ -52,18 +52,19 @@
 //!
 //! The mutation API supports three recipe operations:
 //!
-//! - [`SegmentMutation::set_factory_recipe`] - Set recipe on a no-recipe factory
+//! - [`SegmentMutation::resize_factory_buffers`] - Resize factory buffers independently
+//! - [`SegmentMutation::set_factory_recipe`] - Set or change recipe (requires sufficient buffers)
 //! - [`SegmentMutation::clear_factory_recipe`] - Clear recipe, returning factory to idle
-//! - [`SegmentMutation::change_factory_recipe`] - Change recipe on a factory that has one
+//! - [`SegmentMutation::set_factory_recipe_with_buffers`] - Convenience: resize + set recipe
 //!
-//! Recipe changes are reported in [`CommitResult::recipe_changes`] with details about
-//! allocated/removed buffers and any displaced items.
+//! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
 use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
+use crate::production::factory::DisplacedStack;
 use crate::production::factory::FactoryBufferConfig;
-use crate::production::{BufferParams, FactoryConfig, Recipe};
-use crate::utils::soa_lifecycle::WakeableArrays;
+use crate::production::{BufferParams, FactoryConfig, Recipe, RecipeChangeError};
 use crate::utils::TombstonedArrays;
+use crate::utils::soa_lifecycle::WakeableArrays;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
@@ -277,6 +278,11 @@ pub enum MutationError {
         amount: u32,
         length: u32,
     },
+    /// A recipe operation (resize, set, or clear) failed on a factory.
+    RecipeOperationFailed {
+        factory: FactoryId,
+        source: RecipeChangeError,
+    },
 }
 
 impl std::fmt::Display for MutationError {
@@ -354,6 +360,13 @@ impl std::fmt::Display for MutationError {
                     belt, amount, length
                 )
             }
+            Self::RecipeOperationFailed { factory, source } => {
+                write!(
+                    f,
+                    "Recipe operation failed on factory {:?}: {:?}",
+                    factory, source
+                )
+            }
         }
     }
 }
@@ -414,26 +427,24 @@ impl ItemLossReport {
 /// Information about a recipe change applied during mutation commit.
 #[derive(Debug, Clone)]
 pub enum RecipeChangeInfo {
-    /// Recipe was set on a factory that had no recipe.
-    Set {
-        factory: FactoryId,
-        input_buffers: Vec<ConnectionBufferId>,
-        output_buffers: Vec<ConnectionBufferId>,
-    },
-    /// Recipe was cleared from a factory.
-    Clear {
-        factory: FactoryId,
-        removed_input_buffers: Vec<ConnectionBufferId>,
-        removed_output_buffers: Vec<ConnectionBufferId>,
-    },
-    /// Recipe was changed on a factory.
-    Change {
+    /// Factory buffers were resized.
+    BufferResize {
         factory: FactoryId,
         new_input_buffers: Vec<ConnectionBufferId>,
         new_output_buffers: Vec<ConnectionBufferId>,
         removed_input_buffers: Vec<ConnectionBufferId>,
         removed_output_buffers: Vec<ConnectionBufferId>,
+        displaced_inputs: Vec<DisplacedStack>,
+        displaced_outputs: Vec<DisplacedStack>,
     },
+    /// Recipe was set or changed on a factory.
+    Set {
+        factory: FactoryId,
+        displaced_inputs: Vec<DisplacedStack>,
+        displaced_outputs: Vec<DisplacedStack>,
+    },
+    /// Recipe was cleared from a factory (buffers preserved).
+    Clear { factory: FactoryId },
 }
 
 // =============================================================================
@@ -785,20 +796,20 @@ pub(crate) enum PendingOperation {
         new_from: EndpointChange,
         new_to: EndpointChange,
     },
-    /// Set a recipe on a factory that has no recipe.
+    /// Resize factory buffers to target counts.
+    ResizeFactoryBuffers {
+        id: FactoryId,
+        target_inputs: usize,
+        target_outputs: usize,
+    },
+    /// Set or change a recipe on a factory (requires sufficient buffers).
     SetFactoryRecipe {
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: Ticks,
     },
-    /// Clear a factory's recipe (returns it to idle state).
+    /// Clear a factory's recipe (returns it to idle state, preserves buffers).
     ClearFactoryRecipe { id: FactoryId },
-    /// Change a factory's recipe (for factories that already have a recipe).
-    ChangeFactoryRecipe {
-        id: FactoryId,
-        recipe: Recipe,
-        ticks_per_cycle: Ticks,
-    },
     /// Add a belt with optional endpoints (supports dangling).
     AddDanglingBelt {
         pending_id: PendingBeltId,
@@ -1011,13 +1022,30 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
-    // Recipe Modification
+    // Buffer and Recipe Modification
     // =========================================================================
 
-    /// Queues setting a recipe on a factory that currently has no recipe.
+    /// Queues resizing factory buffers to target counts.
     ///
-    /// This activates the factory, allocating buffers and scheduling execution.
-    /// Use `change_factory_recipe` for factories that already have a recipe.
+    /// Independent of recipe. Removes buffers from the tail when shrinking
+    /// (displacing items), appends new buffers when growing.
+    pub fn resize_factory_buffers(
+        &mut self,
+        id: FactoryId,
+        target_inputs: usize,
+        target_outputs: usize,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ResizeFactoryBuffers {
+            id,
+            target_inputs,
+            target_outputs,
+        });
+        self
+    }
+
+    /// Queues setting or changing a recipe on a factory.
+    ///
+    /// Requires that the factory has sufficient buffers (resize first if needed).
     pub fn set_factory_recipe(
         &mut self,
         id: FactoryId,
@@ -1034,28 +1062,26 @@ impl<'a> SegmentMutation<'a> {
 
     /// Queues clearing a factory's recipe, returning it to idle state.
     ///
-    /// Power role and connections are preserved. Any items in buffers are displaced.
+    /// Buffers are preserved. Use `resize_factory_buffers` separately to remove them.
     pub fn clear_factory_recipe(&mut self, id: FactoryId) -> &mut Self {
         self.pending
             .push(PendingOperation::ClearFactoryRecipe { id });
         self
     }
 
-    /// Queues changing a factory's recipe (for factories that already have one).
+    /// Convenience: resizes buffers to match recipe, then sets recipe.
     ///
-    /// Use `set_factory_recipe` for factories without a recipe.
-    pub fn change_factory_recipe(
+    /// Equivalent to calling `resize_factory_buffers` followed by `set_factory_recipe`.
+    pub fn set_factory_recipe_with_buffers(
         &mut self,
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: Ticks,
     ) -> &mut Self {
-        self.pending.push(PendingOperation::ChangeFactoryRecipe {
-            id,
-            recipe,
-            ticks_per_cycle,
-        });
-        self
+        let num_inputs = recipe.input_requirements.len();
+        let num_outputs = recipe.output_products.len();
+        self.resize_factory_buffers(id, num_inputs, num_outputs);
+        self.set_factory_recipe(id, recipe, ticks_per_cycle)
     }
 
     // =========================================================================
@@ -1176,6 +1202,13 @@ impl<'a> SegmentMutation<'a> {
                 } => {
                     reconnects.push((belt, new_from, new_to));
                 }
+                PendingOperation::ResizeFactoryBuffers {
+                    id,
+                    target_inputs,
+                    target_outputs,
+                } => {
+                    recipe_ops.push(RecipeOp::Resize(id, target_inputs, target_outputs));
+                }
                 PendingOperation::SetFactoryRecipe {
                     id,
                     recipe,
@@ -1185,13 +1218,6 @@ impl<'a> SegmentMutation<'a> {
                 }
                 PendingOperation::ClearFactoryRecipe { id } => {
                     recipe_ops.push(RecipeOp::Clear(id));
-                }
-                PendingOperation::ChangeFactoryRecipe {
-                    id,
-                    recipe,
-                    ticks_per_cycle,
-                } => {
-                    recipe_ops.push(RecipeOp::Change(id, recipe, ticks_per_cycle));
                 }
                 PendingOperation::AddDanglingBelt { pending_id, spec } => {
                     dangling_belt_adds.push((pending_id, spec));
@@ -1404,112 +1430,153 @@ impl<'a> SegmentMutation<'a> {
             result.router_id_map.insert(pending_id, router_id);
         }
 
-        // Step 5: Apply recipe modifications
+        // Step 5: Apply recipe modifications in caller-specified order.
         for recipe_op in recipe_ops {
             match recipe_op {
-                RecipeOp::Set(id, recipe, ticks_per_cycle) => {
+                RecipeOp::Resize(id, target_inputs, target_outputs) => {
+                    // Skip factories that were removed in this same mutation batch
                     if !segment.factory_arrays().is_valid(id) {
-                        continue; // Skip invalid factories
+                        continue;
                     }
-                    // Use set_recipe to set recipe on a no-recipe factory
-                    let set_result = segment.set_factory_recipe(
-                        id,
-                        recipe,
-                        ticks_per_cycle,
-                        BufferParams::default(),
-                    );
-                    if let Ok(r) = set_result {
-                        result.recipe_changes.push(RecipeChangeInfo::Set {
+                    let r = segment
+                        .resize_factory_buffers(
+                            id,
+                            target_inputs,
+                            target_outputs,
+                            BufferParams::default(),
+                        )
+                        .map_err(|source| MutationError::RecipeOperationFailed {
                             factory: id,
-                            input_buffers: r.input_buffers,
-                            output_buffers: r.output_buffers,
-                        });
+                            source,
+                        })?;
+
+                    // Disconnect graph edges that reference removed buffers.
+                    // Without this, belts would hold stale BufferRef::Buffer(id)
+                    // references to deallocated connection buffer slots.
+                    let removed_buffer_refs: Vec<BufferRef> = r
+                        .removed_inputs
+                        .iter()
+                        .chain(r.removed_outputs.iter())
+                        .map(|&buf_id| BufferRef::Buffer(buf_id))
+                        .collect();
+
+                    if !removed_buffer_refs.is_empty() {
+                        let next_tick = segment.current_tick + 1;
+                        let affected_belts: Vec<BeltId> = segment
+                            .graph_edges()
+                            .iter()
+                            .filter(|e| {
+                                e.from_buffer
+                                    .as_ref()
+                                    .is_some_and(|b| removed_buffer_refs.contains(b))
+                                    || e.to_buffer
+                                        .as_ref()
+                                        .is_some_and(|b| removed_buffer_refs.contains(b))
+                            })
+                            .map(|e| e.belt)
+                            .collect();
+
+                        for belt_id in affected_belts {
+                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                                if edge
+                                    .from_buffer
+                                    .as_ref()
+                                    .is_some_and(|b| removed_buffer_refs.contains(b))
+                                {
+                                    edge.disconnect_source();
+                                }
+                                if edge
+                                    .to_buffer
+                                    .as_ref()
+                                    .is_some_and(|b| removed_buffer_refs.contains(b))
+                                {
+                                    edge.disconnect_sink();
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                        }
                     }
+
+                    // Add displaced items to loss report
+                    for ds in &r.displaced_inputs {
+                        result.item_loss.factory_buffers.push((
+                            id,
+                            vec![Stack {
+                                item_type: ds.item_type,
+                                item_count: ds.count as u16,
+                            }],
+                        ));
+                    }
+                    for ds in &r.displaced_outputs {
+                        result.item_loss.factory_buffers.push((
+                            id,
+                            vec![Stack {
+                                item_type: ds.item_type,
+                                item_count: ds.count as u16,
+                            }],
+                        ));
+                    }
+                    result.recipe_changes.push(RecipeChangeInfo::BufferResize {
+                        factory: id,
+                        new_input_buffers: r.new_input_buffers,
+                        new_output_buffers: r.new_output_buffers,
+                        removed_input_buffers: r.removed_inputs,
+                        removed_output_buffers: r.removed_outputs,
+                        displaced_inputs: r.displaced_inputs,
+                        displaced_outputs: r.displaced_outputs,
+                    });
+                }
+                RecipeOp::Set(id, recipe, ticks_per_cycle) => {
+                    // Skip factories that were removed in this same mutation batch
+                    if !segment.factory_arrays().is_valid(id) {
+                        continue;
+                    }
+                    let r = segment
+                        .set_factory_recipe(id, recipe, ticks_per_cycle)
+                        .map_err(|source| MutationError::RecipeOperationFailed {
+                            factory: id,
+                            source,
+                        })?;
+
+                    // Add displaced items to loss report
+                    for ds in &r.displaced_inputs {
+                        result.item_loss.factory_buffers.push((
+                            id,
+                            vec![Stack {
+                                item_type: ds.item_type,
+                                item_count: ds.count as u16,
+                            }],
+                        ));
+                    }
+                    for ds in &r.displaced_outputs {
+                        result.item_loss.factory_buffers.push((
+                            id,
+                            vec![Stack {
+                                item_type: ds.item_type,
+                                item_count: ds.count as u16,
+                            }],
+                        ));
+                    }
+                    result.recipe_changes.push(RecipeChangeInfo::Set {
+                        factory: id,
+                        displaced_inputs: r.displaced_inputs,
+                        displaced_outputs: r.displaced_outputs,
+                    });
                 }
                 RecipeOp::Clear(id) => {
+                    // Skip factories that were removed in this same mutation batch
                     if !segment.factory_arrays().is_valid(id) {
-                        continue; // Skip invalid factories
+                        continue;
                     }
-                    // Use clear_recipe to clear recipe from a factory
-                    let clear_result = segment.clear_factory_recipe(id);
-                    if let Ok(r) = clear_result {
-                        // Add displaced items to loss report
-                        for ds in r.displaced_inputs {
-                            result.item_loss.factory_buffers.push((
-                                id,
-                                vec![Stack {
-                                    item_type: ds.item_type,
-                                    item_count: ds.count as u16,
-                                }],
-                            ));
-                        }
-                        for ds in r.displaced_outputs {
-                            result.item_loss.factory_buffers.push((
-                                id,
-                                vec![Stack {
-                                    item_type: ds.item_type,
-                                    item_count: ds.count as u16,
-                                }],
-                            ));
-                        }
-                        result.recipe_changes.push(RecipeChangeInfo::Clear {
+                    segment.clear_factory_recipe(id).map_err(|source| {
+                        MutationError::RecipeOperationFailed {
                             factory: id,
-                            removed_input_buffers: r.removed_inputs,
-                            removed_output_buffers: r.removed_outputs,
-                        });
-                    }
-                }
-                RecipeOp::Change(id, recipe, ticks_per_cycle) => {
-                    if !segment.factory_arrays().is_valid(id) {
-                        continue; // Skip invalid factories
-                    }
-                    // Use change_recipe for recipe-to-recipe transitions
-                    // Build the new config preserving power settings
-                    let (power_role, power_node_id, network_id) = segment
-                        .factory_arrays()
-                        .config(id)
-                        .map(|c| (c.power_role, c.power_node_id, c.network_id))
-                        .unwrap_or((PowerRole::None, None, None));
-                    let config = FactoryConfig {
-                        recipe: Some(recipe),
-                        power_role,
-                        power_node_id,
-                        network_id,
-                    };
-                    let change_result = segment.change_factory_recipe(
-                        id,
-                        config,
-                        ticks_per_cycle,
-                        BufferParams::default(),
-                    );
-                    if let Ok(r) = change_result {
-                        // Add displaced items to loss report
-                        for ds in r.displaced_inputs {
-                            result.item_loss.factory_buffers.push((
-                                id,
-                                vec![Stack {
-                                    item_type: ds.item_type,
-                                    item_count: ds.count as u16,
-                                }],
-                            ));
+                            source,
                         }
-                        for ds in r.displaced_outputs {
-                            result.item_loss.factory_buffers.push((
-                                id,
-                                vec![Stack {
-                                    item_type: ds.item_type,
-                                    item_count: ds.count as u16,
-                                }],
-                            ));
-                        }
-                        result.recipe_changes.push(RecipeChangeInfo::Change {
-                            factory: id,
-                            new_input_buffers: r.new_input_buffers,
-                            new_output_buffers: r.new_output_buffers,
-                            removed_input_buffers: r.removed_inputs,
-                            removed_output_buffers: r.removed_outputs,
-                        });
-                    }
+                    })?;
+                    result
+                        .recipe_changes
+                        .push(RecipeChangeInfo::Clear { factory: id });
                 }
             }
         }
@@ -1798,8 +1865,7 @@ impl<'a> SegmentMutation<'a> {
         // This prevents partial mutation on error.
 
         // Pass 1: Validate and resolve all reconnections
-        let mut resolved_reconnects: Vec<ResolvedReconnect> =
-            Vec::with_capacity(reconnects.len());
+        let mut resolved_reconnects: Vec<ResolvedReconnect> = Vec::with_capacity(reconnects.len());
         for (belt_id, new_from, new_to) in reconnects {
             let edge = segment
                 .graph_edges()
@@ -1867,10 +1933,7 @@ impl<'a> SegmentMutation<'a> {
 
             // Compute final from/to nodes to check router-to-router
             let final_from_is_router = match &resolved_from {
-                ResolvedEndpoint::Keep => edge
-                    .from
-                    .as_ref()
-                    .is_some_and(|f| f.node.is_router()),
+                ResolvedEndpoint::Keep => edge.from.as_ref().is_some_and(|f| f.node.is_router()),
                 ResolvedEndpoint::Disconnect => false,
                 ResolvedEndpoint::Connect { node_id, .. } => {
                     matches!(node_id, NodeId::Router(_))
@@ -2126,9 +2189,9 @@ enum RemovalOp {
 /// Internal enum for tracking recipe modification operations.
 #[derive(Debug, Clone)]
 enum RecipeOp {
+    Resize(FactoryId, usize, usize),
     Set(FactoryId, Recipe, Ticks),
     Clear(FactoryId),
-    Change(FactoryId, Recipe, Ticks),
 }
 
 /// Resolved endpoint action for the two-pass reconnection approach.
@@ -2466,7 +2529,10 @@ mod tests {
         let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
-        assert_eq!(edge.to.as_ref().unwrap().node, GraphNode::Storage(storage_id));
+        assert_eq!(
+            edge.to.as_ref().unwrap().node,
+            GraphNode::Storage(storage_id)
+        );
     }
 
     #[test]
@@ -2806,10 +2872,7 @@ mod tests {
         // Verify connected with router input buffer
         let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
         assert!(edge.has_sink());
-        assert_eq!(
-            edge.to.as_ref().unwrap().node,
-            GraphNode::Router(router_id)
-        );
+        assert_eq!(edge.to.as_ref().unwrap().node, GraphNode::Router(router_id));
         // Router endpoints get stack buffers (not item buffers)
         assert!(matches!(edge.to_buffer, Some(BufferRef::Buffer(_))));
     }
@@ -2832,10 +2895,7 @@ mod tests {
                 belt_speed: 100,
             });
             let result = mutation.commit().unwrap();
-            (
-                result.factory(factory).unwrap(),
-                result.belt(belt).unwrap(),
-            )
+            (result.factory(factory).unwrap(), result.belt(belt).unwrap())
         };
 
         // In a single mutation: remove factory (non-cascade) and reconnect to new factory
@@ -2923,7 +2983,10 @@ mod tests {
             world.run();
         }
         let count_before = world.storage_item_count(segment_id, 0).unwrap();
-        assert_eq!(count_before, 0, "storage should be empty while belt is dangling");
+        assert_eq!(
+            count_before, 0,
+            "storage should be empty while belt is dangling"
+        );
 
         // Now connect the belt to storage
         world

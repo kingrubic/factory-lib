@@ -310,6 +310,13 @@ fn set_recipe_activates_factory() {
     assert!(fixture.arrays.config(fid).unwrap().is_no_recipe());
     assert_eq!(fixture.arrays.get_wake_at_tick(fid), TICK_NEVER);
 
+    // Allocate buffers first (set_recipe requires pre-existing buffers)
+    let buffer_params = BufferParams::default();
+    fixture
+        .arrays
+        .resize_buffers(fid, 1, 1, &mut fixture.buffers, buffer_params)
+        .unwrap();
+
     // Set a recipe
     let recipe = Recipe::new(
         vec![ItemBatch {
@@ -321,21 +328,11 @@ fn set_recipe_activates_factory() {
             quantity: 3,
         }],
     );
-    let result = fixture.arrays.set_recipe(
-        fid,
-        recipe,
-        10, // ticks_per_cycle
-        &mut fixture.buffers,
-        BufferParams::default(),
-        100, // current_tick
-    );
+    let result = fixture
+        .arrays
+        .set_recipe(fid, recipe, 10, &mut fixture.buffers, 100);
 
     assert!(result.is_ok());
-    let set_result = result.unwrap();
-
-    // Verify buffers were allocated
-    assert_eq!(set_result.input_buffers.len(), 1);
-    assert_eq!(set_result.output_buffers.len(), 1);
 
     // Verify factory now has recipe
     assert!(!fixture.arrays.config(fid).unwrap().is_no_recipe());
@@ -345,13 +342,13 @@ fn set_recipe_activates_factory() {
 }
 
 #[test]
-fn set_recipe_on_factory_with_recipe_fails() {
+fn set_recipe_on_factory_with_recipe_succeeds() {
     let mut fixture = TestFixture::new();
 
     // Create factory with recipe
     let (fid, _, _) = sample_factory(&mut fixture, 10);
 
-    // Try to set another recipe
+    // set_recipe can change an existing recipe (no separate change_recipe needed)
     let recipe = Recipe::new(
         vec![ItemBatch {
             item_type: INPUT_TYPE,
@@ -362,16 +359,11 @@ fn set_recipe_on_factory_with_recipe_fails() {
             quantity: 1,
         }],
     );
-    let result = fixture.arrays.set_recipe(
-        fid,
-        recipe,
-        10,
-        &mut fixture.buffers,
-        BufferParams::default(),
-        100,
-    );
+    let result = fixture
+        .arrays
+        .set_recipe(fid, recipe, 10, &mut fixture.buffers, 100);
 
-    assert!(matches!(result, Err(RecipeChangeError::AlreadyHasRecipe)));
+    assert!(result.is_ok());
 }
 
 #[test]
@@ -379,7 +371,7 @@ fn clear_recipe_stops_factory() {
     let mut fixture = TestFixture::new();
 
     // Create factory with recipe
-    let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 10);
+    let (fid, input_buf, _output_buf) = sample_factory(&mut fixture, 10);
 
     // Add some items to input buffer
     let input_buffer = fixture
@@ -390,28 +382,21 @@ fn clear_recipe_stops_factory() {
         .unwrap();
     input_buffer.inc_item_count(INPUT_TYPE, 5);
 
-    // Clear the recipe
-    let result = fixture.arrays.clear_recipe(fid, &mut fixture.buffers);
-
+    // Clear the recipe (preserves buffers and items)
+    let result = fixture.arrays.clear_recipe(fid);
     assert!(result.is_ok());
-    let change_result = result.unwrap();
-
-    // Verify items were displaced
-    assert_eq!(change_result.displaced_inputs.len(), 1);
-    assert_eq!(change_result.displaced_inputs[0].item_type, INPUT_TYPE);
-    assert_eq!(change_result.displaced_inputs[0].count, 5);
-
-    // Verify buffers were removed
-    assert_eq!(change_result.removed_inputs.len(), 1);
-    assert_eq!(change_result.removed_outputs.len(), 1);
-    assert_eq!(change_result.removed_inputs[0], input_buf);
-    assert_eq!(change_result.removed_outputs[0], output_buf);
 
     // Verify factory now has no recipe
     assert!(fixture.arrays.config(fid).unwrap().is_no_recipe());
 
     // Verify wake is TICK_NEVER
     assert_eq!(fixture.arrays.get_wake_at_tick(fid), TICK_NEVER);
+
+    // Buffers and items are preserved
+    assert_eq!(fixture.arrays.input_buffer_ids(fid).len(), 1);
+    assert_eq!(fixture.arrays.output_buffer_ids(fid).len(), 1);
+    let buf = fixture.buffers.get(input_buf).unwrap();
+    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
 }
 
 #[test]
@@ -422,7 +407,7 @@ fn clear_recipe_on_factory_without_recipe_fails() {
     let fid = fixture.arrays.add_without_recipe(PowerRole::None, None);
 
     // Try to clear recipe
-    let result = fixture.arrays.clear_recipe(fid, &mut fixture.buffers);
+    let result = fixture.arrays.clear_recipe(fid);
 
     assert!(matches!(result, Err(RecipeChangeError::NoRecipeToChange)));
 }
@@ -442,6 +427,13 @@ fn power_role_preserved_through_recipe_lifecycle() {
         PowerRole::Consumer { watts: 100 }
     );
 
+    // Allocate buffers first
+    let buffer_params = BufferParams::default();
+    fixture
+        .arrays
+        .resize_buffers(fid, 1, 1, &mut fixture.buffers, buffer_params)
+        .unwrap();
+
     // Set a recipe
     let recipe = Recipe::new(
         vec![ItemBatch {
@@ -455,14 +447,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
     );
     fixture
         .arrays
-        .set_recipe(
-            fid,
-            recipe,
-            10,
-            &mut fixture.buffers,
-            BufferParams::default(),
-            100,
-        )
+        .set_recipe(fid, recipe, 10, &mut fixture.buffers, 100)
         .unwrap();
 
     // Verify power role is still set
@@ -472,10 +457,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
     );
 
     // Clear the recipe
-    fixture
-        .arrays
-        .clear_recipe(fid, &mut fixture.buffers)
-        .unwrap();
+    fixture.arrays.clear_recipe(fid).unwrap();
 
     // Verify power role is still preserved
     assert_eq!(
