@@ -1336,6 +1336,14 @@ impl Segment {
         &self.graph_edges
     }
 
+    /// Returns a mutable reference to the graph edge for a belt.
+    ///
+    /// Used by mutation commit to reconnect dangling belt ends.
+    pub(crate) fn graph_edge_mut(&mut self, belt_id: BeltId) -> Option<&mut GraphEdge> {
+        let &edge_idx = self.belt_to_graph_edge.get(&belt_id)?;
+        self.graph_edges.get_mut(edge_idx)
+    }
+
     /// Returns a reference to the belt-to-graph-edge index map.
     #[cfg(test)]
     pub fn belt_to_graph_edge(&self) -> &HashMap<BeltId, usize> {

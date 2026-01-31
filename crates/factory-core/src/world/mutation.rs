@@ -62,12 +62,13 @@
 use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
 use crate::production::factory::FactoryBufferConfig;
 use crate::production::{BufferParams, FactoryConfig, Recipe};
+use crate::utils::soa_lifecycle::WakeableArrays;
 use crate::utils::TombstonedArrays;
 use crate::world::Segment;
 use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
 use factory_types::{
     BeltId, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    RouterId, StorageId, Ticks,
+    RouterId, SegmentLocalStationId, StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -109,10 +110,16 @@ pub enum NodeRef {
     ExistingFactory(FactoryId),
     /// An existing storage container in the segment.
     ExistingStorage(StorageId),
+    /// An existing router in the segment.
+    ExistingRouter(RouterId),
+    /// An existing station slot in the segment.
+    ExistingStationSlot(SegmentLocalStationId, StationSlotId),
     /// A factory that will be created by this mutation.
     PendingFactory(PendingFactoryId),
     /// A storage container that will be created by this mutation.
     PendingStorage(PendingStorageId),
+    /// A router that will be created by this mutation.
+    PendingRouter(PendingRouterId),
 }
 
 impl From<FactoryId> for NodeRef {
@@ -127,6 +134,12 @@ impl From<StorageId> for NodeRef {
     }
 }
 
+impl From<RouterId> for NodeRef {
+    fn from(id: RouterId) -> Self {
+        NodeRef::ExistingRouter(id)
+    }
+}
+
 impl From<PendingFactoryId> for NodeRef {
     fn from(id: PendingFactoryId) -> Self {
         NodeRef::PendingFactory(id)
@@ -136,6 +149,12 @@ impl From<PendingFactoryId> for NodeRef {
 impl From<PendingStorageId> for NodeRef {
     fn from(id: PendingStorageId) -> Self {
         NodeRef::PendingStorage(id)
+    }
+}
+
+impl From<PendingRouterId> for NodeRef {
+    fn from(id: PendingRouterId) -> Self {
+        NodeRef::PendingRouter(id)
     }
 }
 
@@ -196,6 +215,21 @@ pub enum BeltEnd {
 }
 
 // =============================================================================
+// Endpoint Change (for reconnection)
+// =============================================================================
+
+/// Describes how a belt endpoint should change during a reconnection.
+#[derive(Debug, Clone)]
+pub enum EndpointChange {
+    /// Keep the current endpoint as-is (no change).
+    Keep,
+    /// Disconnect this endpoint (make it dangling).
+    Disconnect,
+    /// Connect this endpoint to the specified node at the given port index.
+    Connect { node: NodeRef, index: usize },
+}
+
+// =============================================================================
 // Mutation Errors
 // =============================================================================
 
@@ -226,6 +260,17 @@ pub enum MutationError {
     NodeHasConnections { node: NodeRef },
     /// Cannot extend a belt end that is connected to a node.
     CannotExtendConnectedEnd { belt: BeltId, end: BeltEnd },
+    /// Belt end is not dangling (cannot connect an already-connected end).
+    BeltEndNotDangling { belt: BeltId, end: BeltEnd },
+    /// Belt end is already dangling (cannot disconnect an already-dangling end).
+    BeltEndAlreadyDangling { belt: BeltId, end: BeltEnd },
+    /// Referenced station slot was not found.
+    StationSlotNotFound {
+        station: SegmentLocalStationId,
+        slot: StationSlotId,
+    },
+    /// Reconnection would create a forbidden router-to-router edge.
+    RouterToRouterEdge { belt: BeltId },
     /// Shrink amount exceeds belt length.
     ShrinkExceedsBeltLength {
         belt: BeltId,
@@ -268,6 +313,34 @@ impl std::fmt::Display for MutationError {
                     f,
                     "Cannot extend {:?} end of belt {:?}: end is connected",
                     end, belt
+                )
+            }
+            Self::StationSlotNotFound { station, slot } => {
+                write!(
+                    f,
+                    "Station slot not found: station {:?}, slot {:?}",
+                    station, slot
+                )
+            }
+            Self::BeltEndNotDangling { belt, end } => {
+                write!(
+                    f,
+                    "Cannot connect {:?} end of belt {:?}: end is already connected",
+                    end, belt
+                )
+            }
+            Self::BeltEndAlreadyDangling { belt, end } => {
+                write!(
+                    f,
+                    "Cannot disconnect {:?} end of belt {:?}: end is already dangling",
+                    end, belt
+                )
+            }
+            Self::RouterToRouterEdge { belt } => {
+                write!(
+                    f,
+                    "Reconnection of belt {:?} would create a router-to-router edge",
+                    belt
                 )
             }
             Self::ShrinkExceedsBeltLength {
@@ -709,8 +782,8 @@ pub(crate) enum PendingOperation {
     /// Reconnect a dangling edge to new endpoints.
     ReconnectEdge {
         belt: BeltId,
-        new_from: Option<NodeRef>,
-        new_to: Option<NodeRef>,
+        new_from: EndpointChange,
+        new_to: EndpointChange,
     },
     /// Set a recipe on a factory that has no recipe.
     SetFactoryRecipe {
@@ -883,14 +956,17 @@ impl<'a> SegmentMutation<'a> {
     // Edge Reconnection
     // =========================================================================
 
-    /// Queues an edge reconnection (for dangling edges after non-cascade removal).
+    /// Queues an edge reconnection.
     ///
-    /// Use `None` for endpoints you want to keep unchanged.
+    /// Each endpoint can be kept as-is, disconnected, or connected to a new node.
+    /// Use [`EndpointChange::Keep`] for endpoints you want to leave unchanged,
+    /// [`EndpointChange::Disconnect`] to make an end dangling, or
+    /// [`EndpointChange::Connect`] to connect a dangling end to a node.
     pub fn reconnect_edge(
         &mut self,
         belt: BeltId,
-        new_from: Option<NodeRef>,
-        new_to: Option<NodeRef>,
+        new_from: EndpointChange,
+        new_to: EndpointChange,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ReconnectEdge {
             belt,
@@ -898,6 +974,40 @@ impl<'a> SegmentMutation<'a> {
             new_to,
         });
         self
+    }
+
+    /// Convenience: connects a single dangling end of a belt to a node.
+    ///
+    /// The other end is left unchanged.
+    pub fn connect_dangling_end(
+        &mut self,
+        belt: BeltId,
+        end: BeltEnd,
+        node: NodeRef,
+        index: usize,
+    ) -> &mut Self {
+        let (new_from, new_to) = match end {
+            BeltEnd::Back => (
+                EndpointChange::Connect { node, index },
+                EndpointChange::Keep,
+            ),
+            BeltEnd::Front => (
+                EndpointChange::Keep,
+                EndpointChange::Connect { node, index },
+            ),
+        };
+        self.reconnect_edge(belt, new_from, new_to)
+    }
+
+    /// Convenience: disconnects a single end of a belt, making it dangling.
+    ///
+    /// The other end is left unchanged.
+    pub fn disconnect_belt_end(&mut self, belt: BeltId, end: BeltEnd) -> &mut Self {
+        let (new_from, new_to) = match end {
+            BeltEnd::Back => (EndpointChange::Disconnect, EndpointChange::Keep),
+            BeltEnd::Front => (EndpointChange::Keep, EndpointChange::Disconnect),
+        };
+        self.reconnect_edge(belt, new_from, new_to)
     }
 
     // =========================================================================
@@ -1477,9 +1587,9 @@ impl<'a> SegmentMutation<'a> {
                         continue; // Already removed or invalid
                     }
 
+                    let factory_node = GraphNode::Factory(id);
                     if cascade {
                         // Find and remove all edges connected to this factory
-                        let factory_node = GraphNode::Factory(id);
                         let edges_to_remove: Vec<BeltId> = segment
                             .graph_edges()
                             .iter()
@@ -1501,6 +1611,32 @@ impl<'a> SegmentMutation<'a> {
                             }
                             segment.belt_sleep_arrays_mut().remove(belt_id);
                         }
+                    } else {
+                        // Non-cascade: disconnect endpoints pointing to the removed node
+                        // but keep the belts alive (making them dangling).
+                        // Wake affected belts so they don't stay permanently asleep.
+                        let affected_belts: Vec<BeltId> = segment
+                            .graph_edges()
+                            .iter()
+                            .filter(|e| {
+                                e.from.as_ref().is_some_and(|f| f.node == factory_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node == factory_node)
+                            })
+                            .map(|e| e.belt)
+                            .collect();
+
+                        let next_tick = segment.current_tick + 1;
+                        for belt_id in affected_belts {
+                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                                if edge.from.as_ref().is_some_and(|f| f.node == factory_node) {
+                                    edge.disconnect_source();
+                                }
+                                if edge.to.as_ref().is_some_and(|t| t.node == factory_node) {
+                                    edge.disconnect_sink();
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                        }
                     }
 
                     // TODO: Extract items from factory input/output connection buffers
@@ -1521,9 +1657,9 @@ impl<'a> SegmentMutation<'a> {
                         continue; // Invalid
                     }
 
+                    let storage_node = GraphNode::Storage(id);
                     if cascade {
                         // Find and remove all edges connected to this storage
-                        let storage_node = GraphNode::Storage(id);
                         let edges_to_remove: Vec<BeltId> = segment
                             .graph_edges()
                             .iter()
@@ -1544,6 +1680,31 @@ impl<'a> SegmentMutation<'a> {
                             }
                             segment.belt_sleep_arrays_mut().remove(belt_id);
                         }
+                    } else {
+                        // Non-cascade: disconnect endpoints pointing to the removed node.
+                        // Wake affected belts so they don't stay permanently asleep.
+                        let affected_belts: Vec<BeltId> = segment
+                            .graph_edges()
+                            .iter()
+                            .filter(|e| {
+                                e.from.as_ref().is_some_and(|f| f.node == storage_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node == storage_node)
+                            })
+                            .map(|e| e.belt)
+                            .collect();
+
+                        let next_tick = segment.current_tick + 1;
+                        for belt_id in affected_belts {
+                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                                if edge.from.as_ref().is_some_and(|f| f.node == storage_node) {
+                                    edge.disconnect_source();
+                                }
+                                if edge.to.as_ref().is_some_and(|t| t.node == storage_node) {
+                                    edge.disconnect_sink();
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                        }
                     }
 
                     // Collect items from storage before removal
@@ -1561,9 +1722,9 @@ impl<'a> SegmentMutation<'a> {
                         continue; // Already removed or invalid
                     }
 
+                    let router_node = GraphNode::Router(id);
                     if cascade {
                         // Find all belts connected to this router via GraphEdges
-                        let router_node = GraphNode::Router(id);
                         let router_belts: Vec<BeltId> = segment
                             .graph_edges()
                             .iter()
@@ -1583,6 +1744,31 @@ impl<'a> SegmentMutation<'a> {
                                 }
                             }
                             segment.belt_sleep_arrays_mut().remove(belt_id);
+                        }
+                    } else {
+                        // Non-cascade: disconnect endpoints pointing to the removed node.
+                        // Wake affected belts so they don't stay permanently asleep.
+                        let affected_belts: Vec<BeltId> = segment
+                            .graph_edges()
+                            .iter()
+                            .filter(|e| {
+                                e.from.as_ref().is_some_and(|f| f.node == router_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node == router_node)
+                            })
+                            .map(|e| e.belt)
+                            .collect();
+
+                        let next_tick = segment.current_tick + 1;
+                        for belt_id in affected_belts {
+                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                                if edge.from.as_ref().is_some_and(|f| f.node == router_node) {
+                                    edge.disconnect_source();
+                                }
+                                if edge.to.as_ref().is_some_and(|t| t.node == router_node) {
+                                    edge.disconnect_sink();
+                                }
+                            }
+                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
                         }
                     }
 
@@ -1608,10 +1794,155 @@ impl<'a> SegmentMutation<'a> {
         }
 
         // Phase 3: Apply reconnections
-        // TODO: Implement when edges_mut() is added to Segment
-        if !reconnects.is_empty() {
-            // Edge reconnection requires mutable access to segment.edges
-            let _ = reconnects;
+        // Two-pass approach: validate all reconnections first, then apply.
+        // This prevents partial mutation on error.
+
+        // Pass 1: Validate and resolve all reconnections
+        let mut resolved_reconnects: Vec<ResolvedReconnect> =
+            Vec::with_capacity(reconnects.len());
+        for (belt_id, new_from, new_to) in reconnects {
+            let edge = segment
+                .graph_edges()
+                .get(
+                    *segment
+                        .belt_to_graph_edge
+                        .get(&belt_id)
+                        .ok_or(MutationError::BeltNotFound(belt_id))?,
+                )
+                .ok_or(MutationError::BeltNotFound(belt_id))?;
+
+            // Validate and resolve source (back) end
+            let resolved_from = match &new_from {
+                EndpointChange::Keep => ResolvedEndpoint::Keep,
+                EndpointChange::Disconnect => {
+                    if !edge.has_source() {
+                        return Err(MutationError::BeltEndAlreadyDangling {
+                            belt: belt_id,
+                            end: BeltEnd::Back,
+                        });
+                    }
+                    ResolvedEndpoint::Disconnect
+                }
+                EndpointChange::Connect { node, index } => {
+                    if edge.has_source() {
+                        return Err(MutationError::BeltEndNotDangling {
+                            belt: belt_id,
+                            end: BeltEnd::Back,
+                        });
+                    }
+                    let node_id = resolve_node_ref(segment, *node, &result)?;
+                    ResolvedEndpoint::Connect {
+                        node_id,
+                        index: *index,
+                    }
+                }
+            };
+
+            // Validate and resolve sink (front) end
+            let resolved_to = match &new_to {
+                EndpointChange::Keep => ResolvedEndpoint::Keep,
+                EndpointChange::Disconnect => {
+                    if !edge.has_sink() {
+                        return Err(MutationError::BeltEndAlreadyDangling {
+                            belt: belt_id,
+                            end: BeltEnd::Front,
+                        });
+                    }
+                    ResolvedEndpoint::Disconnect
+                }
+                EndpointChange::Connect { node, index } => {
+                    if edge.has_sink() {
+                        return Err(MutationError::BeltEndNotDangling {
+                            belt: belt_id,
+                            end: BeltEnd::Front,
+                        });
+                    }
+                    let node_id = resolve_node_ref(segment, *node, &result)?;
+                    ResolvedEndpoint::Connect {
+                        node_id,
+                        index: *index,
+                    }
+                }
+            };
+
+            // Compute final from/to nodes to check router-to-router
+            let final_from_is_router = match &resolved_from {
+                ResolvedEndpoint::Keep => edge
+                    .from
+                    .as_ref()
+                    .is_some_and(|f| f.node.is_router()),
+                ResolvedEndpoint::Disconnect => false,
+                ResolvedEndpoint::Connect { node_id, .. } => {
+                    matches!(node_id, NodeId::Router(_))
+                }
+            };
+            let final_to_is_router = match &resolved_to {
+                ResolvedEndpoint::Keep => edge.to.as_ref().is_some_and(|t| t.node.is_router()),
+                ResolvedEndpoint::Disconnect => false,
+                ResolvedEndpoint::Connect { node_id, .. } => {
+                    matches!(node_id, NodeId::Router(_))
+                }
+            };
+            if final_from_is_router && final_to_is_router {
+                return Err(MutationError::RouterToRouterEdge { belt: belt_id });
+            }
+
+            resolved_reconnects.push(ResolvedReconnect {
+                belt_id,
+                from: resolved_from,
+                to: resolved_to,
+            });
+        }
+
+        // Pass 2: Apply all resolved reconnections (infallible after validation)
+        for resolved in resolved_reconnects {
+            // Apply source (back) end
+            match resolved.from {
+                ResolvedEndpoint::Keep => {}
+                ResolvedEndpoint::Disconnect => {
+                    segment
+                        .graph_edge_mut(resolved.belt_id)
+                        .unwrap()
+                        .disconnect_source();
+                }
+                ResolvedEndpoint::Connect { node_id, index } => {
+                    let graph_node: GraphNode = node_id.into();
+                    let buffer = allocate_buffer_for_node(segment, node_id, index, false);
+                    let handle =
+                        GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
+                    segment
+                        .graph_edge_mut(resolved.belt_id)
+                        .unwrap()
+                        .connect_source(handle, buffer);
+                }
+            }
+
+            // Apply sink (front) end
+            match resolved.to {
+                ResolvedEndpoint::Keep => {}
+                ResolvedEndpoint::Disconnect => {
+                    segment
+                        .graph_edge_mut(resolved.belt_id)
+                        .unwrap()
+                        .disconnect_sink();
+                }
+                ResolvedEndpoint::Connect { node_id, index } => {
+                    let graph_node: GraphNode = node_id.into();
+                    let buffer = allocate_buffer_for_node(segment, node_id, index, true);
+                    let handle =
+                        GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
+                    segment
+                        .graph_edge_mut(resolved.belt_id)
+                        .unwrap()
+                        .connect_sink(handle, buffer);
+                }
+            }
+
+            // Wake belt so it resumes execution
+            let next_tick = segment.current_tick + 1;
+            segment
+                .belt_sleep_arrays_mut()
+                .wake(resolved.belt_id, next_tick);
         }
 
         // Mark execution order as dirty
@@ -1644,6 +1975,31 @@ fn resolve_node_ref(
                 Err(MutationError::StorageNotFound(id))
             }
         }
+        NodeRef::ExistingRouter(id) => {
+            if segment.router_arrays().is_valid(id) {
+                Ok(NodeId::Router(id))
+            } else {
+                Err(MutationError::RouterNotFound(id))
+            }
+        }
+        NodeRef::ExistingStationSlot(station_id, slot_id) => {
+            let slot_arrays = segment.drone_state().station_arrays().slot_states();
+            let station_count = slot_arrays.station_count();
+            if (station_id.0 as usize) >= station_count {
+                return Err(MutationError::StationSlotNotFound {
+                    station: station_id,
+                    slot: slot_id,
+                });
+            }
+            let slot_count = slot_arrays.slot_count(station_id.0 as usize);
+            if slot_id.0 >= slot_count {
+                return Err(MutationError::StationSlotNotFound {
+                    station: station_id,
+                    slot: slot_id,
+                });
+            }
+            Ok(NodeId::StationSlot(station_id, slot_id))
+        }
         NodeRef::PendingFactory(pending_id) => result
             .factory_id_map
             .get(&pending_id)
@@ -1660,29 +2016,30 @@ fn resolve_node_ref(
                 edge_index: 0,
                 endpoint: node_ref,
             }),
+        NodeRef::PendingRouter(pending_id) => result
+            .router_id_map
+            .get(&pending_id)
+            .map(|&id| NodeId::Router(id))
+            .ok_or(MutationError::InvalidEdgeEndpoint {
+                edge_index: 0,
+                endpoint: node_ref,
+            }),
     }
 }
 
-/// Resolves a `BeltEndpointRef` to a graph connection handle and buffer ref.
+/// Allocates the appropriate buffer for connecting a belt endpoint to a node.
 ///
-/// Returns `Ok(None)` for dangling endpoints, `Ok(Some(...))` for connected ones.
 /// `is_sink` indicates whether this is the destination (input) side of the belt.
-fn resolve_belt_endpoint(
+/// For factories, uses the pre-allocated buffer at the given `index`.
+/// For other node types, allocates a new buffer on demand.
+fn allocate_buffer_for_node(
     segment: &mut Segment,
-    endpoint: &BeltEndpointRef,
-    result: &CommitResult,
+    node_id: NodeId,
+    index: usize,
     is_sink: bool,
-) -> Result<Option<(GraphConnectionHandle, BufferRef)>, MutationError> {
-    let &BeltEndpointRef::Connected { node, index } = endpoint else {
-        return Ok(None);
-    };
-
-    let node_id = resolve_node_ref(segment, node, result)?;
-    let graph_node: GraphNode = node_id.into();
-
+) -> BufferRef {
     if is_sink {
-        // Destination (input) side
-        let buffer = match node_id {
+        match node_id {
             NodeId::Storage(id) => BufferRef::Storage(id),
             NodeId::Factory(fid) => {
                 let input_ids = segment.factory_arrays().input_buffer_ids(fid);
@@ -1702,12 +2059,9 @@ fn resolve_belt_endpoint(
                 let id = segment.connection_buffers_mut().allocate_input_stack();
                 BufferRef::Buffer(id)
             }
-        };
-        let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
-        Ok(Some((handle, buffer)))
+        }
     } else {
-        // Source (output) side
-        let buffer = match node_id {
+        match node_id {
             NodeId::Storage(id) => BufferRef::Storage(id),
             NodeId::Factory(fid) => {
                 let output_ids = segment.factory_arrays().output_buffer_ids(fid);
@@ -1729,10 +2083,35 @@ fn resolve_belt_endpoint(
                 let id = segment.connection_buffers_mut().allocate_output_stack();
                 BufferRef::Buffer(id)
             }
-        };
-        let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
-        Ok(Some((handle, buffer)))
+        }
     }
+}
+
+/// Resolves a `BeltEndpointRef` to a graph connection handle and buffer ref.
+///
+/// Returns `Ok(None)` for dangling endpoints, `Ok(Some(...))` for connected ones.
+/// `is_sink` indicates whether this is the destination (input) side of the belt.
+fn resolve_belt_endpoint(
+    segment: &mut Segment,
+    endpoint: &BeltEndpointRef,
+    result: &CommitResult,
+    is_sink: bool,
+) -> Result<Option<(GraphConnectionHandle, BufferRef)>, MutationError> {
+    let &BeltEndpointRef::Connected { node, index } = endpoint else {
+        return Ok(None);
+    };
+
+    let node_id = resolve_node_ref(segment, node, result)?;
+    let graph_node: GraphNode = node_id.into();
+    let buffer = allocate_buffer_for_node(segment, node_id, index, is_sink);
+
+    let kind = if is_sink {
+        GraphConnectionKind::Input
+    } else {
+        GraphConnectionKind::Output
+    };
+    let handle = GraphConnectionHandle::new(graph_node, kind, index);
+    Ok(Some((handle, buffer)))
 }
 
 /// Internal enum for tracking removal operations.
@@ -1750,6 +2129,20 @@ enum RecipeOp {
     Set(FactoryId, Recipe, Ticks),
     Clear(FactoryId),
     Change(FactoryId, Recipe, Ticks),
+}
+
+/// Resolved endpoint action for the two-pass reconnection approach.
+enum ResolvedEndpoint {
+    Keep,
+    Disconnect,
+    Connect { node_id: NodeId, index: usize },
+}
+
+/// A fully-validated reconnection ready to apply.
+struct ResolvedReconnect {
+    belt_id: BeltId,
+    from: ResolvedEndpoint,
+    to: ResolvedEndpoint,
 }
 
 #[cfg(test)]
@@ -2025,5 +2418,529 @@ mod tests {
         let result = mutation.commit().unwrap();
         assert!(result.factory_id_map.is_empty());
         assert!(result.storage_id_map.is_empty());
+    }
+
+    // =========================================================================
+    // Reconnection Tests
+    // =========================================================================
+
+    #[test]
+    fn connect_dangling_sink_to_storage() {
+        let mut segment = empty_segment();
+
+        // Create a factory with dangling belt (no sink)
+        let (_factory_id, belt_id, storage_id) = {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingFactory(factory),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let result = mutation.commit().unwrap();
+            (
+                result.factory(factory).unwrap(),
+                result.belt(belt).unwrap(),
+                result.storage(storage).unwrap(),
+            )
+        };
+
+        // Verify belt is dangling on front
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(!edge.has_sink());
+
+        // Connect the dangling front to storage
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.connect_dangling_end(belt_id, BeltEnd::Front, storage_id.into(), 0);
+            mutation.commit().unwrap();
+        }
+
+        // Verify belt is now fully connected
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(edge.has_sink());
+        assert_eq!(edge.to.as_ref().unwrap().node, GraphNode::Storage(storage_id));
+    }
+
+    #[test]
+    fn connect_dangling_source_to_factory() {
+        let mut segment = empty_segment();
+
+        // Create a storage and a dangling belt (no source)
+        let (factory_id, belt_id, _storage_id) = {
+            let mut mutation = segment.begin_mutation();
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let result = mutation.commit().unwrap();
+            (
+                result.factory(factory).unwrap(),
+                result.belt(belt).unwrap(),
+                result.storage(storage).unwrap(),
+            )
+        };
+
+        // Verify belt is dangling on back
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(!edge.has_source());
+        assert!(edge.has_sink());
+
+        // Connect the dangling back to factory output
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.connect_dangling_end(belt_id, BeltEnd::Back, factory_id.into(), 0);
+            mutation.commit().unwrap();
+        }
+
+        // Verify belt is now fully connected
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(edge.has_sink());
+        assert_eq!(
+            edge.from.as_ref().unwrap().node,
+            GraphNode::Factory(factory_id)
+        );
+    }
+
+    #[test]
+    fn disconnect_belt_end_makes_it_dangling() {
+        let mut segment = empty_segment();
+
+        // Create fully-connected factory -> storage belt
+        let (belt_id, _storage_id) = {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let belt = mutation.add_edge(PendingEdgeSpec {
+                from: NodeRef::PendingFactory(factory),
+                from_index: 0,
+                to: NodeRef::PendingStorage(storage),
+                to_index: 0,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let result = mutation.commit().unwrap();
+            (result.belt(belt).unwrap(), result.storage(storage).unwrap())
+        };
+
+        // Verify fully connected
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(edge.has_sink());
+
+        // Disconnect front (sink) end
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
+            mutation.commit().unwrap();
+        }
+
+        // Verify front is now dangling
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(!edge.has_sink());
+        assert!(edge.to_buffer.is_none());
+        assert!(edge.wake_on_front_item.is_none());
+    }
+
+    #[test]
+    fn error_connect_non_dangling_end() {
+        let mut segment = empty_segment();
+
+        // Create fully-connected belt
+        let belt_id = {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let belt = mutation.add_edge(PendingEdgeSpec {
+                from: NodeRef::PendingFactory(factory),
+                from_index: 0,
+                to: NodeRef::PendingStorage(storage),
+                to_index: 0,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let result = mutation.commit().unwrap();
+            result.belt(belt).unwrap()
+        };
+
+        // Try to connect the already-connected front end
+        let another_storage = {
+            let mut mutation = segment.begin_mutation();
+            let s = mutation.add_storage(StorageSpec::new(100, 10));
+            mutation.commit().unwrap().storage(s).unwrap()
+        };
+
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.connect_dangling_end(belt_id, BeltEnd::Front, another_storage.into(), 0);
+            let err = mutation.commit().unwrap_err();
+            assert!(matches!(
+                err,
+                MutationError::BeltEndNotDangling {
+                    end: BeltEnd::Front,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn error_disconnect_already_dangling() {
+        let mut segment = empty_segment();
+
+        // Create disconnected belt
+        let belt_id = {
+            let mut mutation = segment.begin_mutation();
+            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Dangling,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            mutation.commit().unwrap().belt(belt).unwrap()
+        };
+
+        // Try to disconnect the already-dangling back end
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
+            let err = mutation.commit().unwrap_err();
+            assert!(matches!(
+                err,
+                MutationError::BeltEndAlreadyDangling {
+                    end: BeltEnd::Back,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn reconnect_after_non_cascade_removal() {
+        let mut segment = empty_segment();
+
+        // Create factory -> storage with belt
+        let (factory_id, belt_id, storage_id) = {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let belt = mutation.add_edge(PendingEdgeSpec {
+                from: NodeRef::PendingFactory(factory),
+                from_index: 0,
+                to: NodeRef::PendingStorage(storage),
+                to_index: 0,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let result = mutation.commit().unwrap();
+            (
+                result.factory(factory).unwrap(),
+                result.belt(belt).unwrap(),
+                result.storage(storage).unwrap(),
+            )
+        };
+
+        // Remove factory without cascade (leaves dangling belt)
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_factory_only(factory_id);
+            mutation.commit().unwrap();
+        }
+
+        // Add a new factory and reconnect the dangling back end
+        let new_factory_id = {
+            let mut mutation = segment.begin_mutation();
+            let new_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 20, 0, 1));
+            mutation.connect_dangling_end(
+                belt_id,
+                BeltEnd::Back,
+                NodeRef::PendingFactory(new_factory),
+                0,
+            );
+            let result = mutation.commit().unwrap();
+            result.factory(new_factory).unwrap()
+        };
+
+        // Verify belt is reconnected to new factory
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(edge.has_sink());
+        assert_eq!(
+            edge.from.as_ref().unwrap().node,
+            GraphNode::Factory(new_factory_id)
+        );
+        assert_eq!(
+            edge.to.as_ref().unwrap().node,
+            GraphNode::Storage(storage_id)
+        );
+    }
+
+    #[test]
+    fn connect_both_ends_of_disconnected_belt() {
+        let mut segment = empty_segment();
+
+        // Create a completely disconnected belt, a factory, and a storage
+        let (belt_id, factory_id, storage_id) = {
+            let mut mutation = segment.begin_mutation();
+            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Dangling,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let result = mutation.commit().unwrap();
+            (
+                result.belt(belt).unwrap(),
+                result.factory(factory).unwrap(),
+                result.storage(storage).unwrap(),
+            )
+        };
+
+        // Verify fully disconnected
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(!edge.has_source());
+        assert!(!edge.has_sink());
+
+        // Connect both ends in one mutation
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.reconnect_edge(
+                belt_id,
+                EndpointChange::Connect {
+                    node: factory_id.into(),
+                    index: 0,
+                },
+                EndpointChange::Connect {
+                    node: storage_id.into(),
+                    index: 0,
+                },
+            );
+            mutation.commit().unwrap();
+        }
+
+        // Verify fully connected
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(edge.has_sink());
+        assert_eq!(
+            edge.from.as_ref().unwrap().node,
+            GraphNode::Factory(factory_id)
+        );
+        assert_eq!(
+            edge.to.as_ref().unwrap().node,
+            GraphNode::Storage(storage_id)
+        );
+        assert!(edge.from_buffer.is_some());
+        assert!(edge.to_buffer.is_some());
+        assert!(edge.wake_on_back_space.is_some());
+        assert!(edge.wake_on_front_item.is_some());
+    }
+
+    #[test]
+    fn connect_dangling_sink_to_router() {
+        let mut segment = empty_segment();
+
+        // Create a storage with a dangling belt (no sink), then connect to a router
+        let (belt_id, router_id) = {
+            let mut mutation = segment.begin_mutation();
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+
+            // Belt from storage, dangling at front
+            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+
+            // Need a second belt from router to make it valid
+            let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Dangling,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+
+            let router = mutation.add_router(RouterSpec {
+                priority_inputs: vec![belt],
+                rr_inputs: vec![],
+                priority_outputs: vec![belt2],
+                rr_outputs: vec![],
+            });
+            let result = mutation.commit().unwrap();
+            (result.belt(belt).unwrap(), result.router(router).unwrap())
+        };
+
+        // Verify belt front is dangling
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(!edge.has_sink());
+
+        // Connect front to router
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.connect_dangling_end(belt_id, BeltEnd::Front, router_id.into(), 0);
+            mutation.commit().unwrap();
+        }
+
+        // Verify connected with router input buffer
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_sink());
+        assert_eq!(
+            edge.to.as_ref().unwrap().node,
+            GraphNode::Router(router_id)
+        );
+        // Router endpoints get stack buffers (not item buffers)
+        assert!(matches!(edge.to_buffer, Some(BufferRef::Buffer(_))));
+    }
+
+    #[test]
+    fn same_mutation_remove_and_reconnect() {
+        let mut segment = empty_segment();
+
+        // Create factory -> storage
+        let (factory_id, belt_id) = {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+            let belt = mutation.add_edge(PendingEdgeSpec {
+                from: NodeRef::PendingFactory(factory),
+                from_index: 0,
+                to: NodeRef::PendingStorage(storage),
+                to_index: 0,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            let result = mutation.commit().unwrap();
+            (
+                result.factory(factory).unwrap(),
+                result.belt(belt).unwrap(),
+            )
+        };
+
+        // In a single mutation: remove factory (non-cascade) and reconnect to new factory
+        let new_factory_id = {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_factory_only(factory_id);
+            let new_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 20, 0, 1));
+            // The non-cascade removal disconnects the source, then we reconnect it
+            mutation.connect_dangling_end(
+                belt_id,
+                BeltEnd::Back,
+                NodeRef::PendingFactory(new_factory),
+                0,
+            );
+            let result = mutation.commit().unwrap();
+            result.factory(new_factory).unwrap()
+        };
+
+        // Verify belt now points to the new factory
+        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
+        assert!(edge.has_sink());
+        assert_eq!(
+            edge.from.as_ref().unwrap().node,
+            GraphNode::Factory(new_factory_id)
+        );
+    }
+
+    #[test]
+    fn round_trip_item_flow_after_reconnection() {
+        use crate::world::World;
+
+        let mut world = World::new_sequential();
+
+        // Power setup
+        let power_node = world.add_power_node();
+        let network = world.network_for_node(power_node).unwrap();
+        world.add_constant_generator(network, 10_000).unwrap();
+
+        // Create a source factory, storage, and a dangling belt
+        let mut segment = empty_segment();
+        let (_source_id, belt_id, storage_id) = {
+            let mut mutation = segment.begin_mutation();
+
+            // Source factory: produces item type 1 every 10 ticks
+            let source = mutation.add_factory(FactorySpec {
+                input_requirements: Some(vec![]),
+                output_products: Some(vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }]),
+                ticks_per_cycle: 10,
+                num_inputs: 0,
+                num_outputs: 1,
+                power_role: PowerRole::consumer(100),
+                power_node_id: Some(power_node),
+                ..Default::default()
+            });
+
+            // Belt from source, dangling at front
+            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingFactory(source),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: 512,
+                belt_speed: 128,
+            });
+
+            let storage = mutation.add_storage(StorageSpec::new(100, 10));
+
+            let result = mutation.commit().unwrap();
+            (
+                result.factory(source).unwrap(),
+                result.belt(belt).unwrap(),
+                result.storage(storage).unwrap(),
+            )
+        };
+
+        let segment_id = world.add_segment(segment).unwrap();
+
+        // Run for a bit - items should be produced but not flow to storage (dangling)
+        for _ in 0..100 {
+            world.run();
+        }
+        let count_before = world.storage_item_count(segment_id, 0).unwrap();
+        assert_eq!(count_before, 0, "storage should be empty while belt is dangling");
+
+        // Now connect the belt to storage
+        world
+            .mutate_segment(segment_id, |mutation| {
+                mutation.connect_dangling_end(belt_id, BeltEnd::Front, storage_id.into(), 0);
+            })
+            .unwrap()
+            .unwrap();
+
+        // Run for longer - items should now flow through
+        for _ in 0..200 {
+            world.run();
+        }
+        let count_after = world.storage_item_count(segment_id, 0).unwrap();
+        assert!(
+            count_after > 0,
+            "storage should have items after belt is connected, got {count_after}"
+        );
     }
 }

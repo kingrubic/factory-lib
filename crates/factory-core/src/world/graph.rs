@@ -262,6 +262,28 @@ impl GraphEdge {
         self.to.is_some()
     }
 
+    /// Connects the source endpoint, setting all source-related fields.
+    ///
+    /// # Panics
+    /// Debug-asserts that the source is currently disconnected.
+    pub fn connect_source(&mut self, handle: GraphConnectionHandle, buffer: BufferRef) {
+        debug_assert!(self.from.is_none(), "source already connected");
+        self.from = Some(handle);
+        self.from_buffer = Some(buffer);
+        self.wake_on_back_space = Some(handle.node);
+    }
+
+    /// Connects the sink endpoint, setting all sink-related fields.
+    ///
+    /// # Panics
+    /// Debug-asserts that the sink is currently disconnected.
+    pub fn connect_sink(&mut self, handle: GraphConnectionHandle, buffer: BufferRef) {
+        debug_assert!(self.to.is_none(), "sink already connected");
+        self.to = Some(handle);
+        self.to_buffer = Some(buffer);
+        self.wake_on_front_item = Some(handle.node);
+    }
+
     /// Disconnects the source endpoint, clearing all source-related fields.
     ///
     /// After this call: `from`, `from_buffer`, and `wake_on_back_space` are all `None`.
