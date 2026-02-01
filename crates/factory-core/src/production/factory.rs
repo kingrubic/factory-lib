@@ -542,58 +542,6 @@ pub struct ObservedFactoryState {
     pub power_satisfaction: u64,
 }
 
-/// Aggregated buffer state for a factory.
-///
-/// Provides a snapshot of input/output buffer contents, useful for:
-/// - UI display of factory I/O status
-/// - Debugging stalled factories
-/// - Game engine overlays showing buffer fill levels
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FactoryBufferState {
-    /// Total items currently in all input buffers.
-    pub input_items: u32,
-    /// Total capacity across all input buffers.
-    pub input_capacity: u32,
-    /// Total items currently in all output buffers.
-    pub output_items: u32,
-    /// Total capacity across all output buffers.
-    pub output_capacity: u32,
-}
-
-impl FactoryBufferState {
-    /// Returns true if all input buffers are empty.
-    #[inline]
-    pub fn inputs_empty(&self) -> bool {
-        self.input_items == 0
-    }
-
-    /// Returns true if all output buffers are at capacity.
-    #[inline]
-    pub fn outputs_full(&self) -> bool {
-        self.output_capacity > 0 && self.output_items >= self.output_capacity
-    }
-
-    /// Returns input fill ratio (0.0 to 1.0).
-    #[inline]
-    pub fn input_fill_ratio(&self) -> f32 {
-        if self.input_capacity == 0 {
-            0.0
-        } else {
-            self.input_items as f32 / self.input_capacity as f32
-        }
-    }
-
-    /// Returns output fill ratio (0.0 to 1.0).
-    #[inline]
-    pub fn output_fill_ratio(&self) -> f32 {
-        if self.output_capacity == 0 {
-            0.0
-        } else {
-            self.output_items as f32 / self.output_capacity as f32
-        }
-    }
-}
-
 /// Per-buffer information for a single factory connection buffer.
 ///
 /// Returned as part of [`FactoryBufferInfo`] to describe the state and
@@ -614,9 +562,9 @@ pub struct BufferSlotInfo {
 
 /// Per-buffer view of a factory's input and output connections.
 ///
-/// Unlike [`FactoryBufferState`] which provides aggregated totals, this type
-/// provides detailed per-slot information including buffer IDs and filters.
-/// Useful for determining which buffer to connect a belt to.
+/// Provides detailed per-slot information including buffer IDs, filters,
+/// current contents, and capacity. Useful for determining which buffer to
+/// connect a belt to.
 ///
 /// Buffer ordering matches recipe slot ordering: `inputs[0]` corresponds to
 /// recipe input requirement 0, etc.

@@ -10,8 +10,8 @@ use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Stora
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryBufferState,
-    FactoryConfig, FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
+    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryConfig,
+    FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
@@ -1078,43 +1078,6 @@ impl Segment {
             .and_then(|c| c.network_id)
     }
 
-    /// Returns aggregated buffer state for a factory.
-    ///
-    /// Iterates through the factory's input and output buffer IDs, summing
-    /// item counts and capacities. Returns `None` if the factory ID is invalid.
-    ///
-    /// # Performance
-    /// O(n) where n is the number of connected buffers (typically 1-4).
-    pub fn factory_buffer_state(&self, factory_id: FactoryId) -> Option<FactoryBufferState> {
-        if !self.factory_arrays.is_valid(factory_id) {
-            return None;
-        }
-
-        let mut state = FactoryBufferState::default();
-
-        // Aggregate input buffers
-        for &buf_id in self.factory_arrays.input_buffer_ids(factory_id) {
-            if let Some(buf) = self.connection_buffers.get(buf_id)
-                && let Some(input) = buf.as_input_item()
-            {
-                state.input_items += input.buffered_item_count() as u32;
-                state.input_capacity += input.item_limit() as u32;
-            }
-        }
-
-        // Aggregate output buffers
-        for &buf_id in self.factory_arrays.output_buffer_ids(factory_id) {
-            if let Some(buf) = self.connection_buffers.get(buf_id)
-                && let Some(output) = buf.as_output_item()
-            {
-                state.output_items += output.buffered_item_count() as u32;
-                state.output_capacity += output.item_limit() as u32;
-            }
-        }
-
-        Some(state)
-    }
-
     /// Returns per-buffer information for a factory's input and output connections.
     ///
     /// Each slot includes the buffer ID, item filter, current contents, and capacity.
@@ -1160,8 +1123,17 @@ impl Segment {
             .can_start_cycle_from_config(factory_id, &self.connection_buffers)
         {
             // Determine if input or output is the issue
-            let buffer_state = self.factory_buffer_state(factory_id)?;
-            if buffer_state.outputs_full() {
+            let output_bufs: Vec<_> = self
+                .factory_arrays
+                .output_buffer_ids(factory_id)
+                .iter()
+                .filter_map(|&id| self.connection_buffers.get(id)?.as_output_item())
+                .collect();
+            let outputs_full = !output_bufs.is_empty()
+                && output_bufs
+                    .iter()
+                    .all(|buf| buf.item_limit() > 0 && buf.buffered_item_count() >= buf.item_limit());
+            if outputs_full {
                 return Some(FactoryStatus::OutputsFull);
             }
             return Some(FactoryStatus::WaitingForInputs);

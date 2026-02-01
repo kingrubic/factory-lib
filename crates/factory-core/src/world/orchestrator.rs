@@ -9,7 +9,7 @@ use crate::power::{
     ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
     PowerNodeGraph,
 };
-use crate::production::factory::{FactoryBufferInfo, FactoryBufferState, FactoryStatus};
+use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
     Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, SegmentId, StationRef, Ticks,
@@ -644,21 +644,6 @@ impl World {
     // =========================================================================
     // Factory Query Methods
     // =========================================================================
-
-    /// Returns aggregated buffer state for a factory.
-    ///
-    /// Convenience method that handles segment locking internally.
-    /// Returns `None` if the segment or factory doesn't exist.
-    pub fn factory_buffer_state(
-        &self,
-        segment: SegmentId,
-        factory_id: FactoryId,
-    ) -> Option<FactoryBufferState> {
-        self.segment(segment)?
-            .lock()
-            .ok()?
-            .factory_buffer_state(factory_id)
-    }
 
     /// Returns per-buffer information for a factory's input and output connections.
     ///
