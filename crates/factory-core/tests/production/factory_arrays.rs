@@ -5,7 +5,10 @@
 
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::power::POWER_SCALE;
-use factory_core::production::{FactoryArrays, FactoryBatchClassification, FactoryConfig, Recipe};
+use factory_core::production::{
+    BufferParams, FactoryArrays, FactoryBatchClassification, FactoryBufferInfo, FactoryConfig,
+    Recipe,
+};
 use factory_core::utils::WakeableArrays;
 use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
 
@@ -267,7 +270,7 @@ fn has_inputs_available_with_fixture() {
 // No-Recipe Tests
 // =========================================================================
 
-use factory_core::production::{BufferParams, RecipeChangeError};
+use factory_core::production::RecipeChangeError;
 use factory_types::TICK_NEVER;
 
 #[test]
@@ -464,4 +467,167 @@ fn power_role_preserved_through_recipe_lifecycle() {
         fixture.arrays.config(fid).unwrap().power_role,
         PowerRole::Consumer { watts: 100 }
     );
+}
+
+// =========================================================================
+// Buffer Info Tests
+// =========================================================================
+
+#[test]
+fn buffer_info_returns_none_for_invalid_factory() {
+    let fixture = TestFixture::new();
+    let bad_id = FactoryId::new(99, 0);
+    assert!(fixture.arrays.buffer_info(bad_id, &fixture.buffers).is_none());
+}
+
+#[test]
+fn buffer_info_returns_filter_and_contents() {
+    let mut fixture = TestFixture::new();
+
+    let config = FactoryConfig {
+        recipe: Some(Recipe::new(
+            vec![ItemBatch {
+                item_type: INPUT_TYPE,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: OUTPUT_TYPE,
+                quantity: 3,
+            }],
+        )),
+        power_role: PowerRole::None,
+        power_node_id: None,
+        network_id: None,
+    };
+
+    let fid = fixture.arrays.add_from_config(config, 10);
+
+    // Allocate buffers WITH filters
+    let input_buf =
+        fixture
+            .buffers
+            .allocate_input_item(20, Some(vec![INPUT_TYPE]));
+    let output_buf =
+        fixture
+            .buffers
+            .allocate_output_item(30, 5, Some(vec![OUTPUT_TYPE]));
+
+    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+
+    // Add some items to the input buffer
+    fixture
+        .buffers
+        .get_mut(input_buf)
+        .unwrap()
+        .as_input_item_mut()
+        .unwrap()
+        .inc_item_count(INPUT_TYPE, 7);
+
+    let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
+
+    // Check input slot
+    assert_eq!(info.inputs.len(), 1);
+    assert_eq!(info.inputs[0].buffer_id, input_buf);
+    assert_eq!(info.inputs[0].item_filter, Some(vec![INPUT_TYPE]));
+    assert_eq!(info.inputs[0].current_item_type, Some(INPUT_TYPE));
+    assert_eq!(info.inputs[0].item_count, 7);
+    assert_eq!(info.inputs[0].capacity, 20);
+
+    // Check output slot
+    assert_eq!(info.outputs.len(), 1);
+    assert_eq!(info.outputs[0].buffer_id, output_buf);
+    assert_eq!(info.outputs[0].item_filter, Some(vec![OUTPUT_TYPE]));
+    assert_eq!(info.outputs[0].current_item_type, None);
+    assert_eq!(info.outputs[0].item_count, 0);
+    assert_eq!(info.outputs[0].capacity, 30);
+}
+
+#[test]
+fn buffer_info_unfiltered_buffers() {
+    let mut fixture = TestFixture::new();
+    let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 10);
+
+    let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
+
+    // sample_factory allocates with None filter
+    assert_eq!(info.inputs.len(), 1);
+    assert_eq!(info.inputs[0].buffer_id, input_buf);
+    assert_eq!(info.inputs[0].item_filter, None);
+    assert_eq!(info.inputs[0].item_count, 0);
+
+    assert_eq!(info.outputs.len(), 1);
+    assert_eq!(info.outputs[0].buffer_id, output_buf);
+    assert_eq!(info.outputs[0].item_filter, None);
+    assert_eq!(info.outputs[0].item_count, 0);
+}
+
+#[test]
+fn buffer_info_empty_after_resize_to_zero() {
+    let mut fixture = TestFixture::new();
+    let (fid, _, _) = sample_factory(&mut fixture, 10);
+
+    // Resize to zero buffers
+    fixture
+        .arrays
+        .resize_buffers(fid, 0, 0, &mut fixture.buffers, BufferParams::default())
+        .unwrap();
+
+    let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
+    assert_eq!(info, FactoryBufferInfo::default());
+}
+
+#[test]
+fn buffer_info_reflects_recipe_filter_change() {
+    let mut fixture = TestFixture::new();
+
+    let config = FactoryConfig {
+        recipe: Some(Recipe::new(
+            vec![ItemBatch {
+                item_type: INPUT_TYPE,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: OUTPUT_TYPE,
+                quantity: 1,
+            }],
+        )),
+        power_role: PowerRole::None,
+        power_node_id: None,
+        network_id: None,
+    };
+
+    let fid = fixture.arrays.add_from_config(config, 10);
+    let input_buf =
+        fixture
+            .buffers
+            .allocate_input_item(10, Some(vec![INPUT_TYPE]));
+    let output_buf =
+        fixture
+            .buffers
+            .allocate_output_item(10, 3, Some(vec![OUTPUT_TYPE]));
+    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+
+    // Change recipe to different item types
+    let new_item: ItemType = 42;
+    let new_output: ItemType = 43;
+    let new_recipe = Recipe::new(
+        vec![ItemBatch {
+            item_type: new_item,
+            quantity: 1,
+        }],
+        vec![ItemBatch {
+            item_type: new_output,
+            quantity: 1,
+        }],
+    );
+    fixture
+        .arrays
+        .set_recipe(fid, new_recipe, 10, &mut fixture.buffers, 0)
+        .unwrap();
+
+    let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
+    assert_eq!(info.inputs[0].item_filter, Some(vec![new_item]));
+    assert_eq!(info.outputs[0].item_filter, Some(vec![new_output]));
 }

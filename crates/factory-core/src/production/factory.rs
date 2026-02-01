@@ -594,6 +594,40 @@ impl FactoryBufferState {
     }
 }
 
+/// Per-buffer information for a single factory connection buffer.
+///
+/// Returned as part of [`FactoryBufferInfo`] to describe the state and
+/// configuration of each input/output buffer slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferSlotInfo {
+    /// The connection buffer ID for this slot.
+    pub buffer_id: ConnectionBufferId,
+    /// Item types this buffer accepts. `None` means unfiltered.
+    pub item_filter: Option<Vec<ItemType>>,
+    /// The item type currently stored in this buffer, if any.
+    pub current_item_type: Option<ItemType>,
+    /// Number of items currently in this buffer.
+    pub item_count: u16,
+    /// Maximum number of items this buffer can hold.
+    pub capacity: u16,
+}
+
+/// Per-buffer view of a factory's input and output connections.
+///
+/// Unlike [`FactoryBufferState`] which provides aggregated totals, this type
+/// provides detailed per-slot information including buffer IDs and filters.
+/// Useful for determining which buffer to connect a belt to.
+///
+/// Buffer ordering matches recipe slot ordering: `inputs[0]` corresponds to
+/// recipe input requirement 0, etc.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FactoryBufferInfo {
+    /// Per-slot info for each input buffer (ordered by recipe slot index).
+    pub inputs: Vec<BufferSlotInfo>,
+    /// Per-slot info for each output buffer (ordered by recipe slot index).
+    pub outputs: Vec<BufferSlotInfo>,
+}
+
 /// Current status of a factory.
 ///
 /// Used for diagnostics and UI display to show what a factory is doing.
@@ -1068,6 +1102,54 @@ impl FactoryArrays {
             .get(id.idx())
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Returns per-buffer information for a factory's input and output connections.
+    ///
+    /// Returns `None` if the factory ID is invalid. Each slot includes the buffer ID,
+    /// item filter, current contents, and capacity.
+    ///
+    /// O(n) where n is the total number of input + output buffers (typically 1-4).
+    pub fn buffer_info(
+        &self,
+        id: FactoryId,
+        buffers: &ConnectionBufferArrays,
+    ) -> Option<FactoryBufferInfo> {
+        if !self.is_valid(id) {
+            return None;
+        }
+
+        let inputs = self
+            .input_buffer_ids(id)
+            .iter()
+            .filter_map(|&buf_id| {
+                let buf = buffers.get(buf_id)?.as_input_item()?;
+                Some(BufferSlotInfo {
+                    buffer_id: buf_id,
+                    item_filter: buf.item_filter().map(|f| f.to_vec()),
+                    current_item_type: buf.current_item_type(),
+                    item_count: buf.buffered_item_count(),
+                    capacity: buf.item_limit(),
+                })
+            })
+            .collect();
+
+        let outputs = self
+            .output_buffer_ids(id)
+            .iter()
+            .filter_map(|&buf_id| {
+                let buf = buffers.get(buf_id)?.as_output_item()?;
+                Some(BufferSlotInfo {
+                    buffer_id: buf_id,
+                    item_filter: buf.item_filter().map(|f| f.to_vec()),
+                    current_item_type: buf.current_item_type(),
+                    item_count: buf.buffered_item_count(),
+                    capacity: buf.item_limit(),
+                })
+            })
+            .collect();
+
+        Some(FactoryBufferInfo { inputs, outputs })
     }
 
     /// Sets the input buffer IDs for a factory.

@@ -10,8 +10,8 @@ use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Stora
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferState, FactoryConfig,
-    FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
+    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryBufferState,
+    FactoryConfig, FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
@@ -1113,6 +1113,17 @@ impl Segment {
         }
 
         Some(state)
+    }
+
+    /// Returns per-buffer information for a factory's input and output connections.
+    ///
+    /// Each slot includes the buffer ID, item filter, current contents, and capacity.
+    /// Buffer ordering matches recipe slot ordering.
+    ///
+    /// Returns `None` if the factory doesn't exist.
+    pub fn factory_buffer_info(&self, factory_id: FactoryId) -> Option<FactoryBufferInfo> {
+        self.factory_arrays
+            .buffer_info(factory_id, &self.connection_buffers)
     }
 
     /// Returns the current status of a factory.
