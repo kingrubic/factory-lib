@@ -7,7 +7,7 @@
 //! - Validates buffer sufficiency when setting a recipe
 //! - Resets factory cycle state
 
-use factory_core::logistics::buffer::ConnectionBufferArrays;
+use factory_core::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
 };
@@ -444,4 +444,235 @@ fn clear_recipe_on_no_recipe_factory_errors() {
 
     let result = factory_arrays.clear_recipe(factory_id);
     assert!(matches!(result, Err(RecipeChangeError::NoRecipeToChange)));
+}
+
+// =========================================================================
+// Unused Buffer Lockout Tests
+// =========================================================================
+
+/// Helper: creates a factory with extra buffers beyond what the recipe needs.
+fn create_factory_with_extra_buffers(
+    factory_arrays: &mut FactoryArrays,
+    buffers: &mut ConnectionBufferArrays,
+    config: FactoryConfig,
+    ticks_per_cycle: Ticks,
+    buffer_params: BufferParams,
+    total_inputs: usize,
+    total_outputs: usize,
+) -> FactoryId {
+    let recipe_inputs = config.input_requirements().len();
+    let recipe_outputs = config.output_products().len();
+
+    // Allocate recipe-matched buffers with correct filters
+    let mut input_ids: Vec<ConnectionBufferId> = config
+        .input_requirements()
+        .iter()
+        .map(|req| buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type])))
+        .collect();
+    // Allocate extra input buffers with None filter (unfiltered)
+    for _ in recipe_inputs..total_inputs {
+        input_ids.push(buffers.allocate_input_item(buffer_params.item_limit, None));
+    }
+
+    let mut output_ids: Vec<ConnectionBufferId> = config
+        .output_products()
+        .iter()
+        .map(|prod| {
+            buffers.allocate_output_item(
+                buffer_params.item_limit,
+                buffer_params.output_stack_size,
+                Some(vec![prod.item_type]),
+            )
+        })
+        .collect();
+    // Allocate extra output buffers with None filter (unfiltered)
+    for _ in recipe_outputs..total_outputs {
+        output_ids.push(buffers.allocate_output_item(
+            buffer_params.item_limit,
+            buffer_params.output_stack_size,
+            None,
+        ));
+    }
+
+    let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle);
+    factory_arrays.set_input_buffer_ids(factory_id, input_ids);
+    factory_arrays.set_output_buffer_ids(factory_id, output_ids);
+    factory_id
+}
+
+#[test]
+fn set_recipe_locks_unused_buffers() {
+    // Factory with 3 input + 3 output buffers, but recipe only uses 1 input + 1 output.
+    // Unused buffers should get empty filter (reject all).
+    let mut buffers = ConnectionBufferArrays::new();
+    let mut factory_arrays = FactoryArrays::new();
+    let buffer_params = BufferParams::default();
+
+    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let factory_id = create_factory_with_extra_buffers(
+        &mut factory_arrays,
+        &mut buffers,
+        config,
+        10,
+        buffer_params,
+        3, // total inputs
+        3, // total outputs
+    );
+
+    // Set a recipe that uses 1 input + 1 output
+    let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
+    let result = factory_arrays
+        .set_recipe(factory_id, recipe, 10, &mut buffers, 0)
+        .unwrap();
+
+    assert!(result.displaced_inputs.is_empty());
+    assert!(result.displaced_outputs.is_empty());
+
+    // Verify: used input buffer has correct filter
+    let input_ids = factory_arrays.input_buffer_ids(factory_id);
+    let used_input = buffers.get(input_ids[0]).unwrap().as_input_item().unwrap();
+    assert_eq!(used_input.item_filter(), Some(&vec![IRON][..]));
+
+    // Verify: unused input buffers have empty filter (reject all)
+    for &buf_id in &input_ids[1..] {
+        let buf = buffers.get(buf_id).unwrap().as_input_item().unwrap();
+        assert_eq!(
+            buf.item_filter(),
+            Some(&vec![][..]),
+            "unused input buffer should have empty filter"
+        );
+    }
+
+    // Verify: used output buffer has correct filter
+    let output_ids = factory_arrays.output_buffer_ids(factory_id);
+    let used_output = buffers
+        .get(output_ids[0])
+        .unwrap()
+        .as_output_item()
+        .unwrap();
+    assert_eq!(used_output.item_filter(), Some(&vec![PLATE][..]));
+
+    // Verify: unused output buffers have empty filter (reject all)
+    for &buf_id in &output_ids[1..] {
+        let buf = buffers.get(buf_id).unwrap().as_output_item().unwrap();
+        assert_eq!(
+            buf.item_filter(),
+            Some(&vec![][..]),
+            "unused output buffer should have empty filter"
+        );
+    }
+}
+
+#[test]
+fn set_recipe_displaces_items_from_unused_buffers() {
+    // Factory with 2 input buffers, recipe uses 1. Put items in buffer 1.
+    // Items in the unused buffer should be displaced.
+    let mut buffers = ConnectionBufferArrays::new();
+    let mut factory_arrays = FactoryArrays::new();
+    let buffer_params = BufferParams::default();
+
+    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let factory_id = create_factory_with_extra_buffers(
+        &mut factory_arrays,
+        &mut buffers,
+        config,
+        10,
+        buffer_params,
+        2, // total inputs
+        1, // total outputs
+    );
+
+    // Put items in the unused input buffer (index 1)
+    let unused_input_id = factory_arrays.input_buffer_ids(factory_id)[1];
+    buffers
+        .get_mut(unused_input_id)
+        .unwrap()
+        .as_input_item_mut()
+        .unwrap()
+        .inc_item_count(COPPER, 3);
+
+    // Set recipe (uses only 1 input)
+    let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
+    let result = factory_arrays
+        .set_recipe(factory_id, recipe, 10, &mut buffers, 0)
+        .unwrap();
+
+    // Items from unused buffer should be displaced
+    assert_eq!(result.displaced_inputs.len(), 1);
+    assert_eq!(result.displaced_inputs[0].item_type, COPPER);
+    assert_eq!(result.displaced_inputs[0].count, 3);
+    assert_eq!(result.displaced_inputs[0].buffer_id, unused_input_id);
+
+    // Unused buffer should now be empty with reject-all filter
+    let buf = buffers
+        .get(unused_input_id)
+        .unwrap()
+        .as_input_item()
+        .unwrap();
+    assert_eq!(buf.buffered_item_count(), 0);
+    assert_eq!(buf.item_filter(), Some(&vec![][..]));
+}
+
+// =========================================================================
+// set_buffer_filters Tests
+// =========================================================================
+
+#[test]
+fn set_buffer_filters_updates_filters() {
+    let mut buffers = ConnectionBufferArrays::new();
+
+    let id1 = buffers.allocate_input_item(10, Some(vec![]));
+    let id2 = buffers.allocate_output_item(10, 1, Some(vec![]));
+
+    // Set filters
+    let updated =
+        buffers.set_buffer_filters(&[id1, id2], &[Some(vec![IRON, COPPER]), Some(vec![PLATE])]);
+    assert_eq!(updated, 2);
+
+    // Verify filters were set
+    let buf1 = buffers.get(id1).unwrap().as_input_item().unwrap();
+    assert_eq!(buf1.item_filter(), Some(&vec![IRON, COPPER][..]));
+
+    let buf2 = buffers.get(id2).unwrap().as_output_item().unwrap();
+    assert_eq!(buf2.item_filter(), Some(&vec![PLATE][..]));
+}
+
+#[test]
+fn set_buffer_filters_can_clear_to_unfiltered() {
+    let mut buffers = ConnectionBufferArrays::new();
+
+    let id = buffers.allocate_input_item(10, Some(vec![IRON]));
+
+    // Clear filter to unfiltered (None)
+    let updated = buffers.set_buffer_filters(&[id], &[None]);
+    assert_eq!(updated, 1);
+
+    let buf = buffers.get(id).unwrap().as_input_item().unwrap();
+    assert_eq!(buf.item_filter(), None);
+}
+
+#[test]
+fn set_buffer_filters_skips_invalid_ids() {
+    let mut buffers = ConnectionBufferArrays::new();
+
+    let valid_id = buffers.allocate_input_item(10, Some(vec![]));
+    let invalid_id = ConnectionBufferId::new(999, 0);
+
+    let updated = buffers.set_buffer_filters(
+        &[valid_id, invalid_id],
+        &[Some(vec![IRON]), Some(vec![COPPER])],
+    );
+    assert_eq!(updated, 1, "only valid buffer should be updated");
+
+    let buf = buffers.get(valid_id).unwrap().as_input_item().unwrap();
+    assert_eq!(buf.item_filter(), Some(&vec![IRON][..]));
+}
+
+#[test]
+#[should_panic(expected = "ids and filters must have the same length")]
+fn set_buffer_filters_panics_on_length_mismatch() {
+    let mut buffers = ConnectionBufferArrays::new();
+    let id = buffers.allocate_input_item(10, None);
+
+    buffers.set_buffer_filters(&[id], &[Some(vec![IRON]), Some(vec![COPPER])]);
 }

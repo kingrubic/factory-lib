@@ -5,7 +5,7 @@ use crate::execution::{
     BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays};
+use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Storage};
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -17,7 +17,7 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, PowerNetworkId, RouterId, SegmentId,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, RouterId, SegmentId,
     SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
 };
 use std::collections::{HashMap, HashSet};
@@ -1237,6 +1237,21 @@ impl Segment {
     /// - `NoRecipeToChange` if the factory has no recipe
     pub fn clear_factory_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError> {
         self.factory_arrays.clear_recipe(id)
+    }
+
+    /// Sets item filters on multiple buffers at once.
+    ///
+    /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs are
+    /// silently skipped. Returns the number of buffers successfully updated.
+    ///
+    /// # Panics
+    /// Panics if `ids` and `filters` have different lengths.
+    pub fn set_buffer_filters(
+        &mut self,
+        ids: &[ConnectionBufferId],
+        filters: &[Option<Vec<ItemType>>],
+    ) -> usize {
+        self.connection_buffers.set_buffer_filters(ids, filters)
     }
 
     /// Returns a reference to the segment's belt sleep arrays (SoA execution state).

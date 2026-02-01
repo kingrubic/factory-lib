@@ -250,9 +250,16 @@ SoA types belong in their domain module, not in `world/segment.rs`:
 Buffers are per-belt-connection, not per-recipe-slot:
 
 - `ConnectionBufferId` allocated only when a belt connects to a factory slot
-- Factory `input_buffer_ids` / `output_buffer_ids` are unordered lists
+- Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
 - Item type matching happens at runtime via iteration
 - Belt connection = buffer allocation; recipe change = filter update only
+
+**Buffer filters** control which item types a buffer accepts:
+- `None` = unfiltered (accepts any item type)
+- `Some(vec![ItemType])` = whitelist (accepts only listed types)
+- `Some(vec![])` = reject-all (accepts nothing)
+
+New buffers default to reject-all. `set_recipe()` opens used buffers to their recipe types and locks unused buffers to reject-all. Use `world.set_buffer_filters()` for manual overrides.
 
 ## Test Organization
 

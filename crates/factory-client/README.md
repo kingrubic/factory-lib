@@ -272,6 +272,8 @@ fn render_belts(
 | `storage_item_count_by_type(StorageRef, type)` | Items of specific type |
 | `power_satisfaction(network)` | Power satisfaction (0-1024) |
 | `factory_satisfaction(FactoryRef)` | Factory power satisfaction |
+| `factory_buffer_info(FactoryRef)` | Per-buffer info (filter, contents, capacity) |
+| `set_buffer_filters(segment, ids, filters)` | Set item filters on buffers by ID |
 
 ## License
 

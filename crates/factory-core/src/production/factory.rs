@@ -1564,31 +1564,52 @@ impl FactoryArrays {
         buffer_config: FactoryBufferConfig,
         buffers: &mut ConnectionBufferArrays,
     ) -> FactoryId {
-        let (num_inputs, num_outputs) = config
+        // Extract recipe-based filter info before consuming config
+        let input_filters: Vec<Option<Vec<ItemType>>> = config
             .recipe
             .as_ref()
-            .map(|r| (r.input_requirements.len(), r.output_products.len()))
-            .unwrap_or((0, 0));
+            .map(|r| {
+                r.input_requirements
+                    .iter()
+                    .map(|req| Some(vec![req.item_type]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let output_filters: Vec<Option<Vec<ItemType>>> = config
+            .recipe
+            .as_ref()
+            .map(|r| {
+                r.output_products
+                    .iter()
+                    .map(|prod| Some(vec![prod.item_type]))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let num_inputs = input_filters.len();
+        let num_outputs = output_filters.len();
 
         // Create the factory first (adds to arrays with empty buffer ID lists)
         let id = self.add(config, ticks_per_cycle);
 
-        // Allocate input buffers based on recipe requirements
+        // Allocate input buffers with recipe-based filters (or reject-all if no recipe)
         if num_inputs > 0 {
-            let input_ids: Vec<ConnectionBufferId> = (0..num_inputs)
-                .map(|_| buffers.allocate_input_item(buffer_config.input_capacity, None))
+            let input_ids: Vec<ConnectionBufferId> = input_filters
+                .into_iter()
+                .map(|filter| buffers.allocate_input_item(buffer_config.input_capacity, filter))
                 .collect();
             self.set_input_buffer_ids(id, input_ids);
         }
 
-        // Allocate output buffers based on recipe requirements
+        // Allocate output buffers with recipe-based filters (or reject-all if no recipe)
         if num_outputs > 0 {
-            let output_ids: Vec<ConnectionBufferId> = (0..num_outputs)
-                .map(|_| {
+            let output_ids: Vec<ConnectionBufferId> = output_filters
+                .into_iter()
+                .map(|filter| {
                     buffers.allocate_output_item(
                         buffer_config.output_capacity,
                         buffer_config.output_stack_size,
-                        None,
+                        filter,
                     )
                 })
                 .collect();
@@ -1601,7 +1622,7 @@ impl FactoryArrays {
     /// Resizes the factory's buffer arrays to the target counts.
     ///
     /// This is independent of the recipe. Buffers are removed from the tail
-    /// of the buffer ID list when shrinking, and new buffers (with no filter)
+    /// of the buffer ID list when shrinking, and new buffers (with reject-all filter)
     /// are appended when growing.
     ///
     /// # Arguments
@@ -1648,9 +1669,9 @@ impl FactoryArrays {
             result.removed_inputs.push(buffer_id);
         }
 
-        // Grow input buffers (append new with no filter)
+        // Grow input buffers (append new with reject-all filter)
         while self.input_buffer_ids[idx].len() < target_inputs {
-            let new_id = buffers.allocate_input_item(buffer_params.item_limit, None);
+            let new_id = buffers.allocate_input_item(buffer_params.item_limit, Some(vec![]));
             self.input_buffer_ids[idx].push(new_id);
             result.new_input_buffers.push(new_id);
         }
@@ -1673,12 +1694,12 @@ impl FactoryArrays {
             result.removed_outputs.push(buffer_id);
         }
 
-        // Grow output buffers (append new with no filter)
+        // Grow output buffers (append new with reject-all filter)
         while self.output_buffer_ids[idx].len() < target_outputs {
             let new_id = buffers.allocate_output_item(
                 buffer_params.item_limit,
                 buffer_params.output_stack_size,
-                None,
+                Some(vec![]),
             );
             self.output_buffer_ids[idx].push(new_id);
             result.new_output_buffers.push(new_id);
@@ -1793,6 +1814,56 @@ impl FactoryArrays {
             }
 
             buf.set_item_filter(Some(vec![product.item_type]));
+        }
+
+        // Lock out unused input buffers by setting empty filter (reject everything)
+        for slot_idx in need_inputs..have_inputs {
+            let buffer_id = self.input_buffer_ids[idx][slot_idx];
+            let buf = buffers
+                .get_mut(buffer_id)
+                .expect("valid buffer id")
+                .as_input_item_mut()
+                .expect("input buffer");
+
+            // Displace any items in unused buffers
+            if let Some(current_type) = buf.current_item_type() {
+                let count = buf.buffered_item_count();
+                if count > 0 {
+                    result.displaced_inputs.push(DisplacedStack {
+                        item_type: current_type,
+                        count: count as u32,
+                        buffer_id,
+                    });
+                    buf.dec_item_count(count);
+                }
+            }
+
+            buf.set_item_filter(Some(vec![]));
+        }
+
+        // Lock out unused output buffers by setting empty filter (reject everything)
+        for slot_idx in need_outputs..have_outputs {
+            let buffer_id = self.output_buffer_ids[idx][slot_idx];
+            let buf = buffers
+                .get_mut(buffer_id)
+                .expect("valid buffer id")
+                .as_output_item_mut()
+                .expect("output buffer");
+
+            // Displace any items in unused buffers
+            if let Some(current_type) = buf.current_item_type() {
+                let count = buf.buffered_item_count();
+                if count > 0 {
+                    result.displaced_outputs.push(DisplacedStack {
+                        item_type: current_type,
+                        count: count as u32,
+                        buffer_id,
+                    });
+                    buf.dec_item_count(count);
+                }
+            }
+
+            buf.set_item_filter(Some(vec![]));
         }
 
         // Set recipe and reset factory state

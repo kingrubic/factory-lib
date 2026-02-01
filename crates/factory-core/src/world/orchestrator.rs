@@ -5,6 +5,7 @@
 
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
+use crate::logistics::buffer::ConnectionBufferId;
 use crate::power::{
     ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
     PowerNodeGraph,
@@ -655,6 +656,28 @@ impl World {
             .lock()
             .ok()?
             .factory_buffer_info(factory.local)
+    }
+
+    /// Sets item filters on multiple buffers in a segment.
+    ///
+    /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs are
+    /// silently skipped. Returns the number of buffers successfully updated,
+    /// or `None` if the segment doesn't exist.
+    ///
+    /// # Panics
+    /// Panics if `ids` and `filters` have different lengths.
+    pub fn set_buffer_filters(
+        &self,
+        segment: SegmentId,
+        ids: &[ConnectionBufferId],
+        filters: &[Option<Vec<ItemType>>],
+    ) -> Option<usize> {
+        Some(
+            self.segment(segment)?
+                .lock()
+                .unwrap()
+                .set_buffer_filters(ids, filters),
+        )
     }
 
     /// Returns the power network ID for a factory.

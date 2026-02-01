@@ -1113,6 +1113,18 @@ impl ConnectionBuffer {
             _ => None,
         }
     }
+
+    /// Sets the item filter on this buffer.
+    ///
+    /// For item buffers (input/output), updates the filter directly.
+    /// For stack buffers (router passthrough), this is a no-op since they don't support filters.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+        match self {
+            Self::InputItem(b) => b.set_item_filter(filter),
+            Self::OutputItem(b) => b.set_item_filter(filter),
+            Self::InputStack(_) | Self::OutputStack(_) => {}
+        }
+    }
 }
 
 impl BeltSink for ConnectionBuffer {
@@ -1360,6 +1372,31 @@ impl ConnectionBufferArrays {
     /// Returns the total capacity (including dead slots).
     pub fn capacity(&self) -> usize {
         self.buffers.len()
+    }
+
+    /// Sets item filters on multiple buffers at once.
+    ///
+    /// Takes parallel slices of buffer IDs and filters. The slices must be the
+    /// same length. Invalid buffer IDs are silently skipped. Returns the number
+    /// of buffers successfully updated.
+    pub fn set_buffer_filters(
+        &mut self,
+        ids: &[ConnectionBufferId],
+        filters: &[Option<Vec<ItemType>>],
+    ) -> usize {
+        assert_eq!(
+            ids.len(),
+            filters.len(),
+            "ids and filters must have the same length"
+        );
+        let mut updated = 0;
+        for (id, filter) in ids.iter().zip(filters.iter()) {
+            if let Some(buf) = self.get_mut(*id) {
+                buf.set_item_filter(filter.clone());
+                updated += 1;
+            }
+        }
+        updated
     }
 }
 

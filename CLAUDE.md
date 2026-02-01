@@ -461,17 +461,24 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
   - `resize_buffers()` allocates/deallocates buffers, returns `BufferResizeResult`
   - `set_recipe()` validates sufficient buffers exist, updates filters, displaces incompatible items, returns `SetRecipeResult`
   - `clear_recipe()` clears the recipe without touching buffers
+  - `set_buffer_filters()` sets filters on arbitrary buffers by ID (World/Segment level)
 - Belt connections reference existing factory buffers (at the specified port index)
 - Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
 - Item type matching happens at runtime via iteration (see `can_start_cycle`, `emit_outputs`)
 - Position matters: buffer at index N corresponds to recipe requirement N
 
+**Buffer filter semantics:**
+- `None` = unfiltered (accepts any item type)
+- `Some(vec![ItemType])` = whitelist (accepts only listed types)
+- `Some(vec![])` = reject-all (accepts nothing)
+
 **Buffer allocation lifecycle:**
-- **Factory creation**: Allocates input/output buffers based on recipe
+- **Factory creation**: Allocates buffers with recipe-based filters (or reject-all if no recipe)
 - **Belt connection**: References existing factory buffer at `from_index`/`to_index`
-- **Buffer resize**: `resize_buffers()` grows/shrinks buffer count, displaces items from removed buffers, disconnects graph edges referencing removed buffers
-- **Recipe set**: `set_recipe()` validates buffer counts, updates filters, displaces type-incompatible items
-- **Recipe clear**: `clear_recipe()` removes recipe only, buffers and items remain
+- **Buffer resize**: `resize_buffers()` grows/shrinks buffer count; new buffers default to reject-all filter. Displaces items from removed buffers, disconnects graph edges referencing removed buffers
+- **Recipe set**: `set_recipe()` validates buffer counts, updates filters on used buffers to match recipe types, sets unused buffers to reject-all, displaces type-incompatible items
+- **Recipe clear**: `clear_recipe()` removes recipe only, buffers, items, and filters remain
+- **Manual filter override**: `world.set_buffer_filters(segment, ids, filters)` sets filters on arbitrary buffers
 
 ## Breaking Changes Policy
 
@@ -580,6 +587,8 @@ Use for refactoring tasks that need to understand code structure across multiple
 | Query power satisfaction | factory-core | `world.power_satisfaction(network_id)` |
 | Query factory power | factory-core | `world.factory_satisfaction(FactoryRef)` |
 | Query storage count | factory-core | `world.storage_item_count(StorageRef)` |
+| Query factory buffers | factory-core | `world.factory_buffer_info(FactoryRef)` |
+| Set buffer filters | factory-core | `world.set_buffer_filters(segment, ids, filters)` |
 | Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
 | Render belt items | factory-client | `services.belt_cache_mut(seg)` |
 | Render factories | factory-client | `services.factory_cache_mut(seg)` |

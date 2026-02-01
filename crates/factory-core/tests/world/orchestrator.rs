@@ -1081,3 +1081,54 @@ fn segment_local_capacity_broadcasting() {
         "Cached capacity should match supplier items"
     );
 }
+
+// =========================================================================
+// Buffer filter tests
+// =========================================================================
+
+#[test]
+fn set_buffer_filters_via_world() {
+    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut world = World::new();
+
+    // Build a segment with a source factory (produces item type 1)
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 10))
+        .storage(100)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let factory_ref = factory_types::FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Get buffer info
+    let info = world.factory_buffer_info(factory_ref).unwrap();
+    assert!(!info.outputs.is_empty());
+
+    let output_buf_id = info.outputs[0].buffer_id;
+
+    // Set filter on the output buffer to accept item type 2 instead
+    let updated = world
+        .set_buffer_filters(segment_id, &[output_buf_id], &[Some(vec![2])])
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    // Verify via factory_buffer_info
+    let info = world.factory_buffer_info(factory_ref).unwrap();
+    assert_eq!(info.outputs[0].item_filter, Some(vec![2]));
+}
+
+#[test]
+fn set_buffer_filters_invalid_segment_returns_none() {
+    use factory_core::logistics::buffer::ConnectionBufferId;
+
+    let world = World::new();
+    let result = world.set_buffer_filters(
+        SegmentId::new(99, 0),
+        &[ConnectionBufferId::new(0, 0)],
+        &[Some(vec![1])],
+    );
+    assert!(result.is_none());
+}

@@ -1256,7 +1256,7 @@ impl<'a> SegmentMutation<'a> {
                     .map(|_| {
                         segment
                             .connection_buffers_mut()
-                            .allocate_input_item(spec.input_buffer_capacity as u16, None)
+                            .allocate_input_item(spec.input_buffer_capacity as u16, Some(vec![]))
                     })
                     .collect();
                 // Append to existing buffer IDs
@@ -1276,7 +1276,7 @@ impl<'a> SegmentMutation<'a> {
                         segment.connection_buffers_mut().allocate_output_item(
                             spec.output_buffer_capacity as u16,
                             spec.output_stack_size as u16,
-                            None,
+                            Some(vec![]),
                         )
                     })
                     .collect();
