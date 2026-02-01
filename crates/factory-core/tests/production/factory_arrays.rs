@@ -477,7 +477,12 @@ fn power_role_preserved_through_recipe_lifecycle() {
 fn buffer_info_returns_none_for_invalid_factory() {
     let fixture = TestFixture::new();
     let bad_id = FactoryId::new(99, 0);
-    assert!(fixture.arrays.buffer_info(bad_id, &fixture.buffers).is_none());
+    assert!(
+        fixture
+            .arrays
+            .buffer_info(bad_id, &fixture.buffers)
+            .is_none()
+    );
 }
 
 #[test]
@@ -503,14 +508,12 @@ fn buffer_info_returns_filter_and_contents() {
     let fid = fixture.arrays.add_from_config(config, 10);
 
     // Allocate buffers WITH filters
-    let input_buf =
-        fixture
-            .buffers
-            .allocate_input_item(20, Some(vec![INPUT_TYPE]));
-    let output_buf =
-        fixture
-            .buffers
-            .allocate_output_item(30, 5, Some(vec![OUTPUT_TYPE]));
+    let input_buf = fixture
+        .buffers
+        .allocate_input_item(20, Some(vec![INPUT_TYPE]));
+    let output_buf = fixture
+        .buffers
+        .allocate_output_item(30, 5, Some(vec![OUTPUT_TYPE]));
 
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
@@ -598,14 +601,12 @@ fn buffer_info_reflects_recipe_filter_change() {
     };
 
     let fid = fixture.arrays.add_from_config(config, 10);
-    let input_buf =
-        fixture
-            .buffers
-            .allocate_input_item(10, Some(vec![INPUT_TYPE]));
-    let output_buf =
-        fixture
-            .buffers
-            .allocate_output_item(10, 3, Some(vec![OUTPUT_TYPE]));
+    let input_buf = fixture
+        .buffers
+        .allocate_input_item(10, Some(vec![INPUT_TYPE]));
+    let output_buf = fixture
+        .buffers
+        .allocate_output_item(10, 3, Some(vec![OUTPUT_TYPE]));
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
 

@@ -1130,9 +1130,9 @@ impl Segment {
                 .filter_map(|&id| self.connection_buffers.get(id)?.as_output_item())
                 .collect();
             let outputs_full = !output_bufs.is_empty()
-                && output_bufs
-                    .iter()
-                    .all(|buf| buf.item_limit() > 0 && buf.buffered_item_count() >= buf.item_limit());
+                && output_bufs.iter().all(|buf| {
+                    buf.item_limit() > 0 && buf.buffered_item_count() >= buf.item_limit()
+                });
             if outputs_full {
                 return Some(FactoryStatus::OutputsFull);
             }
