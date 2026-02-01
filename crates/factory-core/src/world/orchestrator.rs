@@ -12,8 +12,8 @@ use crate::power::{
 use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, SegmentId, StationRef, Ticks,
-    TimeCostFn,
+    Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, SegmentId, StationRef,
+    StorageRef, Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -650,56 +650,44 @@ impl World {
     /// Each slot includes the buffer ID, item filter, current contents, and capacity.
     /// Convenience method that handles segment locking internally.
     /// Returns `None` if the segment or factory doesn't exist.
-    pub fn factory_buffer_info(
-        &self,
-        segment: SegmentId,
-        factory_id: FactoryId,
-    ) -> Option<FactoryBufferInfo> {
-        self.segment(segment)?
+    pub fn factory_buffer_info(&self, factory: FactoryRef) -> Option<FactoryBufferInfo> {
+        self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_buffer_info(factory_id)
+            .factory_buffer_info(factory.local)
     }
 
     /// Returns the power network ID for a factory.
     ///
     /// Returns `None` if the segment/factory doesn't exist or factory is unpowered.
-    pub fn factory_power_network(
-        &self,
-        segment: SegmentId,
-        factory_id: FactoryId,
-    ) -> Option<PowerNetworkId> {
-        self.segment(segment)?
+    pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkId> {
+        self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_power_network(factory_id)
+            .factory_power_network(factory.local)
     }
 
     /// Returns the power satisfaction for a factory.
     ///
     /// Returns `None` if segment/factory doesn't exist.
     /// Returns `POWER_SCALE` (100%) for unpowered factories.
-    pub fn factory_satisfaction(&self, segment: SegmentId, factory_id: FactoryId) -> Option<u64> {
+    pub fn factory_satisfaction(&self, factory: FactoryRef) -> Option<u64> {
         Some(
-            self.segment(segment)?
+            self.segment(factory.segment)?
                 .lock()
                 .ok()?
-                .factory_satisfaction(factory_id),
+                .factory_satisfaction(factory.local),
         )
     }
 
     /// Returns the current status of a factory.
     ///
     /// Returns `None` if segment/factory doesn't exist.
-    pub fn factory_status(
-        &self,
-        segment: SegmentId,
-        factory_id: FactoryId,
-    ) -> Option<FactoryStatus> {
-        self.segment(segment)?
+    pub fn factory_status(&self, factory: FactoryRef) -> Option<FactoryStatus> {
+        self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_status(factory_id)
+            .factory_status(factory.local)
     }
 
     /// Returns network stats for a factory's power network.
@@ -707,12 +695,8 @@ impl World {
     /// Convenience method that navigates from factory to its network and returns stats.
     /// Returns `None` if segment/factory doesn't exist, factory is unpowered,
     /// or network doesn't exist.
-    pub fn factory_network_stats(
-        &self,
-        segment: SegmentId,
-        factory_id: FactoryId,
-    ) -> Option<NetworkStats> {
-        let network_id = self.factory_power_network(segment, factory_id)?;
+    pub fn factory_network_stats(&self, factory: FactoryRef) -> Option<NetworkStats> {
+        let network_id = self.factory_power_network(factory)?;
         self.network_stats(network_id)
     }
 
@@ -748,12 +732,12 @@ impl World {
     /// Returns the total item count in a storage.
     ///
     /// Convenience method to avoid verbose lock chains in tests.
-    pub fn storage_item_count(&self, segment: SegmentId, storage_idx: usize) -> Option<u32> {
-        self.segment(segment)?
+    pub fn storage_item_count(&self, storage: StorageRef) -> Option<u32> {
+        self.segment(storage.segment)?
             .lock()
             .ok()?
             .storages()
-            .get(storage_idx)
+            .get(storage.local.idx())
             .map(|s| s.total_item_count())
     }
 
@@ -762,15 +746,14 @@ impl World {
     /// Convenience method to avoid verbose lock chains in tests.
     pub fn storage_item_count_by_type(
         &self,
-        segment: SegmentId,
-        storage_idx: usize,
+        storage: StorageRef,
         item_type: ItemType,
     ) -> Option<u32> {
-        self.segment(segment)?
+        self.segment(storage.segment)?
             .lock()
             .ok()?
             .storages()
-            .get(storage_idx)
+            .get(storage.local.idx())
             .map(|s| s.item_count(item_type))
     }
 

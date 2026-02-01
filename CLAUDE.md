@@ -175,7 +175,7 @@ let progress = segment.factory_arrays.remaining_ticks_in_cycle[factory_id.0 as u
 **Good:**
 ```rust
 // Use World query API
-let stats = world.factory_network_stats(segment_id, factory_id)?;
+let stats = world.factory_network_stats(FactoryRef::new(segment_id, factory_id))?;
 ```
 
 ### ClientSubsystem Usage (Game Engines)
@@ -257,7 +257,7 @@ for _ in 0..100 {
 }
 
 // Query state via World APIs
-let items = world.storage_item_count(segment_id, storage_idx)?;
+let items = world.storage_item_count(StorageRef::new(segment_id, storage_id))?;
 let satisfaction = world.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100%)
 ```
 
@@ -327,7 +327,7 @@ fn production_chain() {
         world.run();
     }
 
-    assert!(world.storage_item_count(segment_id, 0).unwrap() > 0);
+    assert!(world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap() > 0);
 }
 ```
 
@@ -578,8 +578,8 @@ Use for refactoring tasks that need to understand code structure across multiple
 | Add power node | factory-core | `world.add_power_node()` |
 | Add generator | factory-core | `world.add_constant_generator(network, watts)` |
 | Query power satisfaction | factory-core | `world.power_satisfaction(network_id)` |
-| Query factory power | factory-core | `world.factory_satisfaction(seg, factory)` |
-| Query storage count | factory-core | `world.storage_item_count(seg, idx)` |
+| Query factory power | factory-core | `world.factory_satisfaction(FactoryRef)` |
+| Query storage count | factory-core | `world.storage_item_count(StorageRef)` |
 | Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
 | Render belt items | factory-client | `services.belt_cache_mut(seg)` |
 | Render factories | factory-client | `services.factory_cache_mut(seg)` |

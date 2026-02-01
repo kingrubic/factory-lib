@@ -2211,6 +2211,7 @@ struct ResolvedReconnect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_types::StorageRef;
 
     #[test]
     fn test_pending_id_creation() {
@@ -2982,7 +2983,9 @@ mod tests {
         for _ in 0..100 {
             world.run();
         }
-        let count_before = world.storage_item_count(segment_id, 0).unwrap();
+        let count_before = world
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .unwrap();
         assert_eq!(
             count_before, 0,
             "storage should be empty while belt is dangling"
@@ -3000,7 +3003,9 @@ mod tests {
         for _ in 0..200 {
             world.run();
         }
-        let count_after = world.storage_item_count(segment_id, 0).unwrap();
+        let count_after = world
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .unwrap();
         assert!(
             count_after > 0,
             "storage should have items after belt is connected, got {count_after}"

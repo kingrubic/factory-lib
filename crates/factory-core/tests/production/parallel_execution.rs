@@ -11,7 +11,7 @@ use super::super::common::{
 };
 use factory_core::power::POWER_SCALE;
 use factory_core::world::World;
-use factory_types::PowerNodeId;
+use factory_types::{PowerNodeId, StorageId, StorageRef};
 
 // Factory timing
 const CYCLE_TICKS: u64 = 5;
@@ -55,8 +55,12 @@ fn parallel_segments_produce_identical_results_per_tick() {
         world.run();
 
         // Get storage item counts for both segments
-        let storage_0 = world.storage_item_count(seg_0_id, 0).unwrap();
-        let storage_1 = world.storage_item_count(seg_1_id, 0).unwrap();
+        let storage_0 = world
+            .storage_item_count(StorageRef::new(seg_0_id, StorageId::new(0, 0)))
+            .unwrap();
+        let storage_1 = world
+            .storage_item_count(StorageRef::new(seg_1_id, StorageId::new(0, 0)))
+            .unwrap();
 
         assert_eq!(
             storage_0, storage_1,
@@ -73,7 +77,9 @@ fn parallel_segments_produce_identical_results_per_tick() {
     );
 
     // Verify final state has production
-    let final_storage = world.storage_item_count(seg_0_id, 0).unwrap();
+    let final_storage = world
+        .storage_item_count(StorageRef::new(seg_0_id, StorageId::new(0, 0)))
+        .unwrap();
     assert!(
         final_storage > 0,
         "Segments should have produced items, got {}",
@@ -99,8 +105,12 @@ fn parallel_execution_matches_sequential() {
         world_seq.run();
     }
 
-    let seq_storage_0 = world_seq.storage_item_count(seg_0_id_seq, 0).unwrap();
-    let seq_storage_1 = world_seq.storage_item_count(seg_1_id_seq, 0).unwrap();
+    let seq_storage_0 = world_seq
+        .storage_item_count(StorageRef::new(seg_0_id_seq, StorageId::new(0, 0)))
+        .unwrap();
+    let seq_storage_1 = world_seq
+        .storage_item_count(StorageRef::new(seg_1_id_seq, StorageId::new(0, 0)))
+        .unwrap();
 
     // Parallel run
     let mut world_par = World::new_with_threads(2);
@@ -116,8 +126,12 @@ fn parallel_execution_matches_sequential() {
         world_par.run();
     }
 
-    let par_storage_0 = world_par.storage_item_count(seg_0_id_par, 0).unwrap();
-    let par_storage_1 = world_par.storage_item_count(seg_1_id_par, 0).unwrap();
+    let par_storage_0 = world_par
+        .storage_item_count(StorageRef::new(seg_0_id_par, StorageId::new(0, 0)))
+        .unwrap();
+    let par_storage_1 = world_par
+        .storage_item_count(StorageRef::new(seg_1_id_par, StorageId::new(0, 0)))
+        .unwrap();
 
     // Compare results
     assert_eq!(

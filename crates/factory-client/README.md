@@ -81,7 +81,7 @@ let network_id = client.add_power_network(network)?;
 let outputs = client.tick();
 
 // Access world for queries
-let items = client.world().storage_item_count(segment_id, 0)?;
+let items = client.world().storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))?;
 let satisfaction = client.world().power_satisfaction(network_id)?;
 ```
 
@@ -151,10 +151,10 @@ For non-rendering queries, use `World` methods (preferred over direct segment ac
 
 ```rust
 // Query via World (recommended)
-let items = client.world().storage_item_count(segment_id, storage_idx)?;
-let items_by_type = client.world().storage_item_count_by_type(segment_id, idx, item_type)?;
+let items = client.world().storage_item_count(StorageRef::new(segment_id, storage_id))?;
+let items_by_type = client.world().storage_item_count_by_type(storage_ref, item_type)?;
 let satisfaction = client.world().power_satisfaction(network_id)?;
-let factory_power = client.world().factory_satisfaction(segment_id, factory_id)?;
+let factory_power = client.world().factory_satisfaction(FactoryRef::new(segment_id, factory_id))?;
 ```
 
 ## Segment Access (When Needed)
@@ -268,10 +268,10 @@ fn render_belts(
 
 | Method | Description |
 |--------|-------------|
-| `storage_item_count(segment, idx)` | Total items in storage |
-| `storage_item_count_by_type(segment, idx, type)` | Items of specific type |
+| `storage_item_count(StorageRef)` | Total items in storage |
+| `storage_item_count_by_type(StorageRef, type)` | Items of specific type |
 | `power_satisfaction(network)` | Power satisfaction (0-1024) |
-| `factory_satisfaction(segment, factory)` | Factory power satisfaction |
+| `factory_satisfaction(FactoryRef)` | Factory power satisfaction |
 
 ## License
 

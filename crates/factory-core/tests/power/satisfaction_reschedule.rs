@@ -7,7 +7,7 @@
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::ItemType;
+use factory_types::{ItemType, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
 
@@ -82,7 +82,9 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         world.run();
         ticks_run += 1;
 
-        let items = world.storage_item_count(segment_id, 0).unwrap();
+        let items = world
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .unwrap();
         if items > 0 {
             break;
         }
@@ -164,7 +166,9 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         world.run();
         total_ticks += 1;
 
-        let items = world.storage_item_count(segment_id, 0).unwrap();
+        let items = world
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .unwrap();
         if items > 0 {
             break;
         }

@@ -5,6 +5,7 @@
 
 use super::super::common::{ITEM_A, ITEM_B, setup_powered_world};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_types::{StorageId, StorageRef};
 
 /// Verifies that factories with blocked outputs do not consume inputs.
 ///
@@ -53,7 +54,9 @@ fn factory_does_not_consume_when_output_blocked() {
     }
 
     // Count all items in the system
-    let storage_count = world.storage_item_count(segment_id, 0).unwrap();
+    let storage_count = world
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
 
     // Source produces 1 ITEM_A every 3 ticks. Over 300 ticks: ~100 items produced.
     // Processor converts ITEM_A → ITEM_B every 10 ticks: ~30 items processed.
@@ -117,7 +120,9 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
 
     // Source: 20-tick cycle, 200 ticks → ~9-10 completions.
     // Each ITEM_A is processed in 5 ticks and emitted as ITEM_B.
-    let storage_count = world.storage_item_count(segment_id, 0).unwrap();
+    let storage_count = world
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
     // Source cycle=20, 200 ticks → ~9 completions after pipeline fill.
     assert!(
         storage_count >= 8,
