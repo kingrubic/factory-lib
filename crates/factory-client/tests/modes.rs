@@ -629,7 +629,7 @@ fn stalled_belt_interpolation_no_jitter() {
     );
 
     // Record initial item count
-    let initial_item_count = entry.len();
+    let initial_item_count = entry.num_stacks();
 
     // === KEY TEST: Query positions at future render ticks WITHOUT re-syncing ===
     // The belt is stalled, so interpolation is disabled.

@@ -750,8 +750,8 @@ impl Belt {
 
         loop {
             // Phase 1: spend movement closing any leading gap before we can present a stack.
-            // Note: Uses `<` (not `<=`) because when distance == gap, we want to continue
-            // to allow "immediate" item presentation (allow_immediate = true when distance == 0).
+            // Note: Uses `<` (not `<=`) so that when distance == gap, the gap is fully
+            // consumed and the item lands exactly at the front (empty_space_front = 0).
             if self.empty_space_front > 0 && distance_to_move > 0 {
                 if distance_to_move < self.empty_space_front {
                     self.empty_space_front -= distance_to_move;
@@ -778,22 +778,21 @@ impl Belt {
                 multiplicity: 1,
             };
 
-            let allow_immediate = distance_to_move == 0 && self.empty_space_front == 0;
-            let max_by_distance = if allow_immediate {
-                multiplicity
+            let at_front = self.empty_space_front == 0;
+            let max_by_distance = if at_front {
+                // Head item is at position 0 and can always exit regardless of
+                // belt speed. Additional items behind it still need distance to
+                // reach position 0.
+                (distance_to_move / ITEM_SIZE).max(1)
             } else {
                 distance_to_move / ITEM_SIZE
             };
 
-            if max_by_distance == 0 && !allow_immediate {
+            if max_by_distance == 0 {
                 // No items can be drained this tick because the remaining distance
-                // is less than ITEM_SIZE. We do NOT modify the belt state here -
-                // the remaining distance will be handled by advance_without_connections
-                // which properly compresses gaps between items.
-                //
-                // Previously this code set empty_space_front = distance_to_move AND
-                // added to empty_space_back, which was double-counting and broke the
-                // belt invariant (total space exceeded belt length).
+                // is less than ITEM_SIZE and no item is at the front yet. We do NOT
+                // modify the belt state here - the remaining distance will be handled
+                // by advance_without_connections which properly compresses gaps.
                 break;
             }
 
@@ -804,11 +803,7 @@ impl Belt {
                 break;
             }
 
-            let removable = if allow_immediate {
-                multiplicity.min(max_by_connection)
-            } else {
-                max_by_distance.min(multiplicity).min(max_by_connection)
-            };
+            let removable = max_by_distance.min(multiplicity).min(max_by_connection);
 
             if removable == 0 {
                 blocked = true;
@@ -827,10 +822,9 @@ impl Belt {
             }
 
             let moved = removable * ITEM_SIZE;
-            // Note: We do NOT add to empty_space_back here. Items drain from the
-            // FRONT of the belt, and pop_front_entry will correctly update
-            // empty_space_front to account for the removed item. Back space only
-            // changes when items physically move forward (via consume_front_gap).
+            // When the full entry is popped (below), pop_front_entry updates
+            // empty_space_front. When only part of a multi-stack is removed
+            // (removable < multiplicity), the partial removal frees back space.
             consumed += moved;
             distance_to_move = distance_to_move.saturating_sub(moved);
 
@@ -918,11 +912,11 @@ impl Belt {
             return;
         }
 
-        let group_start = 0usize;
-
-        while distance_to_move > 0 && group_start < self.items.len() {
-            let group_size = self.items[group_start].group_size;
-            let group_tail_index = group_start + (group_size as usize - 1);
+        // Always operate on the front group (index 0). Merges and removes shift
+        // subsequent items forward, so the next group to process is always at 0.
+        while distance_to_move > 0 && !self.items.is_empty() {
+            let group_size = self.items[0].group_size;
+            let group_tail_index = (group_size as usize) - 1;
 
             // The tail tells us how far the next physical group sits from the head group.
             let distance_to_next = match self.items[group_tail_index].next_item_dist {
@@ -970,7 +964,7 @@ impl Belt {
                     // Entire neighbor collapsed into the head stack; rewrite metadata to
                     // describe the new single group that now spans the gap we just closed.
                     self.update_group_metadata(
-                        group_start,
+                        0,
                         group_tail_index,
                         group_size,
                         Some(tail_next_dist),
@@ -980,7 +974,7 @@ impl Belt {
                     let new_tail_index = next_group_start + remaining as usize - 1;
                     let new_group_size = group_size + remaining;
                     self.update_group_metadata(
-                        group_start,
+                        0,
                         new_tail_index,
                         new_group_size,
                         Some(tail_next_dist),
@@ -991,12 +985,7 @@ impl Belt {
                 // Every slot now belongs to one larger group so the head continues marching.
                 let new_tail_index = next_group_tail;
                 let new_group_size = group_size + next_group_size;
-                self.update_group_metadata(
-                    group_start,
-                    new_tail_index,
-                    new_group_size,
-                    Some(tail_next_dist),
-                );
+                self.update_group_metadata(0, new_tail_index, new_group_size, Some(tail_next_dist));
             }
         }
     }
@@ -1869,6 +1858,68 @@ mod tests {
         assert_eq!(belt.item_count(), 1);
     }
 
+    #[test]
+    fn slow_belt_drains_item_at_front() {
+        // Belt speed < ITEM_SIZE: item at front should drain on the very next tick.
+        let speed = 10u32;
+        let mut belt = Belt::new(5 * ITEM_SIZE, speed);
+
+        assert!(belt.add_item(sample_stack(1)));
+        // Move item to the front
+        let to_front = belt.empty_space_front;
+        run_distance(&mut belt, to_front);
+        assert_eq!(belt.empty_space_front, 0);
+
+        // Now run 1 tick with an output connection — item should drain.
+        let mut output = InputItemBuffer::new(10, None);
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        assert_eq!(
+            output.buffered_item_count(),
+            1,
+            "slow belt should drain head item in 1 tick"
+        );
+        assert_eq!(belt.item_count(), 0);
+    }
+
+    #[test]
+    fn slow_belt_drains_multistack_one_per_item_size() {
+        // With speed < ITEM_SIZE and a multistack, only as many items should drain
+        // as the distance budget allows (at least 1 for the head).
+        let speed = 10u32;
+        let mut belt = Belt::new(10 * ITEM_SIZE, speed);
+
+        // Add items with spacing so they merge into a multistack
+        assert!(belt.add_item(sample_stack(1)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(1)));
+        run_distance(&mut belt, slot_distance(1));
+        assert!(belt.add_item(sample_stack(1)));
+
+        // Move everything to the front
+        let to_front = belt.empty_space_front;
+        run_distance(&mut belt, to_front);
+        assert_eq!(belt.empty_space_front, 0);
+
+        // Run 1 tick (distance = 10, ITEM_SIZE = 128). Should drain exactly 1 item.
+        let mut output = InputItemBuffer::new(10, None);
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        assert_eq!(
+            output.buffered_item_count(),
+            1,
+            "should drain exactly 1 item per tick on slow belt"
+        );
+        assert!(
+            belt.item_count() > 0,
+            "remaining items should still be on belt"
+        );
+    }
+
     // =========================================================================
     // Multi-Item Movement Tests
     // =========================================================================
@@ -2496,28 +2547,21 @@ mod tests {
     // Group Size Consistency Tests
     // =========================================================================
 
-    /// Regression test: pop_front_entry only updates the new head's group_size,
-    /// leaving the tail's group_size stale. When append_stack_from_connection
-    /// reads tail.group_size, it can be larger than items.len(), causing underflow.
-    ///
-    /// Scenario:
-    /// 1. Create group of 3: [A(g=3), B(g=3), C(g=3)]
-    /// 2. Pop A via output → [B(g=2), C(g=3)] ← C has stale group_size!
-    /// 3. append_stack_from_connection reads tail_group_size=3, but len=2
-    /// 4. group_head_index = 2 - 3 → UNDERFLOW!
+    /// Regression test: after popping the front item from a group, both head and
+    /// tail group_size metadata must be updated so that append_stack_from_connection
+    /// can correctly compute the group head index.
     #[test]
     fn group_size_consistency_after_partial_drain() {
         let mut belt = belt_with_slots(6, ITEM_SIZE);
 
         // Build a group of 3 items at the front
-        // Add items back-to-back so they form a contiguous group
         assert!(belt.add_item(sample_stack(1)));
-        run_distance(&mut belt, slot_distance(1)); // Create space for next item
+        run_distance(&mut belt, slot_distance(1));
         assert!(belt.add_item(sample_stack(2)));
         run_distance(&mut belt, slot_distance(1));
         assert!(belt.add_item(sample_stack(3)));
 
-        // Run to compact them at the front
+        // Compact them at the front
         belt.run_with_endpoints(Ticks::from(belt.length), BeltEndpoints::disconnected());
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.items.len(), 3);
@@ -2530,30 +2574,26 @@ mod tests {
         // Drain one item via output connection
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
-            0, // zero ticks, just transfer
+            0,
             BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
         );
         assert_eq!(output.buffered_item_count(), 1);
         assert_eq!(belt.items.len(), 2);
 
-        // BUG: After pop_front_entry, head has group_size=2, but tail still has group_size=3!
-        // This is the inconsistency that causes the underflow.
-        // Verify the expected (buggy) state:
+        // Both head and tail should have updated group_size
         assert_eq!(
             belt.items[0].group_size, 2,
             "head should have updated group_size"
         );
-        // NOTE: The following assertion documents the BUG - tail has stale group_size
-        // Once the bug is fixed, this should also be 2
-        let _tail_group_size = belt.items[1].group_size;
+        assert_eq!(
+            belt.items[1].group_size, 2,
+            "tail should have updated group_size"
+        );
 
-        // Now feed items from an input connection - this triggers the bug!
-        // append_stack_from_connection will read tail_group_size and compute:
-        // group_head_index = items.len() - tail_group_size = 2 - 3 = UNDERFLOW!
+        // Feed items from an input connection — must not panic
         let mut input = OutputItemBuffer::new(10, 1, None);
         assert!(input.accept_multistack(&MultiStack::new(99, 1)));
 
-        // This should not panic (but it does with the bug)
         belt.run_with_endpoints(
             1,
             BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),

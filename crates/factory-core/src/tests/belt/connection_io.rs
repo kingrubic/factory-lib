@@ -206,7 +206,7 @@ fn partial_drain_updates_back_space() {
     // Create an output that accepts only 1 item
     let mut output = InputItemBuffer::new(1, None);
 
-    // Drain with allow_immediate (item at front, 0 ticks of movement)
+    // Drain with 0 ticks of movement (item already at front, drains immediately)
     belt.run_with_endpoints(
         0, // No movement, just immediate drain
         BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
