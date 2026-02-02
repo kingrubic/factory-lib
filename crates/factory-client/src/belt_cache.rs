@@ -37,7 +37,7 @@
 //!     let distances = entry.distances(render);
 //!     let item_types = entry.item_types();
 //!
-//!     for i in 0..entry.len() {
+//!     for i in 0..entry.num_stacks() {
 //!         let distance = distances[i];
 //!         let item_type = item_types[i];
 //!         // Render item at distance...
@@ -186,8 +186,8 @@ impl BeltCacheEntry {
         self.base_distances.is_empty()
     }
 
-    /// Returns the number of cached item entries.
-    pub fn len(&self) -> usize {
+    /// Returns the number of stacks on this belt.
+    pub fn num_stacks(&self) -> usize {
         self.base_distances.len()
     }
 
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(entry.sync_tick(), 100);
         assert_eq!(entry.speed(), ITEM_SIZE);
         assert!(!entry.is_empty());
-        assert_eq!(entry.len(), 1);
+        assert_eq!(entry.num_stacks(), 1);
     }
 
     #[test]
@@ -464,7 +464,7 @@ mod tests {
         let entry = cache.get(belt_id).expect("belt should be cached");
 
         // All SoA arrays should have the same length
-        let len = entry.len();
+        let len = entry.num_stacks();
         assert_eq!(entry.base_distances().len(), len);
         assert_eq!(entry.item_types().len(), len);
         assert_eq!(entry.item_counts().len(), len);
@@ -537,7 +537,7 @@ mod tests {
         let entry = cache.get(belt_id).expect("belt should be cached");
 
         // Should have 3 individual entries, not 1 entry with multiplicity
-        assert_eq!(entry.len(), 3);
+        assert_eq!(entry.num_stacks(), 3);
 
         // Each entry should have the same item type
         assert_eq!(entry.item_types(), &[1, 1, 1]);
