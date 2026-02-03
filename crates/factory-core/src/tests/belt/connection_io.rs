@@ -181,12 +181,13 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     belt.sanity_check();
 }
 
-/// Tests that partial drain of a multi-item stack correctly updates `empty_space_back`.
+/// Tests that partial drain of a multi-item stack correctly creates a front gap.
 ///
-/// Regression test: Previously, when draining part of a stack with multiplicity > 1,
-/// the freed space wasn't being added to `empty_space_back`, causing invariant violations.
+/// When one item is removed from a multi-stack at position 0, the freed space
+/// goes to `empty_space_front` (creating a gap the next item must traverse),
+/// matching the behavior of `pop_front_entry` for separate entries.
 #[test]
-fn partial_drain_updates_back_space() {
+fn partial_drain_updates_front_space() {
     // Create a belt with a multiplicity=2 stack at the front using with_state
     // Belt: 3 slots (384 length), item with mult=2 at front, 1 slot of back space
     let mut belt = Belt::with_state(
@@ -198,9 +199,11 @@ fn partial_drain_updates_back_space() {
     );
 
     // Verify initial state
+    let front_before = belt.empty_space_front();
     let back_before = belt.empty_space_back();
     let item_count_before = belt.item_count();
     assert_eq!(item_count_before, 2, "should have 2 items at front");
+    assert_eq!(front_before, 0, "item should be at front");
     assert_eq!(back_before, ITEM_SIZE, "should have 1 slot of back space");
 
     // Create an output that accepts only 1 item
@@ -219,17 +222,24 @@ fn partial_drain_updates_back_space() {
     let item_count_after = belt.item_count();
     assert_eq!(item_count_after, 1, "item count should decrease to 1");
 
-    // Back space should have increased by ITEM_SIZE (the freed space)
-    let back_after = belt.empty_space_back();
+    // Front space should have increased by ITEM_SIZE (gap for next item to traverse)
+    let front_after = belt.empty_space_front();
     assert_eq!(
-        back_after,
-        back_before + ITEM_SIZE,
-        "back space should increase when partial drain frees space"
+        front_after,
+        front_before + ITEM_SIZE,
+        "front space should increase when partial drain creates gap"
+    );
+
+    // Back space should be unchanged
+    assert_eq!(
+        belt.empty_space_back(),
+        back_before,
+        "back space should not change on partial drain"
     );
 
     // Verify invariant holds: front + items + back = length
     let items_space = item_count_after as u32 * ITEM_SIZE;
-    let total = belt.empty_space_front() + items_space + back_after;
+    let total = front_after + items_space + belt.empty_space_back();
     assert_eq!(
         total,
         belt.length(),
@@ -281,6 +291,9 @@ fn belt_stalls_when_output_full() {
 }
 
 /// Test that multiple items back up correctly when output is blocked.
+///
+/// At speed=ITEM_SIZE, items enter 1 per tick and advance toward the front.
+/// With no output, items pile up at the front.
 #[test]
 fn multiple_items_back_up_behind_stalled_front() {
     // Create a 10-slot belt
@@ -290,7 +303,9 @@ fn multiple_items_back_up_behind_stalled_front() {
     let mut input = OutputItemBuffer::new(100, 1, None);
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
 
-    // Run belt with input but NO output - items will back up at front
+    // Run belt with input but NO output - items will back up at front.
+    // At speed=ITEM_SIZE, 1 item enters per tick. After 50 ticks, all 10 items
+    // have entered and advanced toward the stalled front.
     for _ in 0..50 {
         belt.run_with_endpoints(
             1,
@@ -298,13 +313,9 @@ fn multiple_items_back_up_behind_stalled_front() {
         );
     }
 
-    // Should have items backed up on the belt
+    // Should have all 10 items backed up on the belt
     let item_count = belt.item_count();
-    assert!(
-        item_count >= 1,
-        "should have items backed up, got {}",
-        item_count
-    );
+    assert_eq!(item_count, 10, "all 10 items should be on belt");
 
     // Front should have an item at distance 0
     assert_eq!(belt.empty_space_front(), 0, "should have item at front");
@@ -316,30 +327,290 @@ fn multiple_items_back_up_behind_stalled_front() {
     );
     assert_eq!(positions[0].item_type, 42, "should be item type 42");
 
-    // The items will have merged into one entry with high multiplicity
     // Check that the total item count reflects backup
     let total_items: u32 = positions.iter().map(|p| p.multiplicity).sum();
-    assert!(
-        total_items >= 5,
-        "should have at least 5 items backed up, got {}",
+    assert_eq!(
+        total_items, 10,
+        "total items should be 10, got {}",
         total_items
     );
 
-    // Since identical items merge, should have single entry with high multiplicity
-    let entry_count = positions.len();
-    assert_eq!(
-        entry_count, 1,
-        "identical items should merge into single entry"
-    );
-    assert_eq!(
-        positions[0].multiplicity, item_count as u32,
-        "multiplicity should equal total item count"
-    );
     // Back space should be belt length minus occupied slots
     assert_eq!(
         belt.empty_space_back(),
         belt.length() - (item_count as u32 * ITEM_SIZE),
         "back space should be remaining unoccupied space"
+    );
+
+    belt.sanity_check();
+}
+
+// =========================================================================
+// Slow belt speed tests
+// =========================================================================
+
+/// Verify that partial drain of a multi-stack creates a front gap, so the next item
+/// must travel ITEM_SIZE distance at belt speed before it can drain.
+///
+/// With speed=1, one item drains immediately (.max(1) for item at position 0),
+/// then the next item needs 128 ticks to close the gap.
+#[test]
+fn slow_belt_output_respects_speed() {
+    // 4-slot belt, speed=1, all 4 items packed at front as a multi-stack
+    let mut belt = Belt::with_state(
+        slot_distance(4), // length = 512
+        1,                // speed = 1
+        0,                // empty_space_front = 0 (item at front)
+        0,                // empty_space_back = 0 (belt full)
+        vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+    );
+
+    let mut output = InputItemBuffer::new(10, None);
+
+    // Tick 1: item at position 0 drains immediately via .max(1)
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+    );
+    assert_eq!(
+        output.buffered_item_count(),
+        1,
+        "first item should drain immediately"
+    );
+    // Next item must travel ITEM_SIZE to reach front
+    assert!(
+        belt.empty_space_front() > 0,
+        "gap should exist after partial drain (got front={})",
+        belt.empty_space_front()
+    );
+
+    // Run 126 more ticks (total 127): gap should not be fully closed yet
+    for _ in 0..126 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+    }
+    assert_eq!(
+        output.buffered_item_count(),
+        1,
+        "only 1 item should have drained after 127 ticks at speed=1"
+    );
+
+    // Tick 128 closes the gap; tick 129 the item is at front and drains
+    for _ in 0..2 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+    }
+    assert_eq!(
+        output.buffered_item_count(),
+        2,
+        "second item should drain after ~129 ticks at speed=1"
+    );
+
+    belt.sanity_check();
+}
+
+/// Verify that an empty belt with speed=1 does NOT fill all slots on the first tick.
+/// Items should enter at the rate of speed/ITEM_SIZE per tick.
+#[test]
+fn slow_belt_input_does_not_fill_instantly() {
+    let mut belt = belt_with_slots(4, 1); // 4-slot belt, speed=1
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+
+    // After 1 tick, no items should be on the belt (1/128 < 1 slot)
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+    assert_eq!(
+        belt.item_count(),
+        0,
+        "belt should have 0 items after 1 tick at speed=1 (got {})",
+        belt.item_count()
+    );
+
+    // After 128 total ticks, exactly 1 item should have entered
+    for _ in 0..127 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+    }
+    assert_eq!(
+        belt.item_count(),
+        1,
+        "belt should have 1 item after 128 ticks at speed=1"
+    );
+
+    // After 256 total ticks, 2 items should have entered
+    for _ in 0..128 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+    }
+    assert_eq!(
+        belt.item_count(),
+        2,
+        "belt should have 2 items after 256 ticks at speed=1"
+    );
+
+    belt.sanity_check();
+}
+
+/// Verify that a half-speed belt (speed=64) creates the expected gap after
+/// partial drain and drains the next item after 2 ticks.
+#[test]
+fn half_speed_belt_output() {
+    let mut belt = Belt::with_state(
+        slot_distance(4),
+        64, // half speed
+        0,
+        0,
+        vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+    );
+
+    let mut output = InputItemBuffer::new(10, None);
+
+    // Tick 1: item at front drains, gap opens
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+    );
+    assert_eq!(output.buffered_item_count(), 1);
+    assert!(belt.empty_space_front() > 0, "gap should exist");
+
+    // Tick 2: 64 more distance closes gap halfway
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+    );
+    assert_eq!(
+        output.buffered_item_count(),
+        1,
+        "second item should NOT have drained after only 2 ticks at speed=64"
+    );
+
+    // Tick 3: 64 more distance fully closes gap (64+64+64=192 > 128), drain occurs
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+    );
+    assert_eq!(
+        output.buffered_item_count(),
+        2,
+        "second item should drain after 3 ticks at speed=64"
+    );
+
+    belt.sanity_check();
+}
+
+/// Verify that speed=ITEM_SIZE belts still work correctly (1 item per tick).
+#[test]
+fn normal_speed_belt_unaffected() {
+    // Output: 4 items at front, speed=ITEM_SIZE
+    let mut belt = Belt::with_state(
+        slot_distance(4),
+        ITEM_SIZE,
+        0,
+        0,
+        vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+    );
+    let mut output = InputItemBuffer::new(10, None);
+
+    for tick in 1..=4u32 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        assert_eq!(
+            output.buffered_item_count(),
+            tick as u16,
+            "should drain 1 item per tick at full speed (tick {})",
+            tick
+        );
+    }
+
+    // Input: empty belt, speed=ITEM_SIZE
+    let mut belt = belt_with_slots(4, ITEM_SIZE);
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+
+    for tick in 1..=4u32 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+        assert_eq!(
+            belt.item_count(),
+            tick as usize,
+            "should accept 1 item per tick at full speed (tick {})",
+            tick
+        );
+    }
+
+    belt.sanity_check();
+}
+
+/// Verify that lazy wake (multi-tick execution) correctly accumulates input slots.
+#[test]
+fn slow_belt_lazy_wake_input() {
+    let mut belt = belt_with_slots(4, 1); // speed=1
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+
+    // Single call with 256 ticks at speed=1: 256 distance / 128 ITEM_SIZE = 2 items
+    belt.run_with_endpoints(
+        256,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+    assert_eq!(
+        belt.item_count(),
+        2,
+        "should accept 2 items for 256 ticks at speed=1"
+    );
+
+    belt.sanity_check();
+}
+
+/// End-to-end: source buffer → slow belt → sink buffer.
+/// Verify steady-state throughput matches speed/ITEM_SIZE.
+#[test]
+fn slow_belt_end_to_end() {
+    let mut belt = belt_with_slots(4, 1); // speed=1
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 50)));
+    let mut output = InputItemBuffer::new(100, None);
+
+    // Run for enough ticks to fill belt and start draining.
+    // At speed=1: 1 item enters every 128 ticks, traverses 4 slots (4*128=512 distance),
+    // then drains. First item enters at tick 128, arrives at front at tick 128+512=640,
+    // drains at tick 640.
+    for _ in 0..700 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                Some(&mut output as &mut dyn BeltSink),
+            ),
+        );
+    }
+
+    // After 700 ticks at speed=1, at least 1 item should have made it through
+    assert!(
+        output.buffered_item_count() >= 1,
+        "at least 1 item should have traversed the belt (got {})",
+        output.buffered_item_count()
+    );
+    // But not too many — throughput is ~1 per 128 ticks
+    assert!(
+        output.buffered_item_count() <= 6,
+        "throughput should be bounded by speed (got {})",
+        output.buffered_item_count()
     );
 
     belt.sanity_check();

@@ -274,6 +274,10 @@ pub struct Belt {
     empty_space_front: u32,
     // how many trailing empty spaces in the belt
     empty_space_back: u32,
+    /// Accumulated input distance for speed-based throttling.
+    /// When `>= ITEM_SIZE`, one item slot can be accepted from the input source.
+    /// Prevents empty belts from filling instantly regardless of speed.
+    input_accumulator: u32,
 }
 
 impl Belt {
@@ -296,6 +300,7 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
+            input_accumulator: 0,
         }
     }
 
@@ -726,7 +731,15 @@ impl Belt {
         let total_back_space = self.empty_space_back;
         self.empty_space_back = 0;
 
-        if self.apply_input_connection(total_back_space, endpoints.input) {
+        // Accumulate distance toward the next input slot.
+        // This prevents empty belts from filling instantly regardless of speed.
+        self.input_accumulator += total_distance;
+        let max_input_slots = self.input_accumulator / ITEM_SIZE;
+
+        let (received, accepted_slots) =
+            self.apply_input_connection(total_back_space, max_input_slots, endpoints.input);
+        if received {
+            self.input_accumulator -= accepted_slots * ITEM_SIZE;
             transferred = true;
         }
 
@@ -833,10 +846,12 @@ impl Belt {
                     front_item.stack.multiplicity -= removable;
                 }
 
-                // The removed items free up space at the back of the stack.
-                // (Items in a multi-stack are contiguous; when we remove from the front,
-                // the remaining items stay at the front and back space increases.)
-                self.empty_space_back += removable * ITEM_SIZE;
+                // The removed items free up space at the front of the belt.
+                // Items in a multi-stack are contiguous; when we remove from the front,
+                // the next item must travel ITEM_SIZE distance to reach position 0.
+                // This matches pop_front_entry behavior and ensures throughput is
+                // throttled by belt speed (the gap must close at `speed` per tick).
+                self.empty_space_front += removable * ITEM_SIZE;
 
                 // Any remaining distance will be handled by advance_without_connections.
                 // We do NOT create a front gap here - that would break the invariant
@@ -990,27 +1005,30 @@ impl Belt {
         }
     }
 
-    /// Returns true if items were received from the input connection.
+    /// Returns `(received, accepted_slots)` — whether items were received and how many
+    /// slots were consumed from the input source.
     fn apply_input_connection(
         &mut self,
         total_space: u32,
+        max_slots_by_speed: u32,
         input: Option<&mut dyn BeltSource>,
-    ) -> bool {
+    ) -> (bool, u32) {
         let Some(source) = input else {
             self.empty_space_back += total_space;
-            return false;
+            return (false, 0);
         };
 
-        // Calculate available slots from back space, but cap by remaining item capacity.
-        // This prevents accepting items when gaps close and create back space but belt
-        // is already at full item capacity.
+        // Calculate available slots from back space, but cap by remaining item capacity
+        // and by the speed-based throttle (prevents empty belts from filling instantly).
         let current_items = self.item_count() as u32;
         let max_items = self.length / ITEM_SIZE;
         let remaining_capacity = max_items.saturating_sub(current_items);
-        let available_slots = (total_space / ITEM_SIZE).min(remaining_capacity);
+        let available_slots = (total_space / ITEM_SIZE)
+            .min(remaining_capacity)
+            .min(max_slots_by_speed);
         if available_slots == 0 {
             self.empty_space_back += total_space;
-            return false;
+            return (false, 0);
         }
 
         // Track if belt was empty - affects how we handle leftover space
@@ -1052,7 +1070,7 @@ impl Belt {
             // so empty_space_back should remain 0.
         }
 
-        received
+        (received, used_slots)
     }
 
     fn append_stack_from_connection(&mut self, stack: MultiStack) {
@@ -1366,6 +1384,7 @@ impl Belt {
             items: belt_items,
             empty_space_front,
             empty_space_back,
+            input_accumulator: 0,
         }
     }
 
@@ -1817,8 +1836,10 @@ mod tests {
 
         assert!(connection.accept_multistack(&MultiStack::new(42, 6)));
 
+        // At speed=ITEM_SIZE, belt accepts 1 slot per tick.
+        // Run 2 ticks to pull both output batches (2 stacks of item_count=3).
         belt.run_with_endpoints(
-            1,
+            2,
             BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None),
         );
 
