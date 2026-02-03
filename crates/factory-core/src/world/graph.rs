@@ -177,6 +177,40 @@ impl GraphConnectionHandle {
     }
 }
 
+/// A connected endpoint in the segment graph, pairing a connection handle
+/// with its associated buffer reference.
+///
+/// This enforces the invariant that handle and buffer are always set together.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphEndpoint {
+    /// The connection handle (node, kind, index).
+    pub handle: GraphConnectionHandle,
+    /// The buffer used for belt I/O at this endpoint.
+    pub buffer: BufferRef,
+}
+
+impl GraphEndpoint {
+    /// Creates a new graph endpoint.
+    pub fn new(handle: GraphConnectionHandle, buffer: BufferRef) -> Self {
+        Self { handle, buffer }
+    }
+
+    /// The graph node at this endpoint.
+    pub fn node(&self) -> GraphNode {
+        self.handle.node
+    }
+
+    /// The connection kind (input/output/router variant).
+    pub fn kind(&self) -> GraphConnectionKind {
+        self.handle.kind
+    }
+
+    /// The connection index on the node.
+    pub fn index(&self) -> usize {
+        self.handle.index
+    }
+}
+
 /// An edge in the segment graph, connecting a belt between two graph nodes.
 ///
 /// This is the unified edge type that can represent:
@@ -187,80 +221,47 @@ impl GraphConnectionHandle {
 ///
 /// Router → Router edges are forbidden (see validation).
 ///
-/// # Invariants
-///
-/// The following invariants are enforced by constructors:
-/// - `from.is_none()` ⟹ `from_buffer.is_none() ∧ wake_on_back_space.is_none()`
-/// - `to.is_none()` ⟹ `to_buffer.is_none() ∧ wake_on_front_item.is_none()`
+/// Each endpoint bundles the connection handle with its buffer reference,
+/// enforcing that they are always set/unset together.
 #[derive(Debug, Clone)]
 pub struct GraphEdge {
     /// The belt this edge represents.
     pub belt: BeltId,
-    /// The source connection (where items come from). None for dangling source.
-    pub from: Option<GraphConnectionHandle>,
-    /// The destination connection (where items go to). None for dangling sink.
-    pub to: Option<GraphConnectionHandle>,
-    /// Buffer reference for the source (BeltSource side). None when from is None.
-    pub from_buffer: Option<BufferRef>,
-    /// Buffer reference for the destination (BeltSink side). None when to is None.
-    pub to_buffer: Option<BufferRef>,
-    /// Component to wake when items arrive at belt front. None when to is None.
-    pub wake_on_front_item: Option<GraphNode>,
-    /// Component to wake when space opens at belt back. None when from is None.
-    pub wake_on_back_space: Option<GraphNode>,
+    /// The source endpoint (where items come from). None for dangling source.
+    pub from: Option<GraphEndpoint>,
+    /// The destination endpoint (where items go to). None for dangling sink.
+    pub to: Option<GraphEndpoint>,
 }
 
 impl GraphEdge {
-    /// Creates a new fully-connected graph edge with wake targets derived from endpoints.
-    pub fn new(
-        belt: BeltId,
-        from: GraphConnectionHandle,
-        to: GraphConnectionHandle,
-        from_buffer: BufferRef,
-        to_buffer: BufferRef,
-    ) -> Self {
+    /// Creates a new fully-connected graph edge.
+    pub fn new(belt: BeltId, from: GraphEndpoint, to: GraphEndpoint) -> Self {
         Self {
             belt,
             from: Some(from),
             to: Some(to),
-            from_buffer: Some(from_buffer),
-            to_buffer: Some(to_buffer),
-            wake_on_front_item: Some(to.node),
-            wake_on_back_space: Some(from.node),
         }
     }
 
     /// Creates an edge with only the source connected (dangling sink).
     ///
     /// Items can enter from the source but have nowhere to go at the front.
-    pub fn dangling_from_source(
-        belt: BeltId,
-        from: GraphConnectionHandle,
-        from_buffer: BufferRef,
-    ) -> Self {
+    pub fn dangling_from_source(belt: BeltId, from: GraphEndpoint) -> Self {
         Self {
             belt,
             from: Some(from),
             to: None,
-            from_buffer: Some(from_buffer),
-            to_buffer: None,
-            wake_on_front_item: None,
-            wake_on_back_space: Some(from.node),
         }
     }
 
     /// Creates an edge with only the sink connected (dangling source).
     ///
     /// Items have nowhere to come from but can exit at the front.
-    pub fn dangling_to_sink(belt: BeltId, to: GraphConnectionHandle, to_buffer: BufferRef) -> Self {
+    pub fn dangling_to_sink(belt: BeltId, to: GraphEndpoint) -> Self {
         Self {
             belt,
             from: None,
             to: Some(to),
-            from_buffer: None,
-            to_buffer: Some(to_buffer),
-            wake_on_front_item: Some(to.node),
-            wake_on_back_space: None,
         }
     }
 
@@ -272,10 +273,6 @@ impl GraphEdge {
             belt,
             from: None,
             to: None,
-            from_buffer: None,
-            to_buffer: None,
-            wake_on_front_item: None,
-            wake_on_back_space: None,
         }
     }
 
@@ -289,84 +286,66 @@ impl GraphEdge {
         self.to.is_some()
     }
 
-    /// Connects the source endpoint, setting all source-related fields.
+    /// Connects the source endpoint.
     ///
     /// # Panics
     /// Debug-asserts that the source is currently disconnected.
-    pub fn connect_source(&mut self, handle: GraphConnectionHandle, buffer: BufferRef) {
+    pub fn connect_source(&mut self, endpoint: GraphEndpoint) {
         debug_assert!(self.from.is_none(), "source already connected");
-        self.from = Some(handle);
-        self.from_buffer = Some(buffer);
-        self.wake_on_back_space = Some(handle.node);
+        self.from = Some(endpoint);
     }
 
-    /// Connects the sink endpoint, setting all sink-related fields.
+    /// Connects the sink endpoint.
     ///
     /// # Panics
     /// Debug-asserts that the sink is currently disconnected.
-    pub fn connect_sink(&mut self, handle: GraphConnectionHandle, buffer: BufferRef) {
+    pub fn connect_sink(&mut self, endpoint: GraphEndpoint) {
         debug_assert!(self.to.is_none(), "sink already connected");
-        self.to = Some(handle);
-        self.to_buffer = Some(buffer);
-        self.wake_on_front_item = Some(handle.node);
+        self.to = Some(endpoint);
     }
 
-    /// Disconnects the source endpoint, clearing all source-related fields.
-    ///
-    /// After this call: `from`, `from_buffer`, and `wake_on_back_space` are all `None`.
+    /// Disconnects the source endpoint.
     pub fn disconnect_source(&mut self) {
         self.from = None;
-        self.from_buffer = None;
-        self.wake_on_back_space = None;
     }
 
-    /// Disconnects the sink endpoint, clearing all sink-related fields.
-    ///
-    /// After this call: `to`, `to_buffer`, and `wake_on_front_item` are all `None`.
+    /// Disconnects the sink endpoint.
     pub fn disconnect_sink(&mut self) {
         self.to = None;
-        self.to_buffer = None;
-        self.wake_on_front_item = None;
     }
 
-    /// Asserts that the structural invariants hold in debug builds.
-    ///
-    /// Invariants:
-    /// - `from.is_none()` ⟹ `from_buffer.is_none() ∧ wake_on_back_space.is_none()`
-    /// - `to.is_none()` ⟹ `to_buffer.is_none() ∧ wake_on_front_item.is_none()`
-    pub fn debug_assert_invariants(&self) {
-        if self.from.is_none() {
-            debug_assert!(
-                self.from_buffer.is_none(),
-                "from_buffer must be None when from is None"
-            );
-            debug_assert!(
-                self.wake_on_back_space.is_none(),
-                "wake_on_back_space must be None when from is None"
-            );
-        }
-        if self.to.is_none() {
-            debug_assert!(
-                self.to_buffer.is_none(),
-                "to_buffer must be None when to is None"
-            );
-            debug_assert!(
-                self.wake_on_front_item.is_none(),
-                "wake_on_front_item must be None when to is None"
-            );
-        }
+    /// Returns the node to wake when an item arrives at the belt front.
+    /// This is the destination node (if connected).
+    pub fn wake_on_front_item(&self) -> Option<GraphNode> {
+        self.to.as_ref().map(|e| e.handle.node)
+    }
+
+    /// Returns the node to wake when space opens at the belt back.
+    /// This is the source node (if connected).
+    pub fn wake_on_back_space(&self) -> Option<GraphNode> {
+        self.from.as_ref().map(|e| e.handle.node)
+    }
+
+    /// Returns the buffer reference for the source side (if connected).
+    pub fn from_buffer(&self) -> Option<BufferRef> {
+        self.from.as_ref().map(|e| e.buffer)
+    }
+
+    /// Returns the buffer reference for the destination side (if connected).
+    pub fn to_buffer(&self) -> Option<BufferRef> {
+        self.to.as_ref().map(|e| e.buffer)
     }
 
     /// Returns true if this edge involves a router (on either connected end).
     pub fn involves_router(&self) -> bool {
-        self.from.as_ref().is_some_and(|f| f.node.is_router())
-            || self.to.as_ref().is_some_and(|t| t.node.is_router())
+        self.from.as_ref().is_some_and(|f| f.node().is_router())
+            || self.to.as_ref().is_some_and(|t| t.node().is_router())
     }
 
     /// Returns true if both endpoints are routers (invalid topology).
     pub fn is_router_to_router(&self) -> bool {
-        self.from.as_ref().is_some_and(|f| f.node.is_router())
-            && self.to.as_ref().is_some_and(|t| t.node.is_router())
+        self.from.as_ref().is_some_and(|f| f.node().is_router())
+            && self.to.as_ref().is_some_and(|t| t.node().is_router())
     }
 }
 
@@ -375,9 +354,11 @@ mod tests {
     use super::*;
     use crate::logistics::ConnectionBufferId;
 
-    // Helper to create dummy buffer refs for tests
-    fn dummy_buffer_ref(idx: u32) -> BufferRef {
-        BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
+    fn dummy_endpoint(node: GraphNode, kind: GraphConnectionKind, idx: u32) -> GraphEndpoint {
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(node, kind, 0),
+            BufferRef::Buffer(ConnectionBufferId::new(idx, 0)),
+        )
     }
 
     #[test]
@@ -404,55 +385,43 @@ mod tests {
 
     #[test]
     fn graph_edge_wake_targets() {
-        let from = GraphConnectionHandle::new(
+        let from = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(0, 0)),
             GraphConnectionKind::Output,
             0,
         );
-        let to = GraphConnectionHandle::new(
+        let to = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(1, 0)),
             GraphConnectionKind::Input,
-            0,
+            1,
         );
-        let edge = GraphEdge::new(
-            BeltId::new(0, 0),
-            from,
-            to,
-            dummy_buffer_ref(0),
-            dummy_buffer_ref(1),
-        );
+        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
 
         // wake_on_front_item should be the destination
         assert_eq!(
-            edge.wake_on_front_item,
+            edge.wake_on_front_item(),
             Some(GraphNode::Factory(FactoryId::new(1, 0)))
         );
         // wake_on_back_space should be the source
         assert_eq!(
-            edge.wake_on_back_space,
+            edge.wake_on_back_space(),
             Some(GraphNode::Factory(FactoryId::new(0, 0)))
         );
     }
 
     #[test]
     fn router_to_router_detection() {
-        let from = GraphConnectionHandle::new(
+        let from = dummy_endpoint(
             GraphNode::Router(RouterId::new(0, 0)),
             GraphConnectionKind::RouterPriorityOutput,
             0,
         );
-        let to = GraphConnectionHandle::new(
+        let to = dummy_endpoint(
             GraphNode::Router(RouterId::new(1, 0)),
             GraphConnectionKind::RouterPriorityInput,
-            0,
+            1,
         );
-        let edge = GraphEdge::new(
-            BeltId::new(0, 0),
-            from,
-            to,
-            dummy_buffer_ref(0),
-            dummy_buffer_ref(1),
-        );
+        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
 
         assert!(edge.is_router_to_router());
         assert!(edge.involves_router());
@@ -464,40 +433,36 @@ mod tests {
 
     #[test]
     fn dangling_from_source_has_correct_fields() {
-        let from = GraphConnectionHandle::new(
+        let from = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(0, 0)),
             GraphConnectionKind::Output,
             0,
         );
-        let edge = GraphEdge::dangling_from_source(BeltId::new(0, 0), from, dummy_buffer_ref(0));
+        let edge = GraphEdge::dangling_from_source(BeltId::new(0, 0), from);
 
         assert!(edge.has_source());
         assert!(!edge.has_sink());
         assert!(edge.from.is_some());
-        assert!(edge.from_buffer.is_some());
-        assert!(edge.wake_on_back_space.is_some());
+        assert!(edge.wake_on_back_space().is_some());
         assert!(edge.to.is_none());
-        assert!(edge.to_buffer.is_none());
-        assert!(edge.wake_on_front_item.is_none());
+        assert!(edge.wake_on_front_item().is_none());
     }
 
     #[test]
     fn dangling_to_sink_has_correct_fields() {
-        let to = GraphConnectionHandle::new(
+        let to = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(1, 0)),
             GraphConnectionKind::Input,
-            0,
+            1,
         );
-        let edge = GraphEdge::dangling_to_sink(BeltId::new(0, 0), to, dummy_buffer_ref(1));
+        let edge = GraphEdge::dangling_to_sink(BeltId::new(0, 0), to);
 
         assert!(!edge.has_source());
         assert!(edge.has_sink());
         assert!(edge.from.is_none());
-        assert!(edge.from_buffer.is_none());
-        assert!(edge.wake_on_back_space.is_none());
+        assert!(edge.wake_on_back_space().is_none());
         assert!(edge.to.is_some());
-        assert!(edge.to_buffer.is_some());
-        assert!(edge.wake_on_front_item.is_some());
+        assert!(edge.wake_on_front_item().is_some());
     }
 
     #[test]
@@ -508,68 +473,54 @@ mod tests {
         assert!(!edge.has_sink());
         assert!(edge.from.is_none());
         assert!(edge.to.is_none());
-        assert!(edge.from_buffer.is_none());
-        assert!(edge.to_buffer.is_none());
-        assert!(edge.wake_on_front_item.is_none());
-        assert!(edge.wake_on_back_space.is_none());
+        assert!(edge.from_buffer().is_none());
+        assert!(edge.to_buffer().is_none());
+        assert!(edge.wake_on_front_item().is_none());
+        assert!(edge.wake_on_back_space().is_none());
     }
 
     #[test]
     fn disconnect_source_clears_fields() {
-        let from = GraphConnectionHandle::new(
+        let from = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(0, 0)),
             GraphConnectionKind::Output,
             0,
         );
-        let to = GraphConnectionHandle::new(
+        let to = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(1, 0)),
             GraphConnectionKind::Input,
-            0,
+            1,
         );
-        let mut edge = GraphEdge::new(
-            BeltId::new(0, 0),
-            from,
-            to,
-            dummy_buffer_ref(0),
-            dummy_buffer_ref(1),
-        );
+        let mut edge = GraphEdge::new(BeltId::new(0, 0), from, to);
 
         assert!(edge.has_source());
         edge.disconnect_source();
         assert!(!edge.has_source());
         assert!(edge.from.is_none());
-        assert!(edge.from_buffer.is_none());
-        assert!(edge.wake_on_back_space.is_none());
+        assert!(edge.wake_on_back_space().is_none());
         // Sink should be unchanged
         assert!(edge.has_sink());
     }
 
     #[test]
     fn disconnect_sink_clears_fields() {
-        let from = GraphConnectionHandle::new(
+        let from = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(0, 0)),
             GraphConnectionKind::Output,
             0,
         );
-        let to = GraphConnectionHandle::new(
+        let to = dummy_endpoint(
             GraphNode::Factory(FactoryId::new(1, 0)),
             GraphConnectionKind::Input,
-            0,
+            1,
         );
-        let mut edge = GraphEdge::new(
-            BeltId::new(0, 0),
-            from,
-            to,
-            dummy_buffer_ref(0),
-            dummy_buffer_ref(1),
-        );
+        let mut edge = GraphEdge::new(BeltId::new(0, 0), from, to);
 
         assert!(edge.has_sink());
         edge.disconnect_sink();
         assert!(!edge.has_sink());
         assert!(edge.to.is_none());
-        assert!(edge.to_buffer.is_none());
-        assert!(edge.wake_on_front_item.is_none());
+        assert!(edge.wake_on_front_item().is_none());
         // Source should be unchanged
         assert!(edge.has_source());
     }
@@ -581,21 +532,21 @@ mod tests {
         assert!(!edge.involves_router());
 
         // Edge with router source only
-        let from = GraphConnectionHandle::new(
+        let from = dummy_endpoint(
             GraphNode::Router(RouterId::new(0, 0)),
             GraphConnectionKind::RouterPriorityOutput,
             0,
         );
-        let edge = GraphEdge::dangling_from_source(BeltId::new(0, 0), from, dummy_buffer_ref(0));
+        let edge = GraphEdge::dangling_from_source(BeltId::new(0, 0), from);
         assert!(edge.involves_router());
 
         // Edge with router sink only
-        let to = GraphConnectionHandle::new(
+        let to = dummy_endpoint(
             GraphNode::Router(RouterId::new(0, 0)),
             GraphConnectionKind::RouterPriorityInput,
             0,
         );
-        let edge = GraphEdge::dangling_to_sink(BeltId::new(0, 0), to, dummy_buffer_ref(0));
+        let edge = GraphEdge::dangling_to_sink(BeltId::new(0, 0), to);
         assert!(edge.involves_router());
     }
 }

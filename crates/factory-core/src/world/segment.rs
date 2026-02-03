@@ -399,7 +399,6 @@ impl Segment {
     /// This is the preferred method for the graph-unified model, as it directly
     /// creates a GraphEdge without going through the legacy Edge type.
     pub fn add_graph_edge(&mut self, graph_edge: GraphEdge) {
-        graph_edge.debug_assert_invariants();
         let belt_id = graph_edge.belt;
         self.belt_to_graph_edge
             .insert(belt_id, self.graph_edges.len());
@@ -877,10 +876,10 @@ impl Segment {
         let mut downstream_belt_ids = Vec::new();
 
         for edge in &self.graph_edges {
-            if edge.to.as_ref().is_some_and(|t| t.node == graph_node) {
+            if edge.to.as_ref().is_some_and(|t| t.node() == graph_node) {
                 upstream_belt_ids.push(edge.belt);
             }
-            if edge.from.as_ref().is_some_and(|f| f.node == graph_node) {
+            if edge.from.as_ref().is_some_and(|f| f.node() == graph_node) {
                 downstream_belt_ids.push(edge.belt);
             }
         }
@@ -1289,7 +1288,7 @@ impl Segment {
         if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
             && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
             && let Some(ref from) = graph_edge.from
-            && from.kind.is_output()
+            && from.kind().is_output()
         {
             return true;
         }
@@ -1302,7 +1301,7 @@ impl Segment {
         if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
             && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
             && let Some(ref to) = graph_edge.to
-            && to.kind.is_input()
+            && to.kind().is_input()
         {
             return true;
         }
@@ -2343,7 +2342,7 @@ fn endpoints_for_graph_edge<'a>(
     buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
 ) -> BeltEndpoints<'a> {
-    match (edge.from_buffer, edge.to_buffer) {
+    match (edge.from_buffer(), edge.to_buffer()) {
         // Both connected in buffers - need safe pair access
         (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Buffer(to_id))) => {
             let (source, sink) = buffers.get_pair_mut(from_id, to_id);
@@ -2401,7 +2400,9 @@ fn endpoints_for_graph_edge<'a>(
 mod buffer_endpoint_tests {
     use super::*;
     use crate::logistics::{BufferRef, ConnectionBufferArrays, ConnectionBufferId, Storage};
-    use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+    use crate::world::graph::{
+        GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
+    };
 
     #[test]
     fn test_buffer_to_buffer_endpoints() {
@@ -2414,10 +2415,14 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            BufferRef::Buffer(from_id),
-            BufferRef::Buffer(to_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Buffer(from_id),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+                BufferRef::Buffer(to_id),
+            ),
         );
 
         let mut storages: Vec<Storage> = vec![];
@@ -2438,10 +2443,14 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            BufferRef::Buffer(from_id),
-            BufferRef::Storage(storage_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Buffer(from_id),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+                BufferRef::Storage(storage_id),
+            ),
         );
 
         let mut storages = vec![Storage::new(1000, 64)];
@@ -2462,10 +2471,14 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            BufferRef::Storage(storage_id),
-            BufferRef::Buffer(to_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Storage(storage_id),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+                BufferRef::Buffer(to_id),
+            ),
         );
 
         let mut storages = vec![Storage::new(1000, 64)];
@@ -2486,10 +2499,14 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Storage(to_storage_id);
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            BufferRef::Storage(from_storage_id),
-            BufferRef::Storage(to_storage_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Storage(from_storage_id),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+                BufferRef::Storage(to_storage_id),
+            ),
         );
 
         let mut storages = vec![Storage::new(1000, 64), Storage::new(1000, 64)];
@@ -2511,10 +2528,14 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Router(RouterId::new(1, 0));
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::RouterPriorityOutput, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::RouterPriorityInput, 0),
-            BufferRef::Buffer(from_id),
-            BufferRef::Buffer(to_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::RouterPriorityOutput, 0),
+                BufferRef::Buffer(from_id),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::RouterPriorityInput, 0),
+                BufferRef::Buffer(to_id),
+            ),
         );
 
         let mut storages: Vec<Storage> = vec![];
@@ -2540,10 +2561,14 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            BufferRef::Buffer(invalid_id),
-            BufferRef::Buffer(invalid_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Buffer(invalid_id),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+                BufferRef::Buffer(invalid_id),
+            ),
         );
 
         let mut storages: Vec<Storage> = vec![];
@@ -2572,8 +2597,10 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_from_source(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            BufferRef::Buffer(from_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Buffer(from_id),
+            ),
         );
 
         let mut storages: Vec<Storage> = vec![];
@@ -2591,8 +2618,10 @@ mod buffer_endpoint_tests {
         let to_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_to_sink(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
-            BufferRef::Buffer(to_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
+                BufferRef::Buffer(to_id),
+            ),
         );
 
         let mut storages: Vec<Storage> = vec![];
@@ -2628,8 +2657,10 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::dangling_from_source(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
-            BufferRef::Storage(storage_id),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
+                BufferRef::Storage(storage_id),
+            ),
         );
 
         let mut buffers = buffers;
@@ -2646,7 +2677,9 @@ mod dangling_wake_tests {
     use super::*;
     use crate::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Stack};
     use crate::production::FactoryArrays;
-    use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+    use crate::world::graph::{
+        GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
+    };
     use factory_types::ITEM_SIZE;
 
     /// Creates a minimal segment with a single belt and a dangling edge.
@@ -2669,8 +2702,10 @@ mod dangling_wake_tests {
                 let buf_id = buffers.allocate_output_item(10, 1, None);
                 GraphEdge::dangling_from_source(
                     belt_id,
-                    GraphConnectionHandle::new(factory_node, GraphConnectionKind::Output, 0),
-                    BufferRef::Buffer(buf_id),
+                    GraphEndpoint::new(
+                        GraphConnectionHandle::new(factory_node, GraphConnectionKind::Output, 0),
+                        BufferRef::Buffer(buf_id),
+                    ),
                 )
             }
             "source" => {
@@ -2678,8 +2713,10 @@ mod dangling_wake_tests {
                 let buf_id = buffers.allocate_input_item(10, None);
                 GraphEdge::dangling_to_sink(
                     belt_id,
-                    GraphConnectionHandle::new(factory_node, GraphConnectionKind::Input, 0),
-                    BufferRef::Buffer(buf_id),
+                    GraphEndpoint::new(
+                        GraphConnectionHandle::new(factory_node, GraphConnectionKind::Input, 0),
+                        BufferRef::Buffer(buf_id),
+                    ),
                 )
             }
             "both" => GraphEdge::disconnected(belt_id),

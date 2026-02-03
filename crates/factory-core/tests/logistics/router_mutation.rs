@@ -270,7 +270,7 @@ fn disconnect_belt_from_router_reports_buffered_item() {
             .iter()
             .find(|e| e.belt == belt_id)
             .unwrap();
-        let buffer_id = match edge.to_buffer {
+        let buffer_id = match edge.to_buffer() {
             Some(BufferRef::Buffer(id)) => id,
             _ => panic!("expected a connection buffer on the belt's sink"),
         };

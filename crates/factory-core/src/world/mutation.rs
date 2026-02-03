@@ -68,7 +68,9 @@ use crate::production::{BufferParams, FactoryConfig, Recipe, RecipeChangeError};
 use crate::utils::TombstonedArrays;
 use crate::utils::soa_lifecycle::WakeableArrays;
 use crate::world::Segment;
-use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+use crate::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
+};
 use factory_types::{
     BeltId, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
     RouterId, SegmentLocalStationId, StationSlotId, StorageId, Ticks,
@@ -1422,18 +1424,22 @@ impl<'a> SegmentMutation<'a> {
             let to_graph_node: GraphNode = to_node.into();
             let graph_edge = GraphEdge::new(
                 belt_id,
-                GraphConnectionHandle::new(
-                    from_graph_node,
-                    GraphConnectionKind::Output,
-                    spec.from_index,
+                GraphEndpoint::new(
+                    GraphConnectionHandle::new(
+                        from_graph_node,
+                        GraphConnectionKind::Output,
+                        spec.from_index,
+                    ),
+                    from_buffer,
                 ),
-                GraphConnectionHandle::new(
-                    to_graph_node,
-                    GraphConnectionKind::Input,
-                    spec.to_index,
+                GraphEndpoint::new(
+                    GraphConnectionHandle::new(
+                        to_graph_node,
+                        GraphConnectionKind::Input,
+                        spec.to_index,
+                    ),
+                    to_buffer,
                 ),
-                from_buffer,
-                to_buffer,
             );
 
             segment.add_graph_edge(graph_edge);
@@ -1450,14 +1456,17 @@ impl<'a> SegmentMutation<'a> {
             let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true)?;
 
             let graph_edge = match (from_resolved, to_resolved) {
-                (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => {
-                    GraphEdge::new(belt_id, from_handle, to_handle, from_buf, to_buf)
-                }
-                (Some((from_handle, from_buf)), None) => {
-                    GraphEdge::dangling_from_source(belt_id, from_handle, from_buf)
-                }
+                (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => GraphEdge::new(
+                    belt_id,
+                    GraphEndpoint::new(from_handle, from_buf),
+                    GraphEndpoint::new(to_handle, to_buf),
+                ),
+                (Some((from_handle, from_buf)), None) => GraphEdge::dangling_from_source(
+                    belt_id,
+                    GraphEndpoint::new(from_handle, from_buf),
+                ),
                 (None, Some((to_handle, to_buf))) => {
-                    GraphEdge::dangling_to_sink(belt_id, to_handle, to_buf)
+                    GraphEdge::dangling_to_sink(belt_id, GraphEndpoint::new(to_handle, to_buf))
                 }
                 (None, None) => GraphEdge::disconnected(belt_id),
             };
@@ -1494,12 +1503,12 @@ impl<'a> SegmentMutation<'a> {
                         let edge = segment
                             .graph_edge_mut(belt_id)
                             .expect("graph edge should exist for belt");
-                        if let Some(handle) = edge.to.as_mut() {
+                        if let Some(endpoint) = edge.to.as_mut() {
                             // Endpoint already exists (edge was created with PendingRouter target).
                             // Just fix the GraphConnectionKind.
-                            handle.kind = kind;
-                            match edge.to_buffer {
-                                Some(BufferRef::Buffer(id)) => id,
+                            endpoint.handle.kind = kind;
+                            match endpoint.buffer {
+                                BufferRef::Buffer(id) => id,
                                 _ => panic!("router input belt should have a buffer ref"),
                             }
                         } else {
@@ -1507,10 +1516,9 @@ impl<'a> SegmentMutation<'a> {
                             // but referenced by RouterSpec. Allocate a buffer and connect.
                             let buffer_id = segment.connection_buffers_mut().allocate_input_stack();
                             let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
-                            segment
-                                .graph_edge_mut(belt_id)
-                                .unwrap()
-                                .connect_sink(handle, BufferRef::Buffer(buffer_id));
+                            segment.graph_edge_mut(belt_id).unwrap().connect_sink(
+                                GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)),
+                            );
                             buffer_id
                         }
                     } else {
@@ -1518,11 +1526,11 @@ impl<'a> SegmentMutation<'a> {
                         let edge = segment
                             .graph_edge_mut(belt_id)
                             .expect("graph edge should exist for belt");
-                        if let Some(handle) = edge.from.as_mut() {
+                        if let Some(endpoint) = edge.from.as_mut() {
                             // Endpoint already exists — fix the GraphConnectionKind.
-                            handle.kind = kind;
-                            match edge.from_buffer {
-                                Some(BufferRef::Buffer(id)) => id,
+                            endpoint.handle.kind = kind;
+                            match endpoint.buffer {
+                                BufferRef::Buffer(id) => id,
                                 _ => panic!("router output belt should have a buffer ref"),
                             }
                         } else {
@@ -1530,10 +1538,9 @@ impl<'a> SegmentMutation<'a> {
                             let buffer_id =
                                 segment.connection_buffers_mut().allocate_output_stack();
                             let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
-                            segment
-                                .graph_edge_mut(belt_id)
-                                .unwrap()
-                                .connect_source(handle, BufferRef::Buffer(buffer_id));
+                            segment.graph_edge_mut(belt_id).unwrap().connect_source(
+                                GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)),
+                            );
                             buffer_id
                         }
                     };
@@ -1581,10 +1588,10 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from_buffer
+                                e.from_buffer()
                                     .as_ref()
                                     .is_some_and(|b| removed_buffer_refs.contains(b))
-                                    || e.to_buffer
+                                    || e.to_buffer()
                                         .as_ref()
                                         .is_some_and(|b| removed_buffer_refs.contains(b))
                             })
@@ -1594,14 +1601,14 @@ impl<'a> SegmentMutation<'a> {
                         for belt_id in affected_belts {
                             if let Some(edge) = segment.graph_edge_mut(belt_id) {
                                 if edge
-                                    .from_buffer
+                                    .from_buffer()
                                     .as_ref()
                                     .is_some_and(|b| removed_buffer_refs.contains(b))
                                 {
                                     edge.disconnect_source();
                                 }
                                 if edge
-                                    .to_buffer
+                                    .to_buffer()
                                     .as_ref()
                                     .is_some_and(|b| removed_buffer_refs.contains(b))
                                 {
@@ -1776,8 +1783,8 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node == factory_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node == factory_node)
+                                e.from.as_ref().is_some_and(|f| f.node() == factory_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node() == factory_node)
                             })
                             .map(|e| e.belt)
                             .collect();
@@ -1801,8 +1808,8 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node == factory_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node == factory_node)
+                                e.from.as_ref().is_some_and(|f| f.node() == factory_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node() == factory_node)
                             })
                             .map(|e| e.belt)
                             .collect();
@@ -1810,10 +1817,10 @@ impl<'a> SegmentMutation<'a> {
                         let next_tick = segment.current_tick + 1;
                         for belt_id in affected_belts {
                             if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge.from.as_ref().is_some_and(|f| f.node == factory_node) {
+                                if edge.from.as_ref().is_some_and(|f| f.node() == factory_node) {
                                     edge.disconnect_source();
                                 }
-                                if edge.to.as_ref().is_some_and(|t| t.node == factory_node) {
+                                if edge.to.as_ref().is_some_and(|t| t.node() == factory_node) {
                                     edge.disconnect_sink();
                                 }
                             }
@@ -1846,8 +1853,8 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node == storage_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node == storage_node)
+                                e.from.as_ref().is_some_and(|f| f.node() == storage_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node() == storage_node)
                             })
                             .map(|e| e.belt)
                             .collect();
@@ -1869,8 +1876,8 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node == storage_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node == storage_node)
+                                e.from.as_ref().is_some_and(|f| f.node() == storage_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node() == storage_node)
                             })
                             .map(|e| e.belt)
                             .collect();
@@ -1878,10 +1885,10 @@ impl<'a> SegmentMutation<'a> {
                         let next_tick = segment.current_tick + 1;
                         for belt_id in affected_belts {
                             if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge.from.as_ref().is_some_and(|f| f.node == storage_node) {
+                                if edge.from.as_ref().is_some_and(|f| f.node() == storage_node) {
                                     edge.disconnect_source();
                                 }
-                                if edge.to.as_ref().is_some_and(|t| t.node == storage_node) {
+                                if edge.to.as_ref().is_some_and(|t| t.node() == storage_node) {
                                     edge.disconnect_sink();
                                 }
                             }
@@ -1911,8 +1918,8 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node == router_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node == router_node)
+                                e.from.as_ref().is_some_and(|f| f.node() == router_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node() == router_node)
                             })
                             .map(|e| e.belt)
                             .collect();
@@ -1934,8 +1941,8 @@ impl<'a> SegmentMutation<'a> {
                             .graph_edges()
                             .iter()
                             .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node == router_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node == router_node)
+                                e.from.as_ref().is_some_and(|f| f.node() == router_node)
+                                    || e.to.as_ref().is_some_and(|t| t.node() == router_node)
                             })
                             .map(|e| e.belt)
                             .collect();
@@ -1943,10 +1950,10 @@ impl<'a> SegmentMutation<'a> {
                         let next_tick = segment.current_tick + 1;
                         for belt_id in affected_belts {
                             if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge.from.as_ref().is_some_and(|f| f.node == router_node) {
+                                if edge.from.as_ref().is_some_and(|f| f.node() == router_node) {
                                     edge.disconnect_source();
                                 }
-                                if edge.to.as_ref().is_some_and(|t| t.node == router_node) {
+                                if edge.to.as_ref().is_some_and(|t| t.node() == router_node) {
                                     edge.disconnect_sink();
                                 }
                             }
@@ -2078,7 +2085,7 @@ impl<'a> SegmentMutation<'a> {
 
             // Compute final from/to nodes to check router-to-router
             let final_from_is_router = match &resolved_from {
-                ResolvedEndpoint::Keep => edge.from.as_ref().is_some_and(|f| f.node.is_router()),
+                ResolvedEndpoint::Keep => edge.from.as_ref().is_some_and(|f| f.node().is_router()),
                 ResolvedEndpoint::Disconnect => false,
                 ResolvedEndpoint::Connect { node_id, .. } => {
                     matches!(node_id, NodeId::Router(_))
@@ -2086,7 +2093,7 @@ impl<'a> SegmentMutation<'a> {
                 ResolvedEndpoint::ConnectRouter { .. } => true,
             };
             let final_to_is_router = match &resolved_to {
-                ResolvedEndpoint::Keep => edge.to.as_ref().is_some_and(|t| t.node.is_router()),
+                ResolvedEndpoint::Keep => edge.to.as_ref().is_some_and(|t| t.node().is_router()),
                 ResolvedEndpoint::Disconnect => false,
                 ResolvedEndpoint::Connect { node_id, .. } => {
                     matches!(node_id, NodeId::Router(_))
@@ -2130,7 +2137,7 @@ impl<'a> SegmentMutation<'a> {
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
-                        .connect_source(handle, buffer);
+                        .connect_source(GraphEndpoint::new(handle, buffer));
                 }
                 ResolvedEndpoint::ConnectRouter { router_id, port } => {
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
@@ -2149,7 +2156,7 @@ impl<'a> SegmentMutation<'a> {
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
-                        .connect_source(handle, BufferRef::Buffer(buffer_id));
+                        .connect_source(GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)));
                 }
             }
 
@@ -2171,7 +2178,7 @@ impl<'a> SegmentMutation<'a> {
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
-                        .connect_sink(handle, buffer);
+                        .connect_sink(GraphEndpoint::new(handle, buffer));
                 }
                 ResolvedEndpoint::ConnectRouter { router_id, port } => {
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
@@ -2190,7 +2197,7 @@ impl<'a> SegmentMutation<'a> {
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
-                        .connect_sink(handle, BufferRef::Buffer(buffer_id));
+                        .connect_sink(GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)));
                 }
             }
 
@@ -2221,11 +2228,11 @@ fn disconnect_source_with_router_cleanup(
     let router_cleanup = {
         let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
         let edge = &segment.graph_edges[edge_idx];
-        edge.from.as_ref().and_then(|handle| {
-            if let GraphNode::Router(router_id) = handle.node {
-                let port = handle.kind.to_router_port()?;
-                let buffer_id = match edge.from_buffer {
-                    Some(BufferRef::Buffer(id)) => id,
+        edge.from.as_ref().and_then(|endpoint| {
+            if let GraphNode::Router(router_id) = endpoint.node() {
+                let port = endpoint.kind().to_router_port()?;
+                let buffer_id = match endpoint.buffer {
+                    BufferRef::Buffer(id) => id,
                     _ => return None,
                 };
                 Some((router_id, port, buffer_id))
@@ -2266,11 +2273,11 @@ fn disconnect_sink_with_router_cleanup(
     let router_cleanup = {
         let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
         let edge = &segment.graph_edges[edge_idx];
-        edge.to.as_ref().and_then(|handle| {
-            if let GraphNode::Router(router_id) = handle.node {
-                let port = handle.kind.to_router_port()?;
-                let buffer_id = match edge.to_buffer {
-                    Some(BufferRef::Buffer(id)) => id,
+        edge.to.as_ref().and_then(|endpoint| {
+            if let GraphNode::Router(router_id) = endpoint.node() {
+                let port = endpoint.kind().to_router_port()?;
+                let buffer_id = match endpoint.buffer {
+                    BufferRef::Buffer(id) => id,
                     _ => return None,
                 };
                 Some((router_id, port, buffer_id))
@@ -2853,7 +2860,7 @@ mod tests {
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
-            edge.to.as_ref().unwrap().node,
+            edge.to.as_ref().unwrap().node(),
             GraphNode::Storage(storage_id)
         );
     }
@@ -2901,7 +2908,7 @@ mod tests {
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
-            edge.from.as_ref().unwrap().node,
+            edge.from.as_ref().unwrap().node(),
             GraphNode::Factory(factory_id)
         );
     }
@@ -2943,8 +2950,8 @@ mod tests {
         let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
         assert!(edge.has_source());
         assert!(!edge.has_sink());
-        assert!(edge.to_buffer.is_none());
-        assert!(edge.wake_on_front_item.is_none());
+        assert!(edge.to_buffer().is_none());
+        assert!(edge.wake_on_front_item().is_none());
     }
 
     #[test]
@@ -3071,11 +3078,11 @@ mod tests {
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
-            edge.from.as_ref().unwrap().node,
+            edge.from.as_ref().unwrap().node(),
             GraphNode::Factory(new_factory_id)
         );
         assert_eq!(
-            edge.to.as_ref().unwrap().node,
+            edge.to.as_ref().unwrap().node(),
             GraphNode::Storage(storage_id)
         );
     }
@@ -3130,17 +3137,17 @@ mod tests {
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
-            edge.from.as_ref().unwrap().node,
+            edge.from.as_ref().unwrap().node(),
             GraphNode::Factory(factory_id)
         );
         assert_eq!(
-            edge.to.as_ref().unwrap().node,
+            edge.to.as_ref().unwrap().node(),
             GraphNode::Storage(storage_id)
         );
-        assert!(edge.from_buffer.is_some());
-        assert!(edge.to_buffer.is_some());
-        assert!(edge.wake_on_back_space.is_some());
-        assert!(edge.wake_on_front_item.is_some());
+        assert!(edge.from_buffer().is_some());
+        assert!(edge.to_buffer().is_some());
+        assert!(edge.wake_on_back_space().is_some());
+        assert!(edge.wake_on_front_item().is_some());
     }
 
     #[test]
@@ -3190,26 +3197,29 @@ mod tests {
         let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
-        assert_eq!(edge.to.as_ref().unwrap().node, GraphNode::Router(router_id));
         assert_eq!(
-            edge.to.as_ref().unwrap().kind,
+            edge.to.as_ref().unwrap().node(),
+            GraphNode::Router(router_id)
+        );
+        assert_eq!(
+            edge.to.as_ref().unwrap().kind(),
             GraphConnectionKind::RouterPriorityInput,
         );
-        assert!(matches!(edge.to_buffer, Some(BufferRef::Buffer(_))));
+        assert!(matches!(edge.to_buffer(), Some(BufferRef::Buffer(_))));
 
         // Belt 2: source → router (wired as priority output), sink → dangling
         let edge2 = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt2_id).unwrap()];
         assert!(edge2.has_source());
         assert!(!edge2.has_sink());
         assert_eq!(
-            edge2.from.as_ref().unwrap().node,
+            edge2.from.as_ref().unwrap().node(),
             GraphNode::Router(router_id),
         );
         assert_eq!(
-            edge2.from.as_ref().unwrap().kind,
+            edge2.from.as_ref().unwrap().kind(),
             GraphConnectionKind::RouterPriorityOutput,
         );
-        assert!(matches!(edge2.from_buffer, Some(BufferRef::Buffer(_))));
+        assert!(matches!(edge2.from_buffer(), Some(BufferRef::Buffer(_))));
 
         // Verify router info reflects the wired ports
         let info = segment.router_info(router_id).unwrap();
@@ -3261,7 +3271,7 @@ mod tests {
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
-            edge.from.as_ref().unwrap().node,
+            edge.from.as_ref().unwrap().node(),
             GraphNode::Factory(new_factory_id)
         );
     }

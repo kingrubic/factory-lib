@@ -14,7 +14,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
 use factory_core::world::graph::{
-    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
@@ -160,50 +160,62 @@ fn build_producer_segment_with_supplier(
         // Source 1 → Processor input 0
         GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(0, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(src1_out),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(2, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(2, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Buffer(proc_in0),
             ),
-            BufferRef::Buffer(src1_out),
-            BufferRef::Buffer(proc_in0),
         ),
         // Source 2 → Processor input 1
         GraphEdge::new(
             BeltId::new(1, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(1, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(src2_out),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(2, 0)),
-                GraphConnectionKind::Input,
-                1,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(2, 0)),
+                    GraphConnectionKind::Input,
+                    1,
+                ),
+                BufferRef::Buffer(proc_in1),
             ),
-            BufferRef::Buffer(src2_out),
-            BufferRef::Buffer(proc_in1),
         ),
         // Processor → Storage
         GraphEdge::new(
             BeltId::new(2, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(2, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(2, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(proc_out),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(0, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(0, 0)),
             ),
-            BufferRef::Buffer(proc_out),
-            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 

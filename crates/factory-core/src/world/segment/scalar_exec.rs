@@ -115,7 +115,7 @@ impl Segment {
                     .filter(|edge| {
                         edge.from
                             .as_ref()
-                            .is_some_and(|f| f.node == graph_node && f.kind.is_output())
+                            .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
                     })
                     .map(|edge| edge.belt)
                     .collect();
@@ -189,9 +189,9 @@ impl Segment {
             if result.transferred
                 && let Some(ref to) = edge.to
             {
-                match to.node {
+                match to.node() {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
-                        self.wake_graph_node(to.node, next_tick);
+                        self.wake_graph_node(to.node(), next_tick);
                     }
                     GraphNode::StationSlot(_, _) => {} // Handled at World level
                 }
@@ -200,7 +200,7 @@ impl Segment {
             // If item newly at front, also wake downstream (redundant for most cases,
             // but needed for belts that advance items without pulling from a sink)
             if result.item_newly_at_front
-                && let Some(node) = edge.wake_on_front_item
+                && let Some(node) = edge.wake_on_front_item()
             {
                 match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
@@ -212,7 +212,7 @@ impl Segment {
 
             // If space newly at back, wake upstream producer
             if result.space_newly_at_back
-                && let Some(node) = edge.wake_on_back_space
+                && let Some(node) = edge.wake_on_back_space()
             {
                 match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
@@ -256,7 +256,7 @@ impl Segment {
             .iter()
             .filter_map(|edge| {
                 if let Some(ref from) = edge.from
-                    && let GraphNode::Router(rid) = from.node
+                    && let GraphNode::Router(rid) = from.node()
                     && rid == router_id
                 {
                     return Some(edge.belt);

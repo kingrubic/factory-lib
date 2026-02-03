@@ -309,12 +309,12 @@ impl Segment {
                     && let Some(edge) = self.graph_edges.get(edge_idx)
                 {
                     let front_target = if result.item_newly_at_front {
-                        edge.wake_on_front_item
+                        edge.wake_on_front_item()
                     } else {
                         None
                     };
                     let back_target = if result.space_newly_at_back {
-                        edge.wake_on_back_space
+                        edge.wake_on_back_space()
                     } else {
                         None
                     };
@@ -429,11 +429,11 @@ impl Segment {
                     if result.transferred
                         && let Some(ref to) = edge.to
                     {
-                        match to.node {
+                        match to.node() {
                             GraphNode::Factory(_)
                             | GraphNode::Storage(_)
                             | GraphNode::Router(_) => {
-                                wake_targets.push(to.node);
+                                wake_targets.push(to.node());
                             }
                             GraphNode::StationSlot(_, _) => {}
                         }
@@ -441,7 +441,7 @@ impl Segment {
 
                     // Wake downstream on item at front
                     if result.item_newly_at_front
-                        && let Some(node) = edge.wake_on_front_item
+                        && let Some(node) = edge.wake_on_front_item()
                     {
                         match node {
                             GraphNode::Factory(_)
@@ -455,7 +455,7 @@ impl Segment {
 
                     // Wake upstream on space at back
                     if result.space_newly_at_back
-                        && let Some(node) = edge.wake_on_back_space
+                        && let Some(node) = edge.wake_on_back_space()
                     {
                         match node {
                             GraphNode::Factory(_)
@@ -991,7 +991,7 @@ impl Segment {
             .filter(|edge| {
                 edge.from
                     .as_ref()
-                    .is_some_and(|f| f.node == graph_node && f.kind.is_output())
+                    .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
             })
             .map(|edge| edge.belt)
             .collect();

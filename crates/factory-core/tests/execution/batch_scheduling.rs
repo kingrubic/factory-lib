@@ -13,7 +13,7 @@ use factory_core::logistics::{
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::world::graph::{
-    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
 use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SegmentId, StorageId};
@@ -74,34 +74,42 @@ fn create_linear_chain() -> Segment {
         // Factory0 output -> Belt0 -> Factory1 input
         GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(0, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                dummy_buffer_ref(0),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(1, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                dummy_buffer_ref(1),
             ),
-            dummy_buffer_ref(0),
-            dummy_buffer_ref(1),
         ),
         // Factory1 output -> Belt1 -> Storage0 input
         GraphEdge::new(
             BeltId::new(1, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(1, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                dummy_buffer_ref(2),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(0, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(0, 0)),
             ),
-            dummy_buffer_ref(2),
-            BufferRef::Storage(StorageId::new(0, 0)),
         ),
     ];
 
@@ -164,33 +172,41 @@ fn create_parallel_chains() -> Segment {
     let edges = vec![
         GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(0, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                dummy_buffer_ref(0),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(0, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(0, 0)),
             ),
-            dummy_buffer_ref(0),
-            BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(1, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                dummy_buffer_ref(1),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(1, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(1, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(1, 0)),
             ),
-            dummy_buffer_ref(1),
-            BufferRef::Storage(StorageId::new(1, 0)),
         ),
     ];
 
@@ -254,33 +270,41 @@ fn create_independent_belts() -> Segment {
     let edges = vec![
         GraphEdge::new(
             BeltId::new(0, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(0, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                dummy_buffer_ref(0),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(0, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(0, 0)),
             ),
-            dummy_buffer_ref(0),
-            BufferRef::Storage(StorageId::new(0, 0)),
         ),
         GraphEdge::new(
             BeltId::new(1, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(1, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                dummy_buffer_ref(1),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(StorageId::new(1, 0)),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(1, 0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(1, 0)),
             ),
-            dummy_buffer_ref(1),
-            BufferRef::Storage(StorageId::new(1, 0)),
         ),
     ];
 

@@ -10,7 +10,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::world::World;
 use factory_core::world::graph::{
-    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
 use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, StorageId, Ticks};
@@ -177,18 +177,22 @@ fn build_dense_segment() -> Segment {
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(GraphEdge::new(
             BeltId::new(producer_idx as u32, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(producer_output_buffers[producer_idx]),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
-                GraphConnectionKind::Input,
-                producer_idx,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
+                    GraphConnectionKind::Input,
+                    producer_idx,
+                ),
+                BufferRef::Buffer(processor_input_buffers[producer_idx]),
             ),
-            BufferRef::Buffer(producer_output_buffers[producer_idx]),
-            BufferRef::Buffer(processor_input_buffers[producer_idx]),
         ));
     }
 
@@ -196,18 +200,22 @@ fn build_dense_segment() -> Segment {
     let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u32, 0),
-        GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
-            GraphConnectionKind::Output,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            BufferRef::Buffer(processor_output_buffer),
         ),
-        GraphConnectionHandle::new(
-            GraphNode::Storage(storage_id),
-            GraphConnectionKind::Input,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Storage(storage_id),
+                GraphConnectionKind::Input,
+                0,
+            ),
+            BufferRef::Storage(storage_id),
         ),
-        BufferRef::Buffer(processor_output_buffer),
-        BufferRef::Storage(storage_id),
     ));
 
     Segment::new(
@@ -322,18 +330,22 @@ fn build_dense_segment_with_speeds() -> Segment {
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(GraphEdge::new(
             BeltId::new(producer_idx as u32, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(producer_output_buffers[producer_idx]),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
-                GraphConnectionKind::Input,
-                producer_idx,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
+                    GraphConnectionKind::Input,
+                    producer_idx,
+                ),
+                BufferRef::Buffer(processor_input_buffers[producer_idx]),
             ),
-            BufferRef::Buffer(producer_output_buffers[producer_idx]),
-            BufferRef::Buffer(processor_input_buffers[producer_idx]),
         ));
     }
 
@@ -341,18 +353,22 @@ fn build_dense_segment_with_speeds() -> Segment {
     let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u32, 0),
-        GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
-            GraphConnectionKind::Output,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            BufferRef::Buffer(processor_output_buffer),
         ),
-        GraphConnectionHandle::new(
-            GraphNode::Storage(storage_id),
-            GraphConnectionKind::Input,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Storage(storage_id),
+                GraphConnectionKind::Input,
+                0,
+            ),
+            BufferRef::Storage(storage_id),
         ),
-        BufferRef::Buffer(processor_output_buffer),
-        BufferRef::Storage(storage_id),
     ));
 
     Segment::new(

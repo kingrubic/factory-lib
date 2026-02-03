@@ -65,7 +65,7 @@ impl Segment {
             HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
-                && let GraphNode::StationSlot(g, s) = from.node
+                && let GraphNode::StationSlot(g, s) = from.node()
                 && seen_station_slots.insert((g, s))
             {
                 let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
@@ -73,7 +73,7 @@ impl Segment {
                 vertex_to_step.push(step);
             }
             if let Some(ref to) = edge.to
-                && let GraphNode::StationSlot(g, s) = to.node
+                && let GraphNode::StationSlot(g, s) = to.node()
                 && seen_station_slots.insert((g, s))
             {
                 let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
@@ -94,7 +94,7 @@ impl Segment {
 
             // Source node → Belt (producer must run before its output belt transfers)
             if let Some(ref from) = edge.from {
-                let from_step = Self::graph_node_to_execution_step(from.node);
+                let from_step = Self::graph_node_to_execution_step(from.node());
                 if let Some(&from_vertex) = step_to_vertex.get(&from_step) {
                     graph[from_vertex].push(belt_vertex);
                 }
@@ -102,7 +102,7 @@ impl Segment {
 
             // Belt → Destination node (belt must transfer before consumer runs)
             if let Some(ref to) = edge.to {
-                let to_step = Self::graph_node_to_execution_step(to.node);
+                let to_step = Self::graph_node_to_execution_step(to.node());
                 if let Some(&to_vertex) = step_to_vertex.get(&to_step) {
                     graph[belt_vertex].push(to_vertex);
                 }
@@ -143,14 +143,14 @@ impl Segment {
         for edge in &self.graph_edges {
             // Upstream: edge.to is the factory's input
             if let Some(ref to) = edge.to
-                && let GraphNode::Factory(fid) = to.node
+                && let GraphNode::Factory(fid) = to.node()
                 && fid.idx() < factory_count
             {
                 self.factory_to_upstream_belts[fid.idx()].push(edge.belt);
             }
             // Downstream: edge.from is the factory's output
             if let Some(ref from) = edge.from
-                && let GraphNode::Factory(fid) = from.node
+                && let GraphNode::Factory(fid) = from.node()
                 && fid.idx() < factory_count
             {
                 self.factory_to_downstream_belts[fid.idx()].push(edge.belt);
@@ -170,7 +170,7 @@ impl Segment {
         for edge in &self.graph_edges {
             // Belt feeds INTO station slot (station slot is consumer)
             if let Some(ref to) = edge.to
-                && let GraphNode::StationSlot(g, s) = to.node
+                && let GraphNode::StationSlot(g, s) = to.node()
             {
                 self.station_slot_input_belts
                     .entry((g, s))
@@ -179,7 +179,7 @@ impl Segment {
             }
             // Station slot feeds OUT to belt (station slot is producer)
             if let Some(ref from) = edge.from
-                && let GraphNode::StationSlot(g, s) = from.node
+                && let GraphNode::StationSlot(g, s) = from.node()
             {
                 self.station_slot_output_belts
                     .entry((g, s))

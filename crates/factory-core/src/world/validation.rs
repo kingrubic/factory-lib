@@ -776,8 +776,8 @@ impl FlowGraph {
                 let capacity = compute_belt_capacity(segment, graph_edge.belt);
                 graph.add_edge(FlowEdge {
                     belt: graph_edge.belt,
-                    from: from.node,
-                    to: to.node,
+                    from: from.node(),
+                    to: to.node(),
                     throughput_capacity: capacity,
                 });
             }
@@ -1180,7 +1180,7 @@ fn build_external_io_maps(
         };
 
         // Check for factory -> storage (external output)
-        if let (GraphNode::Factory(fid), GraphNode::Storage(sid)) = (from.node, to.node)
+        if let (GraphNode::Factory(fid), GraphNode::Storage(sid)) = (from.node(), to.node())
             && executed_set.contains(&fid)
             && let Some(config) = segment.factory_arrays().config(fid)
         {
@@ -1197,7 +1197,7 @@ fn build_external_io_maps(
         }
 
         // Check for storage -> factory (external input)
-        if let (GraphNode::Storage(sid), GraphNode::Factory(fid)) = (from.node, to.node)
+        if let (GraphNode::Storage(sid), GraphNode::Factory(fid)) = (from.node(), to.node())
             && executed_set.contains(&fid)
             && let Some(config) = segment.factory_arrays().config(fid)
         {

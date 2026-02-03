@@ -17,7 +17,7 @@ pub mod validation;
 pub use compiled_state::{
     CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput, RouterStateSnapshot,
 };
-pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
     CommitResult, CompactionResult, FactorySpec, ItemLossReport, MutationError, NodeRef,
     PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingRouterId, PendingStorageId,

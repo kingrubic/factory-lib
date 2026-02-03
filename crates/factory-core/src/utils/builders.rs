@@ -10,7 +10,9 @@ use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
 use crate::production::factory::{FactoryConfig, Recipe};
 use crate::world::World;
-use crate::world::graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode};
+use crate::world::graph::{
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
+};
 use crate::world::segment::Segment;
 use factory_types::{
     BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
@@ -1447,18 +1449,22 @@ pub fn edge_factory_to_storage(
     let storage_id = StorageId::new(storage_idx as u32, 0);
     GraphEdge::new(
         belt_id,
-        GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId::new(factory_idx as u32, 0)),
-            GraphConnectionKind::Output,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(factory_idx as u32, 0)),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            dummy_buffer_ref(0), // Factory output buffer
         ),
-        GraphConnectionHandle::new(
-            GraphNode::Storage(storage_id),
-            GraphConnectionKind::Input,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Storage(storage_id),
+                GraphConnectionKind::Input,
+                0,
+            ),
+            BufferRef::Storage(storage_id), // Storage is its own sink
         ),
-        dummy_buffer_ref(0),            // Factory output buffer
-        BufferRef::Storage(storage_id), // Storage is its own sink
     )
 }
 
@@ -1472,18 +1478,22 @@ pub fn edge_storage_to_factory(
     let storage_id = StorageId::new(storage_idx as u32, 0);
     GraphEdge::new(
         belt_id,
-        GraphConnectionHandle::new(
-            GraphNode::Storage(storage_id),
-            GraphConnectionKind::Output,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Storage(storage_id),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            BufferRef::Storage(storage_id), // Storage is its own source
         ),
-        GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId::new(factory_idx as u32, 0)),
-            GraphConnectionKind::Input,
-            input_idx,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(factory_idx as u32, 0)),
+                GraphConnectionKind::Input,
+                input_idx,
+            ),
+            dummy_buffer_ref(0), // Factory input buffer
         ),
-        BufferRef::Storage(storage_id), // Storage is its own source
-        dummy_buffer_ref(0),            // Factory input buffer
     )
 }
 
@@ -1497,18 +1507,22 @@ pub fn edge_factory_to_factory(
 ) -> GraphEdge {
     GraphEdge::new(
         belt_id,
-        GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId::new(from_factory as u32, 0)),
-            GraphConnectionKind::Output,
-            from_output,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(from_factory as u32, 0)),
+                GraphConnectionKind::Output,
+                from_output,
+            ),
+            dummy_buffer_ref(0), // Factory output buffer
         ),
-        GraphConnectionHandle::new(
-            GraphNode::Factory(FactoryId::new(to_factory as u32, 0)),
-            GraphConnectionKind::Input,
-            to_input,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(FactoryId::new(to_factory as u32, 0)),
+                GraphConnectionKind::Input,
+                to_input,
+            ),
+            dummy_buffer_ref(1), // Factory input buffer
         ),
-        dummy_buffer_ref(0), // Factory output buffer
-        dummy_buffer_ref(1), // Factory input buffer
     )
 }
 

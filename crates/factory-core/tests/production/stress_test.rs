@@ -36,7 +36,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::World;
 use factory_core::world::graph::{
-    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphNode,
+    GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
@@ -188,18 +188,22 @@ fn build_linear_pipeline_segment(
 
             edges.push(GraphEdge::new(
                 BeltId::new(belt_idx, 0),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(src_factory_id),
-                    GraphConnectionKind::Output,
-                    0,
+                GraphEndpoint::new(
+                    GraphConnectionHandle::new(
+                        GraphNode::Factory(src_factory_id),
+                        GraphConnectionKind::Output,
+                        0,
+                    ),
+                    BufferRef::Buffer(src_output_buf),
                 ),
-                GraphConnectionHandle::new(
-                    GraphNode::Factory(dst_factory_id),
-                    GraphConnectionKind::Input,
-                    0,
+                GraphEndpoint::new(
+                    GraphConnectionHandle::new(
+                        GraphNode::Factory(dst_factory_id),
+                        GraphConnectionKind::Input,
+                        0,
+                    ),
+                    BufferRef::Buffer(dst_input_buf),
                 ),
-                BufferRef::Buffer(src_output_buf),
-                BufferRef::Buffer(dst_input_buf),
             ));
             belt_idx += 1;
         }
@@ -212,18 +216,22 @@ fn build_linear_pipeline_segment(
 
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(last_factory_id),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(last_factory_id),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(last_output_buf),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Storage(storage_id),
-                GraphConnectionKind::Input,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(storage_id),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(storage_id),
             ),
-            BufferRef::Buffer(last_output_buf),
-            BufferRef::Storage(storage_id),
         ));
         belt_idx += 1;
     }
@@ -357,18 +365,22 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
 
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(merger_id),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(merger_id),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(src_output_buf),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(reduction_id),
-                GraphConnectionKind::Input,
-                input_idx,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(reduction_id),
+                    GraphConnectionKind::Input,
+                    input_idx,
+                ),
+                BufferRef::Buffer(dst_input_buf),
             ),
-            BufferRef::Buffer(src_output_buf),
-            BufferRef::Buffer(dst_input_buf),
         ));
         belt_idx += 1;
     }
@@ -386,18 +398,22 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
 
         edges.push(GraphEdge::new(
             BeltId::new(belt_idx, 0),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(reduction_id),
-                GraphConnectionKind::Output,
-                0,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(reduction_id),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(src_output_buf),
             ),
-            GraphConnectionHandle::new(
-                GraphNode::Factory(final_factory_id),
-                GraphConnectionKind::Input,
-                i,
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(final_factory_id),
+                    GraphConnectionKind::Input,
+                    i,
+                ),
+                BufferRef::Buffer(dst_input_buf),
             ),
-            BufferRef::Buffer(src_output_buf),
-            BufferRef::Buffer(dst_input_buf),
         ));
         belt_idx += 1;
     }
@@ -407,18 +423,22 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
     let final_output_buf = factory_output_buffers[final_factory_idx];
     edges.push(GraphEdge::new(
         BeltId::new(belt_idx, 0),
-        GraphConnectionHandle::new(
-            GraphNode::Factory(final_factory_id),
-            GraphConnectionKind::Output,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Factory(final_factory_id),
+                GraphConnectionKind::Output,
+                0,
+            ),
+            BufferRef::Buffer(final_output_buf),
         ),
-        GraphConnectionHandle::new(
-            GraphNode::Storage(storage_id),
-            GraphConnectionKind::Input,
-            0,
+        GraphEndpoint::new(
+            GraphConnectionHandle::new(
+                GraphNode::Storage(storage_id),
+                GraphConnectionKind::Input,
+                0,
+            ),
+            BufferRef::Storage(storage_id),
         ),
-        BufferRef::Buffer(final_output_buf),
-        BufferRef::Storage(storage_id),
     ));
 
     Segment::with_id(
