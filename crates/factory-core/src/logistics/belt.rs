@@ -1108,19 +1108,21 @@ impl Belt {
         // Track whether this is the first item being appended.
         // The first item gets the full gap from the existing tail to the back entrance.
         // Subsequent items are placed immediately adjacent (gap = 0).
+        //
+        // The gap must account for ALL items being placed in this batch, not just the
+        // first stack — otherwise the gap is too large and items extend past belt length.
+        let consumed_space = used_slots * ITEM_SIZE;
         let mut is_first_append = true;
         for stack in stacks {
             if is_first_append && !self.items.is_empty() {
                 // Set the gap for the first appended item: the distance from
                 // the existing tail to the back entrance of the belt.
-                let item_space = stack.multiplicity * ITEM_SIZE;
-                self.empty_space_back = total_space.saturating_sub(item_space);
+                self.empty_space_back = total_space.saturating_sub(consumed_space);
                 is_first_append = false;
             }
             self.append_stack_from_connection(stack);
         }
 
-        let consumed_space = used_slots * ITEM_SIZE;
         let leftover = total_space.saturating_sub(consumed_space);
 
         // Handle leftover space based on how items were placed:
