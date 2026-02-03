@@ -7,6 +7,22 @@ use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::{Belt, BeltEndpoints, InputItemBuffer, MultiStack, OutputItemBuffer, Stack};
 use factory_types::ITEM_SIZE;
 
+/// Test helper: a `BeltSource` that returns pre-configured stacks of mixed types.
+struct MultiTypeSource {
+    items: Vec<MultiStack>,
+}
+
+impl BeltSource for MultiTypeSource {
+    fn has_items(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
+        let count = (max_stacks as usize).min(self.items.len());
+        self.items.drain(0..count).collect()
+    }
+}
+
 fn belt_with_slots(slots: u32, speed: u32) -> Belt {
     Belt::new(slots * ITEM_SIZE, speed)
 }
@@ -692,6 +708,397 @@ fn slow_belt_end_to_end() {
         "throughput should be bounded by speed (got {})",
         output.buffered_item_count()
     );
+
+    belt.sanity_check();
+}
+
+// =========================================================================
+// Throughput and end-to-end pipeline tests
+// =========================================================================
+
+/// Verify that a full-speed belt reaches theoretical maximum throughput of 1 item/tick
+/// in steady state.
+///
+/// Source → 10-slot belt (speed=ITEM_SIZE) → sink. The belt acts as a pipeline:
+/// first 8 ticks prime it, then items drain at exactly 1 per tick.
+///
+/// Timing: tick 1 places 2 items at the back (1 immediate + 1 earned from distance),
+/// so the leading item starts at 8 slots from the front. Ticks 2–8 each close 1 slot
+/// of gap and add 1 more item. On tick 9 the gap closes and the first item drains
+/// via the `.max(1)` rule (item at position 0 always exits).
+#[test]
+fn steady_state_throughput_full_speed() {
+    let mut belt = belt_with_slots(10, ITEM_SIZE);
+    let mut input = OutputItemBuffer::new(200, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 150)));
+    let mut output = InputItemBuffer::new(200, None);
+
+    // Prime phase: ticks 1–8 fill the belt, no item has reached the front yet.
+    // Tick 1: 2 items enter (1 immediate + 1 from distance). front = 8 slots.
+    // Ticks 2–8: 1 item enters per tick, gap closes by 1 slot per tick.
+    for tick in 1..=8u64 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                Some(&mut output as &mut dyn BeltSink),
+            ),
+        );
+        assert_eq!(
+            output.buffered_item_count(),
+            0,
+            "no items should drain during prime phase (tick {})",
+            tick
+        );
+    }
+
+    // Belt should have 9 items after prime. It never reaches 10 because once the
+    // first item reaches the front, drain and fill happen simultaneously — one slot
+    // is always "in transit" between the drain at front and the fill at back.
+    assert_eq!(
+        belt.item_count(),
+        9,
+        "belt should have 9 items after prime phase"
+    );
+
+    // Steady state: each tick drains 1 item from front, accepts 1 at back.
+    // First drain happens on tick 9. Belt stays at 9 items.
+    for tick in 9..=100u64 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                Some(&mut output as &mut dyn BeltSink),
+            ),
+        );
+        let expected_drained = (tick - 8) as u16;
+        assert_eq!(
+            output.buffered_item_count(),
+            expected_drained,
+            "should drain exactly 1 item/tick in steady state (tick {})",
+            tick
+        );
+        assert_eq!(
+            belt.item_count(),
+            9,
+            "belt should stay at 9 items during steady state (tick {})",
+            tick
+        );
+    }
+
+    belt.sanity_check();
+}
+
+/// Verify that a slow belt (speed=1) reaches theoretical throughput of 1 item per
+/// 128 ticks in steady state.
+///
+/// Source → 4-slot belt (speed=1) → sink. First item enters on tick 1 (immediate),
+/// placed 3 slots from the front. Traversal: 3 × 128 = 384 ticks. First drain
+/// around tick 385. Subsequent drains every ~128 ticks.
+#[test]
+fn steady_state_throughput_slow_belt() {
+    let mut belt = belt_with_slots(4, 1);
+    let mut input = OutputItemBuffer::new(200, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 100)));
+    let mut output = InputItemBuffer::new(200, None);
+
+    let mut total_ticks = 0u64;
+
+    // Prime: first item enters on tick 1 (immediate) at empty_space_front = 3*ITEM_SIZE.
+    // At speed=1, gap closes by 1 per tick. Traversal: 3*128 = 384 ticks.
+    // No drain should happen during first 384 ticks.
+    for _ in 0..384 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                Some(&mut output as &mut dyn BeltSink),
+            ),
+        );
+        total_ticks += 1;
+    }
+    assert_eq!(
+        output.buffered_item_count(),
+        0,
+        "no drain during traversal (384 ticks)"
+    );
+
+    // The item should now be at the front (or within 1 tick of it).
+    // Run 1 more tick to ensure the first drain.
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            Some(&mut output as &mut dyn BeltSink),
+        ),
+    );
+    total_ticks += 1;
+    assert_eq!(
+        output.buffered_item_count(),
+        1,
+        "first item should drain after traversal"
+    );
+
+    // Now run to 1500 ticks total and verify steady-state throughput.
+    // Expected additional drains: (1500 - 385) / 128 ≈ 8.7 → ~8 more drains.
+    // Total expected: 1 + ~8 = ~9.
+    while total_ticks < 1500 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                Some(&mut output as &mut dyn BeltSink),
+            ),
+        );
+        total_ticks += 1;
+    }
+
+    let drained = output.buffered_item_count();
+    // Throughput: 1 per 128 ticks after prime. (1500 - 385) / 128 ≈ 8.7 + 1 prime = ~9-10.
+    assert!(
+        (8..=10).contains(&drained),
+        "expected 8-10 items after 1500 ticks at speed=1 (got {})",
+        drained
+    );
+
+    belt.sanity_check();
+}
+
+// =========================================================================
+// Edge case tests
+// =========================================================================
+
+/// Verify that a minimum-size belt (1 slot, length=ITEM_SIZE) works as a passthrough
+/// without panics or space calculation underflows.
+#[test]
+fn one_slot_belt_passthrough() {
+    let mut belt = belt_with_slots(1, ITEM_SIZE);
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 30)));
+    let mut output = InputItemBuffer::new(100, None);
+
+    // Tick 1: item enters empty belt. On a 1-slot belt, the item is immediately at
+    // the front (empty_space_front = length - ITEM_SIZE = 0).
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            Some(&mut output as &mut dyn BeltSink),
+        ),
+    );
+    // The drain phase runs before input phase. On tick 1 the belt starts empty,
+    // so nothing drains. Then input places 1 item.
+    assert_eq!(
+        output.buffered_item_count(),
+        0,
+        "nothing to drain on tick 1 (belt was empty)"
+    );
+    assert_eq!(belt.item_count(), 1, "first item should enter");
+    assert_eq!(belt.empty_space_front(), 0, "item at front on 1-slot belt");
+
+    // Tick 2: drain the item at front, then accept a new one.
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            Some(&mut output as &mut dyn BeltSink),
+        ),
+    );
+    assert_eq!(
+        output.buffered_item_count(),
+        1,
+        "first item should drain on tick 2"
+    );
+    assert_eq!(belt.item_count(), 1, "next item should have entered");
+
+    // Run 18 more ticks: should maintain 1 drain per tick.
+    for tick in 3..=20u64 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                Some(&mut output as &mut dyn BeltSink),
+            ),
+        );
+        assert_eq!(
+            output.buffered_item_count(),
+            (tick - 1) as u16,
+            "should drain 1 item/tick on 1-slot belt (tick {})",
+            tick
+        );
+    }
+
+    belt.sanity_check();
+}
+
+/// Verify that drain and fill happen in the same tick when both endpoints are active.
+///
+/// Pre-populated belt has items backed up at front with exactly 1 free slot at the
+/// back. After one tick with both endpoints: the front item drains AND a new item
+/// enters at the back.
+#[test]
+fn simultaneous_io_drains_and_fills() {
+    // 4-slot belt with 3 items packed at front (all same type, multiplicity=3),
+    // 1 empty slot at back.
+    let mut belt = Belt::with_state(
+        slot_distance(4),
+        ITEM_SIZE,
+        0,                // item at front
+        slot_distance(1), // 1 empty slot at back
+        vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+    );
+    assert_eq!(belt.item_count(), 3);
+
+    // Source: different item type so we can distinguish new from existing
+    let mut input = OutputItemBuffer::new(10, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(99, 1, 5)));
+
+    let mut output = InputItemBuffer::new(10, None);
+
+    // 1 tick: drain front item, advance remaining, fill from back
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            Some(&mut output as &mut dyn BeltSink),
+        ),
+    );
+
+    // Front item (type 1) should have drained
+    assert_eq!(output.buffered_item_count(), 1, "front item should drain");
+
+    // New item (type 99) should have entered at back
+    let positions: Vec<_> = belt.item_positions().collect();
+    let has_new_item = positions.iter().any(|p| p.item_type == 99);
+    assert!(has_new_item, "new item should have entered at back");
+
+    // Total items: 3 - 1 drained + 1 new = 3
+    assert_eq!(
+        belt.item_count(),
+        3,
+        "item count should stay at 3 (1 out, 1 in)"
+    );
+
+    belt.sanity_check();
+}
+
+/// Verify that a nearly-full belt accepts exactly one more item and no more.
+///
+/// Uses `with_state` to construct a belt with 9 items and exactly 1 free slot at the
+/// back, then verifies only 1 item is pulled from the source.
+#[test]
+fn nearly_full_belt_accepts_exactly_one() {
+    // 10-slot belt, 9 items packed at front, 1 slot free at back.
+    let mut belt = Belt::with_state(
+        slot_distance(10),
+        ITEM_SIZE,
+        0,                // item at front
+        slot_distance(1), // 1 empty slot at back
+        vec![(MultiStack::with_multiplicity(1, 1, 9), None, 1)],
+    );
+    assert_eq!(belt.item_count(), 9);
+
+    // Source has 50 items of a different type
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(2, 1, 50)));
+
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+
+    assert_eq!(
+        belt.item_count(),
+        10,
+        "belt should accept exactly 1 more item to reach capacity"
+    );
+
+    // Source should retain remaining items
+    assert!(input.has_items(), "source should still have items");
+
+    belt.sanity_check();
+}
+
+/// Verify that multiple different stack types from a source are placed correctly.
+///
+/// The first new stack should have a gap from the existing tail; subsequent stacks
+/// should be placed adjacent (gap=0). Uses multiplicity=1 stacks to avoid the
+/// complication of multi-item stacks consuming more slots than requested.
+#[test]
+fn mixed_stacks_from_source_placed_correctly() {
+    // 10-slot belt with 1 item at the front (6 slots of back space after advancing).
+    // Use with_state to set up a belt with an item partway through.
+    let mut belt = Belt::with_state(
+        slot_distance(10),
+        ITEM_SIZE,
+        slot_distance(3), // item is 3 slots from front
+        slot_distance(6), // 6 slots of back space (room for our 3 items)
+        vec![(MultiStack::new(99, 1), None, 1)],
+    );
+    assert_eq!(belt.item_count(), 1);
+
+    // Source provides 3 items of mixed types: A, A, B (all multiplicity=1)
+    let mut source = MultiTypeSource {
+        items: vec![
+            MultiStack::new(1, 1), // A
+            MultiStack::new(1, 1), // A
+            MultiStack::new(2, 1), // B
+        ],
+    };
+
+    // Run 1 tick to pull items
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut source as &mut dyn BeltSource), None),
+    );
+
+    // Should have 4 items total: 1 existing + 2 A + 1 B
+    assert_eq!(belt.item_count(), 4, "should have 4 items total");
+
+    // Verify item types via positions (front to back order)
+    let positions: Vec<_> = belt.item_positions().collect();
+    let types: Vec<u16> = positions.iter().map(|p| p.item_type).collect();
+
+    // Original item (99) is toward front, then A, A, B at back
+    assert_eq!(types[0], 99, "original item should be at front");
+
+    // The two A items and one B item should all be present
+    let a_count = types.iter().filter(|&&t| t == 1).count();
+    let b_count = types.iter().filter(|&&t| t == 2).count();
+    assert_eq!(a_count, 2, "should have 2 type-A items");
+    assert_eq!(b_count, 1, "should have 1 type-B item");
+
+    // B should be behind the A items (closer to back = larger distance_from_front)
+    let last_a_pos = positions
+        .iter()
+        .filter(|p| p.item_type == 1)
+        .map(|p| p.distance_from_front)
+        .max()
+        .unwrap();
+    let b_pos = positions
+        .iter()
+        .find(|p| p.item_type == 2)
+        .unwrap()
+        .distance_from_front;
+    assert!(
+        b_pos > last_a_pos,
+        "B should be behind A items (B at {}, last A at {})",
+        b_pos,
+        last_a_pos
+    );
+
+    // Items pulled from source should be contiguous (no gap between A and B)
+    assert_eq!(
+        b_pos - last_a_pos,
+        ITEM_SIZE,
+        "B should be exactly ITEM_SIZE behind last A (adjacent)"
+    );
+
+    // Back space should be 0 (items placed at back entrance)
+    assert_eq!(belt.empty_space_back(), 0, "back space should be 0");
+
+    // Source should be empty
+    assert!(!source.has_items(), "source should be fully consumed");
 
     belt.sanity_check();
 }
