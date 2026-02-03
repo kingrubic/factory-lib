@@ -414,26 +414,27 @@ fn slow_belt_output_respects_speed() {
 }
 
 /// Verify that an empty belt with speed=1 does NOT fill all slots on the first tick.
-/// Items should enter at the rate of speed/ITEM_SIZE per tick.
+/// The first item enters immediately (connection point has room), then subsequent
+/// items enter at the rate of speed/ITEM_SIZE per tick.
 #[test]
 fn slow_belt_input_does_not_fill_instantly() {
     let mut belt = belt_with_slots(4, 1); // 4-slot belt, speed=1
     let mut input = OutputItemBuffer::new(100, 1, None);
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
 
-    // After 1 tick, no items should be on the belt (1/128 < 1 slot)
+    // Tick 1: 1 immediate slot (back >= ITEM_SIZE) + 0 from distance. 1 item enters.
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
     );
     assert_eq!(
         belt.item_count(),
-        0,
-        "belt should have 0 items after 1 tick at speed=1 (got {})",
-        belt.item_count()
+        1,
+        "1 item should enter immediately (connection point has room)"
     );
 
-    // After 128 total ticks, exactly 1 item should have entered
+    // Belt is now non-empty. Back space grows at speed=1 per tick through
+    // advancement. After 128 ticks, back = ITEM_SIZE → 1 more slot.
     for _ in 0..127 {
         belt.run_with_endpoints(
             1,
@@ -443,20 +444,17 @@ fn slow_belt_input_does_not_fill_instantly() {
     assert_eq!(
         belt.item_count(),
         1,
-        "belt should have 1 item after 128 ticks at speed=1"
+        "no second item yet after 127 more ticks (only 127 distance earned)"
     );
 
-    // After 256 total ticks, 2 items should have entered
-    for _ in 0..128 {
-        belt.run_with_endpoints(
-            1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
-        );
-    }
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
     assert_eq!(
         belt.item_count(),
         2,
-        "belt should have 2 items after 256 ticks at speed=1"
+        "second item enters after 128 ticks of advancement"
     );
 
     belt.sanity_check();
@@ -536,22 +534,101 @@ fn normal_speed_belt_unaffected() {
     }
 
     // Input: empty belt, speed=ITEM_SIZE
+    // Tick 1: 1 immediate + 1 from distance = 2 items. Then 1/tick after.
     let mut belt = belt_with_slots(4, ITEM_SIZE);
     let mut input = OutputItemBuffer::new(100, 1, None);
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
 
-    for tick in 1..=4u32 {
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+    assert_eq!(
+        belt.item_count(),
+        2,
+        "first tick: 1 immediate + 1 from distance = 2 items"
+    );
+
+    for tick in 2..=3u32 {
         belt.run_with_endpoints(
             1,
             BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
         );
         assert_eq!(
             belt.item_count(),
-            tick as usize,
+            (tick + 1) as usize,
             "should accept 1 item per tick at full speed (tick {})",
             tick
         );
     }
+
+    assert_eq!(belt.item_count(), 4, "belt should be full after 3 ticks");
+    belt.sanity_check();
+}
+
+/// Verify sub-ITEM_SIZE distance accumulates in `empty_space_back` across ticks
+/// for non-empty belts.
+///
+/// After the first item enters (immediate slot), the belt is non-empty and back
+/// space grows by `speed` per tick through advancement. At speed=1, it takes 128
+/// ticks for the remainder to cross ITEM_SIZE and accept the next item. This test
+/// runs tick-by-tick to confirm the fractional accumulation works.
+#[test]
+fn slow_belt_fractional_input_accumulates() {
+    let mut belt = belt_with_slots(4, 1); // speed=1
+    let mut input = OutputItemBuffer::new(100, 1, None);
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+
+    // Tick 1: immediate slot, first item enters
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+    assert_eq!(belt.item_count(), 1);
+
+    // Ticks 2–128 (127 more): back space grows by 1 each tick.
+    // After 127 ticks, back = 127 < ITEM_SIZE → no second item yet.
+    for _ in 0..127 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+    }
+    assert_eq!(
+        belt.item_count(),
+        1,
+        "127 distance < ITEM_SIZE, second item should not enter yet"
+    );
+
+    // Tick 129: back reaches 128 = ITEM_SIZE → second item enters
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+    assert_eq!(
+        belt.item_count(),
+        2,
+        "back space crossed ITEM_SIZE, second item should enter"
+    );
+
+    // Repeat: 128 more ticks for the third item
+    for _ in 0..127 {
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+    }
+    assert_eq!(belt.item_count(), 2, "third item should not enter yet");
+
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+    );
+    assert_eq!(
+        belt.item_count(),
+        3,
+        "third item enters after another 128 ticks"
+    );
 
     belt.sanity_check();
 }
@@ -563,15 +640,16 @@ fn slow_belt_lazy_wake_input() {
     let mut input = OutputItemBuffer::new(100, 1, None);
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
 
-    // Single call with 256 ticks at speed=1: 256 distance / 128 ITEM_SIZE = 2 items
+    // Single call with 256 ticks at speed=1:
+    // 1 immediate + 256/128 = 1 + 2 = 3 items
     belt.run_with_endpoints(
         256,
         BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
     );
     assert_eq!(
         belt.item_count(),
-        2,
-        "should accept 2 items for 256 ticks at speed=1"
+        3,
+        "should accept 3 items for 256 ticks at speed=1 (1 immediate + 2 earned)"
     );
 
     belt.sanity_check();
@@ -579,6 +657,9 @@ fn slow_belt_lazy_wake_input() {
 
 /// End-to-end: source buffer → slow belt → sink buffer.
 /// Verify steady-state throughput matches speed/ITEM_SIZE.
+///
+/// First item enters immediately (connection point has room), then the belt
+/// is non-empty and back space accumulates naturally through advancement.
 #[test]
 fn slow_belt_end_to_end() {
     let mut belt = belt_with_slots(4, 1); // speed=1
@@ -586,10 +667,9 @@ fn slow_belt_end_to_end() {
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 50)));
     let mut output = InputItemBuffer::new(100, None);
 
-    // Run for enough ticks to fill belt and start draining.
-    // At speed=1: 1 item enters every 128 ticks, traverses 4 slots (4*128=512 distance),
-    // then drains. First item enters at tick 128, arrives at front at tick 128+512=640,
-    // drains at tick 640.
+    // Run tick-by-tick. First item enters on tick 1 (immediate slot).
+    // At speed=1: items enter every ~128 ticks, traverse 4 slots (4*128=512 ticks),
+    // then drain. First drain around tick 513 (1 + 512).
     for _ in 0..700 {
         belt.run_with_endpoints(
             1,

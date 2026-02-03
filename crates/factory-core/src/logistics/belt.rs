@@ -117,6 +117,40 @@
 //! assert_eq!(stack.item_count, 8); // 5 + 3 = 8
 //! ```
 //!
+//! # Speed and Item Placement
+//!
+//! Belt speed controls how many distance units items move per tick. Since one item
+//! occupies `ITEM_SIZE` (128) distance units, a belt with `speed = ITEM_SIZE` can
+//! move 1 item per tick end-to-end, while `speed = 1` takes 128 ticks per item slot.
+//!
+//! ## Output (front of belt)
+//!
+//! Items fall off the front of the belt when they reach position 0 and a suitable
+//! sink is attached. When an item is removed from a multi-stack, the freed space
+//! becomes `empty_space_front` — a physical gap that the next item must traverse at
+//! belt speed before it too can fall off. An item already at position 0 always exits
+//! immediately (`.max(1)` in `drain_to_output`).
+//!
+//! ## Input (back of belt — the "hopper" model)
+//!
+//! Imagine a hopper sitting on top of the belt at its back end. An item falls from
+//! the hopper onto the belt whenever there is at least `ITEM_SIZE` of empty space at
+//! the back — the item simply drops into the available room. This placement is "free"
+//! (it costs no movement). However, the next item cannot fall until the belt creates
+//! another `ITEM_SIZE` of space by advancing items forward. If the hopper runs out of
+//! items, the space remains empty instead.
+//!
+//! For **non-empty belts**, `empty_space_back` grows naturally through advancement
+//! (items moving forward opens space at the back). Sub-`ITEM_SIZE` remainders persist
+//! across ticks, so space accumulates correctly even at slow speeds.
+//!
+//! For **empty belts**, `empty_space_back` equals the full belt length, but that space
+//! hasn't been created by movement. The belt allows one immediate placement (the back
+//! of the belt physically has room) plus `total_distance / ITEM_SIZE` additional slots
+//! earned by this run. After the first item is placed, the belt is non-empty and
+//! subsequent placements follow the normal back-space rules. If no items are placed
+//! (hopper empty), the empty belt invariant (`empty_space_back = length`) is restored.
+//!
 //! # Sleep/Wake Behavior
 //!
 //! Belts participate in the segment's lazy evaluation system to skip execution when idle:
@@ -265,19 +299,32 @@ pub struct BeltItemPosition {
 /// Models a Satisfactory-style conveyor belt that primarily supports pushing items on the back
 /// and popping them from the front in FIFO order. Random access is intentionally deprioritized
 /// because the belt is expected to be consumed from its ends.
+///
+/// ## Invariants
+///
+/// - **Non-empty belt**: `empty_space_front + items_space + empty_space_back = length`
+/// - **Empty belt**: `empty_space_front = empty_space_back = length`
+///
+/// ## Item placement (see module-level docs)
+///
+/// - **Output**: items at position 0 fall off the front into the sink. Freed space
+///   becomes `empty_space_front`, a gap the next item must traverse at belt speed.
+/// - **Input**: items drop onto the back of the belt whenever `empty_space_back >=
+///   ITEM_SIZE`. New space is created by items advancing forward. For empty belts,
+///   one immediate placement is allowed, then earned distance governs the rest.
 #[derive(Debug, PartialEq)]
 pub struct Belt {
     length: u32,
     speed: u32,
     items: VecDeque<BeltItem>,
-    // how many empty spaces in the queue until we hit a stack
+    /// Distance from belt front to first item. 0 means an item is at the front,
+    /// ready to be drained by the output endpoint.
     empty_space_front: u32,
-    // how many trailing empty spaces in the belt
+    /// Distance from last item to belt back. Items drop onto the belt when this
+    /// reaches `ITEM_SIZE`. For non-empty belts, grows as items advance forward;
+    /// sub-`ITEM_SIZE` remainders accumulate across ticks. For empty belts, equals
+    /// `length` (restored after each run to maintain the invariant).
     empty_space_back: u32,
-    /// Accumulated input distance for speed-based throttling.
-    /// When `>= ITEM_SIZE`, one item slot can be accepted from the input source.
-    /// Prevents empty belts from filling instantly regardless of speed.
-    input_accumulator: u32,
 }
 
 impl Belt {
@@ -300,7 +347,6 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
-            input_accumulator: 0,
         }
     }
 
@@ -701,11 +747,18 @@ impl Belt {
     /// the provided endpoints.
     ///
     /// Returns true if items were transferred (output drained or input accepted).
+    ///
+    /// ## Three-phase execution
+    ///
+    /// 1. **Output**: items at the front fall off the belt into the sink. Freed space
+    ///    becomes a front gap the next item must traverse.
+    /// 2. **Advance**: remaining distance moves items forward, closing gaps and
+    ///    transferring front space to back space.
+    /// 3. **Input**: items from the source drop onto the back of the belt wherever
+    ///    there is `ITEM_SIZE` of room. For non-empty belts, that room was earned by
+    ///    phases 1–2. For empty belts, one immediate placement is allowed plus
+    ///    `total_distance / ITEM_SIZE` earned slots (see module docs).
     pub fn run_with_endpoints(&mut self, ticks: Ticks, endpoints: BeltEndpoints<'_>) -> bool {
-        // The main belt update loop has three phases:
-        //   1. Hand the front of the belt to the output connection while distance and output connection allows.
-        //   2. Advance any remaining belt distance locally, merging adjacent groups.
-        //   3. Feed new stacks from the input connection into the space that opened up.
         let total_distance = (ticks as u32) * self.speed;
 
         let mut distance_remaining = total_distance;
@@ -731,16 +784,36 @@ impl Belt {
         let total_back_space = self.empty_space_back;
         self.empty_space_back = 0;
 
-        // Accumulate distance toward the next input slot.
-        // This prevents empty belts from filling instantly regardless of speed.
-        self.input_accumulator += total_distance;
-        let max_input_slots = self.input_accumulator / ITEM_SIZE;
+        // Phase 3: Input — items drop from the source onto the belt's back.
+        //
+        // Non-empty belts: back space was earned by phases 1-2 (items advancing
+        // forward opens room at the back). Offer it all. Sub-ITEM_SIZE remainders
+        // persist across ticks, so space accumulates correctly at any speed.
+        //
+        // Empty belts: back space = length (not earned by movement). Allow:
+        //   1 immediate placement  (back of belt has room for an item)
+        //   + total_distance / ITEM_SIZE  (room earned by this run)
+        // After the first item drops in the belt is non-empty, and subsequent
+        // placements are governed by the normal back-space rules above.
+        let input_space = if self.items.is_empty() {
+            let immediate = if total_back_space >= ITEM_SIZE { 1 } else { 0 };
+            let from_distance = total_distance / ITEM_SIZE;
+            let max_slots = immediate + from_distance;
+            (max_slots * ITEM_SIZE).min(total_back_space)
+        } else {
+            total_back_space
+        };
 
-        let (received, accepted_slots) =
-            self.apply_input_connection(total_back_space, max_input_slots, endpoints.input);
-        if received {
-            self.input_accumulator -= accepted_slots * ITEM_SIZE;
+        if self.apply_input_connection(input_space, endpoints.input) {
             transferred = true;
+        }
+
+        // Restore empty belt invariant (front = back = length) if the belt is
+        // still empty after the input phase — the hopper had nothing to give,
+        // or no source is attached.
+        if self.items.is_empty() {
+            self.empty_space_front = self.length;
+            self.empty_space_back = self.length;
         }
 
         self.sanity_check();
@@ -1005,30 +1078,24 @@ impl Belt {
         }
     }
 
-    /// Returns `(received, accepted_slots)` — whether items were received and how many
-    /// slots were consumed from the input source.
     fn apply_input_connection(
         &mut self,
         total_space: u32,
-        max_slots_by_speed: u32,
         input: Option<&mut dyn BeltSource>,
-    ) -> (bool, u32) {
+    ) -> bool {
         let Some(source) = input else {
             self.empty_space_back += total_space;
-            return (false, 0);
+            return false;
         };
 
-        // Calculate available slots from back space, but cap by remaining item capacity
-        // and by the speed-based throttle (prevents empty belts from filling instantly).
+        // Calculate available slots from back space, capped by remaining item capacity.
         let current_items = self.item_count() as u32;
         let max_items = self.length / ITEM_SIZE;
         let remaining_capacity = max_items.saturating_sub(current_items);
-        let available_slots = (total_space / ITEM_SIZE)
-            .min(remaining_capacity)
-            .min(max_slots_by_speed);
+        let available_slots = (total_space / ITEM_SIZE).min(remaining_capacity);
         if available_slots == 0 {
             self.empty_space_back += total_space;
-            return (false, 0);
+            return false;
         }
 
         // Track if belt was empty - affects how we handle leftover space
@@ -1070,7 +1137,7 @@ impl Belt {
             // so empty_space_back should remain 0.
         }
 
-        (received, used_slots)
+        received
     }
 
     fn append_stack_from_connection(&mut self, stack: MultiStack) {
@@ -1384,7 +1451,6 @@ impl Belt {
             items: belt_items,
             empty_space_front,
             empty_space_back,
-            input_accumulator: 0,
         }
     }
 
@@ -1836,10 +1902,10 @@ mod tests {
 
         assert!(connection.accept_multistack(&MultiStack::new(42, 6)));
 
-        // At speed=ITEM_SIZE, belt accepts 1 slot per tick.
-        // Run 2 ticks to pull both output batches (2 stacks of item_count=3).
+        // At speed=ITEM_SIZE on an empty belt: 1 immediate + 1 from distance = 2 slots.
+        // Both output batches (2 stacks of item_count=3) are pulled in 1 tick.
         belt.run_with_endpoints(
-            2,
+            1,
             BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None),
         );
 
