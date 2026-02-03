@@ -240,40 +240,8 @@ impl FactoryBuilder {
     }
 }
 
-/// Router port type for edge specifications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouterPort {
-    /// Priority input (processed first, in order).
-    PriorityInput,
-    /// Round-robin input.
-    RrInput,
-    /// Priority output (filled first, in order).
-    PriorityOutput,
-    /// Round-robin output.
-    RrOutput,
-}
-
-impl RouterPort {
-    /// Returns true if this is an input port.
-    pub fn is_input(self) -> bool {
-        matches!(self, RouterPort::PriorityInput | RouterPort::RrInput)
-    }
-
-    /// Returns true if this is an output port.
-    pub fn is_output(self) -> bool {
-        !self.is_input()
-    }
-
-    /// Converts to GraphConnectionKind.
-    pub fn to_graph_kind(self) -> GraphConnectionKind {
-        match self {
-            RouterPort::PriorityInput => GraphConnectionKind::RouterPriorityInput,
-            RouterPort::RrInput => GraphConnectionKind::RouterRrInput,
-            RouterPort::PriorityOutput => GraphConnectionKind::RouterPriorityOutput,
-            RouterPort::RrOutput => GraphConnectionKind::RouterRrOutput,
-        }
-    }
-}
+// Re-export RouterPort from its canonical location in the router module.
+pub use crate::logistics::router::RouterPort;
 
 // =============================================================================
 // Endpoint - Unified Node Reference for Edges
@@ -502,7 +470,7 @@ impl EdgeSpec {
         match self.from {
             Endpoint::Factory(_, port) => (GraphConnectionKind::Output, port),
             Endpoint::Storage(_) => (GraphConnectionKind::Output, 0),
-            Endpoint::Router(_, port) => (port.to_graph_kind(), 0),
+            Endpoint::Router(_, port) => (GraphConnectionKind::from(port), 0),
         }
     }
 
@@ -511,7 +479,7 @@ impl EdgeSpec {
         match self.to {
             Endpoint::Factory(_, port) => (GraphConnectionKind::Input, port),
             Endpoint::Storage(_) => (GraphConnectionKind::Input, 0),
-            Endpoint::Router(_, port) => (port.to_graph_kind(), 0),
+            Endpoint::Router(_, port) => (GraphConnectionKind::from(port), 0),
         }
     }
 

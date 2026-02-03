@@ -21,7 +21,8 @@ pub use buffer::{
     OutputStackBuffer,
 };
 pub use router::{
-    Router, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterPortKind,
+    Router, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterInfo,
+    RouterPort, RouterPortKind,
 };
 pub use stack::{MultiStack, Stack};
 pub use storage::{ObservedStorageState, Storage, StorageMode};

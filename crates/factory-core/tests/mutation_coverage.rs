@@ -10,7 +10,8 @@ use factory_core::logistics::Stack;
 use factory_core::utils::{TombstonedArrays, WakeableArrays};
 use factory_core::world::Segment;
 use factory_core::world::mutation::{
-    FactorySpec, MutationError, NodeRef, PendingEdgeSpec, RouterSpec, StorageSpec,
+    BeltEndpointRef, DanglingBeltSpec, FactorySpec, MutationError, NodeRef, PendingEdgeSpec,
+    RouterSpec, StorageSpec,
 };
 use factory_types::{FactoryId, RouterId, StorageId};
 
@@ -132,21 +133,24 @@ fn test_add_router_via_mutation() {
     let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
     let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
 
-    // Create two belts
-    let belt1 = mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingStorage(storage1),
-        from_index: 0,
-        to: NodeRef::PendingStorage(storage2),
-        to_index: 0,
+    // Belt from storage1, dangling at front (router will wire it as input)
+    let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Connected {
+            node: NodeRef::PendingStorage(storage1),
+            index: 0,
+        },
+        to: BeltEndpointRef::Dangling,
         belt_length: 1000,
         belt_speed: 100,
     });
 
-    let belt2 = mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingStorage(storage1),
-        from_index: 0,
-        to: NodeRef::PendingStorage(storage2),
-        to_index: 0,
+    // Belt to storage2, dangling at back (router will wire it as output)
+    let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Connected {
+            node: NodeRef::PendingStorage(storage2),
+            index: 0,
+        },
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -169,19 +173,18 @@ fn test_add_router_via_mutation() {
 fn test_remove_router_cascade() {
     let mut segment = empty_segment();
 
-    // Create a router (note: in practice routers need belts, but we can test removal)
+    // Create a router with a dangling belt as input
     let router_id = {
         let mut mutation = segment.begin_mutation();
 
-        // Create storages and belts first
         let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
-        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
 
-        let belt1 = mutation.add_edge(PendingEdgeSpec {
-            from: NodeRef::PendingStorage(storage1),
-            from_index: 0,
-            to: NodeRef::PendingStorage(storage2),
-            to_index: 0,
+        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(storage1),
+                index: 0,
+            },
+            to: BeltEndpointRef::Dangling,
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -219,13 +222,13 @@ fn test_remove_router_only() {
         let mut mutation = segment.begin_mutation();
 
         let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
-        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
 
-        let belt = mutation.add_edge(PendingEdgeSpec {
-            from: NodeRef::PendingStorage(storage1),
-            from_index: 0,
-            to: NodeRef::PendingStorage(storage2),
-            to_index: 0,
+        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(storage1),
+                index: 0,
+            },
+            to: BeltEndpointRef::Dangling,
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -869,9 +872,7 @@ fn test_change_factory_recipe_via_mutation() {
 // Dangling Belt Tests
 // =============================================================================
 
-use factory_core::world::mutation::{
-    BeltEnd, BeltEndpointRef, BeltModificationOp, DanglingBeltSpec,
-};
+use factory_core::world::mutation::{BeltEnd, BeltModificationOp};
 use factory_types::{ITEM_SIZE, PowerRole};
 
 #[test]

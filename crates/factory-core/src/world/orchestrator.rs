@@ -5,6 +5,7 @@
 
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
+use crate::logistics::RouterInfo;
 use crate::logistics::buffer::ConnectionBufferId;
 use crate::power::{
     ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
@@ -13,8 +14,8 @@ use crate::power::{
 use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, SegmentId, StationRef,
-    StorageRef, Ticks, TimeCostFn,
+    Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
+    StationRef, StorageRef, Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -722,6 +723,24 @@ impl World {
         let network_id = self.factory_power_network(factory)?;
         self.network_stats(network_id)
     }
+
+    // =========================================================================
+    // Router Query Methods
+    // =========================================================================
+
+    /// Returns connection topology info for a router.
+    ///
+    /// Returns `None` if the segment or router doesn't exist.
+    pub fn router_info(&self, router: RouterRef) -> Option<RouterInfo> {
+        self.segment(router.segment)?
+            .lock()
+            .ok()?
+            .router_info(router.local)
+    }
+
+    // =========================================================================
+    // Power Management
+    // =========================================================================
 
     /// Adds a constant generator to a power network.
     ///

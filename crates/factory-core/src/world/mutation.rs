@@ -59,7 +59,9 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
-use crate::logistics::{Belt, BufferRef, ConnectionBufferId, MultiStack, Stack, Storage};
+use crate::logistics::{
+    Belt, BufferRef, ConnectionBufferId, MultiStack, RouterPort, Stack, Storage,
+};
 use crate::production::factory::DisplacedStack;
 use crate::production::factory::FactoryBufferConfig;
 use crate::production::{BufferParams, FactoryConfig, Recipe, RecipeChangeError};
@@ -228,6 +230,8 @@ pub enum EndpointChange {
     Disconnect,
     /// Connect this endpoint to the specified node at the given port index.
     Connect { node: NodeRef, index: usize },
+    /// Connect this endpoint to a router, appending a new port of the given type.
+    ConnectRouter { router: RouterId, port: RouterPort },
 }
 
 // =============================================================================
@@ -386,6 +390,8 @@ pub struct ItemLossReport {
     pub storage_items: Vec<(StorageId, Vec<Stack>)>,
     /// Items lost from factory input/output buffers.
     pub factory_buffers: Vec<(FactoryId, Vec<Stack>)>,
+    /// Items lost from router connection buffers (e.g. when disconnecting a belt from a router).
+    pub router_buffers: Vec<(RouterId, Stack)>,
 }
 
 impl ItemLossReport {
@@ -394,6 +400,7 @@ impl ItemLossReport {
         !self.belt_items.is_empty()
             || !self.storage_items.is_empty()
             || !self.factory_buffers.is_empty()
+            || !self.router_buffers.is_empty()
     }
 
     /// Returns the total count of items lost.
@@ -416,7 +423,12 @@ impl ItemLossReport {
             .flat_map(|(_, stacks)| stacks.iter())
             .map(|s| s.item_count as u64)
             .sum();
-        belt_count + storage_count + factory_count
+        let router_count: u64 = self
+            .router_buffers
+            .iter()
+            .map(|(_, s)| s.item_count as u64)
+            .sum();
+        belt_count + storage_count + factory_count + router_count
     }
 }
 
@@ -1021,6 +1033,28 @@ impl<'a> SegmentMutation<'a> {
         self.reconnect_edge(belt, new_from, new_to)
     }
 
+    /// Connects a dangling belt end to an existing router, appending a new port.
+    ///
+    /// The belt end must currently be dangling (disconnected). The `port` parameter
+    /// specifies the type of router port to create.
+    ///
+    /// - `BeltEnd::Back` (source end): connects the belt's source to a router output port
+    /// - `BeltEnd::Front` (sink end): connects the belt's sink to a router input port
+    pub fn connect_belt_to_router(
+        &mut self,
+        belt: BeltId,
+        end: BeltEnd,
+        router: RouterId,
+        port: RouterPort,
+    ) -> &mut Self {
+        let change = EndpointChange::ConnectRouter { router, port };
+        let (new_from, new_to) = match end {
+            BeltEnd::Back => (change, EndpointChange::Keep),
+            BeltEnd::Front => (EndpointChange::Keep, change),
+        };
+        self.reconnect_edge(belt, new_from, new_to)
+    }
+
     // =========================================================================
     // Buffer and Recipe Modification
     // =========================================================================
@@ -1305,6 +1339,22 @@ impl<'a> SegmentMutation<'a> {
             result.storage_id_map.insert(pending_id, storage_id);
         }
 
+        // Step 2.5: Create router array entries (before edges so edges can reference PendingRouter)
+        // Port wiring happens in step 4 after edges exist.
+        let router_specs: Vec<_> = router_adds
+            .into_iter()
+            .map(|(pending_id, spec)| {
+                let router_id = segment.router_arrays_mut().add_buffer_only(
+                    spec.priority_inputs.len(),
+                    spec.rr_inputs.len(),
+                    spec.priority_outputs.len(),
+                    spec.rr_outputs.len(),
+                );
+                result.router_id_map.insert(pending_id, router_id);
+                (router_id, spec)
+            })
+            .collect();
+
         // Step 3: Add edges (belts)
         // Factories already have buffers pre-allocated. Belt connections reference existing buffers.
         for (pending_id, spec) in edge_adds {
@@ -1417,17 +1467,83 @@ impl<'a> SegmentMutation<'a> {
             result.belt_id_map.insert(pending_id, belt_id);
         }
 
-        // Step 4: Add routers
-        for (pending_id, spec) in router_adds {
-            // Create buffer-model router with connection counts
-            // Note: GraphEdges need to be added separately to connect belts to router buffers
-            let router_id = segment.router_arrays_mut().add_buffer_only(
-                spec.priority_inputs.len(),
-                spec.rr_inputs.len(),
-                spec.priority_outputs.len(),
-                spec.rr_outputs.len(),
-            );
-            result.router_id_map.insert(pending_id, router_id);
+        // Step 4: Wire router ports
+        // Routers were created in step 2.5. Now that edges exist, wire the
+        // connection buffers into the router's port slots and fix up graph
+        // connection kinds from generic Input/Output to router-specific kinds.
+        for (router_id, spec) in &router_specs {
+            let port_groups: [(RouterPort, &[PendingBeltId]); 4] = [
+                (RouterPort::PriorityInput, &spec.priority_inputs),
+                (RouterPort::RrInput, &spec.rr_inputs),
+                (RouterPort::PriorityOutput, &spec.priority_outputs),
+                (RouterPort::RrOutput, &spec.rr_outputs),
+            ];
+            let graph_node = GraphNode::Router(*router_id);
+            for (port, pending_belts) in port_groups {
+                for (port_index, pending_belt) in pending_belts.iter().enumerate() {
+                    let belt_id = *result
+                        .belt_id_map
+                        .get(pending_belt)
+                        .expect("RouterSpec references belt that wasn't created");
+
+                    let kind = GraphConnectionKind::from(port);
+
+                    // Determine which end of the belt connects to the router
+                    // and extract (or allocate) the buffer ID.
+                    let buffer_id = if port.is_input() {
+                        // Router input: belt feeds INTO router → belt's sink (to) is the router
+                        let edge = segment
+                            .graph_edge_mut(belt_id)
+                            .expect("graph edge should exist for belt");
+                        if let Some(handle) = edge.to.as_mut() {
+                            // Endpoint already exists (edge was created with PendingRouter target).
+                            // Just fix the GraphConnectionKind.
+                            handle.kind = kind;
+                            match edge.to_buffer {
+                                Some(BufferRef::Buffer(id)) => id,
+                                _ => panic!("router input belt should have a buffer ref"),
+                            }
+                        } else {
+                            // Endpoint is dangling — belt was created without a sink
+                            // but referenced by RouterSpec. Allocate a buffer and connect.
+                            let buffer_id = segment.connection_buffers_mut().allocate_input_stack();
+                            let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+                            segment
+                                .graph_edge_mut(belt_id)
+                                .unwrap()
+                                .connect_sink(handle, BufferRef::Buffer(buffer_id));
+                            buffer_id
+                        }
+                    } else {
+                        // Router output: belt takes FROM router → belt's source (from) is the router
+                        let edge = segment
+                            .graph_edge_mut(belt_id)
+                            .expect("graph edge should exist for belt");
+                        if let Some(handle) = edge.from.as_mut() {
+                            // Endpoint already exists — fix the GraphConnectionKind.
+                            handle.kind = kind;
+                            match edge.from_buffer {
+                                Some(BufferRef::Buffer(id)) => id,
+                                _ => panic!("router output belt should have a buffer ref"),
+                            }
+                        } else {
+                            // Endpoint is dangling — allocate a buffer and connect.
+                            let buffer_id =
+                                segment.connection_buffers_mut().allocate_output_stack();
+                            let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+                            segment
+                                .graph_edge_mut(belt_id)
+                                .unwrap()
+                                .connect_source(handle, BufferRef::Buffer(buffer_id));
+                            buffer_id
+                        }
+                    };
+
+                    segment
+                        .router_arrays_mut()
+                        .set_port_connection(*router_id, port, port_index, buffer_id);
+                }
+            }
         }
 
         // Step 5: Apply recipe modifications in caller-specified order.
@@ -1902,6 +2018,21 @@ impl<'a> SegmentMutation<'a> {
                         index: *index,
                     }
                 }
+                EndpointChange::ConnectRouter { router, port } => {
+                    if edge.has_source() {
+                        return Err(MutationError::BeltEndNotDangling {
+                            belt: belt_id,
+                            end: BeltEnd::Back,
+                        });
+                    }
+                    if !segment.router_arrays().is_valid(*router) {
+                        return Err(MutationError::RouterNotFound(*router));
+                    }
+                    ResolvedEndpoint::ConnectRouter {
+                        router_id: *router,
+                        port: *port,
+                    }
+                }
             };
 
             // Validate and resolve sink (front) end
@@ -1929,6 +2060,21 @@ impl<'a> SegmentMutation<'a> {
                         index: *index,
                     }
                 }
+                EndpointChange::ConnectRouter { router, port } => {
+                    if edge.has_sink() {
+                        return Err(MutationError::BeltEndNotDangling {
+                            belt: belt_id,
+                            end: BeltEnd::Front,
+                        });
+                    }
+                    if !segment.router_arrays().is_valid(*router) {
+                        return Err(MutationError::RouterNotFound(*router));
+                    }
+                    ResolvedEndpoint::ConnectRouter {
+                        router_id: *router,
+                        port: *port,
+                    }
+                }
             };
 
             // Compute final from/to nodes to check router-to-router
@@ -1938,6 +2084,7 @@ impl<'a> SegmentMutation<'a> {
                 ResolvedEndpoint::Connect { node_id, .. } => {
                     matches!(node_id, NodeId::Router(_))
                 }
+                ResolvedEndpoint::ConnectRouter { .. } => true,
             };
             let final_to_is_router = match &resolved_to {
                 ResolvedEndpoint::Keep => edge.to.as_ref().is_some_and(|t| t.node.is_router()),
@@ -1945,6 +2092,7 @@ impl<'a> SegmentMutation<'a> {
                 ResolvedEndpoint::Connect { node_id, .. } => {
                     matches!(node_id, NodeId::Router(_))
                 }
+                ResolvedEndpoint::ConnectRouter { .. } => true,
             };
             if final_from_is_router && final_to_is_router {
                 return Err(MutationError::RouterToRouterEdge { belt: belt_id });
@@ -1963,20 +2111,46 @@ impl<'a> SegmentMutation<'a> {
             match resolved.from {
                 ResolvedEndpoint::Keep => {}
                 ResolvedEndpoint::Disconnect => {
-                    segment
-                        .graph_edge_mut(resolved.belt_id)
-                        .unwrap()
-                        .disconnect_source();
+                    if let Some(lost) =
+                        disconnect_source_with_router_cleanup(segment, resolved.belt_id)
+                    {
+                        result.item_loss.router_buffers.push(lost);
+                    }
                 }
                 ResolvedEndpoint::Connect { node_id, index } => {
                     let graph_node: GraphNode = node_id.into();
                     let buffer = allocate_buffer_for_node(segment, node_id, index, false);
-                    let handle =
-                        GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
+                    let kind = if matches!(node_id, NodeId::Router(_)) {
+                        // For routers via generic Connect, use Output (caller should
+                        // prefer ConnectRouter for proper port-type semantics)
+                        GraphConnectionKind::Output
+                    } else {
+                        GraphConnectionKind::Output
+                    };
+                    let handle = GraphConnectionHandle::new(graph_node, kind, index);
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
                         .connect_source(handle, buffer);
+                }
+                ResolvedEndpoint::ConnectRouter { router_id, port } => {
+                    let graph_node: GraphNode = NodeId::Router(router_id).into();
+                    let buffer_id = if port.is_output() {
+                        // Router output port → belt source: allocate output stack buffer
+                        segment.connection_buffers_mut().allocate_output_stack()
+                    } else {
+                        // Router input port → belt source (unusual but valid)
+                        segment.connection_buffers_mut().allocate_input_stack()
+                    };
+                    let kind = GraphConnectionKind::from(port);
+                    let port_index = segment
+                        .router_arrays_mut()
+                        .append_port(router_id, port, buffer_id);
+                    let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+                    segment
+                        .graph_edge_mut(resolved.belt_id)
+                        .unwrap()
+                        .connect_source(handle, BufferRef::Buffer(buffer_id));
                 }
             }
 
@@ -1984,10 +2158,11 @@ impl<'a> SegmentMutation<'a> {
             match resolved.to {
                 ResolvedEndpoint::Keep => {}
                 ResolvedEndpoint::Disconnect => {
-                    segment
-                        .graph_edge_mut(resolved.belt_id)
-                        .unwrap()
-                        .disconnect_sink();
+                    if let Some(lost) =
+                        disconnect_sink_with_router_cleanup(segment, resolved.belt_id)
+                    {
+                        result.item_loss.router_buffers.push(lost);
+                    }
                 }
                 ResolvedEndpoint::Connect { node_id, index } => {
                     let graph_node: GraphNode = node_id.into();
@@ -1998,6 +2173,25 @@ impl<'a> SegmentMutation<'a> {
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
                         .connect_sink(handle, buffer);
+                }
+                ResolvedEndpoint::ConnectRouter { router_id, port } => {
+                    let graph_node: GraphNode = NodeId::Router(router_id).into();
+                    let buffer_id = if port.is_input() {
+                        // Router input port → belt sink: allocate input stack buffer
+                        segment.connection_buffers_mut().allocate_input_stack()
+                    } else {
+                        // Router output port → belt sink (unusual but valid)
+                        segment.connection_buffers_mut().allocate_output_stack()
+                    };
+                    let kind = GraphConnectionKind::from(port);
+                    let port_index = segment
+                        .router_arrays_mut()
+                        .append_port(router_id, port, buffer_id);
+                    let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+                    segment
+                        .graph_edge_mut(resolved.belt_id)
+                        .unwrap()
+                        .connect_sink(handle, BufferRef::Buffer(buffer_id));
                 }
             }
 
@@ -2013,6 +2207,88 @@ impl<'a> SegmentMutation<'a> {
 
         Ok(result)
     }
+}
+
+/// Disconnects a belt's source endpoint, cleaning up router port if connected to a router.
+///
+/// Returns `Some((router_id, stack))` if the disconnected port's buffer contained an item.
+fn disconnect_source_with_router_cleanup(
+    segment: &mut Segment,
+    belt_id: BeltId,
+) -> Option<(RouterId, Stack)> {
+    // Extract router cleanup info from the graph edge (immutable borrow)
+    let router_cleanup = {
+        let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
+        let edge = &segment.graph_edges[edge_idx];
+        edge.from.as_ref().and_then(|handle| {
+            if let GraphNode::Router(router_id) = handle.node {
+                handle
+                    .kind
+                    .to_router_port()
+                    .map(|port| (router_id, port, handle.index))
+            } else {
+                None
+            }
+        })
+    };
+    // Remove the router port and drain the buffer if this was a router connection
+    let lost_item = if let Some((router_id, port, port_index)) = router_cleanup {
+        let buffer_id = segment
+            .router_arrays_mut()
+            .remove_port(router_id, port, port_index);
+        buffer_id.and_then(|id| {
+            segment
+                .connection_buffers_mut()
+                .get_mut(id)
+                .and_then(|buf| buf.take_stack())
+                .map(|stack| (router_id, stack))
+        })
+    } else {
+        None
+    };
+    segment.graph_edge_mut(belt_id).unwrap().disconnect_source();
+    lost_item
+}
+
+/// Disconnects a belt's sink endpoint, cleaning up router port if connected to a router.
+///
+/// Returns `Some((router_id, stack))` if the disconnected port's buffer contained an item.
+fn disconnect_sink_with_router_cleanup(
+    segment: &mut Segment,
+    belt_id: BeltId,
+) -> Option<(RouterId, Stack)> {
+    // Extract router cleanup info from the graph edge (immutable borrow)
+    let router_cleanup = {
+        let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
+        let edge = &segment.graph_edges[edge_idx];
+        edge.to.as_ref().and_then(|handle| {
+            if let GraphNode::Router(router_id) = handle.node {
+                handle
+                    .kind
+                    .to_router_port()
+                    .map(|port| (router_id, port, handle.index))
+            } else {
+                None
+            }
+        })
+    };
+    // Remove the router port and drain the buffer if this was a router connection
+    let lost_item = if let Some((router_id, port, port_index)) = router_cleanup {
+        let buffer_id = segment
+            .router_arrays_mut()
+            .remove_port(router_id, port, port_index);
+        buffer_id.and_then(|id| {
+            segment
+                .connection_buffers_mut()
+                .get_mut(id)
+                .and_then(|buf| buf.take_stack())
+                .map(|stack| (router_id, stack))
+        })
+    } else {
+        None
+    };
+    segment.graph_edge_mut(belt_id).unwrap().disconnect_sink();
+    lost_item
 }
 
 /// Resolves a NodeRef to a concrete NodeId.
@@ -2198,7 +2474,15 @@ enum RecipeOp {
 enum ResolvedEndpoint {
     Keep,
     Disconnect,
-    Connect { node_id: NodeId, index: usize },
+    Connect {
+        node_id: NodeId,
+        index: usize,
+    },
+    /// Connect to a router, appending a new port.
+    ConnectRouter {
+        router_id: RouterId,
+        port: RouterPort,
+    },
 }
 
 /// A fully-validated reconnection ready to apply.
@@ -2822,15 +3106,16 @@ mod tests {
     }
 
     #[test]
-    fn connect_dangling_sink_to_router() {
+    fn router_creation_wires_dangling_belt_endpoints() {
         let mut segment = empty_segment();
 
-        // Create a storage with a dangling belt (no sink), then connect to a router
-        let (belt_id, router_id) = {
+        // Create a storage with dangling belts + a router that references them.
+        // The wiring step should connect the dangling ends to the router.
+        let (belt_id, belt2_id, router_id) = {
             let mut mutation = segment.begin_mutation();
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
-            // Belt from storage, dangling at front
+            // Belt from storage, dangling at front → will be wired as router input
             let belt = mutation.add_dangling_belt(DanglingBeltSpec {
                 from: BeltEndpointRef::Connected {
                     node: NodeRef::PendingStorage(storage),
@@ -2841,7 +3126,7 @@ mod tests {
                 belt_speed: 100,
             });
 
-            // Need a second belt from router to make it valid
+            // Fully dangling belt → source will be wired as router output
             let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Dangling,
@@ -2856,26 +3141,44 @@ mod tests {
                 rr_outputs: vec![],
             });
             let result = mutation.commit().unwrap();
-            (result.belt(belt).unwrap(), result.router(router).unwrap())
+            (
+                result.belt(belt).unwrap(),
+                result.belt(belt2).unwrap(),
+                result.router(router).unwrap(),
+            )
         };
 
-        // Verify belt front is dangling
+        // Belt 1: source → storage, sink → router (wired as priority input)
         let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
-        assert!(!edge.has_sink());
-
-        // Connect front to router
-        {
-            let mut mutation = segment.begin_mutation();
-            mutation.connect_dangling_end(belt_id, BeltEnd::Front, router_id.into(), 0);
-            mutation.commit().unwrap();
-        }
-
-        // Verify connected with router input buffer
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(edge.to.as_ref().unwrap().node, GraphNode::Router(router_id));
-        // Router endpoints get stack buffers (not item buffers)
+        assert_eq!(
+            edge.to.as_ref().unwrap().kind,
+            GraphConnectionKind::RouterPriorityInput,
+        );
         assert!(matches!(edge.to_buffer, Some(BufferRef::Buffer(_))));
+
+        // Belt 2: source → router (wired as priority output), sink → dangling
+        let edge2 = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt2_id).unwrap()];
+        assert!(edge2.has_source());
+        assert!(!edge2.has_sink());
+        assert_eq!(
+            edge2.from.as_ref().unwrap().node,
+            GraphNode::Router(router_id),
+        );
+        assert_eq!(
+            edge2.from.as_ref().unwrap().kind,
+            GraphConnectionKind::RouterPriorityOutput,
+        );
+        assert!(matches!(edge2.from_buffer, Some(BufferRef::Buffer(_))));
+
+        // Verify router info reflects the wired ports
+        let info = segment.router_info(router_id).unwrap();
+        assert_eq!(info.num_priority_inputs, 1);
+        assert_eq!(info.num_priority_outputs, 1);
+        assert_eq!(info.num_rr_inputs, 0);
+        assert_eq!(info.num_rr_outputs, 0);
     }
 
     #[test]

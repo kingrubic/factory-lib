@@ -125,7 +125,7 @@ use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{RouterId, TICK_NEVER, Ticks};
 
 // =============================================================================
-// Router Port Kind
+// Router Port Types
 // =============================================================================
 
 /// Distinguishes priority from round-robin router ports.
@@ -138,6 +138,66 @@ pub enum RouterPortKind {
     Priority,
     /// Round-robin port (processed/filled after priority, round-robin).
     RoundRobin,
+}
+
+/// Router port type combining direction (input/output) with kind (priority/round-robin).
+///
+/// Used by the mutation API and builders to specify which port a belt connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouterPort {
+    /// Priority input (processed first, in order).
+    PriorityInput,
+    /// Round-robin input.
+    RrInput,
+    /// Priority output (filled first, in order).
+    PriorityOutput,
+    /// Round-robin output.
+    RrOutput,
+}
+
+impl RouterPort {
+    /// Returns true if this is an input port.
+    pub fn is_input(self) -> bool {
+        matches!(self, RouterPort::PriorityInput | RouterPort::RrInput)
+    }
+
+    /// Returns true if this is an output port.
+    pub fn is_output(self) -> bool {
+        !self.is_input()
+    }
+}
+
+// =============================================================================
+// Router Info (for queries)
+// =============================================================================
+
+/// Information about a router's connection topology.
+///
+/// Returned by query APIs at the `RouterArrays`, `Segment`, `World`, and
+/// `ClientSubsystem` levels. Provides enough information for UI display
+/// of router state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RouterInfo {
+    /// Number of priority input connections.
+    pub num_priority_inputs: usize,
+    /// Number of round-robin input connections.
+    pub num_rr_inputs: usize,
+    /// Number of priority output connections.
+    pub num_priority_outputs: usize,
+    /// Number of round-robin output connections.
+    pub num_rr_outputs: usize,
+}
+
+impl RouterInfo {
+    /// Total number of input connections (priority + round-robin).
+    pub fn num_inputs(&self) -> usize {
+        self.num_priority_inputs + self.num_rr_inputs
+    }
+
+    /// Total number of output connections (priority + round-robin).
+    pub fn num_outputs(&self) -> usize {
+        self.num_priority_outputs + self.num_rr_outputs
+    }
 }
 
 // =============================================================================
@@ -308,11 +368,10 @@ impl RouterArrays {
     pub fn set_port_connection(
         &mut self,
         router_id: RouterId,
-        port: crate::utils::builders::RouterPort,
+        port: RouterPort,
         port_index: usize,
         buffer_id: ConnectionBufferId,
     ) {
-        use crate::utils::builders::RouterPort;
         let idx = router_id.idx();
         match port {
             RouterPort::PriorityInput => {
@@ -395,10 +454,9 @@ impl RouterArrays {
     pub fn connection_id_for_port(
         &self,
         id: RouterId,
-        port: crate::utils::builders::RouterPort,
+        port: RouterPort,
         port_index: usize,
     ) -> Option<ConnectionBufferId> {
-        use crate::utils::builders::RouterPort;
         let idx = id.idx();
         match port {
             RouterPort::PriorityInput => self
@@ -513,6 +571,38 @@ impl RouterArrays {
             .chain(self.rr_output_connections(id).iter().copied())
     }
 
+    /// Returns connection topology info for a router.
+    ///
+    /// Returns `None` if the router ID is invalid or has been removed.
+    pub fn router_info(&self, id: RouterId) -> Option<RouterInfo> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        let idx = id.idx();
+        Some(RouterInfo {
+            num_priority_inputs: self
+                .priority_input_connections
+                .get(idx)
+                .map(|v| v.len())
+                .unwrap_or(0),
+            num_rr_inputs: self
+                .rr_input_connections
+                .get(idx)
+                .map(|v| v.len())
+                .unwrap_or(0),
+            num_priority_outputs: self
+                .priority_output_connections
+                .get(idx)
+                .map(|v| v.len())
+                .unwrap_or(0),
+            num_rr_outputs: self
+                .rr_output_connections
+                .get(idx)
+                .map(|v| v.len())
+                .unwrap_or(0),
+        })
+    }
+
     /// Returns the current round-robin indices (input, output).
     pub fn rr_indices(&self, id: RouterId) -> (usize, usize) {
         let input = self.input_rr_indices.get(id.idx()).copied().unwrap_or(0);
@@ -528,6 +618,78 @@ impl RouterArrays {
         if let Some(slot) = self.output_rr_indices.get_mut(id.idx()) {
             *slot = output;
         }
+    }
+
+    // === Port Modification ===
+
+    /// Appends a new port to a router. Returns the port index of the new slot.
+    ///
+    /// The caller is responsible for allocating the `ConnectionBufferId` from the
+    /// connection buffer pool before calling this method.
+    ///
+    /// # Panics
+    /// Panics if `id` is not a valid router.
+    pub fn append_port(
+        &mut self,
+        id: RouterId,
+        port: RouterPort,
+        buffer_id: ConnectionBufferId,
+    ) -> usize {
+        assert!(self.is_valid(id), "append_port: invalid router ID {id:?}");
+        let idx = id.idx();
+        let connections = match port {
+            RouterPort::PriorityInput => &mut self.priority_input_connections[idx],
+            RouterPort::RrInput => &mut self.rr_input_connections[idx],
+            RouterPort::PriorityOutput => &mut self.priority_output_connections[idx],
+            RouterPort::RrOutput => &mut self.rr_output_connections[idx],
+        };
+        let port_index = connections.len();
+        connections.push(buffer_id);
+        port_index
+    }
+
+    /// Removes a port from a router at the given index.
+    ///
+    /// Returns the `ConnectionBufferId` that was at that slot for cleanup by the caller.
+    /// Shifts subsequent ports down to maintain dense packing.
+    /// Resets the round-robin index for the affected port type to 0 to avoid
+    /// out-of-bounds indexing.
+    ///
+    /// Returns `None` if the router or port index is invalid.
+    pub fn remove_port(
+        &mut self,
+        id: RouterId,
+        port: RouterPort,
+        port_index: usize,
+    ) -> Option<ConnectionBufferId> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        let idx = id.idx();
+        let (connections, rr_index) = match port {
+            RouterPort::PriorityInput => (
+                &mut self.priority_input_connections[idx],
+                None, // Priority ports don't use RR index
+            ),
+            RouterPort::RrInput => (
+                &mut self.rr_input_connections[idx],
+                Some(&mut self.input_rr_indices[idx]),
+            ),
+            RouterPort::PriorityOutput => (&mut self.priority_output_connections[idx], None),
+            RouterPort::RrOutput => (
+                &mut self.rr_output_connections[idx],
+                Some(&mut self.output_rr_indices[idx]),
+            ),
+        };
+        if port_index >= connections.len() {
+            return None;
+        }
+        let buffer_id = connections.remove(port_index);
+        // Reset RR index to avoid out-of-bounds after shrink
+        if let Some(rr) = rr_index {
+            *rr = 0;
+        }
+        Some(buffer_id)
     }
 
     // === Buffer-based Execution Helpers ===
@@ -1221,5 +1383,147 @@ impl<'a> Router<'a> {
         }
 
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logistics::buffer::ConnectionBufferId;
+
+    fn buf(idx: u32) -> ConnectionBufferId {
+        ConnectionBufferId::new(idx, 0)
+    }
+
+    // =========================================================================
+    // RouterInfo Tests
+    // =========================================================================
+
+    #[test]
+    fn router_info_returns_correct_counts() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only(2, 1, 3, 0);
+        arrays.set_port_connection(id, RouterPort::PriorityInput, 0, buf(10));
+        arrays.set_port_connection(id, RouterPort::PriorityInput, 1, buf(11));
+        arrays.set_port_connection(id, RouterPort::RrInput, 0, buf(12));
+        arrays.set_port_connection(id, RouterPort::PriorityOutput, 0, buf(20));
+        arrays.set_port_connection(id, RouterPort::PriorityOutput, 1, buf(21));
+        arrays.set_port_connection(id, RouterPort::PriorityOutput, 2, buf(22));
+
+        let info = arrays.router_info(id).unwrap();
+        assert_eq!(info.num_priority_inputs, 2);
+        assert_eq!(info.num_rr_inputs, 1);
+        assert_eq!(info.num_priority_outputs, 3);
+        assert_eq!(info.num_rr_outputs, 0);
+        assert_eq!(info.num_inputs(), 3);
+        assert_eq!(info.num_outputs(), 3);
+    }
+
+    #[test]
+    fn router_info_returns_none_for_invalid_id() {
+        let arrays = RouterArrays::new();
+        let invalid = RouterId::new(99, 0);
+        assert!(arrays.router_info(invalid).is_none());
+    }
+
+    #[test]
+    fn router_info_returns_none_for_removed_router() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only(1, 0, 1, 0);
+        arrays.remove(id);
+        assert!(arrays.router_info(id).is_none());
+    }
+
+    // =========================================================================
+    // append_port Tests
+    // =========================================================================
+
+    #[test]
+    fn append_port_grows_port_list() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only(0, 0, 0, 0);
+
+        let idx0 = arrays.append_port(id, RouterPort::PriorityInput, buf(10));
+        assert_eq!(idx0, 0);
+
+        let idx1 = arrays.append_port(id, RouterPort::PriorityInput, buf(11));
+        assert_eq!(idx1, 1);
+
+        let info = arrays.router_info(id).unwrap();
+        assert_eq!(info.num_priority_inputs, 2);
+        assert_eq!(info.num_rr_inputs, 0);
+    }
+
+    #[test]
+    fn append_port_handles_multiple_port_types() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only(0, 0, 0, 0);
+
+        arrays.append_port(id, RouterPort::PriorityInput, buf(1));
+        arrays.append_port(id, RouterPort::RrInput, buf(2));
+        arrays.append_port(id, RouterPort::PriorityOutput, buf(3));
+        arrays.append_port(id, RouterPort::RrOutput, buf(4));
+
+        let info = arrays.router_info(id).unwrap();
+        assert_eq!(info.num_priority_inputs, 1);
+        assert_eq!(info.num_rr_inputs, 1);
+        assert_eq!(info.num_priority_outputs, 1);
+        assert_eq!(info.num_rr_outputs, 1);
+    }
+
+    // =========================================================================
+    // remove_port Tests
+    // =========================================================================
+
+    #[test]
+    fn remove_port_shrinks_list_and_returns_buffer() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only(0, 0, 0, 0);
+
+        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
+        arrays.append_port(id, RouterPort::PriorityInput, buf(11));
+        arrays.append_port(id, RouterPort::PriorityInput, buf(12));
+
+        // Remove the middle port
+        let removed = arrays.remove_port(id, RouterPort::PriorityInput, 1);
+        assert_eq!(removed, Some(buf(11)));
+
+        let info = arrays.router_info(id).unwrap();
+        assert_eq!(info.num_priority_inputs, 2);
+    }
+
+    #[test]
+    fn remove_port_returns_none_for_invalid_router() {
+        let mut arrays = RouterArrays::new();
+        let invalid = RouterId::new(99, 0);
+        let result = arrays.remove_port(invalid, RouterPort::PriorityInput, 0);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn remove_port_returns_none_for_out_of_bounds_index() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only(0, 0, 0, 0);
+        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
+
+        let result = arrays.remove_port(id, RouterPort::PriorityInput, 5);
+        assert_eq!(result, None);
+    }
+
+    // =========================================================================
+    // RouterPort Tests
+    // =========================================================================
+
+    #[test]
+    fn router_port_is_input_output() {
+        assert!(RouterPort::PriorityInput.is_input());
+        assert!(RouterPort::RrInput.is_input());
+        assert!(!RouterPort::PriorityOutput.is_input());
+        assert!(!RouterPort::RrOutput.is_input());
+
+        assert!(!RouterPort::PriorityInput.is_output());
+        assert!(!RouterPort::RrInput.is_output());
+        assert!(RouterPort::PriorityOutput.is_output());
+        assert!(RouterPort::RrOutput.is_output());
     }
 }

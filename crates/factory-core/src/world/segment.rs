@@ -6,7 +6,7 @@ use crate::execution::{
 };
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, Storage};
+use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, RouterInfo, Storage};
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
@@ -430,6 +430,13 @@ impl Segment {
     /// Returns the number of alive (non-tombstoned) routers.
     pub fn router_count(&self) -> usize {
         self.router_arrays.alive_count()
+    }
+
+    /// Returns connection topology info for a router.
+    ///
+    /// Returns `None` if the router ID is invalid.
+    pub fn router_info(&self, router_id: RouterId) -> Option<RouterInfo> {
+        self.router_arrays.router_info(router_id)
     }
 
     /// Returns an iterator over alive (non-tombstoned) belt IDs and references.

@@ -1050,6 +1050,17 @@ impl ConnectionBuffer {
         }
     }
 
+    /// Takes the stack from a stack buffer (InputStack or OutputStack).
+    ///
+    /// Returns `None` if the buffer is empty or is not a stack buffer variant.
+    pub fn take_stack(&mut self) -> Option<Stack> {
+        match self {
+            Self::InputStack(b) => b.take(),
+            Self::OutputStack(b) => b.take(),
+            _ => None,
+        }
+    }
+
     /// Returns the inner input stack buffer if this is the InputStack variant.
     pub fn as_input_stack(&self) -> Option<&InputStackBuffer> {
         match self {

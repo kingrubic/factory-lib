@@ -88,6 +88,7 @@ pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
 // Re-export types from factory-core for convenience
+pub use factory_core::logistics::RouterInfo;
 pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::segment::EntitiesToSync;
 
@@ -98,7 +99,7 @@ use factory_core::power::PowerNetwork;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
-use factory_types::{FactoryId, PowerNetworkId, SegmentId, Ticks};
+use factory_types::{FactoryId, PowerNetworkId, RouterRef, SegmentId, Ticks};
 use tracing::info;
 
 /// Current state of the client subsystem.
@@ -285,6 +286,16 @@ impl ClientSubsystem {
     /// Returns an Arc to a local segment for locking.
     pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
         self.world.segment(id)
+    }
+
+    // === Entity Query Methods ===
+
+    /// Returns connection topology info for a router.
+    ///
+    /// Delegates to `World::router_info`. No caching needed — router topology
+    /// changes infrequently and the query is cheap.
+    pub fn router_info(&self, router: RouterRef) -> Option<RouterInfo> {
+        self.world.router_info(router)
     }
 
     // === Render Cache Access ===
