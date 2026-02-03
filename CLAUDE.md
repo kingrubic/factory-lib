@@ -322,7 +322,7 @@ world.mutate_segment(segment_id, |mutation| {
 
 // Connect an existing dangling belt to an existing router at runtime
 let mut mutation = segment.begin_mutation();
-mutation.connect_belt_to_router(belt_id, BeltEnd::Front, router_id, RouterPort::RrInput);
+mutation.connect_belt_to_router(belt_id, BeltEnd::Front, router_id, RouterPortKind::RoundRobin);
 let result = mutation.commit().unwrap();
 
 // Disconnect reports any items lost from the connection buffer
@@ -420,7 +420,7 @@ The logistics module models conveyor belt systems:
 - **`Belt`**: FIFO conveyor belt that tracks items with gaps between them. Items can merge when adjacent identical stacks collide. Uses `BeltItem` internally to track `next_item_dist` and `group_size` for efficient batch operations. Belts stall items at the front when there's no output endpoint.
 - **`ConnectionBufferArrays`**: Unified SoA storage for all connection buffers between belts and other components. Contains `InputItemBuffer`/`OutputItemBuffer` (for factories/stations) and `InputStackBuffer`/`OutputStackBuffer` (single-stack for routers).
 - **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
-- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Provides `router_info()` for querying connection topology (`RouterInfo`), and `append_port()`/`remove_port()` for runtime modification. `RouterPort` enum distinguishes priority vs round-robin and input vs output.
+- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Provides `router_info()` for querying connection topology (`RouterInfo`), and `append_port()`/`remove_port()` for runtime modification. `RouterPortKind` enum distinguishes priority vs round-robin; `PortDirection` distinguishes input vs output.
 - **`Storage`**: Item storage containers with configurable capacity and stack limits
 
 ### Production System
@@ -633,7 +633,7 @@ Use for refactoring tasks that need to understand code structure across multiple
 | Set buffer filters | factory-core | `world.set_buffer_filters(segment, ids, filters)` |
 | Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
 | Add router at runtime | factory-core | `segment.begin_mutation()` → `add_router(RouterSpec)` |
-| Connect belt to router | factory-core | `mutation.connect_belt_to_router(belt, end, router, port)` |
+| Connect belt to router | factory-core | `mutation.connect_belt_to_router(belt, end, router, kind)` |
 | Disconnect belt end | factory-core | `mutation.disconnect_belt_end(belt, end)` |
 | Query router topology | both | `world.router_info(RouterRef)` / `segment.router_info(RouterId)` |
 | Render belt items | factory-client | `services.belt_cache_mut(seg)` |

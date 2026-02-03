@@ -80,15 +80,16 @@
 //!
 //! ## Router Chain (Manifold)
 //! ```
-//! use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPort, SegmentBuilder};
+//! use factory_core::utils::builders::{EdgeSpec, Endpoint, SegmentBuilder};
+//! use factory_core::logistics::RouterPortKind;
 //!
 //! // Chain routers: Storage -> R0 -> R1 -> Storage
 //! let segment = SegmentBuilder::new()
 //!     .storage_with_items(1, 100)  // Storage 0: source
 //!     .storage(1000)               // Storage 1: output
-//!     .edge(EdgeSpec::to_router(Endpoint::storage(0), 0, RouterPort::PriorityInput))
-//!     .edge(EdgeSpec::router_to_router(0, RouterPort::PriorityOutput, 1, RouterPort::PriorityInput))
-//!     .edge(EdgeSpec::from_router(1, RouterPort::PriorityOutput, Endpoint::storage(1)))
+//!     .edge(EdgeSpec::to_router(Endpoint::storage(0), 0, RouterPortKind::Priority))
+//!     .edge(EdgeSpec::router_to_router(0, RouterPortKind::Priority, 1, RouterPortKind::Priority))
+//!     .edge(EdgeSpec::from_router(1, RouterPortKind::Priority, Endpoint::storage(1)))
 //!     .build();
 //! ```
 //!
@@ -130,8 +131,8 @@ use factory_types::{RouterId, TICK_NEVER, Ticks};
 
 /// Distinguishes priority from round-robin router ports.
 ///
-/// Used to identify which type of connection to access when getting
-/// buffer references from routers.
+/// Used at API boundaries where direction (input/output) is inferred from context,
+/// such as `NodeRef::ExistingRouter` and `connect_belt_to_router`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RouterPortKind {
     /// Priority port (processed/filled first, in order).
@@ -140,30 +141,57 @@ pub enum RouterPortKind {
     RoundRobin,
 }
 
-/// Router port type combining direction (input/output) with kind (priority/round-robin).
-///
-/// Used by the mutation API and builders to specify which port a belt connects to.
+/// Direction of a router port: whether items flow into or out of the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RouterPort {
-    /// Priority input (processed first, in order).
-    PriorityInput,
-    /// Round-robin input.
-    RrInput,
-    /// Priority output (filled first, in order).
-    PriorityOutput,
-    /// Round-robin output.
-    RrOutput,
+pub enum PortDirection {
+    /// Items flow into the router through this port.
+    Input,
+    /// Items flow out of the router through this port.
+    Output,
+}
+
+/// Router port combining kind (priority/round-robin) with direction (input/output).
+///
+/// Used internally by `RouterArrays` and the graph layer to identify specific port
+/// lists. Public APIs that know direction from context use `RouterPortKind` instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RouterPort {
+    pub kind: RouterPortKind,
+    pub direction: PortDirection,
 }
 
 impl RouterPort {
+    pub const PRIORITY_INPUT: Self = Self {
+        kind: RouterPortKind::Priority,
+        direction: PortDirection::Input,
+    };
+    pub const PRIORITY_OUTPUT: Self = Self {
+        kind: RouterPortKind::Priority,
+        direction: PortDirection::Output,
+    };
+    pub const RR_INPUT: Self = Self {
+        kind: RouterPortKind::RoundRobin,
+        direction: PortDirection::Input,
+    };
+    pub const RR_OUTPUT: Self = Self {
+        kind: RouterPortKind::RoundRobin,
+        direction: PortDirection::Output,
+    };
+
+    /// Creates a `RouterPort` from a kind and direction.
+    pub fn new(kind: RouterPortKind, direction: PortDirection) -> Self {
+        Self { kind, direction }
+    }
+
     /// Returns true if this is an input port.
     pub fn is_input(self) -> bool {
-        matches!(self, RouterPort::PriorityInput | RouterPort::RrInput)
+        self.direction == PortDirection::Input
     }
 
     /// Returns true if this is an output port.
+    #[cfg(test)]
     pub fn is_output(self) -> bool {
-        !self.is_input()
+        self.direction == PortDirection::Output
     }
 }
 
@@ -365,7 +393,7 @@ impl RouterArrays {
     /// Sets the connection buffer ID for a specific router port.
     ///
     /// This is called by SegmentBuilder after allocating router buffers from the pool.
-    pub fn set_port_connection(
+    pub(crate) fn set_port_connection(
         &mut self,
         router_id: RouterId,
         port: RouterPort,
@@ -373,43 +401,21 @@ impl RouterArrays {
         buffer_id: ConnectionBufferId,
     ) {
         let idx = router_id.idx();
-        match port {
-            RouterPort::PriorityInput => {
-                if let Some(slot) = self
-                    .priority_input_connections
-                    .get_mut(idx)
-                    .and_then(|conns| conns.get_mut(port_index))
-                {
-                    *slot = buffer_id;
-                }
+        let connections = match (port.kind, port.direction) {
+            (RouterPortKind::Priority, PortDirection::Input) => {
+                &mut self.priority_input_connections
             }
-            RouterPort::RrInput => {
-                if let Some(slot) = self
-                    .rr_input_connections
-                    .get_mut(idx)
-                    .and_then(|conns| conns.get_mut(port_index))
-                {
-                    *slot = buffer_id;
-                }
+            (RouterPortKind::RoundRobin, PortDirection::Input) => &mut self.rr_input_connections,
+            (RouterPortKind::Priority, PortDirection::Output) => {
+                &mut self.priority_output_connections
             }
-            RouterPort::PriorityOutput => {
-                if let Some(slot) = self
-                    .priority_output_connections
-                    .get_mut(idx)
-                    .and_then(|conns| conns.get_mut(port_index))
-                {
-                    *slot = buffer_id;
-                }
-            }
-            RouterPort::RrOutput => {
-                if let Some(slot) = self
-                    .rr_output_connections
-                    .get_mut(idx)
-                    .and_then(|conns| conns.get_mut(port_index))
-                {
-                    *slot = buffer_id;
-                }
-            }
+            (RouterPortKind::RoundRobin, PortDirection::Output) => &mut self.rr_output_connections,
+        };
+        if let Some(slot) = connections
+            .get_mut(idx)
+            .and_then(|conns| conns.get_mut(port_index))
+        {
+            *slot = buffer_id;
         }
     }
 
@@ -446,36 +452,6 @@ impl RouterArrays {
         self.output_rr_indices.push(output_rr_index);
 
         id
-    }
-
-    /// Returns the connection ID for a specific router port.
-    ///
-    /// This is used when building GraphEdges to connect belts to router buffers.
-    pub fn connection_id_for_port(
-        &self,
-        id: RouterId,
-        port: RouterPort,
-        port_index: usize,
-    ) -> Option<ConnectionBufferId> {
-        let idx = id.idx();
-        match port {
-            RouterPort::PriorityInput => self
-                .priority_input_connections
-                .get(idx)?
-                .get(port_index)
-                .copied(),
-            RouterPort::RrInput => self.rr_input_connections.get(idx)?.get(port_index).copied(),
-            RouterPort::PriorityOutput => self
-                .priority_output_connections
-                .get(idx)?
-                .get(port_index)
-                .copied(),
-            RouterPort::RrOutput => self
-                .rr_output_connections
-                .get(idx)?
-                .get(port_index)
-                .copied(),
-        }
     }
 
     // === Tombstone Methods ===
@@ -620,6 +596,28 @@ impl RouterArrays {
         }
     }
 
+    /// Returns a mutable reference to the connection list for a given port.
+    fn port_connections_mut(
+        &mut self,
+        idx: usize,
+        port: RouterPort,
+    ) -> &mut Vec<ConnectionBufferId> {
+        match (port.kind, port.direction) {
+            (RouterPortKind::Priority, PortDirection::Input) => {
+                &mut self.priority_input_connections[idx]
+            }
+            (RouterPortKind::RoundRobin, PortDirection::Input) => {
+                &mut self.rr_input_connections[idx]
+            }
+            (RouterPortKind::Priority, PortDirection::Output) => {
+                &mut self.priority_output_connections[idx]
+            }
+            (RouterPortKind::RoundRobin, PortDirection::Output) => {
+                &mut self.rr_output_connections[idx]
+            }
+        }
+    }
+
     // === Port Modification ===
 
     /// Appends a new port to a router. Returns the port index of the new slot.
@@ -637,12 +635,7 @@ impl RouterArrays {
     ) -> usize {
         assert!(self.is_valid(id), "append_port: invalid router ID {id:?}");
         let idx = id.idx();
-        let connections = match port {
-            RouterPort::PriorityInput => &mut self.priority_input_connections[idx],
-            RouterPort::RrInput => &mut self.rr_input_connections[idx],
-            RouterPort::PriorityOutput => &mut self.priority_output_connections[idx],
-            RouterPort::RrOutput => &mut self.rr_output_connections[idx],
-        };
+        let connections = self.port_connections_mut(idx, port);
         let port_index = connections.len();
         connections.push(buffer_id);
         port_index
@@ -666,14 +659,9 @@ impl RouterArrays {
     ) -> usize {
         assert!(self.is_valid(id), "insert_port: invalid router ID {id:?}");
         let idx = id.idx();
-        let connections = match port {
-            RouterPort::PriorityInput => &mut self.priority_input_connections[idx],
-            RouterPort::RrInput => &mut self.rr_input_connections[idx],
-            RouterPort::PriorityOutput => &mut self.priority_output_connections[idx],
-            RouterPort::RrOutput => &mut self.rr_output_connections[idx],
-        };
-        match port {
-            RouterPort::PriorityInput | RouterPort::PriorityOutput => {
+        let connections = self.port_connections_mut(idx, port);
+        match port.kind {
+            RouterPortKind::Priority => {
                 assert!(
                     position <= connections.len(),
                     "insert_port: position {position} out of bounds for len {}",
@@ -682,7 +670,7 @@ impl RouterArrays {
                 connections.insert(position, buffer_id);
                 position
             }
-            RouterPort::RrInput | RouterPort::RrOutput => {
+            RouterPortKind::RoundRobin => {
                 let actual = connections.len();
                 connections.push(buffer_id);
                 actual
@@ -707,22 +695,15 @@ impl RouterArrays {
             return None;
         }
         let idx = id.idx();
-        let (connections, rr_index) = match port {
-            RouterPort::PriorityInput => (&mut self.priority_input_connections[idx], None),
-            RouterPort::RrInput => (
-                &mut self.rr_input_connections[idx],
-                Some(&mut self.input_rr_indices[idx]),
-            ),
-            RouterPort::PriorityOutput => (&mut self.priority_output_connections[idx], None),
-            RouterPort::RrOutput => (
-                &mut self.rr_output_connections[idx],
-                Some(&mut self.output_rr_indices[idx]),
-            ),
-        };
+        let connections = self.port_connections_mut(idx, port);
         let pos = connections.iter().position(|&id| id == buffer_id)?;
         let removed = connections.remove(pos);
-        if let Some(rr) = rr_index {
-            *rr = 0;
+        if port.kind == RouterPortKind::RoundRobin {
+            let rr_index = match port.direction {
+                PortDirection::Input => &mut self.input_rr_indices[idx],
+                PortDirection::Output => &mut self.output_rr_indices[idx],
+            };
+            *rr_index = 0;
         }
         Some(removed)
     }
@@ -1438,12 +1419,12 @@ mod tests {
     fn router_info_returns_correct_counts() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(2, 1, 3, 0);
-        arrays.set_port_connection(id, RouterPort::PriorityInput, 0, buf(10));
-        arrays.set_port_connection(id, RouterPort::PriorityInput, 1, buf(11));
-        arrays.set_port_connection(id, RouterPort::RrInput, 0, buf(12));
-        arrays.set_port_connection(id, RouterPort::PriorityOutput, 0, buf(20));
-        arrays.set_port_connection(id, RouterPort::PriorityOutput, 1, buf(21));
-        arrays.set_port_connection(id, RouterPort::PriorityOutput, 2, buf(22));
+        arrays.set_port_connection(id, RouterPort::PRIORITY_INPUT, 0, buf(10));
+        arrays.set_port_connection(id, RouterPort::PRIORITY_INPUT, 1, buf(11));
+        arrays.set_port_connection(id, RouterPort::RR_INPUT, 0, buf(12));
+        arrays.set_port_connection(id, RouterPort::PRIORITY_OUTPUT, 0, buf(20));
+        arrays.set_port_connection(id, RouterPort::PRIORITY_OUTPUT, 1, buf(21));
+        arrays.set_port_connection(id, RouterPort::PRIORITY_OUTPUT, 2, buf(22));
 
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 2);
@@ -1478,10 +1459,10 @@ mod tests {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
 
-        let idx0 = arrays.append_port(id, RouterPort::PriorityInput, buf(10));
+        let idx0 = arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
         assert_eq!(idx0, 0);
 
-        let idx1 = arrays.append_port(id, RouterPort::PriorityInput, buf(11));
+        let idx1 = arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(11));
         assert_eq!(idx1, 1);
 
         let info = arrays.router_info(id).unwrap();
@@ -1494,10 +1475,10 @@ mod tests {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
 
-        arrays.append_port(id, RouterPort::PriorityInput, buf(1));
-        arrays.append_port(id, RouterPort::RrInput, buf(2));
-        arrays.append_port(id, RouterPort::PriorityOutput, buf(3));
-        arrays.append_port(id, RouterPort::RrOutput, buf(4));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(1));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(2));
+        arrays.append_port(id, RouterPort::PRIORITY_OUTPUT, buf(3));
+        arrays.append_port(id, RouterPort::RR_OUTPUT, buf(4));
 
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 1);
@@ -1514,10 +1495,10 @@ mod tests {
     fn insert_port_priority_at_beginning() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
-        arrays.append_port(id, RouterPort::PriorityInput, buf(20));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(20));
 
-        let idx = arrays.insert_port(id, RouterPort::PriorityInput, 0, buf(5));
+        let idx = arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 0, buf(5));
         assert_eq!(idx, 0);
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 3);
@@ -1527,10 +1508,10 @@ mod tests {
     fn insert_port_priority_in_middle() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
-        arrays.append_port(id, RouterPort::PriorityInput, buf(30));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(30));
 
-        let idx = arrays.insert_port(id, RouterPort::PriorityInput, 1, buf(20));
+        let idx = arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 1, buf(20));
         assert_eq!(idx, 1);
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 3);
@@ -1540,9 +1521,9 @@ mod tests {
     fn insert_port_priority_at_end() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
 
-        let idx = arrays.insert_port(id, RouterPort::PriorityInput, 1, buf(20));
+        let idx = arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 1, buf(20));
         assert_eq!(idx, 1);
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 2);
@@ -1552,10 +1533,10 @@ mod tests {
     fn insert_port_rr_ignores_position() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::RrInput, buf(10));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
 
         // Position 0 is ignored for RR — always appends
-        let idx = arrays.insert_port(id, RouterPort::RrInput, 0, buf(20));
+        let idx = arrays.insert_port(id, RouterPort::RR_INPUT, 0, buf(20));
         assert_eq!(idx, 1);
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_rr_inputs, 2);
@@ -1566,7 +1547,7 @@ mod tests {
     fn insert_port_priority_out_of_bounds_panics() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.insert_port(id, RouterPort::PriorityInput, 5, buf(10));
+        arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 5, buf(10));
     }
 
     // =========================================================================
@@ -1577,11 +1558,11 @@ mod tests {
     fn remove_port_by_buffer_finds_and_removes() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
-        arrays.append_port(id, RouterPort::PriorityInput, buf(20));
-        arrays.append_port(id, RouterPort::PriorityInput, buf(30));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(20));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(30));
 
-        let removed = arrays.remove_port_by_buffer(id, RouterPort::PriorityInput, buf(20));
+        let removed = arrays.remove_port_by_buffer(id, RouterPort::PRIORITY_INPUT, buf(20));
         assert_eq!(removed, Some(buf(20)));
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 2);
@@ -1591,9 +1572,9 @@ mod tests {
     fn remove_port_by_buffer_returns_none_for_missing() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PriorityInput, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
 
-        let removed = arrays.remove_port_by_buffer(id, RouterPort::PriorityInput, buf(99));
+        let removed = arrays.remove_port_by_buffer(id, RouterPort::PRIORITY_INPUT, buf(99));
         assert_eq!(removed, None);
     }
 
@@ -1601,7 +1582,7 @@ mod tests {
     fn remove_port_by_buffer_returns_none_for_invalid_router() {
         let mut arrays = RouterArrays::new();
         let invalid = RouterId::new(99, 0);
-        let removed = arrays.remove_port_by_buffer(invalid, RouterPort::PriorityInput, buf(10));
+        let removed = arrays.remove_port_by_buffer(invalid, RouterPort::PRIORITY_INPUT, buf(10));
         assert_eq!(removed, None);
     }
 
@@ -1609,11 +1590,11 @@ mod tests {
     fn remove_port_by_buffer_resets_rr_index() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::RrInput, buf(10));
-        arrays.append_port(id, RouterPort::RrInput, buf(20));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
         arrays.set_rr_indices(id, 1, 0);
 
-        arrays.remove_port_by_buffer(id, RouterPort::RrInput, buf(10));
+        arrays.remove_port_by_buffer(id, RouterPort::RR_INPUT, buf(10));
         let (input_rr, _) = arrays.rr_indices(id);
         assert_eq!(input_rr, 0);
     }
@@ -1624,14 +1605,22 @@ mod tests {
 
     #[test]
     fn router_port_is_input_output() {
-        assert!(RouterPort::PriorityInput.is_input());
-        assert!(RouterPort::RrInput.is_input());
-        assert!(!RouterPort::PriorityOutput.is_input());
-        assert!(!RouterPort::RrOutput.is_input());
+        assert!(RouterPort::PRIORITY_INPUT.is_input());
+        assert!(RouterPort::RR_INPUT.is_input());
+        assert!(!RouterPort::PRIORITY_OUTPUT.is_input());
+        assert!(!RouterPort::RR_OUTPUT.is_input());
 
-        assert!(!RouterPort::PriorityInput.is_output());
-        assert!(!RouterPort::RrInput.is_output());
-        assert!(RouterPort::PriorityOutput.is_output());
-        assert!(RouterPort::RrOutput.is_output());
+        assert!(!RouterPort::PRIORITY_INPUT.is_output());
+        assert!(!RouterPort::RR_INPUT.is_output());
+        assert!(RouterPort::PRIORITY_OUTPUT.is_output());
+        assert!(RouterPort::RR_OUTPUT.is_output());
+    }
+
+    #[test]
+    fn router_port_new_and_fields() {
+        let port = RouterPort::new(RouterPortKind::Priority, PortDirection::Input);
+        assert_eq!(port, RouterPort::PRIORITY_INPUT);
+        assert_eq!(port.kind, RouterPortKind::Priority);
+        assert_eq!(port.direction, PortDirection::Input);
     }
 }

@@ -23,7 +23,7 @@
 
 use factory_core::logistics::{Belt, Stack, Storage};
 use factory_core::utils::WakeableArrays;
-use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPort, SegmentBuilder};
+use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
 
 // Test item types
@@ -187,52 +187,52 @@ fn test_manifold_split() {
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),
             0,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ))
         .edge(EdgeSpec::from_router(
             0,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(1),
         ))
         .edge(EdgeSpec::router_to_router(
             0,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             1,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ))
         // R1: R0 -> (R2, S2) - RR split
         .edge(EdgeSpec::from_router(
             1,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(2),
         ))
         .edge(EdgeSpec::router_to_router(
             1,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             2,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ))
         // R2: R1 -> (R3, S3) - RR split
         .edge(EdgeSpec::from_router(
             2,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(3),
         ))
         .edge(EdgeSpec::router_to_router(
             2,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             3,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ))
         // R3: R2 -> (S4, S5) - RR split
         .edge(EdgeSpec::from_router(
             3,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(4),
         ))
         .edge(EdgeSpec::from_router(
             3,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(5),
         ))
         .build();
@@ -289,40 +289,40 @@ fn test_manifold_merge() {
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),
             0,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         .edge(EdgeSpec::to_router(
             Endpoint::storage(1),
             0,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         .edge(EdgeSpec::router_to_router(
             0,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             2,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         // R1: S2, S3 -> R2
         .edge(EdgeSpec::to_router(
             Endpoint::storage(2),
             1,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         .edge(EdgeSpec::to_router(
             Endpoint::storage(3),
             1,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         .edge(EdgeSpec::router_to_router(
             1,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             2,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         // R2 -> S4
         .edge(EdgeSpec::from_router(
             2,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             Endpoint::storage(4),
         ))
         .build();

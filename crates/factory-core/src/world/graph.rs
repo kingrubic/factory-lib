@@ -6,7 +6,7 @@
 //! routers as first-class citizens.
 
 use crate::logistics::buffer::BufferRef;
-use crate::logistics::router::RouterPort;
+use crate::logistics::router::{PortDirection, RouterPort, RouterPortKind};
 use factory_types::{
     BeltId, FactoryId, NodeId, RouterId, SegmentLocalStationId, StationSlotId, StorageId,
 };
@@ -135,11 +135,13 @@ impl GraphConnectionKind {
 
 impl From<RouterPort> for GraphConnectionKind {
     fn from(port: RouterPort) -> Self {
-        match port {
-            RouterPort::PriorityInput => GraphConnectionKind::RouterPriorityInput,
-            RouterPort::RrInput => GraphConnectionKind::RouterRrInput,
-            RouterPort::PriorityOutput => GraphConnectionKind::RouterPriorityOutput,
-            RouterPort::RrOutput => GraphConnectionKind::RouterRrOutput,
+        use PortDirection::*;
+        use RouterPortKind::*;
+        match (port.kind, port.direction) {
+            (Priority, Input) => GraphConnectionKind::RouterPriorityInput,
+            (RoundRobin, Input) => GraphConnectionKind::RouterRrInput,
+            (Priority, Output) => GraphConnectionKind::RouterPriorityOutput,
+            (RoundRobin, Output) => GraphConnectionKind::RouterRrOutput,
         }
     }
 }
@@ -148,12 +150,12 @@ impl GraphConnectionKind {
     /// Converts a router connection kind to a `RouterPort`.
     ///
     /// Returns `None` for non-router connection kinds (`Input`/`Output`).
-    pub fn to_router_port(self) -> Option<RouterPort> {
+    pub(crate) fn to_router_port(self) -> Option<RouterPort> {
         match self {
-            GraphConnectionKind::RouterPriorityInput => Some(RouterPort::PriorityInput),
-            GraphConnectionKind::RouterRrInput => Some(RouterPort::RrInput),
-            GraphConnectionKind::RouterPriorityOutput => Some(RouterPort::PriorityOutput),
-            GraphConnectionKind::RouterRrOutput => Some(RouterPort::RrOutput),
+            GraphConnectionKind::RouterPriorityInput => Some(RouterPort::PRIORITY_INPUT),
+            GraphConnectionKind::RouterRrInput => Some(RouterPort::RR_INPUT),
+            GraphConnectionKind::RouterPriorityOutput => Some(RouterPort::PRIORITY_OUTPUT),
+            GraphConnectionKind::RouterRrOutput => Some(RouterPort::RR_OUTPUT),
             _ => None,
         }
     }

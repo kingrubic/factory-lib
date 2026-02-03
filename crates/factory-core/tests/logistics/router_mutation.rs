@@ -4,7 +4,7 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
-use factory_core::logistics::router::{RouterPort, RouterPortKind};
+use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
@@ -171,7 +171,7 @@ fn connect_belt_to_router_updates_info() {
             extra_belt_id,
             BeltEnd::Back,
             router_id,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
         );
         mutation.commit().unwrap();
     }

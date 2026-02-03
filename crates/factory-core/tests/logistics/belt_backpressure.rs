@@ -10,7 +10,7 @@ use factory_core::logistics::Storage;
 use factory_core::production::Recipe;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{
-    EdgeSpec, Endpoint, FactoryBuilder, RouterPort, SegmentBuilder,
+    EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
 use factory_types::{FactoryId, ItemBatch, ItemType, RouterId};
 
@@ -171,23 +171,23 @@ fn test_splitter_priority_with_blocked_outputs() {
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),
             0,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ))
         // Priority output to Storage1
         .edge(EdgeSpec::from_router(
             0,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             Endpoint::storage(1),
         ))
         // RR outputs to Storage2, Storage3
         .edge(EdgeSpec::from_router(
             0,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(2),
         ))
         .edge(EdgeSpec::from_router(
             0,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::storage(3),
         ))
         .build();
@@ -244,23 +244,23 @@ fn test_router_input_priority_with_starvation() {
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),
             0,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ))
         // RR inputs from Storage1, Storage2
         .edge(EdgeSpec::to_router(
             Endpoint::storage(1),
             0,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         .edge(EdgeSpec::to_router(
             Endpoint::storage(2),
             0,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ))
         // Priority output to Storage3
         .edge(EdgeSpec::from_router(
             0,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             Endpoint::storage(3),
         ))
         .build();

@@ -20,9 +20,10 @@ pub use buffer::{
     ConnectionBufferId, InputItemBuffer, InputStackBuffer, OutputBatch, OutputItemBuffer,
     OutputStackBuffer,
 };
+pub(crate) use router::RouterPort;
 pub use router::{
-    Router, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterInfo,
-    RouterPort, RouterPortKind,
+    PortDirection, Router, RouterArrays, RouterBatchClassification, RouterClassificationResult,
+    RouterInfo, RouterPortKind,
 };
 pub use stack::{MultiStack, Stack};
 pub use storage::{ObservedStorageState, Storage, StorageMode};

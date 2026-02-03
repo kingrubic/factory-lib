@@ -19,7 +19,7 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPort};
+use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
 use factory_types::{ItemType, PowerNodeId, SegmentId, Ticks};
@@ -303,7 +303,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(smelter_idx),
             router_ingot_to_plates,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -312,7 +312,7 @@ fn build_segment(
         for input_idx in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_ingot_to_plates,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::factory_port(plate_idx, input_idx),
             ));
         }
@@ -323,7 +323,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(smelter_idx),
             router_ingot_to_rods,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -331,7 +331,7 @@ fn build_segment(
     for &rod_idx in &rod_constructors {
         builder = builder.edge(EdgeSpec::from_router(
             router_ingot_to_rods,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::factory(rod_idx),
         ));
     }
@@ -348,7 +348,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(rod_idx),
             router_rods_to_screws,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -356,7 +356,7 @@ fn build_segment(
     for &screw_idx in &screw_constructors {
         builder = builder.edge(EdgeSpec::from_router(
             router_rods_to_screws,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::factory(screw_idx),
         ));
     }
@@ -366,7 +366,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(rod_idx),
             router_rods_to_mf,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -375,7 +375,7 @@ fn build_segment(
         for input_idx in 3..15 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_rods_to_mf,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::factory_port(mf_idx, input_idx),
             ));
         }
@@ -387,7 +387,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(plate_idx),
             router_plates_to_rip,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -396,7 +396,7 @@ fn build_segment(
         for input_idx in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_plates_to_rip,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::factory_port(rip_idx, input_idx),
             ));
         }
@@ -408,7 +408,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(screw_idx),
             router_screws_to_rip,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -417,7 +417,7 @@ fn build_segment(
         for input_offset in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_screws_to_rip,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::factory_port(rip_idx, 3 + input_offset),
             ));
         }
@@ -429,7 +429,7 @@ fn build_segment(
         builder = builder.edge(EdgeSpec::to_router(
             Endpoint::factory(rip_idx),
             router_rip_to_mf,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         ));
     }
 
@@ -438,7 +438,7 @@ fn build_segment(
         for input_idx in 0..3 {
             builder = builder.edge(EdgeSpec::from_router(
                 router_rip_to_mf,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::factory_port(mf_idx, input_idx),
             ));
         }

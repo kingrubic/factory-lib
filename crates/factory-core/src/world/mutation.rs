@@ -60,7 +60,8 @@
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
 use crate::logistics::{
-    Belt, BufferRef, ConnectionBufferId, MultiStack, RouterPort, RouterPortKind, Stack, Storage,
+    Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
+    Stack, Storage,
 };
 use crate::production::factory::DisplacedStack;
 use crate::production::factory::FactoryBufferConfig;
@@ -231,8 +232,12 @@ pub enum EndpointChange {
     Disconnect,
     /// Connect this endpoint to the specified node at the given port index.
     Connect { node: NodeRef, index: usize },
-    /// Connect this endpoint to a router, appending a new port of the given type.
-    ConnectRouter { router: RouterId, port: RouterPort },
+    /// Connect this endpoint to a router, appending a new port of the given kind.
+    /// Direction (input/output) is derived from which side of the edge this is on.
+    ConnectRouter {
+        router: RouterId,
+        kind: RouterPortKind,
+    },
 }
 
 // =============================================================================
@@ -1036,19 +1041,19 @@ impl<'a> SegmentMutation<'a> {
 
     /// Connects a dangling belt end to an existing router, appending a new port.
     ///
-    /// The belt end must currently be dangling (disconnected). The `port` parameter
-    /// specifies the type of router port to create.
+    /// The belt end must currently be dangling (disconnected). The `kind` parameter
+    /// specifies priority vs round-robin; direction is inferred from `end`:
     ///
-    /// - `BeltEnd::Back` (source end): connects the belt's source to a router output port
-    /// - `BeltEnd::Front` (sink end): connects the belt's sink to a router input port
+    /// - `BeltEnd::Back` (source end): connects to a router output port
+    /// - `BeltEnd::Front` (sink end): connects to a router input port
     pub fn connect_belt_to_router(
         &mut self,
         belt: BeltId,
         end: BeltEnd,
         router: RouterId,
-        port: RouterPort,
+        kind: RouterPortKind,
     ) -> &mut Self {
-        let change = EndpointChange::ConnectRouter { router, port };
+        let change = EndpointChange::ConnectRouter { router, kind };
         let (new_from, new_to) = match end {
             BeltEnd::Back => (change, EndpointChange::Keep),
             BeltEnd::Front => (EndpointChange::Keep, change),
@@ -1481,10 +1486,10 @@ impl<'a> SegmentMutation<'a> {
         // connection kinds from generic Input/Output to router-specific kinds.
         for (router_id, spec) in &router_specs {
             let port_groups: [(RouterPort, &[PendingBeltId]); 4] = [
-                (RouterPort::PriorityInput, &spec.priority_inputs),
-                (RouterPort::RrInput, &spec.rr_inputs),
-                (RouterPort::PriorityOutput, &spec.priority_outputs),
-                (RouterPort::RrOutput, &spec.rr_outputs),
+                (RouterPort::PRIORITY_INPUT, &spec.priority_inputs),
+                (RouterPort::RR_INPUT, &spec.rr_inputs),
+                (RouterPort::PRIORITY_OUTPUT, &spec.priority_outputs),
+                (RouterPort::RR_OUTPUT, &spec.rr_outputs),
             ];
             let graph_node = GraphNode::Router(*router_id);
             for (port, pending_belts) in port_groups {
@@ -2024,7 +2029,7 @@ impl<'a> SegmentMutation<'a> {
                         index: *index,
                     }
                 }
-                EndpointChange::ConnectRouter { router, port } => {
+                EndpointChange::ConnectRouter { router, kind } => {
                     if edge.has_source() {
                         return Err(MutationError::BeltEndNotDangling {
                             belt: belt_id,
@@ -2036,7 +2041,7 @@ impl<'a> SegmentMutation<'a> {
                     }
                     ResolvedEndpoint::ConnectRouter {
                         router_id: *router,
-                        port: *port,
+                        kind: *kind,
                     }
                 }
             };
@@ -2066,7 +2071,7 @@ impl<'a> SegmentMutation<'a> {
                         index: *index,
                     }
                 }
-                EndpointChange::ConnectRouter { router, port } => {
+                EndpointChange::ConnectRouter { router, kind } => {
                     if edge.has_sink() {
                         return Err(MutationError::BeltEndNotDangling {
                             belt: belt_id,
@@ -2078,7 +2083,7 @@ impl<'a> SegmentMutation<'a> {
                     }
                     ResolvedEndpoint::ConnectRouter {
                         router_id: *router,
-                        port: *port,
+                        kind: *kind,
                     }
                 }
             };
@@ -2139,20 +2144,16 @@ impl<'a> SegmentMutation<'a> {
                         .unwrap()
                         .connect_source(GraphEndpoint::new(handle, buffer));
                 }
-                ResolvedEndpoint::ConnectRouter { router_id, port } => {
+                ResolvedEndpoint::ConnectRouter { router_id, kind } => {
+                    // Source side of belt → router output port
+                    let port = RouterPort::new(kind, PortDirection::Output);
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
-                    let buffer_id = if port.is_output() {
-                        // Router output port → belt source: allocate output stack buffer
-                        segment.connection_buffers_mut().allocate_output_stack()
-                    } else {
-                        // Router input port → belt source (unusual but valid)
-                        segment.connection_buffers_mut().allocate_input_stack()
-                    };
-                    let kind = GraphConnectionKind::from(port);
+                    let buffer_id = segment.connection_buffers_mut().allocate_output_stack();
+                    let graph_kind = GraphConnectionKind::from(port);
                     let port_index = segment
                         .router_arrays_mut()
                         .append_port(router_id, port, buffer_id);
-                    let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+                    let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
@@ -2180,20 +2181,16 @@ impl<'a> SegmentMutation<'a> {
                         .unwrap()
                         .connect_sink(GraphEndpoint::new(handle, buffer));
                 }
-                ResolvedEndpoint::ConnectRouter { router_id, port } => {
+                ResolvedEndpoint::ConnectRouter { router_id, kind } => {
+                    // Sink side of belt → router input port
+                    let port = RouterPort::new(kind, PortDirection::Input);
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
-                    let buffer_id = if port.is_input() {
-                        // Router input port → belt sink: allocate input stack buffer
-                        segment.connection_buffers_mut().allocate_input_stack()
-                    } else {
-                        // Router output port → belt sink (unusual but valid)
-                        segment.connection_buffers_mut().allocate_output_stack()
-                    };
-                    let kind = GraphConnectionKind::from(port);
+                    let buffer_id = segment.connection_buffers_mut().allocate_input_stack();
+                    let graph_kind = GraphConnectionKind::from(port);
                     let port_index = segment
                         .router_arrays_mut()
                         .append_port(router_id, port, buffer_id);
-                    let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+                    let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
@@ -2461,12 +2458,12 @@ fn resolve_belt_endpoint(
             return Err(MutationError::RouterNotFound(router_id));
         }
 
-        let port = match (port_kind, is_sink) {
-            (RouterPortKind::Priority, true) => RouterPort::PriorityInput,
-            (RouterPortKind::Priority, false) => RouterPort::PriorityOutput,
-            (RouterPortKind::RoundRobin, true) => RouterPort::RrInput,
-            (RouterPortKind::RoundRobin, false) => RouterPort::RrOutput,
+        let direction = if is_sink {
+            PortDirection::Input
+        } else {
+            PortDirection::Output
         };
+        let port = RouterPort::new(port_kind, direction);
 
         let buffer_id = if is_sink {
             segment.connection_buffers_mut().allocate_input_stack()
@@ -2526,7 +2523,7 @@ enum ResolvedEndpoint {
     /// Connect to a router, appending a new port.
     ConnectRouter {
         router_id: RouterId,
-        port: RouterPort,
+        kind: RouterPortKind,
     },
 }
 

@@ -17,7 +17,9 @@ pub mod soa_lifecycle;
 pub use soa_lifecycle::{GenerationalId, TombstonedArrays, WakeableArrays};
 
 // Re-export builder types
-pub use builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterBuilder, RouterPort, SegmentBuilder};
+pub use builders::{
+    EdgeSpec, Endpoint, FactoryBuilder, RouterBuilder, RouterPortKind, SegmentBuilder,
+};
 
 // Re-export standalone test helpers
 pub use builders::{

@@ -242,8 +242,8 @@ impl FactoryBuilder {
     }
 }
 
-// Re-export RouterPort from its canonical location in the router module.
-pub use crate::logistics::router::RouterPort;
+// Re-export RouterPortKind from its canonical location in the router module.
+pub use crate::logistics::router::RouterPortKind;
 
 // =============================================================================
 // Endpoint - Unified Node Reference for Edges
@@ -252,15 +252,16 @@ pub use crate::logistics::router::RouterPort;
 /// Represents one endpoint of an edge (source or destination).
 ///
 /// Unifies factory, storage, and router connections into a single type.
-/// For routers, the port type (priority/round-robin, input/output) is embedded.
+/// For routers, only the port kind (priority/round-robin) is specified;
+/// direction (input/output) is derived from context (source = output, destination = input).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {
     /// Factory connection: (factory_index, port_index).
     Factory(usize, usize),
     /// Storage connection: (storage_index).
     Storage(usize),
-    /// Router connection: (router_index, port_type).
-    Router(usize, RouterPort),
+    /// Router connection: (router_index, port_kind).
+    Router(usize, RouterPortKind),
 }
 
 impl Endpoint {
@@ -279,34 +280,14 @@ impl Endpoint {
         Self::Storage(idx)
     }
 
-    /// Router priority input.
-    pub fn router_pri_in(idx: usize) -> Self {
-        Self::Router(idx, RouterPort::PriorityInput)
+    /// Router with priority port kind.
+    pub fn router_priority(idx: usize) -> Self {
+        Self::Router(idx, RouterPortKind::Priority)
     }
 
-    /// Router round-robin input.
-    pub fn router_rr_in(idx: usize) -> Self {
-        Self::Router(idx, RouterPort::RrInput)
-    }
-
-    /// Router priority output.
-    pub fn router_pri_out(idx: usize) -> Self {
-        Self::Router(idx, RouterPort::PriorityOutput)
-    }
-
-    /// Router round-robin output.
-    pub fn router_rr_out(idx: usize) -> Self {
-        Self::Router(idx, RouterPort::RrOutput)
-    }
-
-    /// Returns true if this is a router input endpoint.
-    pub fn is_router_input(&self) -> bool {
-        matches!(self, Self::Router(_, port) if port.is_input())
-    }
-
-    /// Returns true if this is a router output endpoint.
-    pub fn is_router_output(&self) -> bool {
-        matches!(self, Self::Router(_, port) if port.is_output())
+    /// Router with round-robin port kind.
+    pub fn router_rr(idx: usize) -> Self {
+        Self::Router(idx, RouterPortKind::RoundRobin)
     }
 
     /// Returns the router index if this is a router endpoint.
@@ -325,7 +306,7 @@ impl Endpoint {
 /// Compact specification for a belt edge between nodes.
 ///
 /// Supports factory, storage, and router endpoints via the unified `Endpoint` type.
-/// Router port direction is embedded in the endpoint, simplifying the API.
+/// Router port direction is derived from position: `from` = output, `to` = input.
 #[derive(Debug, Clone)]
 pub struct EdgeSpec {
     /// Source endpoint
@@ -340,23 +321,7 @@ pub struct EdgeSpec {
 
 impl EdgeSpec {
     /// Creates an edge between any two endpoints.
-    ///
-    /// Validates router port directions at construction time.
     pub fn new(from: Endpoint, to: Endpoint) -> Self {
-        // Validate router port directions
-        if let Endpoint::Router(_, port) = from {
-            assert!(
-                port.is_output(),
-                "Source router endpoint must be an output port"
-            );
-        }
-        if let Endpoint::Router(_, port) = to {
-            assert!(
-                port.is_input(),
-                "Destination router endpoint must be an input port"
-            );
-        }
-
         Self {
             from,
             to,
@@ -394,28 +359,26 @@ impl EdgeSpec {
         )
     }
 
-    /// Creates an edge from any endpoint to a router input.
-    pub fn to_router(from: Endpoint, router_idx: usize, port: RouterPort) -> Self {
-        assert!(port.is_input(), "to_router requires an input port");
-        Self::new(from, Endpoint::Router(router_idx, port))
+    /// Creates an edge from any endpoint to a router.
+    pub fn to_router(from: Endpoint, router_idx: usize, kind: RouterPortKind) -> Self {
+        Self::new(from, Endpoint::Router(router_idx, kind))
     }
 
-    /// Creates an edge from a router output to any endpoint.
-    pub fn from_router(router_idx: usize, port: RouterPort, to: Endpoint) -> Self {
-        assert!(port.is_output(), "from_router requires an output port");
-        Self::new(Endpoint::Router(router_idx, port), to)
+    /// Creates an edge from a router to any endpoint.
+    pub fn from_router(router_idx: usize, kind: RouterPortKind, to: Endpoint) -> Self {
+        Self::new(Endpoint::Router(router_idx, kind), to)
     }
 
     /// Creates an edge between two routers.
     pub fn router_to_router(
         from_router: usize,
-        from_port: RouterPort,
+        from_kind: RouterPortKind,
         to_router: usize,
-        to_port: RouterPort,
+        to_kind: RouterPortKind,
     ) -> Self {
         Self::new(
-            Endpoint::Router(from_router, from_port),
-            Endpoint::Router(to_router, to_port),
+            Endpoint::Router(from_router, from_kind),
+            Endpoint::Router(to_router, to_kind),
         )
     }
 
@@ -424,7 +387,7 @@ impl EdgeSpec {
         Self::to_router(
             Endpoint::factory(factory_idx),
             router_idx,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         )
     }
 
@@ -433,7 +396,7 @@ impl EdgeSpec {
         Self::to_router(
             Endpoint::factory(factory_idx),
             router_idx,
-            RouterPort::RrInput,
+            RouterPortKind::RoundRobin,
         )
     }
 
@@ -441,7 +404,7 @@ impl EdgeSpec {
     pub fn router_rr_to_factory(router_idx: usize, factory_idx: usize) -> Self {
         Self::from_router(
             router_idx,
-            RouterPort::RrOutput,
+            RouterPortKind::RoundRobin,
             Endpoint::factory(factory_idx),
         )
     }
@@ -450,7 +413,7 @@ impl EdgeSpec {
     pub fn router_pri_to_factory(router_idx: usize, factory_idx: usize) -> Self {
         Self::from_router(
             router_idx,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             Endpoint::factory(factory_idx),
         )
     }
@@ -803,12 +766,12 @@ impl SegmentBuilder {
         self = self.edge(EdgeSpec::to_router(
             source,
             router_idx,
-            RouterPort::PriorityInput,
+            RouterPortKind::Priority,
         ));
         for dest in dests {
             self = self.edge(EdgeSpec::from_router(
                 router_idx,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 dest,
             ));
         }
@@ -830,11 +793,15 @@ impl SegmentBuilder {
         I: IntoIterator<Item = Endpoint>,
     {
         for source in sources {
-            self = self.edge(EdgeSpec::to_router(source, router_idx, RouterPort::RrInput));
+            self = self.edge(EdgeSpec::to_router(
+                source,
+                router_idx,
+                RouterPortKind::RoundRobin,
+            ));
         }
         self = self.edge(EdgeSpec::from_router(
             router_idx,
-            RouterPort::PriorityOutput,
+            RouterPortKind::Priority,
             dest,
         ));
         self
@@ -855,12 +822,16 @@ impl SegmentBuilder {
         J: IntoIterator<Item = Endpoint>,
     {
         for source in sources {
-            self = self.edge(EdgeSpec::to_router(source, router_idx, RouterPort::RrInput));
+            self = self.edge(EdgeSpec::to_router(
+                source,
+                router_idx,
+                RouterPortKind::RoundRobin,
+            ));
         }
         for dest in dests {
             self = self.edge(EdgeSpec::from_router(
                 router_idx,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 dest,
             ));
         }
@@ -970,20 +941,19 @@ impl SegmentBuilder {
             });
 
             // Track router-belt associations for RouterSpec construction
-            if let Endpoint::Router(rid, port) = edge_spec.from {
+            // Direction is derived from position: from = output, to = input
+            if let Endpoint::Router(rid, kind) = edge_spec.from {
                 let collector = router_belts.entry(rid).or_default();
-                match port {
-                    RouterPort::PriorityOutput => collector.priority_outputs.push(pending_belt),
-                    RouterPort::RrOutput => collector.rr_outputs.push(pending_belt),
-                    _ => {}
+                match kind {
+                    RouterPortKind::Priority => collector.priority_outputs.push(pending_belt),
+                    RouterPortKind::RoundRobin => collector.rr_outputs.push(pending_belt),
                 }
             }
-            if let Endpoint::Router(rid, port) = edge_spec.to {
+            if let Endpoint::Router(rid, kind) = edge_spec.to {
                 let collector = router_belts.entry(rid).or_default();
-                match port {
-                    RouterPort::PriorityInput => collector.priority_inputs.push(pending_belt),
-                    RouterPort::RrInput => collector.rr_inputs.push(pending_belt),
-                    _ => {}
+                match kind {
+                    RouterPortKind::Priority => collector.priority_inputs.push(pending_belt),
+                    RouterPortKind::RoundRobin => collector.rr_inputs.push(pending_belt),
                 }
             }
         }
@@ -1854,11 +1824,11 @@ mod tests {
             .edge(EdgeSpec::to_router(
                 Endpoint::factory(0),
                 0,
-                RouterPort::PriorityInput,
+                RouterPortKind::Priority,
             ))
             .edge(EdgeSpec::from_router(
                 0,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::factory(1),
             ))
             .build();
@@ -1907,18 +1877,18 @@ mod tests {
             .edge(EdgeSpec::to_router(
                 Endpoint::storage(0),
                 0,
-                RouterPort::PriorityInput,
+                RouterPortKind::Priority,
             ))
             .edge(EdgeSpec::router_to_router(
                 0,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 1,
-                RouterPort::PriorityInput,
+                RouterPortKind::Priority,
             ))
             // Router 1: receives from router 0, outputs to storage
             .edge(EdgeSpec::from_router(
                 1,
-                RouterPort::RrOutput,
+                RouterPortKind::RoundRobin,
                 Endpoint::storage(1),
             ))
             .build();
