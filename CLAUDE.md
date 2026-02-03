@@ -155,6 +155,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Query storage contents | `World` | `storage_item_count()`, `storage_item_count_by_type()` |
 | Add/remove segments | `World` | `add_segment()`, `remove_segment()` |
 | Add power infrastructure | `World` | `add_power_node()`, `add_constant_generator()` |
+| Query router topology | `World` | `router_info(RouterRef)` |
 | Add entities at runtime | `Segment` | `begin_mutation()` → `SegmentMutation` |
 | Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
 | Query entity counts | `Segment` | `factory_count()`, `belt_count()` |
@@ -292,6 +293,47 @@ world.mutate_segment(segment_id, |mutation| {
 })?;
 ```
 
+#### Router Mutation
+
+Routers can be created, connected, and disconnected at runtime:
+
+```rust
+world.mutate_segment(segment_id, |mutation| {
+    // Create dangling belts (endpoints connected to router later)
+    let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Connected { node: NodeRef::Storage(storage_id), index: 0 },
+        to: BeltEndpointRef::Dangling,
+        belt_length: 1280, belt_speed: 128,
+    });
+    let output_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        from: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::Connected { node: NodeRef::Storage(dest_id), index: 0 },
+        belt_length: 1280, belt_speed: 128,
+    });
+
+    // Create router with port assignments
+    mutation.add_router(RouterSpec {
+        priority_inputs: vec![input_belt],
+        rr_inputs: vec![],
+        priority_outputs: vec![],
+        rr_outputs: vec![output_belt],
+    });
+});
+
+// Connect an existing dangling belt to an existing router at runtime
+let mut mutation = segment.begin_mutation();
+mutation.connect_belt_to_router(belt_id, BeltEnd::Front, router_id, RouterPort::RrInput);
+let result = mutation.commit().unwrap();
+
+// Disconnect reports any items lost from the connection buffer
+let mut mutation = segment.begin_mutation();
+mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
+let result = mutation.commit().unwrap();
+if result.item_loss.has_losses() {
+    // result.item_loss.router_buffers contains (RouterId, Stack) pairs
+}
+```
+
 ### Test Setup with Builders
 
 ```rust
@@ -378,7 +420,7 @@ The logistics module models conveyor belt systems:
 - **`Belt`**: FIFO conveyor belt that tracks items with gaps between them. Items can merge when adjacent identical stacks collide. Uses `BeltItem` internally to track `next_item_dist` and `group_size` for efficient batch operations. Belts stall items at the front when there's no output endpoint.
 - **`ConnectionBufferArrays`**: Unified SoA storage for all connection buffers between belts and other components. Contains `InputItemBuffer`/`OutputItemBuffer` (for factories/stations) and `InputStackBuffer`/`OutputStackBuffer` (single-stack for routers).
 - **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
-- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state).
+- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Provides `router_info()` for querying connection topology (`RouterInfo`), and `append_port()`/`remove_port()` for runtime modification. `RouterPort` enum distinguishes priority vs round-robin and input vs output.
 - **`Storage`**: Item storage containers with configurable capacity and stack limits
 
 ### Production System
@@ -590,6 +632,10 @@ Use for refactoring tasks that need to understand code structure across multiple
 | Query factory buffers | factory-core | `world.factory_buffer_info(FactoryRef)` |
 | Set buffer filters | factory-core | `world.set_buffer_filters(segment, ids, filters)` |
 | Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
+| Add router at runtime | factory-core | `segment.begin_mutation()` → `add_router(RouterSpec)` |
+| Connect belt to router | factory-core | `mutation.connect_belt_to_router(belt, end, router, port)` |
+| Disconnect belt end | factory-core | `mutation.disconnect_belt_end(belt, end)` |
+| Query router topology | both | `world.router_info(RouterRef)` / `segment.router_info(RouterId)` |
 | Render belt items | factory-client | `services.belt_cache_mut(seg)` |
 | Render factories | factory-client | `services.factory_cache_mut(seg)` |
 | Build test segment | factory-core | `SegmentBuilder::new()...build()` |
