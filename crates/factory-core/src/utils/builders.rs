@@ -459,63 +459,6 @@ impl EdgeSpec {
         self.belt_speed = speed;
         self
     }
-
-    /// Creates the Belt for this edge.
-    pub fn create_belt(&self) -> Belt {
-        Belt::new(self.belt_length, self.belt_speed)
-    }
-
-    /// Returns the connection kind and index for the source endpoint.
-    fn source_connection(&self) -> (GraphConnectionKind, usize) {
-        match self.from {
-            Endpoint::Factory(_, port) => (GraphConnectionKind::Output, port),
-            Endpoint::Storage(_) => (GraphConnectionKind::Output, 0),
-            Endpoint::Router(_, port) => (GraphConnectionKind::from(port), 0),
-        }
-    }
-
-    /// Returns the connection kind and index for the destination endpoint.
-    fn dest_connection(&self) -> (GraphConnectionKind, usize) {
-        match self.to {
-            Endpoint::Factory(_, port) => (GraphConnectionKind::Input, port),
-            Endpoint::Storage(_) => (GraphConnectionKind::Input, 0),
-            Endpoint::Router(_, port) => (GraphConnectionKind::from(port), 0),
-        }
-    }
-
-    /// Creates the GraphEdge with the given belt ID.
-    pub fn to_graph_edge(
-        &self,
-        belt_id: BeltId,
-        from_buffer: BufferRef,
-        to_buffer: BufferRef,
-    ) -> GraphEdge {
-        let from_node = match self.from {
-            Endpoint::Factory(idx, _) => GraphNode::Factory(FactoryId::new(idx as u32, 0)),
-            Endpoint::Storage(idx) => GraphNode::Storage(StorageId::new(idx as u32, 0)),
-            Endpoint::Router(idx, _) => {
-                GraphNode::Router(factory_types::RouterId::new(idx as u32, 0))
-            }
-        };
-        let to_node = match self.to {
-            Endpoint::Factory(idx, _) => GraphNode::Factory(FactoryId::new(idx as u32, 0)),
-            Endpoint::Storage(idx) => GraphNode::Storage(StorageId::new(idx as u32, 0)),
-            Endpoint::Router(idx, _) => {
-                GraphNode::Router(factory_types::RouterId::new(idx as u32, 0))
-            }
-        };
-
-        let (from_kind, from_index) = self.source_connection();
-        let (to_kind, to_index) = self.dest_connection();
-
-        GraphEdge::new(
-            belt_id,
-            GraphConnectionHandle::new(from_node, from_kind, from_index),
-            GraphConnectionHandle::new(to_node, to_kind, to_index),
-            from_buffer,
-            to_buffer,
-        )
-    }
 }
 
 // =============================================================================
@@ -922,10 +865,21 @@ impl SegmentBuilder {
         self
     }
 
-    /// Builds the Segment using the mutation API for factories and storages.
+    /// Builds the Segment using the mutation API for all entities.
     pub fn build(self) -> Segment {
         use crate::logistics::Stack;
-        use crate::world::mutation::StorageSpec;
+        use crate::world::mutation::{
+            BeltEndpointRef, DanglingBeltSpec, NodeRef, PendingEdgeSpec, PendingRouterId,
+            RouterSpec, StorageSpec,
+        };
+
+        // RouterBuilder is no longer supported - use EdgeSpec with router endpoints.
+        if !self.routers.is_empty() {
+            panic!(
+                "RouterBuilder is no longer supported. \
+                 Use EdgeSpec with Endpoint::Router and high-level patterns like splitter()/merger()."
+            );
+        }
 
         // Create empty segment to mutate
         let mut segment = match self.segment {
@@ -948,99 +902,101 @@ impl SegmentBuilder {
             ),
         };
 
-        // Use mutation API to add factories and storages
-        {
-            let mut mutation = segment.begin_mutation();
+        // Use a single mutation batch for all entities
+        let mut mutation = segment.begin_mutation();
 
-            // Add factories via mutation API
-            for factory_spec in &self.factories {
-                mutation.add_factory(factory_spec.to_mutation_spec());
-            }
+        // Add factories
+        let pending_factories: Vec<_> = self
+            .factories
+            .iter()
+            .map(|f| mutation.add_factory(f.to_mutation_spec()))
+            .collect();
 
-            // Add storages via mutation API
-            for storage in &self.storages {
-                // Extract storage contents for mutation spec
+        // Add storages
+        let pending_storages: Vec<_> = self
+            .storages
+            .iter()
+            .map(|storage| {
                 let contents: Vec<Stack> = storage.slots().iter().cloned().collect();
                 mutation.add_storage(StorageSpec::with_contents(
                     storage.capacity(),
                     storage.default_stack_limit() as u32,
                     contents,
-                ));
-            }
+                ))
+            })
+            .collect();
 
-            // Commit mutation - factories and storages are now in the segment
-            mutation
-                .commit()
-                .expect("SegmentBuilder mutation should not fail");
+        // Add edges, tracking router associations for RouterSpec construction
+        #[derive(Default)]
+        struct RouterBeltCollector {
+            priority_inputs: Vec<crate::world::mutation::PendingBeltId>,
+            rr_inputs: Vec<crate::world::mutation::PendingBeltId>,
+            priority_outputs: Vec<crate::world::mutation::PendingBeltId>,
+            rr_outputs: Vec<crate::world::mutation::PendingBeltId>,
         }
 
-        // Now handle belts, edges, and routers using Segment's add_belt/add_edge methods
-
-        // Add explicit belts (for non-router edges or direct belt access)
-        for belt_spec in &self.explicit_belts {
-            segment.add_belt(belt_spec.create());
-        }
-
-        // Add edges from EdgeSpec (each creates a belt + graph edge)
-        // Factories already have buffers pre-allocated via mutation API
-        // Track router endpoint buffers for later linking (after routers are created)
-        let mut router_endpoint_buffers: Vec<(usize, RouterPort, ConnectionBufferId)> = Vec::new();
+        let mut router_belts: std::collections::HashMap<usize, RouterBeltCollector> =
+            std::collections::HashMap::new();
 
         for edge_spec in &self.edges {
-            let belt = edge_spec.create_belt();
-            let belt_id = segment.add_belt(belt);
-
-            // Get buffer for source (from) - factories use pre-allocated buffers
-            let from_buffer = match edge_spec.from {
-                Endpoint::Storage(idx) => BufferRef::Storage(StorageId::new(idx as u32, 0)),
-                Endpoint::Factory(idx, port) => {
-                    // Use factory's pre-allocated output buffer at the specified port
-                    let factory_id = FactoryId::new(idx as u32, 0);
-                    let output_ids = segment.factory_arrays().output_buffer_ids(factory_id);
-                    let id = output_ids
-                        .get(port)
-                        .copied()
-                        .expect("factory output buffer at port index should exist");
-                    BufferRef::Buffer(id)
-                }
-                Endpoint::Router(rid, port) => {
-                    // Router outputs use passthrough buffers
-                    let id = segment.connection_buffers_mut().allocate_output_stack();
-                    router_endpoint_buffers.push((rid, port, id));
-                    BufferRef::Buffer(id)
-                }
+            let from = match edge_spec.from {
+                Endpoint::Factory(idx, _) => NodeRef::PendingFactory(pending_factories[idx]),
+                Endpoint::Storage(idx) => NodeRef::PendingStorage(pending_storages[idx]),
+                Endpoint::Router(rid, _) => NodeRef::PendingRouter(PendingRouterId(rid)),
+            };
+            let from_index = match edge_spec.from {
+                Endpoint::Factory(_, port) => port,
+                Endpoint::Storage(_) | Endpoint::Router(_, _) => 0,
+            };
+            let to = match edge_spec.to {
+                Endpoint::Factory(idx, _) => NodeRef::PendingFactory(pending_factories[idx]),
+                Endpoint::Storage(idx) => NodeRef::PendingStorage(pending_storages[idx]),
+                Endpoint::Router(rid, _) => NodeRef::PendingRouter(PendingRouterId(rid)),
+            };
+            let to_index = match edge_spec.to {
+                Endpoint::Factory(_, port) => port,
+                Endpoint::Storage(_) | Endpoint::Router(_, _) => 0,
             };
 
-            // Get buffer for destination (to) - factories use pre-allocated buffers
-            let to_buffer = match edge_spec.to {
-                Endpoint::Storage(idx) => BufferRef::Storage(StorageId::new(idx as u32, 0)),
-                Endpoint::Factory(idx, port) => {
-                    // Use factory's pre-allocated input buffer at the specified port
-                    let factory_id = FactoryId::new(idx as u32, 0);
-                    let input_ids = segment.factory_arrays().input_buffer_ids(factory_id);
-                    let id = input_ids
-                        .get(port)
-                        .copied()
-                        .expect("factory input buffer at port index should exist");
-                    BufferRef::Buffer(id)
-                }
-                Endpoint::Router(rid, port) => {
-                    // Router inputs use passthrough buffers
-                    let id = segment.connection_buffers_mut().allocate_input_stack();
-                    router_endpoint_buffers.push((rid, port, id));
-                    BufferRef::Buffer(id)
-                }
-            };
+            let pending_belt = mutation.add_edge(PendingEdgeSpec {
+                from,
+                from_index,
+                to,
+                to_index,
+                belt_length: edge_spec.belt_length,
+                belt_speed: edge_spec.belt_speed,
+            });
 
-            let graph_edge = edge_spec.to_graph_edge(belt_id, from_buffer, to_buffer);
-            segment.add_graph_edge(graph_edge);
+            // Track router-belt associations for RouterSpec construction
+            if let Endpoint::Router(rid, port) = edge_spec.from {
+                let collector = router_belts.entry(rid).or_default();
+                match port {
+                    RouterPort::PriorityOutput => collector.priority_outputs.push(pending_belt),
+                    RouterPort::RrOutput => collector.rr_outputs.push(pending_belt),
+                    _ => {}
+                }
+            }
+            if let Endpoint::Router(rid, port) = edge_spec.to {
+                let collector = router_belts.entry(rid).or_default();
+                match port {
+                    RouterPort::PriorityInput => collector.priority_inputs.push(pending_belt),
+                    RouterPort::RrInput => collector.rr_inputs.push(pending_belt),
+                    _ => {}
+                }
+            }
         }
 
-        // === ROUTER HANDLING ===
-        //
-        // All routers use buffer mode with connection buffers via GraphEdges.
+        // Add explicit (dangling) belts
+        for belt_spec in &self.explicit_belts {
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Dangling,
+                belt_length: belt_spec.length,
+                belt_speed: belt_spec.speed,
+            });
+        }
 
-        // Determine how many routers we need from EdgeSpec
+        // Add routers in index order so PendingRouterId(idx) matches
         let router_count = self
             .edges
             .iter()
@@ -1050,90 +1006,20 @@ impl SegmentBuilder {
             .max()
             .unwrap_or(0);
 
-        if router_count > 0 {
-            // Count connections per router per port type
-            let mut priority_input_counts: Vec<usize> = vec![0; router_count];
-            let mut rr_input_counts: Vec<usize> = vec![0; router_count];
-            let mut priority_output_counts: Vec<usize> = vec![0; router_count];
-            let mut rr_output_counts: Vec<usize> = vec![0; router_count];
-
-            // Count from EdgeSpec with Endpoint::Router
-            for edge_spec in &self.edges {
-                // Count source router endpoint (must be output)
-                if let Endpoint::Router(rid, port) = edge_spec.from {
-                    match port {
-                        RouterPort::PriorityOutput => priority_output_counts[rid] += 1,
-                        RouterPort::RrOutput => rr_output_counts[rid] += 1,
-                        _ => {} // Should not happen due to validation in EdgeSpec::new
-                    }
-                }
-                // Count destination router endpoint (must be input)
-                if let Endpoint::Router(rid, port) = edge_spec.to {
-                    match port {
-                        RouterPort::PriorityInput => priority_input_counts[rid] += 1,
-                        RouterPort::RrInput => rr_input_counts[rid] += 1,
-                        _ => {} // Should not happen due to validation in EdgeSpec::new
-                    }
-                }
-            }
-
-            // Create buffer-only routers with the correct connection counts
-            for idx in 0..router_count {
-                segment.router_arrays_mut().add_buffer_only(
-                    priority_input_counts[idx],
-                    rr_input_counts[idx],
-                    priority_output_counts[idx],
-                    rr_output_counts[idx],
-                );
-            }
-
-            // Track port indices as we assign them (for unified EdgeSpec)
-            let mut edge_priority_input_indices: Vec<usize> = vec![0; router_count];
-            let mut edge_rr_input_indices: Vec<usize> = vec![0; router_count];
-            let mut edge_priority_output_indices: Vec<usize> = vec![0; router_count];
-            let mut edge_rr_output_indices: Vec<usize> = vec![0; router_count];
-
-            // Link router endpoint buffers from unified EdgeSpec
-            for (rid, port, buffer_id) in router_endpoint_buffers {
-                let router_id = factory_types::RouterId::new(rid as u32, 0);
-                let port_index = match port {
-                    RouterPort::PriorityInput => {
-                        let idx = edge_priority_input_indices[rid];
-                        edge_priority_input_indices[rid] += 1;
-                        idx
-                    }
-                    RouterPort::RrInput => {
-                        let idx = edge_rr_input_indices[rid];
-                        edge_rr_input_indices[rid] += 1;
-                        idx
-                    }
-                    RouterPort::PriorityOutput => {
-                        let idx = edge_priority_output_indices[rid];
-                        edge_priority_output_indices[rid] += 1;
-                        idx
-                    }
-                    RouterPort::RrOutput => {
-                        let idx = edge_rr_output_indices[rid];
-                        edge_rr_output_indices[rid] += 1;
-                        idx
-                    }
-                };
-                segment
-                    .router_arrays_mut()
-                    .set_port_connection(router_id, port, port_index, buffer_id);
-            }
+        for idx in 0..router_count {
+            let collector = router_belts.remove(&idx).unwrap_or_default();
+            mutation.add_router(RouterSpec {
+                priority_inputs: collector.priority_inputs,
+                rr_inputs: collector.rr_inputs,
+                priority_outputs: collector.priority_outputs,
+                rr_outputs: collector.rr_outputs,
+            });
         }
 
-        // RouterBuilder is no longer supported - use EdgeSpec with router endpoints.
-        if !self.routers.is_empty() {
-            panic!(
-                "RouterBuilder is no longer supported. \
-                 Use EdgeSpec with Endpoint::Router and high-level patterns like splitter()/merger()."
-            );
-        }
-
-        // Mark execution order dirty to recompute after all modifications
-        segment.mark_order_dirty();
+        // Commit all entities atomically
+        mutation
+            .commit()
+            .expect("SegmentBuilder mutation should not fail");
 
         segment
     }

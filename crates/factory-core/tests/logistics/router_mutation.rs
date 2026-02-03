@@ -45,7 +45,7 @@ fn world_router_info_via_builder() {
         .splitter(
             Endpoint::factory(0),
             0,
-            vec![Endpoint::Storage(1), Endpoint::Storage(2)],
+            vec![Endpoint::Storage(0), Endpoint::Storage(1)],
         )
         .build();
 
