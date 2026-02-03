@@ -60,7 +60,7 @@
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
 use crate::logistics::{
-    Belt, BufferRef, ConnectionBufferId, MultiStack, RouterPort, Stack, Storage,
+    Belt, BufferRef, ConnectionBufferId, MultiStack, RouterPort, RouterPortKind, Stack, Storage,
 };
 use crate::production::factory::DisplacedStack;
 use crate::production::factory::FactoryBufferConfig;
@@ -114,7 +114,12 @@ pub enum NodeRef {
     /// An existing storage container in the segment.
     ExistingStorage(StorageId),
     /// An existing router in the segment.
-    ExistingRouter(RouterId),
+    ///
+    /// The `RouterPortKind` specifies whether this connection is priority or
+    /// round-robin. The direction (input/output) is derived from context.
+    /// For priority ports, the `index` field on `BeltEndpointRef::Connected`
+    /// specifies the insertion position. For round-robin, `index` is ignored.
+    ExistingRouter(RouterId, RouterPortKind),
     /// An existing station slot in the segment.
     ExistingStationSlot(SegmentLocalStationId, StationSlotId),
     /// A factory that will be created by this mutation.
@@ -134,12 +139,6 @@ impl From<FactoryId> for NodeRef {
 impl From<StorageId> for NodeRef {
     fn from(id: StorageId) -> Self {
         NodeRef::ExistingStorage(id)
-    }
-}
-
-impl From<RouterId> for NodeRef {
-    fn from(id: RouterId) -> Self {
-        NodeRef::ExistingRouter(id)
     }
 }
 
@@ -2216,27 +2215,31 @@ fn disconnect_source_with_router_cleanup(
     segment: &mut Segment,
     belt_id: BeltId,
 ) -> Option<(RouterId, Stack)> {
-    // Extract router cleanup info from the graph edge (immutable borrow)
+    // Extract router cleanup info from the graph edge (immutable borrow).
+    // We use the buffer ID (not positional index) because indices can become
+    // stale after insert_port operations.
     let router_cleanup = {
         let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
         let edge = &segment.graph_edges[edge_idx];
         edge.from.as_ref().and_then(|handle| {
             if let GraphNode::Router(router_id) = handle.node {
-                handle
-                    .kind
-                    .to_router_port()
-                    .map(|port| (router_id, port, handle.index))
+                let port = handle.kind.to_router_port()?;
+                let buffer_id = match edge.from_buffer {
+                    Some(BufferRef::Buffer(id)) => id,
+                    _ => return None,
+                };
+                Some((router_id, port, buffer_id))
             } else {
                 None
             }
         })
     };
     // Remove the router port and drain the buffer if this was a router connection
-    let lost_item = if let Some((router_id, port, port_index)) = router_cleanup {
-        let buffer_id = segment
+    let lost_item = if let Some((router_id, port, buffer_id)) = router_cleanup {
+        let removed = segment
             .router_arrays_mut()
-            .remove_port(router_id, port, port_index);
-        buffer_id.and_then(|id| {
+            .remove_port_by_buffer(router_id, port, buffer_id);
+        removed.and_then(|id| {
             segment
                 .connection_buffers_mut()
                 .get_mut(id)
@@ -2257,27 +2260,31 @@ fn disconnect_sink_with_router_cleanup(
     segment: &mut Segment,
     belt_id: BeltId,
 ) -> Option<(RouterId, Stack)> {
-    // Extract router cleanup info from the graph edge (immutable borrow)
+    // Extract router cleanup info from the graph edge (immutable borrow).
+    // We use the buffer ID (not positional index) because indices can become
+    // stale after insert_port operations.
     let router_cleanup = {
         let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
         let edge = &segment.graph_edges[edge_idx];
         edge.to.as_ref().and_then(|handle| {
             if let GraphNode::Router(router_id) = handle.node {
-                handle
-                    .kind
-                    .to_router_port()
-                    .map(|port| (router_id, port, handle.index))
+                let port = handle.kind.to_router_port()?;
+                let buffer_id = match edge.to_buffer {
+                    Some(BufferRef::Buffer(id)) => id,
+                    _ => return None,
+                };
+                Some((router_id, port, buffer_id))
             } else {
                 None
             }
         })
     };
     // Remove the router port and drain the buffer if this was a router connection
-    let lost_item = if let Some((router_id, port, port_index)) = router_cleanup {
-        let buffer_id = segment
+    let lost_item = if let Some((router_id, port, buffer_id)) = router_cleanup {
+        let removed = segment
             .router_arrays_mut()
-            .remove_port(router_id, port, port_index);
-        buffer_id.and_then(|id| {
+            .remove_port_by_buffer(router_id, port, buffer_id);
+        removed.and_then(|id| {
             segment
                 .connection_buffers_mut()
                 .get_mut(id)
@@ -2314,7 +2321,7 @@ fn resolve_node_ref(
                 Err(MutationError::StorageNotFound(id))
             }
         }
-        NodeRef::ExistingRouter(id) => {
+        NodeRef::ExistingRouter(id, _port_kind) => {
             if segment.router_arrays().is_valid(id) {
                 Ok(NodeId::Router(id))
             } else {
@@ -2440,6 +2447,37 @@ fn resolve_belt_endpoint(
         return Ok(None);
     };
 
+    // Existing routers need special handling: register the port on RouterArrays
+    // and use router-specific GraphConnectionKind.
+    if let NodeRef::ExistingRouter(router_id, port_kind) = node {
+        if !segment.router_arrays().is_valid(router_id) {
+            return Err(MutationError::RouterNotFound(router_id));
+        }
+
+        let port = match (port_kind, is_sink) {
+            (RouterPortKind::Priority, true) => RouterPort::PriorityInput,
+            (RouterPortKind::Priority, false) => RouterPort::PriorityOutput,
+            (RouterPortKind::RoundRobin, true) => RouterPort::RrInput,
+            (RouterPortKind::RoundRobin, false) => RouterPort::RrOutput,
+        };
+
+        let buffer_id = if is_sink {
+            segment.connection_buffers_mut().allocate_input_stack()
+        } else {
+            segment.connection_buffers_mut().allocate_output_stack()
+        };
+
+        let port_index = segment
+            .router_arrays_mut()
+            .insert_port(router_id, port, index, buffer_id);
+
+        let graph_node = GraphNode::Router(router_id);
+        let kind = GraphConnectionKind::from(port);
+        let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
+        return Ok(Some((handle, BufferRef::Buffer(buffer_id))));
+    }
+
+    // Non-router path: unchanged
     let node_id = resolve_node_ref(segment, node, result)?;
     let graph_node: GraphNode = node_id.into();
     let buffer = allocate_buffer_for_node(segment, node_id, index, is_sink);

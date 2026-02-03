@@ -4,7 +4,7 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
-use factory_core::logistics::router::RouterPort;
+use factory_core::logistics::router::{RouterPort, RouterPortKind};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
@@ -420,4 +420,232 @@ fn world_mutate_segment_creates_router() {
     let info = world.router_info(router_ref).unwrap();
     assert_eq!(info.num_priority_inputs, 1);
     assert_eq!(info.num_priority_outputs, 1);
+}
+
+// =========================================================================
+// ExistingRouter Belt Creation (single-mutation path)
+// =========================================================================
+
+#[test]
+fn belt_connected_to_existing_router_rr() {
+    let mut segment = empty_segment();
+
+    // Mutation 1: create a router with one RR output
+    let router_id = {
+        let mut mutation = segment.begin_mutation();
+        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let router = mutation.add_router(RouterSpec {
+            priority_inputs: vec![],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![belt],
+        });
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    assert_eq!(segment.router_info(router_id).unwrap().num_rr_outputs, 1);
+    assert_eq!(segment.router_info(router_id).unwrap().num_rr_inputs, 0);
+
+    // Mutation 2: create a belt with sink connected to the existing router (RR input)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        mutation.commit().unwrap();
+    }
+
+    // Router should now have 1 RR input + 1 RR output
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_rr_inputs, 1);
+    assert_eq!(info.num_rr_outputs, 1);
+}
+
+#[test]
+fn belt_connected_to_existing_router_priority_insert() {
+    let mut segment = empty_segment();
+
+    // Mutation 1: create a router with 2 priority inputs
+    let router_id = {
+        let mut mutation = segment.begin_mutation();
+        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let router = mutation.add_router(RouterSpec {
+            priority_inputs: vec![belt1, belt2],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![],
+        });
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    assert_eq!(
+        segment.router_info(router_id).unwrap().num_priority_inputs,
+        2
+    );
+
+    // Mutation 2: insert a third priority input at position 1
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_id, RouterPortKind::Priority),
+                index: 1, // insert at position 1
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        mutation.commit().unwrap();
+    }
+
+    assert_eq!(
+        segment.router_info(router_id).unwrap().num_priority_inputs,
+        3
+    );
+}
+
+#[test]
+fn disconnect_after_priority_insert() {
+    let mut segment = empty_segment();
+
+    // Create router with 1 priority input
+    let (router_id, original_belt_id) = {
+        let mut mutation = segment.begin_mutation();
+        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let router = mutation.add_router(RouterSpec {
+            priority_inputs: vec![belt],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![],
+        });
+        let result = mutation.commit().unwrap();
+        (result.router(router).unwrap(), result.belt(belt).unwrap())
+    };
+
+    // Insert a second priority input at position 0 (before the original)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_id, RouterPortKind::Priority),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        mutation.commit().unwrap();
+    }
+
+    assert_eq!(
+        segment.router_info(router_id).unwrap().num_priority_inputs,
+        2
+    );
+
+    // Disconnect the original belt (its handle.index is now stale due to insert,
+    // but remove_port_by_buffer finds it by buffer ID)
+    let commit_result = {
+        let mut mutation = segment.begin_mutation();
+        mutation.disconnect_belt_end(original_belt_id, BeltEnd::Front);
+        mutation.commit().unwrap()
+    };
+
+    assert!(!commit_result.item_loss.has_losses());
+    assert_eq!(
+        segment.router_info(router_id).unwrap().num_priority_inputs,
+        1
+    );
+}
+
+#[test]
+fn existing_router_belt_both_ends() {
+    let mut segment = empty_segment();
+
+    // Create two routers
+    let (router_a, router_b) = {
+        let mut mutation = segment.begin_mutation();
+        let belt_a = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let belt_b = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let ra = mutation.add_router(RouterSpec {
+            priority_inputs: vec![belt_a],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![],
+        });
+        let rb = mutation.add_router(RouterSpec {
+            priority_inputs: vec![],
+            rr_inputs: vec![],
+            priority_outputs: vec![belt_b],
+            rr_outputs: vec![],
+        });
+        let result = mutation.commit().unwrap();
+        (result.router(ra).unwrap(), result.router(rb).unwrap())
+    };
+
+    // Create a belt connecting router_b (output, source) → router_a (input, sink)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_b, RouterPortKind::RoundRobin),
+                index: 0,
+            },
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_a, RouterPortKind::RoundRobin),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        mutation.commit().unwrap();
+    }
+
+    // Router A: 1 priority input (original) + 1 RR input (new)
+    let info_a = segment.router_info(router_a).unwrap();
+    assert_eq!(info_a.num_priority_inputs, 1);
+    assert_eq!(info_a.num_rr_inputs, 1);
+
+    // Router B: 1 priority output (original) + 1 RR output (new)
+    let info_b = segment.router_info(router_b).unwrap();
+    assert_eq!(info_b.num_priority_outputs, 1);
+    assert_eq!(info_b.num_rr_outputs, 1);
 }
