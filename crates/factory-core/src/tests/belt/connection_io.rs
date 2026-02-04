@@ -197,6 +197,36 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     belt.sanity_check();
 }
 
+/// Regression test: empty-belt fast path can place multiple stacks in one run.
+/// Front space must account for the full inserted block, not just the first stack.
+#[test]
+fn empty_belt_multi_stack_input_updates_front_space() {
+    let mut belt = belt_with_slots(8, ITEM_SIZE);
+    let mut connection = OutputItemBuffer::new(10, 1, None);
+    assert!(connection.accept_multistack(&MultiStack::new(1, 2)));
+
+    // On an empty belt with speed=ITEM_SIZE, one run allows 2 input slots
+    // (immediate placement + one slot earned by movement).
+    belt.run_with_endpoints(
+        1,
+        BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None),
+    );
+
+    assert_eq!(belt.item_count(), 2, "should insert two items in one run");
+    assert_eq!(
+        belt.empty_space_front(),
+        belt.length() - (2 * ITEM_SIZE),
+        "front space should shrink by both inserted items"
+    );
+    assert_eq!(belt.empty_space_back(), 0);
+
+    let total = belt.empty_space_front() + (2 * ITEM_SIZE) + belt.empty_space_back();
+    assert_eq!(total, belt.length(), "belt invariant violated");
+
+    #[cfg(feature = "sanity-check")]
+    belt.sanity_check();
+}
+
 /// Tests that partial drain of a multi-item stack correctly creates a front gap.
 ///
 /// When one item is removed from a multi-stack at position 0, the freed space

@@ -1130,9 +1130,12 @@ impl Belt {
             // No items received, restore all the space
             self.empty_space_back += leftover;
         } else if was_empty {
-            // Items were placed at back of empty belt.
-            // empty_space_back = 0 (new items are at the back entrance)
-            // leftover represents unused FRONT space, not back space.
+            // Empty-belt fast path may append multiple stacks in one run.
+            // Keep front space consistent with the full occupied block, not just
+            // the first appended stack (which append_stack_from_connection sets).
+            self.empty_space_front = self.length.saturating_sub(consumed_space);
+            // empty_space_back remains 0 (newest item is at the back entrance).
+            // Any unconsumed `total_space` still corresponds to front travel room.
         } else {
             // Items were placed at back with a gap from existing tail.
             // The leftover was incorporated into next_item_dist (the gap),
