@@ -1298,11 +1298,16 @@ impl Belt {
             BeltBasicState::ItemAtFront => {
                 if has_output {
                     BeltBatchClassification::NeedsOutputDrain
+                } else if has_input {
+                    // Items at front with no output, but has an input source.
+                    // Route through endpoint run so the belt continues pulling
+                    // from its source until completely full.
+                    BeltBatchClassification::NeedsEndpointRun
                 } else if self.needs_compaction() {
                     // Items have gaps - continue running to compact them
                     BeltBatchClassification::CanAdvanceInternal
                 } else {
-                    // Fully compacted with no output - stall
+                    // Fully compacted with no output and no input - stall
                     BeltBatchClassification::StalledNoOutput
                 }
             }

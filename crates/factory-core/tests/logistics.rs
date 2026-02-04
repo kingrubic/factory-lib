@@ -7,6 +7,7 @@ mod logistics {
     mod belt_backpressure;
     mod belt_group_size;
     mod belt_travel_times;
+    mod dangling_belts;
     mod router_mutation;
     mod router_topologies;
     mod storage_buffering;

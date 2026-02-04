@@ -403,6 +403,80 @@ mod tests {
     }
 
     #[test]
+    fn classify_item_at_front_with_input_routes_to_endpoint_run() {
+        use crate::logistics::MultiStack;
+
+        // Belt with item at front (stalled) but has an input source.
+        // Should be classified as NeedsEndpointRun so it can continue
+        // pulling items from its source until completely full.
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5, // 5 slots
+            ITEM_SIZE,
+            0,                                      // empty_space_front = 0 (item at front)
+            ITEM_SIZE * 4,                          // empty_space_back = 4 slots free
+            vec![(MultiStack::new(1, 1), None, 1)], // 1 item at front
+        );
+
+        let mut arrays = BeltSleepArrays::new();
+        arrays.add();
+
+        let belt_ids = vec![BeltId::new(0, 0)];
+        let result = arrays.classify_batch(
+            &belt_ids,
+            &[belt],
+            1,
+            |_| true,  // has input
+            |_| false, // no output (dangling)
+            |_| true,
+        );
+
+        // Should NOT be stalled — should route to endpoint run to pull more items
+        assert!(
+            result.stalled.is_empty(),
+            "Belt with input should not be stalled"
+        );
+        assert_eq!(
+            result.needs_endpoint_run.len(),
+            1,
+            "Belt with item at front and input should need endpoint run"
+        );
+    }
+
+    #[test]
+    fn classify_item_at_front_no_input_no_output_stalls() {
+        use crate::logistics::MultiStack;
+
+        // Belt with item at front, no input, no output — truly stalled.
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            0, // item at front
+            ITEM_SIZE * 4,
+            vec![(MultiStack::new(1, 1), None, 1)],
+        );
+
+        let mut arrays = BeltSleepArrays::new();
+        arrays.add();
+
+        let belt_ids = vec![BeltId::new(0, 0)];
+        let result = arrays.classify_batch(
+            &belt_ids,
+            &[belt],
+            1,
+            |_| false, // no input
+            |_| false, // no output
+            |_| true,
+        );
+
+        assert_eq!(
+            result.stalled.len(),
+            1,
+            "Belt with no input/output should stall"
+        );
+        assert!(result.needs_endpoint_run.is_empty());
+    }
+
+    #[test]
     fn set_sleeping_batch_clears_wake_state() {
         let mut arrays = BeltSleepArrays::new();
         arrays.add();

@@ -671,6 +671,104 @@ mod tests {
         );
     }
 
+    /// A fully packed belt (simulating a full dangling belt from storage) reports
+    /// stalled state and freezes interpolation at correct contiguous positions.
+    #[test]
+    fn stalled_full_belt_cache_positions() {
+        use factory_core::logistics::MultiStack;
+
+        // Simulate a fully packed dangling belt: 5 slots, all filled, item at front.
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5, // 5 slots
+            ITEM_SIZE,
+            0, // empty_space_front = 0 (item at front)
+            0, // empty_space_back = 0 (completely full)
+            vec![
+                (MultiStack::with_multiplicity(1, 1, 5), None, 5), // 5 items packed together
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+
+        // Belt should be detected as stalled
+        assert!(entry.is_stalled(), "fully packed belt should be stalled");
+
+        // Should have 5 individual items expanded from multiplicity
+        assert_eq!(entry.num_stacks(), 5);
+
+        // Items should be at contiguous positions from front
+        let base = entry.base_distances().to_vec();
+        assert_eq!(
+            base,
+            vec![0, ITEM_SIZE, ITEM_SIZE * 2, ITEM_SIZE * 3, ITEM_SIZE * 4]
+        );
+
+        // At a future tick, distances should NOT change (stalled)
+        let future = entry.distances(RenderTick::at_tick(200)).to_vec();
+        assert_eq!(future, base, "stalled belt should not interpolate");
+
+        // At fractional tick, distances should still NOT change
+        let frac = entry.distances(RenderTick::new(150, 0.75)).to_vec();
+        assert_eq!(
+            frac, base,
+            "stalled belt should not interpolate at fractional ticks"
+        );
+    }
+
+    /// A belt with items mid-transit (simulating a belt still filling from storage)
+    /// correctly interpolates positions toward the front.
+    #[test]
+    fn partially_filled_belt_cache_interpolation() {
+        use factory_core::logistics::MultiStack;
+
+        // Belt with 8 slots, 2 items near the back (traveling toward front).
+        // Item at distance 6*ITEM_SIZE from front (slot 6), empty_space_front = 6*ITEM_SIZE.
+        let belt = Belt::with_state(
+            ITEM_SIZE * 8, // 8 slots
+            ITEM_SIZE,
+            ITEM_SIZE * 6, // empty_space_front = 6 slots gap
+            0,             // empty_space_back = 0
+            vec![
+                (MultiStack::with_multiplicity(1, 1, 2), None, 2), // 2 items packed at back
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+
+        // Belt should NOT be stalled (items not at front)
+        assert!(
+            !entry.is_stalled(),
+            "belt with items not at front should not be stalled"
+        );
+
+        // Base distances: items at slot 6 and slot 7
+        let base = entry.base_distances().to_vec();
+        assert_eq!(base, vec![ITEM_SIZE * 6, ITEM_SIZE * 7]);
+
+        // After 3 ticks at speed=ITEM_SIZE, items should have moved 3 slots closer
+        let after_3 = entry.distances(RenderTick::at_tick(103)).to_vec();
+        assert_eq!(after_3, vec![ITEM_SIZE * 3, ITEM_SIZE * 4]);
+
+        // At tick 100.5 (fractional), items should be at 5.5 slots from front
+        let frac = entry.distances(RenderTick::new(100, 0.5)).to_vec();
+        let expected_offset = (0.5 * ITEM_SIZE as f32) as u32;
+        assert_eq!(
+            frac,
+            vec![
+                ITEM_SIZE * 6 - expected_offset,
+                ITEM_SIZE * 7 - expected_offset
+            ]
+        );
+    }
+
     /// Test that sync panics (via debug_assert) when given an invalid belt state
     /// where multiplicity expansion would exceed belt length.
     ///

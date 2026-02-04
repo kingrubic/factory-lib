@@ -1,0 +1,325 @@
+//! Tests for dangling belts pulling from storage and factories.
+//!
+//! These tests verify that a belt with a dangling front end (no output)
+//! correctly fills up from its input source until completely full, then stalls.
+
+use super::super::common::{ITEM_A, with_segment};
+use factory_core::logistics::Stack;
+use factory_core::world::World;
+use factory_core::world::mutation::{
+    BeltEndpointRef, DanglingBeltSpec, FactorySpec, NodeRef, StorageSpec,
+};
+use factory_types::{ITEM_SIZE, ItemBatch};
+
+// =========================================================================
+// Storage → Dangling Belt
+// =========================================================================
+
+/// A dangling belt connected to storage fills all its slots with a contiguous
+/// block of items.
+///
+/// Layout: Storage (pre-loaded with 50 items, stack_size=1) → Belt (8 slots, dangling front)
+///
+/// Because storage can supply items as fast as the belt can accept them,
+/// items enter the belt as a contiguous block that slides toward the front.
+/// Once the leading item reaches the front and stalls, subsequent items
+/// compact behind it until every slot is occupied.
+///
+/// Timeline (belt speed = ITEM_SIZE = 1 slot/tick):
+///   Tick ~1-2: First items enter at back, belt has a contiguous block near the back
+///   Tick ~8:   Leading item reaches the front (empty_space_front == 0)
+///   Tick ~16:  Belt is completely full (all 8 slots occupied)
+#[test]
+fn dangling_belt_fills_from_storage() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 8;
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            // Storage with 50 individual items, stack_size=1 so each pull yields
+            // a single item — making belt item positions easy to reason about.
+            let storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                1, // output_stack_size = 1
+                vec![Stack::new(ITEM_A, 50)],
+            ));
+
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // --- Intermediate observation: after a few ticks, items are on the belt
+    //     but haven't reached the front yet. They form a contiguous block
+    //     because storage supplies items every tick.
+    for _ in 0..4 {
+        world.run();
+    }
+
+    let (early_count, early_front_space) = with_segment(&world, segment_id, |seg| {
+        let belt = &seg.belts()[belt_id.idx()];
+        (belt.item_count(), belt.empty_space_front())
+    });
+
+    assert!(
+        early_count > 0,
+        "Belt should have items after 4 ticks, got {early_count}"
+    );
+    assert!(
+        early_front_space > 0,
+        "Items should not have reached the front yet (empty_space_front={early_front_space})"
+    );
+
+    // --- Run until the belt is completely full.
+    //     Because storage supplies one item per tick and belt speed is one
+    //     slot per tick, items form a contiguous block that grows from the
+    //     back. By the time the leading item reaches the front (~tick 8),
+    //     all 8 slots are filled simultaneously.
+    for _ in 0..16 {
+        world.run();
+    }
+
+    let (final_count, final_front_space, storage_count) = with_segment(&world, segment_id, |seg| {
+        let belt = &seg.belts()[belt_id.idx()];
+        (
+            belt.item_count(),
+            belt.empty_space_front(),
+            seg.storages()[0].total_item_count(),
+        )
+    });
+
+    assert_eq!(
+        final_count, belt_slots,
+        "Belt should be completely full ({belt_slots} slots), but has {final_count} items"
+    );
+    assert_eq!(final_front_space, 0, "Leading item should be at the front");
+    assert_eq!(
+        storage_count,
+        50 - belt_slots as u32,
+        "Storage should have lost exactly {belt_slots} items to the belt"
+    );
+}
+
+// =========================================================================
+// Factory (Miner) → Dangling Belt
+// =========================================================================
+
+/// A slow-producing factory feeds a dangling belt, creating gaps between
+/// items that compress as they stall at the front.
+///
+/// Layout: Source Factory (1 item every 4 ticks) → Belt (8 slots, dangling front)
+///
+/// Because the factory produces slower than the belt moves, items enter the
+/// belt spaced apart. As items reach the dangling front and stall, trailing
+/// items close the gaps and compact into a contiguous block at the front.
+///
+/// Timeline (belt speed = ITEM_SIZE = 1 slot/tick, factory cycle = 4 ticks):
+///   Tick  4:  1st item emitted, enters belt at back
+///   Tick  8:  2nd item emitted; 1st item has traveled 4 slots forward
+///   Tick ~12: 1st item reaches front, stalls. 3-slot gap behind it.
+///   Tick ~32: Factory has produced 8 items total, belt is full.
+///             All items compacted at front despite entering with gaps.
+#[test]
+fn dangling_belt_fills_from_factory() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 8;
+    let cycle_ticks = 4;
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: ITEM_A,
+                    quantity: 1,
+                }],
+                cycle_ticks, // 1 item every 4 ticks — slower than belt speed
+                0,
+                1,
+            ));
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingFactory(factory),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // --- Intermediate observation after ~16 ticks:
+    //     Factory has produced ~4 items. The leading item has reached the
+    //     front and stalled. Trailing items have gaps between them because
+    //     the factory emits slower than the belt moves.
+    for _ in 0..16 {
+        world.run();
+    }
+
+    let (mid_count, mid_front_space, mid_back_space) = with_segment(&world, segment_id, |seg| {
+        let belt = &seg.belts()[belt_id.idx()];
+        (
+            belt.item_count(),
+            belt.empty_space_front(),
+            belt.empty_space_back(),
+        )
+    });
+
+    assert!(
+        mid_count >= 2 && mid_count < belt_slots,
+        "Belt should be partially filled after 16 ticks, got {mid_count}"
+    );
+    assert_eq!(
+        mid_front_space, 0,
+        "Leading item should have reached the front by tick 16"
+    );
+
+    // Items entered with 4-tick spacing on a 1-slot/tick belt, so there
+    // should be gaps between them (items are NOT contiguous yet).
+    let belt_length = ITEM_SIZE * belt_slots as u32;
+    let space_used_by_items = mid_count as u32 * ITEM_SIZE;
+    let internal_gaps = belt_length - space_used_by_items - mid_front_space - mid_back_space;
+    assert!(
+        internal_gaps > 0,
+        "Trailing items should have gaps between them (internal_gaps={internal_gaps})"
+    );
+
+    // --- Run until the belt is full.
+    //     The factory needs belt_slots * cycle_ticks = 32 ticks to produce
+    //     enough items. Add extra ticks for belt travel time.
+    //     Despite items entering with gaps, they compact at the stalled front.
+    for _ in 0..44 {
+        world.run();
+    }
+
+    let final_count = with_segment(&world, segment_id, |seg| {
+        seg.belts()[belt_id.idx()].item_count()
+    });
+
+    assert_eq!(
+        final_count, belt_slots,
+        "Belt should be completely full ({belt_slots} slots), but has {final_count} items"
+    );
+}
+
+// =========================================================================
+// Full Belt Stability
+// =========================================================================
+
+/// Once a dangling belt is completely full, it stays full and doesn't overflow.
+///
+/// Layout: Storage (50 items) → Belt (5 slots, dangling front)
+///
+/// After the belt fills (around tick 10), continued simulation should not
+/// push additional items onto the belt or cause any panics.
+#[test]
+fn dangling_belt_stalls_when_full() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 5;
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            let storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                1,
+                vec![Stack::new(ITEM_A, 50)],
+            ));
+
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Fill the belt. With 5 slots and speed=ITEM_SIZE:
+    //   ~5 ticks for the first item to reach front
+    //   ~10 ticks for all 5 slots to fill
+    //   15 ticks gives comfortable margin.
+    for _ in 0..15 {
+        world.run();
+    }
+
+    let (count_after_fill, front_space) = with_segment(&world, segment_id, |seg| {
+        let belt = &seg.belts()[belt_id.idx()];
+        (belt.item_count(), belt.empty_space_front())
+    });
+
+    assert_eq!(
+        count_after_fill, belt_slots,
+        "Belt should be full with {belt_slots} items, got {count_after_fill}"
+    );
+    assert_eq!(front_space, 0, "Belt should have item at front (stalled)");
+
+    // Run many more ticks — belt should stay at exactly belt_slots items.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let count_after_more = with_segment(&world, segment_id, |seg| {
+        seg.belts()[belt_id.idx()].item_count()
+    });
+
+    assert_eq!(
+        count_after_more, belt_slots,
+        "Full belt should not accept more items. Expected {belt_slots}, got {count_after_more}"
+    );
+}
