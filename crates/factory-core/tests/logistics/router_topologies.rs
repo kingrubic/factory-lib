@@ -22,7 +22,6 @@
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
 use factory_core::logistics::{Belt, Stack, Storage};
-use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
 
@@ -68,9 +67,6 @@ fn test_1_to_n_split() {
     assert!(segment.router_arrays().uses_buffer_model(rid));
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
 
-    // Wake the router to start processing
-    segment.router_arrays_mut().wake(rid, 1);
-
     // Run simulation
     for _ in 0..1000 {
         segment.run(&[]);
@@ -99,9 +95,6 @@ fn test_n_to_1_merge() {
         // Router 0: Storage0,1,2 (RR inputs) -> Storage3 (priority output)
         .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
         .build();
-
-    // Wake the router to start processing
-    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
 
     for _ in 0..1000 {
         segment.run(&[]);
@@ -138,9 +131,6 @@ fn test_m_to_n_round_robin() {
             (2..5).map(Endpoint::storage),
         )
         .build();
-
-    // Wake the router to start processing
-    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
 
     for _ in 0..1000 {
         segment.run(&[]);
@@ -237,12 +227,6 @@ fn test_manifold_split() {
         ))
         .build();
 
-    // Wake all routers
-    for i in 0..4 {
-        let rid = RouterId::new(i, 0);
-        segment.router_arrays_mut().wake(rid, 1);
-    }
-
     for _ in 0..2000 {
         segment.run(&[]);
     }
@@ -326,12 +310,6 @@ fn test_manifold_merge() {
             Endpoint::storage(4),
         ))
         .build();
-
-    // Wake all routers
-    for i in 0..3 {
-        let rid = RouterId::new(i, 0);
-        segment.router_arrays_mut().wake(rid, 1);
-    }
 
     for _ in 0..2000 {
         segment.run(&[]);

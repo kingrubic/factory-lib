@@ -8,11 +8,10 @@
 
 use factory_core::logistics::Storage;
 use factory_core::production::Recipe;
-use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
-use factory_types::{FactoryId, ItemBatch, ItemType, RouterId};
+use factory_types::{FactoryId, ItemBatch, ItemType};
 
 // Test item types
 const ITEM_A: ItemType = 1;
@@ -106,9 +105,6 @@ fn test_merger_output_backup_propagates_upstream() {
         )
         .build();
 
-    // Wake the router to start processing
-    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
-
     // Run until output storage fills
     for _ in 0..100 {
         segment.run(&[]);
@@ -192,9 +188,6 @@ fn test_splitter_priority_with_blocked_outputs() {
         ))
         .build();
 
-    // Wake the router
-    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
-
     // Run to process items
     for _ in 0..500 {
         segment.run(&[]);
@@ -264,9 +257,6 @@ fn test_router_input_priority_with_starvation() {
             Endpoint::storage(3),
         ))
         .build();
-
-    // Wake the router
-    segment.router_arrays_mut().wake(RouterId::new(0, 0), 1);
 
     // Run until priority input is exhausted and RR inputs are processed
     for _ in 0..800 {

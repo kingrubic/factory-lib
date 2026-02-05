@@ -359,9 +359,6 @@ fn items_flow_through_router_to_multiple_storages() {
     assert_eq!(info.num_priority_inputs, 1);
     assert_eq!(info.num_rr_outputs, 2);
 
-    // Wake the router
-    segment.router_arrays_mut().wake(rid, 1);
-
     // Run simulation
     for _ in 0..1000 {
         segment.run(&[]);
