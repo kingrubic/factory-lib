@@ -680,3 +680,111 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         }
     }
 }
+
+/// Verify that slow belts (speed < ITEM_SIZE) pull items at their actual speed rate,
+/// not at ITEM_SIZE rate.
+///
+/// A belt with speed = ITEM_SIZE/4 should take 4 ticks to accumulate enough back space
+/// to pull one item. If the belt is pulling faster than this, there's a bug.
+#[test]
+fn slow_belt_pull_rate_matches_speed() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 8;
+    let belt_speed = ITEM_SIZE / 4; // 32 units per tick, takes 4 ticks per item
+
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            // Storage with plenty of items
+            let storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                1,
+                vec![Stack::new(ITEM_A, 50)],
+            ));
+
+            // Slow belt
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Track item count on each tick
+    let mut item_counts: Vec<usize> = Vec::new();
+
+    for _ in 0..20 {
+        world.run();
+
+        let belt_items = with_segment(&world, segment_id, |seg| {
+            let belt = &seg.belts()[belt_id.idx()];
+            belt.item_count()
+        });
+
+        item_counts.push(belt_items);
+    }
+
+    // With speed = ITEM_SIZE/4 and an initially empty belt:
+    // - Tick 1: First item enters immediately (empty belt rule), belt has 1 item
+    // - After first item, belt needs to accumulate ITEM_SIZE back space
+    // - At speed=32, it takes 4 ticks to accumulate 128 units
+    // So pattern should be roughly: tick 1 -> 1 item, tick 5 -> 2 items, tick 9 -> 3 items, etc.
+    //
+    // Actually, for empty belts there's a special rule about immediate placement plus
+    // distance-based slots. Let's check the actual behavior.
+
+    // Key invariant: belt should NOT have more items than possible given the speed.
+    // After tick N, max items = 1 + (N-1) * speed / ITEM_SIZE = 1 + (N-1) / 4
+    for (tick_idx, &count) in item_counts.iter().enumerate() {
+        let tick = tick_idx + 1;
+        // Empty belt gets 1 immediate + floor(distance/ITEM_SIZE) from first tick
+        // After first tick, belt is non-empty and follows normal rules
+        let max_expected = if tick == 1 {
+            // First tick: 1 immediate + (speed / ITEM_SIZE) from distance
+            1 + (belt_speed / ITEM_SIZE) as usize
+        } else {
+            // After first item enters, subsequent items need back_space >= ITEM_SIZE
+            // Back space accumulates at rate of `speed` per tick
+            // So after tick N, total back space accumulated = (N-1) * speed
+            // Max items from back space = floor(accumulated / ITEM_SIZE)
+            let first_tick_items = 1 + (belt_speed / ITEM_SIZE) as usize;
+            let subsequent_ticks = tick - 1;
+            let accumulated_space = subsequent_ticks as u32 * belt_speed;
+            let items_from_space = (accumulated_space / ITEM_SIZE) as usize;
+            first_tick_items + items_from_space
+        };
+
+        assert!(
+            count <= max_expected,
+            "Tick {tick}: belt has {count} items but max expected is {max_expected}. \
+             Belt is pulling items faster than its speed allows!"
+        );
+    }
+
+    // Also verify that the belt IS making progress (not stalled)
+    let final_count = *item_counts.last().unwrap();
+    assert!(
+        final_count >= 3,
+        "After 20 ticks, slow belt should have at least 3 items (got {final_count})"
+    );
+}
