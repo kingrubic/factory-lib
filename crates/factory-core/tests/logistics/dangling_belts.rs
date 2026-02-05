@@ -7,7 +7,7 @@ use super::super::common::{ITEM_A, with_segment};
 use factory_core::logistics::Stack;
 use factory_core::world::World;
 use factory_core::world::mutation::{
-    BeltEndpointRef, DanglingBeltSpec, FactorySpec, NodeRef, StorageSpec,
+    BeltEndpointRef, DanglingBeltSpec, FactorySpec, NodeRef, RouterSpec, StorageSpec,
 };
 use factory_types::{ITEM_SIZE, ItemBatch};
 
@@ -322,4 +322,190 @@ fn dangling_belt_stalls_when_full() {
         count_after_more, belt_slots,
         "Full belt should not accept more items. Expected {belt_slots}, got {count_after_more}"
     );
+}
+
+// =========================================================================
+// Storage → Router → Dangling Belts
+// =========================================================================
+
+/// Round-robin distribution from storage through router to two dangling belts.
+///
+/// Layout:
+///   Storage (10 items) → Input Belt (10 slots) → Router → Output Belt A (10 slots, dangling)
+///                                                      → Output Belt B (10 slots, dangling)
+///
+/// Timeline (belt speed = ITEM_SIZE = 1 slot/tick):
+///   Tick ~10: First item traverses input belt, reaches router
+///   Tick ~15: Items flowing through router to output belts (round-robin alternation)
+///   Tick ~25: First items reach dangling fronts; output belts have gaps (item/space/item)
+///   Tick ~40: All items distributed; trailing items compact at stalled fronts
+///
+/// The round-robin distribution creates an alternating pattern: item 1 → A, item 2 → B,
+/// item 3 → A, etc. This means each output belt receives items with gaps initially.
+/// As items hit the dangling front ends and stall, trailing items close the gaps.
+///
+/// Final state: 5 items per output belt, fully compacted (empty_space_front == 0).
+#[test]
+fn storage_to_router_round_robin_compacts_at_dangling_ends() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 10;
+    let num_items: u32 = 10;
+
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            // Storage with 10 items (stack_size=1 for predictable flow)
+            let storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                1, // output_stack_size = 1
+                vec![Stack::new(ITEM_A, num_items as u16)],
+            ));
+
+            // Input belt: Storage → Router
+            let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+
+            // Output belt A: Router → Dangling
+            let output_belt_a = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+
+            // Output belt B: Router → Dangling
+            let output_belt_b = mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Dangling,
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+
+            // Router: priority input, round-robin outputs
+            mutation.add_router(RouterSpec {
+                priority_inputs: vec![input_belt],
+                rr_inputs: vec![],
+                priority_outputs: vec![],
+                rr_outputs: vec![output_belt_a, output_belt_b],
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let input_belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+    let output_a_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(1))
+        .unwrap();
+    let output_b_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(2))
+        .unwrap();
+
+    // --- Phase 1: Input belt filling ---
+    // After ~15 ticks, items should be flowing from storage through input belt.
+    // Some items have reached the router and started distributing to outputs.
+    for _ in 0..15 {
+        world.run();
+    }
+
+    let (_input_count, output_a_count, output_b_count, storage_remaining) =
+        with_segment(&world, segment_id, |seg| {
+            (
+                seg.belts()[input_belt_id.idx()].item_count(),
+                seg.belts()[output_a_id.idx()].item_count(),
+                seg.belts()[output_b_id.idx()].item_count(),
+                seg.storages()[0].total_item_count(),
+            )
+        });
+
+    assert!(
+        storage_remaining < num_items,
+        "Storage should have started draining, got {storage_remaining}"
+    );
+    assert!(
+        output_a_count > 0 || output_b_count > 0,
+        "At least one output belt should have items by tick 15"
+    );
+
+    // --- Phase 2: Output belts have gaps due to round-robin ---
+    // After ~18 ticks, items are mid-transit on output belts.
+    // Because round-robin alternates, each belt has gaps: item/space/item/space.
+    for _ in 0..3 {
+        world.run();
+    }
+
+    let belt_length = ITEM_SIZE * belt_slots as u32;
+    let (a_count_mid, a_front_mid, a_back_mid, b_count_mid, b_front_mid, b_back_mid) =
+        with_segment(&world, segment_id, |seg| {
+            let belt_a = &seg.belts()[output_a_id.idx()];
+            let belt_b = &seg.belts()[output_b_id.idx()];
+            (
+                belt_a.item_count(),
+                belt_a.empty_space_front(),
+                belt_a.empty_space_back(),
+                belt_b.item_count(),
+                belt_b.empty_space_front(),
+                belt_b.empty_space_back(),
+            )
+        });
+
+    // Calculate internal gaps: total_length - front_space - back_space - item_space
+    // Round-robin alternation means each belt receives every other item, creating gaps.
+    let a_item_space = a_count_mid as u32 * ITEM_SIZE;
+    let a_internal_gaps = belt_length.saturating_sub(a_front_mid + a_back_mid + a_item_space);
+    let b_item_space = b_count_mid as u32 * ITEM_SIZE;
+    let b_internal_gaps = belt_length.saturating_sub(b_front_mid + b_back_mid + b_item_space);
+
+    // Both belts should have internal gaps due to round-robin alternation
+    // (each belt receives every other item, so items are spaced apart)
+    assert!(
+        a_internal_gaps > 0 && b_internal_gaps > 0,
+        "Both output belts should have internal gaps from round-robin distribution \
+         (A: count={a_count_mid}, gaps={a_internal_gaps}; \
+          B: count={b_count_mid}, gaps={b_internal_gaps})"
+    );
+
+    // --- Phase 3: Run to completion ---
+    // After ~50 total ticks, all items should be distributed and compacted.
+    for _ in 0..32 {
+        world.run();
+    }
+
+    // Verify final state
+    let (a_count, a_front_space, b_count, b_front_space, storage_remaining) =
+        with_segment(&world, segment_id, |seg| {
+            let belt_a = &seg.belts()[output_a_id.idx()];
+            let belt_b = &seg.belts()[output_b_id.idx()];
+            (
+                belt_a.item_count(),
+                belt_a.empty_space_front(),
+                belt_b.item_count(),
+                belt_b.empty_space_front(),
+                seg.storages()[0].total_item_count(),
+            )
+        });
+
+    assert_eq!(storage_remaining, 0, "Storage should be empty");
+    assert_eq!(a_count, 5, "Output A should have 5 items, got {a_count}");
+    assert_eq!(b_count, 5, "Output B should have 5 items, got {b_count}");
+    assert_eq!(a_front_space, 0, "Output A should be fully compacted");
+    assert_eq!(b_front_space, 0, "Output B should be fully compacted");
 }
