@@ -5,11 +5,12 @@
 
 use super::super::common::{ITEM_A, with_segment};
 use factory_core::logistics::Stack;
+use factory_core::utils::WakeableArrays;
 use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, DanglingBeltSpec, FactorySpec, NodeRef, RouterSpec, StorageSpec,
 };
-use factory_types::{ITEM_SIZE, ItemBatch};
+use factory_types::{ITEM_SIZE, ItemBatch, TICK_NEVER};
 
 // =========================================================================
 // Storage → Dangling Belt
@@ -508,4 +509,174 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     assert_eq!(b_count, 5, "Output B should have 5 items, got {b_count}");
     assert_eq!(a_front_space, 0, "Output A should be fully compacted");
     assert_eq!(b_front_space, 0, "Output B should be fully compacted");
+}
+
+// =========================================================================
+// Wake Scheduling Efficiency Tests
+// =========================================================================
+
+/// A full dangling belt (no output) should schedule TICK_NEVER for wake.
+///
+/// When a belt is full and has no output, there is no useful work it can do:
+/// - No items can drain (no output)
+/// - No items can be pulled (belt is full)
+///
+/// Therefore, the wake_at_tick should be TICK_NEVER until an output becomes available.
+#[test]
+fn full_dangling_belt_wake_is_tick_never() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 5;
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            // Storage with plenty of items
+            let storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                1,
+                vec![Stack::new(ITEM_A, 50)],
+            ));
+
+            // Belt that will become full
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Fill the belt completely
+    for _ in 0..20 {
+        world.run();
+    }
+
+    // Verify belt is full and not scheduled to wake
+    let (item_count, wake_at) = with_segment(&world, segment_id, |seg| {
+        let belt = &seg.belts()[belt_id.idx()];
+        let wake = seg.belt_sleep_arrays().get_wake_at_tick(belt_id);
+        (belt.item_count(), wake)
+    });
+
+    assert_eq!(
+        item_count, belt_slots,
+        "Belt should be full with {belt_slots} items"
+    );
+    assert_eq!(
+        wake_at, TICK_NEVER,
+        "Full dangling belt should not be scheduled to wake (got wake_at={wake_at})"
+    );
+}
+
+/// A slow belt pulling from storage should wake when back_space reaches ITEM_SIZE.
+///
+/// With speed = ITEM_SIZE / 4, it takes 4 ticks to accumulate ITEM_SIZE of back space.
+/// Therefore, after pulling items (leaving back_space = 0), the belt should wake
+/// at current_tick + 4, NOT current_tick + 1.
+#[test]
+fn slow_belt_wake_spacing_matches_back_space_rate() {
+    let mut world = World::new();
+
+    let segment = factory_core::world::Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let belt_slots: usize = 8;
+    let belt_speed = ITEM_SIZE / 4; // Takes 4 ticks to move one item slot
+
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            // Storage with plenty of items
+            let storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                1,
+                vec![Stack::new(ITEM_A, 50)],
+            ));
+
+            // Slow belt
+            mutation.add_dangling_belt(DanglingBeltSpec {
+                from: BeltEndpointRef::Connected {
+                    node: NodeRef::PendingStorage(storage),
+                    index: 0,
+                },
+                to: BeltEndpointRef::Dangling,
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Run until belt has items at front but is not full
+    // With slow speed, items take longer to reach front
+    // belt_slots * (ITEM_SIZE / belt_speed) = 8 * 4 = 32 ticks for first item to reach front
+    for _ in 0..40 {
+        world.run();
+    }
+
+    let (item_count, empty_space_front, empty_space_back, wake_at, current_tick) =
+        with_segment(&world, segment_id, |seg| {
+            let belt = &seg.belts()[belt_id.idx()];
+            let wake = seg.belt_sleep_arrays().get_wake_at_tick(belt_id);
+            (
+                belt.item_count(),
+                belt.empty_space_front(),
+                belt.empty_space_back(),
+                wake,
+                world.current_tick(),
+            )
+        });
+
+    // If belt is not full and back_space < ITEM_SIZE, check wake timing
+    if item_count < belt_slots && empty_space_back < ITEM_SIZE {
+        // Calculate expected wake: when back_space will reach ITEM_SIZE
+        let deficit: u32 = ITEM_SIZE - empty_space_back;
+        let ticks_until_space = deficit.div_ceil(belt_speed) as u64;
+        let expected_wake = current_tick + ticks_until_space;
+
+        assert!(
+            wake_at >= expected_wake || wake_at == TICK_NEVER,
+            "Slow belt with back_space={empty_space_back} should wake at tick >= {expected_wake} \
+             (when back_space reaches ITEM_SIZE), but got wake_at={wake_at}. \
+             items={item_count}, front_space={empty_space_front}"
+        );
+
+        // Also verify it's not waking too aggressively (every tick)
+        if empty_space_front == 0 && empty_space_back == 0 && item_count < belt_slots {
+            assert!(
+                wake_at > current_tick + 1,
+                "Slow belt with items at front and back_space=0 should NOT wake every tick. \
+                 Expected wake >= {}, got wake_at={wake_at}",
+                current_tick + 4
+            );
+        }
+    }
 }

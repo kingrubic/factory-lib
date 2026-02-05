@@ -404,6 +404,8 @@ impl Segment {
         {
             let _batch_span = tracing::trace_span!("batch_wake_update").entered();
             for &(belt_id, ref result, _) in &results {
+                // Clear the one-shot wake that was just processed
+                self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
                 // Schedule the next wake if provided
                 if result.wake_at_tick != TICK_NEVER {
                     self.belt_sleep_arrays.wake(belt_id, result.wake_at_tick);
@@ -996,9 +998,15 @@ impl Segment {
             .map(|edge| edge.belt)
             .collect();
 
-        // Wake all downstream belts for next tick
+        // Wake downstream belts for next tick, but only if they can accept items
         let next_tick = self.current_tick + 1;
         for belt_id in downstream_belts {
+            // Skip waking full belts - they can't pull anything anyway
+            if let Some(belt) = self.belts.get(belt_id.idx())
+                && belt.is_full()
+            {
+                continue;
+            }
             self.belt_sleep_arrays.wake(belt_id, next_tick);
             self.batch_metrics.belts_event_wakes += 1;
         }

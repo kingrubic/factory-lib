@@ -1247,6 +1247,30 @@ impl Belt {
         Some(ticks as Ticks)
     }
 
+    /// Calculates how many ticks until empty_space_back reaches at least ITEM_SIZE.
+    ///
+    /// This is used for wake scheduling when the belt needs to pull items from
+    /// an input source (storage, factory, etc.). The belt can only pull items when
+    /// it has at least ITEM_SIZE of back space.
+    ///
+    /// Returns None if the belt is full (no room for more items).
+    fn ticks_until_back_space_available(&self) -> Option<Ticks> {
+        let max_items = self.length / ITEM_SIZE;
+        if self.item_count() as u32 >= max_items {
+            return None; // Belt full, can't accept more items
+        }
+
+        if self.empty_space_back >= ITEM_SIZE {
+            return Some(1); // Already have space, wake next tick
+        }
+
+        // Back space grows as items move forward at belt speed.
+        // Calculate ticks needed to accumulate ITEM_SIZE of back space.
+        let deficit = ITEM_SIZE - self.empty_space_back;
+        let ticks = deficit.div_ceil(self.speed) as Ticks;
+        Some(ticks.max(1))
+    }
+
     // ========================================================================
     // Batch Classification and Execution
     // ========================================================================
@@ -1279,6 +1303,14 @@ impl Belt {
             .any(|item| item.next_item_dist.is_some_and(|d| d > 0))
     }
 
+    /// Returns true if the belt cannot accept any more items.
+    ///
+    /// A belt is full when `item_count >= max_items` where `max_items = length / ITEM_SIZE`.
+    pub(crate) fn is_full(&self) -> bool {
+        let max_items = self.length / ITEM_SIZE;
+        self.item_count() as u32 >= max_items
+    }
+
     /// Classify belt for batch execution based on state and endpoint availability.
     ///
     /// This is the core classification logic shared by batch and single classification.
@@ -1301,16 +1333,18 @@ impl Belt {
             BeltBasicState::ItemAtFront => {
                 if has_output {
                     BeltBatchClassification::NeedsOutputDrain
-                } else if has_input {
-                    // Items at front with no output, but has an input source.
-                    // Route through endpoint run so the belt continues pulling
-                    // from its source until completely full.
+                } else if has_input && !self.is_full() {
+                    // Items at front with no output, but has an input source
+                    // and room for more items. Route through endpoint run so
+                    // the belt continues pulling from its source until full.
                     BeltBatchClassification::NeedsEndpointRun
                 } else if self.needs_compaction() {
                     // Items have gaps - continue running to compact them
                     BeltBatchClassification::CanAdvanceInternal
                 } else {
-                    // Fully compacted with no output and no input - stall
+                    // Fully compacted and either:
+                    // - No output and no input, or
+                    // - No output and full (nothing to pull even with input)
                     BeltBatchClassification::StalledNoOutput
                 }
             }
@@ -1364,17 +1398,29 @@ impl Belt {
     }
 
     /// Compute next absolute wake tick based on current belt state.
-    /// Returns `TICK_NEVER` if belt is empty (wait for upstream event to wake).
+    ///
+    /// The wake tick considers both:
+    /// - When items reach the front (for output/drain)
+    /// - When back space becomes available (for input/pull)
+    ///
+    /// Returns `TICK_NEVER` if belt is empty (wait for upstream event).
     fn compute_next_wake(&self, current_tick: Ticks) -> Ticks {
-        if let Some(ticks_until_work) = self.ticks_until_front_accessible() {
-            if ticks_until_work > 0 {
-                current_tick + ticks_until_work
-            } else {
-                // Item at front now, wake next tick to attempt drain
-                current_tick + 1
-            }
-        } else {
-            TICK_NEVER // Empty, wait for upstream event
+        let Some(ticks_until_front) = self.ticks_until_front_accessible() else {
+            return TICK_NEVER; // Empty belt, wait for upstream event
+        };
+
+        let ticks_until_back = self.ticks_until_back_space_available();
+
+        match (ticks_until_front, ticks_until_back) {
+            // Items at front, belt full - wake next tick to attempt drain.
+            // If no output, the caller (batch execution) will classify as stalled.
+            (0, None) => current_tick + 1,
+            // Items at front, wait for back space to pull more items
+            (0, Some(t)) => current_tick + t,
+            // Belt full (no input room), wake when items reach front for output
+            (t, None) => current_tick + t,
+            // Both input and output possible - wake on whichever is sooner
+            (front_t, Some(back_t)) => current_tick + front_t.min(back_t),
         }
     }
 

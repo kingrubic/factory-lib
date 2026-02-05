@@ -145,12 +145,16 @@ fn offline_client_world_access() {
 /// Tick 1-4: Factory producing, belt empty      F<[ _ _ _ _ _ ]
 /// Tick 5:   First item enters at back          F<[ _ _ _ _ + ]
 /// Tick 6:   Item moves (interpolated)          F<[ _ _ _ + _ ]
-/// Tick 7:   Item continues (interpolated)      F<[ _ _ + _ _ ]
-/// Tick 8:   Belt wakes, second enters at back  F<[ _ + _ _ + ]
+/// Tick 7:   Factory ready, second enters early F<[ _ _ + _ + ]
+/// Tick 8:   Items move toward front            F<[ _ + _ + _ ]
 /// Tick 9:   First reaches front and delivers   F<[ _ _ _ + _ ]
 /// Tick 10:  Second advances toward front       F<[ _ _ + _ _ ]
 /// Tick 11:  Second at slot 1, third enters     F<[ _ + _ _ + ]
 /// ```
+///
+/// Note: The belt wakes when back_space >= ITEM_SIZE (to pull more items),
+/// which happens at tick 6. Since the factory's second item is ready at
+/// tick 7 (3-tick cycle), the second item enters at tick 7, not tick 8.
 #[test]
 fn belt_observation_sees_items_moving() {
     use factory_core::utils::builders::EdgeSpec;
@@ -203,7 +207,7 @@ fn belt_observation_sees_items_moving() {
         "tick 5: first item should enter at BACK of belt"
     );
 
-    // Tick 6-7: Item moves toward front (interpolated by cache)
+    // Tick 6: Item moves toward front (interpolated by cache)
     client.tick();
     assert_eq!(
         get_display(&mut client, 6),
@@ -211,45 +215,47 @@ fn belt_observation_sees_items_moving() {
         "tick 6: item should move toward front (interpolated)"
     );
 
+    // Tick 7: Factory completes second cycle, second item enters at back
+    // Belt wakes when back_space >= ITEM_SIZE and factory has item ready
     client.tick();
     assert_eq!(
         get_display(&mut client, 7),
-        "F<[ _ _ + _ _ ]",
-        "tick 7: item continues toward front (interpolated)"
+        "F<[ _ _ + _ + ]",
+        "tick 7: first at slot 2, second enters at back (factory ready)"
     );
 
-    // Tick 8: Belt wakes (new item arriving), second item enters at back
-    // First item has advanced to slot 1, second enters at slot 4 (back)
+    // Tick 8: Items move toward front
     client.tick();
     assert_eq!(
         get_display(&mut client, 8),
-        "F<[ _ + _ _ + ]",
-        "tick 8: first at slot 1, second enters at back"
+        "F<[ _ + _ + _ ]",
+        "tick 8: first at slot 1, second at slot 3"
     );
 
-    // Tick 9: First item reaches front and is immediately delivered to storage
+    // Tick 9: First item delivered, third item enters at back
+    // Factory cycle: ticks 4, 7, 10 (3-tick cycle starting at tick 1)
+    // With new wake scheduling, belt pulls as soon as factory is ready
     client.tick();
     assert_eq!(
         get_display(&mut client, 9),
-        "F<[ _ _ _ + _ ]",
-        "tick 9: first delivered, second at slot 3"
+        "F<[ _ _ + _ + ]",
+        "tick 9: first delivered, second at slot 2, third enters"
     );
 
-    // Tick 10: Second item advances toward front
+    // Tick 10: Second item advances toward front, third moves
     client.tick();
     assert_eq!(
         get_display(&mut client, 10),
-        "F<[ _ _ + _ _ ]",
-        "tick 10: second at slot 2"
+        "F<[ _ + _ + _ ]",
+        "tick 10: second at slot 1, third at slot 3"
     );
 
-    // Tick 11: Second item continues toward front, third item enters at back
-    // Factory produced at ticks 3, 6, 9, so item 3 enters now
+    // Tick 11: Second item delivered, fourth item enters at back
     client.tick();
     assert_eq!(
         get_display(&mut client, 11),
-        "F<[ _ + _ _ + ]",
-        "tick 11: second at slot 1, third enters at back"
+        "F<[ _ _ + _ + ]",
+        "tick 11: second delivered, third at slot 2, fourth enters"
     );
 
     // Verify storage received first item (second still on belt at slot 1)
