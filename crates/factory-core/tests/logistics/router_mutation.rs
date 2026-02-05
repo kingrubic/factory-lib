@@ -9,7 +9,7 @@ use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
-    BeltEnd, BeltEndpointRef, DanglingBeltSpec, MutationError, NodeRef, RouterSpec, StorageSpec,
+    BeltEnd, BeltEndpointRef, ConnectionTarget, DanglingBeltSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, World};
 use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER};
@@ -85,10 +85,7 @@ fn mutation_created_router_has_correct_info() {
 
         // Belt from storage, dangling at front → router input
         let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(storage),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
             to: BeltEndpointRef::Dangling,
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -455,10 +452,10 @@ fn belt_connected_to_existing_router_rr() {
         let mut mutation = segment.begin_mutation();
         mutation.add_dangling_belt(DanglingBeltSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
-                index: 0,
-            },
+            to: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_id,
+                RouterPortKind::RoundRobin,
+            )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -510,10 +507,10 @@ fn belt_connected_to_existing_router_priority_insert() {
         let mut mutation = segment.begin_mutation();
         mutation.add_dangling_belt(DanglingBeltSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_id, RouterPortKind::Priority),
-                index: 1, // insert at position 1
-            },
+            to: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_id,
+                RouterPortKind::Priority,
+            )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -554,10 +551,10 @@ fn disconnect_after_priority_insert() {
         let mut mutation = segment.begin_mutation();
         mutation.add_dangling_belt(DanglingBeltSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_id, RouterPortKind::Priority),
-                index: 0,
-            },
+            to: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_id,
+                RouterPortKind::Priority,
+            )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -623,14 +620,14 @@ fn existing_router_belt_both_ends() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_b, RouterPortKind::RoundRobin),
-                index: 0,
-            },
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_a, RouterPortKind::RoundRobin),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_b,
+                RouterPortKind::RoundRobin,
+            )),
+            to: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_a,
+                RouterPortKind::RoundRobin,
+            )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -708,28 +705,22 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
 
         // Belt from new source → router (new RR input)
         mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(new_source),
-                index: 0,
-            },
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_id,
+                RouterPortKind::RoundRobin,
+            )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
 
         // Belt from router → new destination (new RR output)
         mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
-                index: 0,
-            },
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(new_dest),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::router(
+                router_id,
+                RouterPortKind::RoundRobin,
+            )),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_dest, 0)),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -771,10 +762,7 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
         // Create dangling belt ending at new storage
         let belt = mutation.add_dangling_belt(DanglingBeltSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(new_dest),
-                index: 0,
-            },
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_dest, 0)),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -830,10 +818,7 @@ fn mutation_created_router_processes_items_without_manual_wake() {
 
         // Belt from source to dangling (router input)
         let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(source),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
             to: BeltEndpointRef::Dangling,
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -842,10 +827,7 @@ fn mutation_created_router_processes_items_without_manual_wake() {
         // Belt from dangling to dest (router output)
         let output_belt = mutation.add_dangling_belt(DanglingBeltSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(dest),
-                index: 0,
-            },
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
@@ -871,60 +853,5 @@ fn mutation_created_router_processes_items_without_manual_wake() {
     assert_eq!(
         dest_count, 20,
         "all 20 items should have reached destination via mutation-created router"
-    );
-}
-
-// =========================================================================
-// Generic Connect Rejects Router Nodes
-// =========================================================================
-
-#[test]
-fn connect_dangling_end_rejects_router_node() {
-    let mut segment = empty_segment();
-
-    // Create a router and a dangling belt
-    let (router_id, belt_id) = {
-        let mut mutation = segment.begin_mutation();
-
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let other_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![other_belt],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
-        });
-
-        let result = mutation.commit().unwrap();
-        (result.router(router).unwrap(), result.belt(belt).unwrap())
-    };
-
-    // Attempting to connect via connect_dangling_end (generic Connect path) should fail
-    let err = {
-        let mut mutation = segment.begin_mutation();
-        mutation.connect_dangling_end(
-            belt_id,
-            BeltEnd::Front,
-            NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
-            0,
-        );
-        mutation.commit().unwrap_err()
-    };
-
-    assert!(
-        matches!(err, MutationError::UseConnectRouterApi { .. }),
-        "expected UseConnectRouterApi error, got: {err}"
     );
 }

@@ -8,7 +8,7 @@ use factory_core::logistics::Stack;
 use factory_core::utils::WakeableArrays;
 use factory_core::world::World;
 use factory_core::world::mutation::{
-    BeltEndpointRef, DanglingBeltSpec, FactorySpec, NodeRef, RouterSpec, StorageSpec,
+    BeltEndpointRef, ConnectionTarget, DanglingBeltSpec, FactorySpec, RouterSpec, StorageSpec,
 };
 use factory_types::{ITEM_SIZE, ItemBatch, TICK_NEVER};
 
@@ -56,10 +56,7 @@ fn dangling_belt_fills_from_storage() {
             ));
 
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingStorage(storage),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
@@ -171,10 +168,7 @@ fn dangling_belt_fills_from_factory() {
                 1,
             ));
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingFactory(factory),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
@@ -275,10 +269,7 @@ fn dangling_belt_stalls_when_full() {
             ));
 
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingStorage(storage),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
@@ -374,10 +365,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 
             // Input belt: Storage → Router
             let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingStorage(storage),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
@@ -548,10 +536,7 @@ fn full_dangling_belt_wake_is_tick_never() {
 
             // Belt that will become full
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingStorage(storage),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
@@ -619,10 +604,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
 
             // Slow belt
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingStorage(storage),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed,
@@ -714,10 +696,7 @@ fn slow_belt_pull_rate_matches_speed() {
 
             // Slow belt
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingStorage(storage),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed,

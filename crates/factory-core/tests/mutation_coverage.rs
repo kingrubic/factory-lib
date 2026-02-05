@@ -10,8 +10,8 @@ use factory_core::logistics::Stack;
 use factory_core::utils::{TombstonedArrays, WakeableArrays};
 use factory_core::world::Segment;
 use factory_core::world::mutation::{
-    BeltEndpointRef, DanglingBeltSpec, FactorySpec, MutationError, NodeRef, PendingEdgeSpec,
-    RouterSpec, StorageSpec,
+    BeltEndpointRef, BufferedNodeRef, ConnectionTarget, DanglingBeltSpec, FactorySpec,
+    MutationError, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_types::{FactoryId, RouterId, StorageId};
 
@@ -135,10 +135,7 @@ fn test_add_router_via_mutation() {
 
     // Belt from storage1, dangling at front (router will wire it as input)
     let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-        from: BeltEndpointRef::Connected {
-            node: NodeRef::PendingStorage(storage1),
-            index: 0,
-        },
+        from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
         to: BeltEndpointRef::Dangling,
         belt_length: 1000,
         belt_speed: 100,
@@ -147,10 +144,7 @@ fn test_add_router_via_mutation() {
     // Belt to storage2, dangling at back (router will wire it as output)
     let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
         from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Connected {
-            node: NodeRef::PendingStorage(storage2),
-            index: 0,
-        },
+        to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -180,10 +174,7 @@ fn test_remove_router_cascade() {
         let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
 
         let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(storage1),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
             to: BeltEndpointRef::Dangling,
             belt_length: 1000,
             belt_speed: 100,
@@ -224,10 +215,7 @@ fn test_remove_router_only() {
         let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
 
         let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected {
-                node: NodeRef::PendingStorage(storage1),
-                index: 0,
-            },
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
             to: BeltEndpointRef::Dangling,
             belt_length: 1000,
             belt_speed: 100,
@@ -273,9 +261,9 @@ fn test_invalid_edge_endpoint_pending_factory() {
     let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(invalid_factory),
+        from: BufferedNodeRef::PendingFactory(invalid_factory),
         from_index: 0,
-        to: NodeRef::PendingStorage(storage),
+        to: BufferedNodeRef::PendingStorage(storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 100,
@@ -285,7 +273,10 @@ fn test_invalid_edge_endpoint_pending_factory() {
     assert!(result.is_err());
 
     if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
-        assert_eq!(endpoint, NodeRef::PendingFactory(invalid_factory));
+        assert_eq!(
+            endpoint,
+            ConnectionTarget::pending_factory(invalid_factory, 0)
+        );
     } else {
         panic!("Expected InvalidEdgeEndpoint error");
     }
@@ -301,9 +292,9 @@ fn test_invalid_edge_endpoint_pending_storage() {
     let invalid_storage = factory_core::world::mutation::PendingStorageId(999);
 
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(factory),
+        from: BufferedNodeRef::PendingFactory(factory),
         from_index: 0,
-        to: NodeRef::PendingStorage(invalid_storage),
+        to: BufferedNodeRef::PendingStorage(invalid_storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 100,
@@ -313,7 +304,10 @@ fn test_invalid_edge_endpoint_pending_storage() {
     assert!(result.is_err());
 
     if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
-        assert_eq!(endpoint, NodeRef::PendingStorage(invalid_storage));
+        assert_eq!(
+            endpoint,
+            ConnectionTarget::pending_storage(invalid_storage, 0)
+        );
     } else {
         panic!("Expected InvalidEdgeEndpoint error");
     }
@@ -329,9 +323,9 @@ fn test_storage_not_found_error() {
     let nonexistent_storage = StorageId::new(999, 0);
 
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(factory),
+        from: BufferedNodeRef::PendingFactory(factory),
         from_index: 0,
-        to: NodeRef::ExistingStorage(nonexistent_storage),
+        to: BufferedNodeRef::ExistingStorage(nonexistent_storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 100,
@@ -357,9 +351,9 @@ fn test_factory_not_found_error() {
     let nonexistent_factory = FactoryId::new(999, 0);
 
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::ExistingFactory(nonexistent_factory),
+        from: BufferedNodeRef::ExistingFactory(nonexistent_factory),
         from_index: 0,
-        to: NodeRef::PendingStorage(storage),
+        to: BufferedNodeRef::PendingStorage(storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 100,
@@ -397,7 +391,10 @@ fn test_error_display_router_not_found() {
 fn test_error_display_invalid_edge_endpoint() {
     let error = MutationError::InvalidEdgeEndpoint {
         edge_index: 0,
-        endpoint: NodeRef::PendingFactory(factory_core::world::mutation::PendingFactoryId(5)),
+        endpoint: ConnectionTarget::pending_factory(
+            factory_core::world::mutation::PendingFactoryId(5),
+            0,
+        ),
     };
     let display = format!("{}", error);
     assert!(display.contains("Invalid endpoint"));
@@ -415,10 +412,10 @@ fn test_error_display_dangling_edge() {
 #[test]
 fn test_error_display_node_has_connections() {
     let error = MutationError::NodeHasConnections {
-        node: NodeRef::ExistingFactory(FactoryId::new(1, 0)),
+        node: BufferedNodeRef::ExistingFactory(FactoryId::new(1, 0)),
     };
     let display = format!("{}", error);
-    assert!(display.contains("has active connections"));
+    assert!(display.contains("connections"));
 }
 
 // =============================================================================
@@ -469,9 +466,9 @@ fn test_remove_storage_only() {
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0));
 
         mutation.add_edge(PendingEdgeSpec {
-            from: NodeRef::PendingStorage(storage),
+            from: BufferedNodeRef::PendingStorage(storage),
             from_index: 0,
-            to: NodeRef::PendingFactory(factory),
+            to: BufferedNodeRef::PendingFactory(factory),
             to_index: 0,
             belt_length: 1000,
             belt_speed: 100,
@@ -509,9 +506,9 @@ fn test_remove_factory_only() {
         let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
         mutation.add_edge(PendingEdgeSpec {
-            from: NodeRef::PendingFactory(factory),
+            from: BufferedNodeRef::PendingFactory(factory),
             from_index: 0,
-            to: NodeRef::PendingStorage(storage),
+            to: BufferedNodeRef::PendingStorage(storage),
             to_index: 0,
             belt_length: 1000,
             belt_speed: 100,
@@ -549,9 +546,9 @@ fn test_remove_belt() {
         let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
 
         let belt = mutation.add_edge(PendingEdgeSpec {
-            from: NodeRef::PendingStorage(storage1),
+            from: BufferedNodeRef::PendingStorage(storage1),
             from_index: 0,
-            to: NodeRef::PendingStorage(storage2),
+            to: BufferedNodeRef::PendingStorage(storage2),
             to_index: 0,
             belt_length: 1000,
             belt_speed: 100,
@@ -901,10 +898,7 @@ fn add_dangling_belt_from_factory() {
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
     let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-        from: BeltEndpointRef::Connected {
-            node: NodeRef::PendingFactory(factory),
-            index: 0,
-        },
+        from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
         belt_speed: ITEM_SIZE,
@@ -927,10 +921,7 @@ fn add_dangling_belt_to_factory() {
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 0));
     let belt = mutation.add_dangling_belt(DanglingBeltSpec {
         from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Connected {
-            node: NodeRef::PendingFactory(factory),
-            index: 0,
-        },
+        to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         belt_length: ITEM_SIZE * 4,
         belt_speed: ITEM_SIZE,
     });
@@ -980,10 +971,7 @@ fn extend_connected_end_errors() {
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
     let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-        from: BeltEndpointRef::Connected {
-            node: NodeRef::PendingFactory(factory),
-            index: 0,
-        },
+        from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
         belt_speed: ITEM_SIZE,
@@ -1125,10 +1113,7 @@ fn dangling_belt_from_factory_receives_items() {
                 1,
             ));
             mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingFactory(factory),
-                    index: 0,
-                },
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * 8,
                 belt_speed: ITEM_SIZE,
@@ -1184,10 +1169,7 @@ fn dangling_belt_to_factory_delivers_items() {
             ));
             mutation.add_dangling_belt(DanglingBeltSpec {
                 from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Connected {
-                    node: NodeRef::PendingFactory(factory),
-                    index: 0,
-                },
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 belt_length: ITEM_SIZE * 4,
                 belt_speed: ITEM_SIZE,
             });

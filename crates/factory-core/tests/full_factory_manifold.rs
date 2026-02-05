@@ -42,7 +42,7 @@
 //! does not starve anything.
 
 use factory_core::world::Segment;
-use factory_core::world::mutation::{FactorySpec, NodeRef, PendingEdgeSpec, StorageSpec};
+use factory_core::world::mutation::{BufferedNodeRef, FactorySpec, PendingEdgeSpec, StorageSpec};
 use factory_core::world::validation::{FlowGraph, validate_compilation_eligibility};
 use factory_types::ItemBatch;
 
@@ -94,9 +94,9 @@ fn test_simple_factory_chain_exact_saturation() {
     // Belt capacity = belt_speed / ITEM_SIZE = 128 / 128 = 1 item/tick
     // Note: belt speed cannot exceed ITEM_SIZE (128) due to router constraints
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(source),
+        from: BufferedNodeRef::PendingFactory(source),
         from_index: 0,
-        to: NodeRef::PendingFactory(processor),
+        to: BufferedNodeRef::PendingFactory(processor),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128,
@@ -106,9 +106,9 @@ fn test_simple_factory_chain_exact_saturation() {
     // 50 items / 60 ticks ≈ 0.83 items/tick
     // Belt capacity = 128 / 128 = 1 item/tick
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(processor),
+        from: BufferedNodeRef::PendingFactory(processor),
         from_index: 0,
-        to: NodeRef::PendingStorage(storage),
+        to: BufferedNodeRef::PendingStorage(storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128,
@@ -170,18 +170,18 @@ fn test_simple_chain_undersized_belt_fails() {
 
     // Intentionally use too slow a belt (32 speed gives 0.25 items/tick, but we need 1 item/tick)
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(source),
+        from: BufferedNodeRef::PendingFactory(source),
         from_index: 0,
-        to: NodeRef::PendingFactory(processor),
+        to: BufferedNodeRef::PendingFactory(processor),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 32, // Too slow! (32/128 = 0.25 items/tick < 1 item/tick required)
     });
 
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(processor),
+        from: BufferedNodeRef::PendingFactory(processor),
         from_index: 0,
-        to: NodeRef::PendingStorage(storage),
+        to: BufferedNodeRef::PendingStorage(storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128,
@@ -242,18 +242,18 @@ fn test_simple_chain_oversized_belt_passes() {
     // Use oversized belts: 128 speed gives 1 item/tick, but we only need 0.5 item/tick
     // This demonstrates that oversized capacity is acceptable
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(source),
+        from: BufferedNodeRef::PendingFactory(source),
         from_index: 0,
-        to: NodeRef::PendingFactory(processor),
+        to: BufferedNodeRef::PendingFactory(processor),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128, // Oversized: provides 1 item/tick when only 0.5 needed
     });
 
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(processor),
+        from: BufferedNodeRef::PendingFactory(processor),
         from_index: 0,
-        to: NodeRef::PendingStorage(storage),
+        to: BufferedNodeRef::PendingStorage(storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128, // Oversized: provides 1 item/tick when only 0.25 needed
@@ -332,9 +332,9 @@ fn test_multi_stage_processing_chain() {
     // Connect with appropriately sized belts (all at max speed 128)
     // source -> proc1: 60/60 = 1 item/tick, uses 128 speed
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(source),
+        from: BufferedNodeRef::PendingFactory(source),
         from_index: 0,
-        to: NodeRef::PendingFactory(proc1),
+        to: BufferedNodeRef::PendingFactory(proc1),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128,
@@ -342,9 +342,9 @@ fn test_multi_stage_processing_chain() {
 
     // proc1 -> proc2: 30/60 = 0.5 item/tick, uses 128 speed (oversized for this rate)
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(proc1),
+        from: BufferedNodeRef::PendingFactory(proc1),
         from_index: 0,
-        to: NodeRef::PendingFactory(proc2),
+        to: BufferedNodeRef::PendingFactory(proc2),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128,
@@ -352,9 +352,9 @@ fn test_multi_stage_processing_chain() {
 
     // proc2 -> storage: 15/60 = 0.25 item/tick, uses 128 speed (oversized for this rate)
     mutation.add_edge(PendingEdgeSpec {
-        from: NodeRef::PendingFactory(proc2),
+        from: BufferedNodeRef::PendingFactory(proc2),
         from_index: 0,
-        to: NodeRef::PendingStorage(storage),
+        to: BufferedNodeRef::PendingStorage(storage),
         to_index: 0,
         belt_length: 1000,
         belt_speed: 128,

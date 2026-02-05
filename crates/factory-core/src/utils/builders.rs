@@ -842,8 +842,8 @@ impl SegmentBuilder {
     pub fn build(self) -> Segment {
         use crate::logistics::Stack;
         use crate::world::mutation::{
-            BeltEndpointRef, DanglingBeltSpec, NodeRef, PendingEdgeSpec, PendingRouterId,
-            RouterSpec, StorageSpec,
+            BeltEndpointRef, BufferedNodeRef, ConnectionTarget, DanglingBeltSpec, PendingEdgeSpec,
+            PendingRouterId, RouterRef, RouterSpec, StorageSpec,
         };
 
         // RouterBuilder is no longer supported - use EdgeSpec with router endpoints.
@@ -911,49 +911,118 @@ impl SegmentBuilder {
         let mut router_belts: std::collections::HashMap<usize, RouterBeltCollector> =
             std::collections::HashMap::new();
 
-        for edge_spec in &self.edges {
-            let from = match edge_spec.from {
-                Endpoint::Factory(idx, _) => NodeRef::PendingFactory(pending_factories[idx]),
-                Endpoint::Storage(idx) => NodeRef::PendingStorage(pending_storages[idx]),
-                Endpoint::Router(rid, _) => NodeRef::PendingRouter(PendingRouterId(rid)),
-            };
-            let from_index = match edge_spec.from {
-                Endpoint::Factory(_, port) => port,
-                Endpoint::Storage(_) | Endpoint::Router(_, _) => 0,
-            };
-            let to = match edge_spec.to {
-                Endpoint::Factory(idx, _) => NodeRef::PendingFactory(pending_factories[idx]),
-                Endpoint::Storage(idx) => NodeRef::PendingStorage(pending_storages[idx]),
-                Endpoint::Router(rid, _) => NodeRef::PendingRouter(PendingRouterId(rid)),
-            };
-            let to_index = match edge_spec.to {
-                Endpoint::Factory(_, port) => port,
-                Endpoint::Storage(_) | Endpoint::Router(_, _) => 0,
-            };
+        // Helper to convert EdgeSpec endpoint to BeltEndpointRef
+        let make_endpoint = |endpoint: &Endpoint,
+                             pending_factories: &[crate::world::mutation::PendingFactoryId],
+                             pending_storages: &[crate::world::mutation::PendingStorageId]|
+         -> BeltEndpointRef {
+            match *endpoint {
+                Endpoint::Factory(idx, port) => {
+                    BeltEndpointRef::Connected(ConnectionTarget::Buffered {
+                        node: BufferedNodeRef::PendingFactory(pending_factories[idx]),
+                        index: port,
+                    })
+                }
+                Endpoint::Storage(idx) => BeltEndpointRef::Connected(ConnectionTarget::Buffered {
+                    node: BufferedNodeRef::PendingStorage(pending_storages[idx]),
+                    index: 0,
+                }),
+                Endpoint::Router(rid, kind) => {
+                    BeltEndpointRef::Connected(ConnectionTarget::Router {
+                        router: RouterRef::Pending(PendingRouterId(rid)),
+                        kind,
+                    })
+                }
+            }
+        };
 
-            let pending_belt = mutation.add_edge(PendingEdgeSpec {
-                from,
-                from_index,
-                to,
-                to_index,
-                belt_length: edge_spec.belt_length,
-                belt_speed: edge_spec.belt_speed,
-            });
+        for edge_spec in &self.edges {
+            let from_endpoint =
+                make_endpoint(&edge_spec.from, &pending_factories, &pending_storages);
+            let to_endpoint = make_endpoint(&edge_spec.to, &pending_factories, &pending_storages);
+
+            // Check if either endpoint is a router - if so, use DanglingBeltSpec
+            let has_router = matches!(edge_spec.from, Endpoint::Router(_, _))
+                || matches!(edge_spec.to, Endpoint::Router(_, _));
+
+            let pending_belt = if has_router {
+                // Use DanglingBeltSpec for edges involving routers
+                mutation.add_dangling_belt(DanglingBeltSpec {
+                    from: from_endpoint,
+                    to: to_endpoint,
+                    belt_length: edge_spec.belt_length,
+                    belt_speed: edge_spec.belt_speed,
+                })
+            } else {
+                // Use PendingEdgeSpec for factory-to-factory/storage edges (more efficient)
+                let from = match edge_spec.from {
+                    Endpoint::Factory(idx, _) => {
+                        BufferedNodeRef::PendingFactory(pending_factories[idx])
+                    }
+                    Endpoint::Storage(idx) => {
+                        BufferedNodeRef::PendingStorage(pending_storages[idx])
+                    }
+                    Endpoint::Router(_, _) => unreachable!(),
+                };
+                let from_index = match edge_spec.from {
+                    Endpoint::Factory(_, port) => port,
+                    Endpoint::Storage(_) => 0,
+                    Endpoint::Router(_, _) => unreachable!(),
+                };
+                let to = match edge_spec.to {
+                    Endpoint::Factory(idx, _) => {
+                        BufferedNodeRef::PendingFactory(pending_factories[idx])
+                    }
+                    Endpoint::Storage(idx) => {
+                        BufferedNodeRef::PendingStorage(pending_storages[idx])
+                    }
+                    Endpoint::Router(_, _) => unreachable!(),
+                };
+                let to_index = match edge_spec.to {
+                    Endpoint::Factory(_, port) => port,
+                    Endpoint::Storage(_) => 0,
+                    Endpoint::Router(_, _) => unreachable!(),
+                };
+
+                mutation.add_edge(PendingEdgeSpec {
+                    from,
+                    from_index,
+                    to,
+                    to_index,
+                    belt_length: edge_spec.belt_length,
+                    belt_speed: edge_spec.belt_speed,
+                })
+            };
 
             // Track router-belt associations for RouterSpec construction
             // Direction is derived from position: from = output, to = input
-            if let Endpoint::Router(rid, kind) = edge_spec.from {
-                let collector = router_belts.entry(rid).or_default();
-                match kind {
-                    RouterPortKind::Priority => collector.priority_outputs.push(pending_belt),
-                    RouterPortKind::RoundRobin => collector.rr_outputs.push(pending_belt),
+            // NOTE: When using DanglingBeltSpec with ConnectionTarget::Router endpoints,
+            // the belts are already connected to the router via the DanglingBeltSpec commit.
+            // We only need to track belts for router entry creation (to ensure routers exist),
+            // but NOT add them to the RouterSpec's belt lists (which would double-connect them).
+            if !has_router {
+                if let Endpoint::Router(rid, kind) = edge_spec.from {
+                    let collector = router_belts.entry(rid).or_default();
+                    match kind {
+                        RouterPortKind::Priority => collector.priority_outputs.push(pending_belt),
+                        RouterPortKind::RoundRobin => collector.rr_outputs.push(pending_belt),
+                    }
                 }
-            }
-            if let Endpoint::Router(rid, kind) = edge_spec.to {
-                let collector = router_belts.entry(rid).or_default();
-                match kind {
-                    RouterPortKind::Priority => collector.priority_inputs.push(pending_belt),
-                    RouterPortKind::RoundRobin => collector.rr_inputs.push(pending_belt),
+                if let Endpoint::Router(rid, kind) = edge_spec.to {
+                    let collector = router_belts.entry(rid).or_default();
+                    match kind {
+                        RouterPortKind::Priority => collector.priority_inputs.push(pending_belt),
+                        RouterPortKind::RoundRobin => collector.rr_inputs.push(pending_belt),
+                    }
+                }
+            } else {
+                // For DanglingBeltSpec with router endpoints, ensure router entries exist
+                // but don't add belts to their lists (already connected via DanglingBeltSpec)
+                if let Endpoint::Router(rid, _) = edge_spec.from {
+                    router_belts.entry(rid).or_default();
+                }
+                if let Endpoint::Router(rid, _) = edge_spec.to {
+                    router_belts.entry(rid).or_default();
                 }
             }
         }
