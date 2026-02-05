@@ -4,14 +4,15 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
+use factory_core::logistics::Stack;
 use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
-    BeltEnd, BeltEndpointRef, DanglingBeltSpec, NodeRef, RouterSpec, StorageSpec,
+    BeltEnd, BeltEndpointRef, DanglingBeltSpec, MutationError, NodeRef, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, World};
-use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef};
+use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER};
 
 const ITEM_A: ItemType = 1;
 
@@ -648,4 +649,285 @@ fn existing_router_belt_both_ends() {
     let info_b = segment.router_info(router_b).unwrap();
     assert_eq!(info_b.num_priority_outputs, 1);
     assert_eq!(info_b.num_rr_outputs, 1);
+}
+
+// =========================================================================
+// Router Wake After Mutation Tests
+// =========================================================================
+
+/// Helper: creates a segment with a router (1 priority input from source storage,
+/// N round-robin outputs to destination storages), runs until the router sleeps,
+/// and returns the segment, router ID, and storage IDs.
+fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 20) // storage 0: source
+        .storage(1000) // storage 1: destination
+        .splitter(Endpoint::storage(0), 0, vec![Endpoint::Storage(1)])
+        .build();
+
+    let router_id = RouterId::new(0, 0);
+
+    // Wake the router and run until all items have been routed and it sleeps
+    segment.router_arrays_mut().wake(router_id, 1);
+    for _ in 0..2000 {
+        segment.run(&[]);
+    }
+
+    // Verify router has gone to sleep
+    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
+    assert_eq!(
+        wake_tick, TICK_NEVER,
+        "router should be sleeping after draining all items"
+    );
+
+    // Verify items arrived at destination
+    assert_eq!(
+        segment.storages()[1].total_item_count(),
+        20,
+        "all 20 items should have reached destination storage"
+    );
+
+    (segment, router_id)
+}
+
+#[test]
+fn sleeping_router_wakes_when_belt_added_via_existing_router() {
+    let (mut segment, router_id) = setup_sleeping_router_with_storages();
+
+    // Add a new destination storage and connect it to the sleeping router
+    // Also add a new source storage with items to feed the router
+    {
+        let mut mutation = segment.begin_mutation();
+
+        // New source storage with items
+        let new_source = mutation.add_storage(StorageSpec::with_contents(
+            1000,
+            10,
+            vec![Stack::new(ITEM_A, 30)],
+        ));
+
+        // New destination storage
+        let new_dest = mutation.add_storage(StorageSpec::new(1000, 10));
+
+        // Belt from new source → router (new RR input)
+        mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(new_source),
+                index: 0,
+            },
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // Belt from router → new destination (new RR output)
+        mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Connected {
+                node: NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
+                index: 0,
+            },
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(new_dest),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        mutation.commit().unwrap();
+    }
+
+    // Verify the router was woken
+    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
+    assert_ne!(
+        wake_tick, TICK_NEVER,
+        "router should be woken after ExistingRouter belt connection"
+    );
+
+    // Run simulation and verify items flow through the router to new destinations
+    for _ in 0..2000 {
+        segment.run(&[]);
+    }
+
+    // The new destination storages should have received items
+    // Storage indices: 0=original source, 1=original dest, 2=new source, 3=new dest
+    let new_dest_count = segment.storages()[3].total_item_count();
+    assert!(
+        new_dest_count > 0,
+        "new destination storage should have received items via woken router, got {new_dest_count}"
+    );
+}
+
+#[test]
+fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
+    let (mut segment, router_id) = setup_sleeping_router_with_storages();
+
+    // Create a dangling belt and a new storage, then connect the belt to the router
+    let (extra_belt_id, _new_storage_idx) = {
+        let mut mutation = segment.begin_mutation();
+
+        let new_dest = mutation.add_storage(StorageSpec::new(1000, 10));
+
+        // Create dangling belt ending at new storage
+        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(new_dest),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let result = mutation.commit().unwrap();
+        (
+            result.belt(belt).unwrap(),
+            result.storage(new_dest).unwrap(),
+        )
+    };
+
+    // Router should still be sleeping (we only added a dangling belt, not connected to router)
+    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
+    assert_eq!(
+        wake_tick, TICK_NEVER,
+        "router should still be sleeping before connect_belt_to_router"
+    );
+
+    // Now connect the dangling belt's back end to the router
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.connect_belt_to_router(
+            extra_belt_id,
+            BeltEnd::Back,
+            router_id,
+            RouterPortKind::RoundRobin,
+        );
+        mutation.commit().unwrap();
+    }
+
+    // Verify the router was woken
+    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
+    assert_ne!(
+        wake_tick, TICK_NEVER,
+        "router should be woken after connect_belt_to_router"
+    );
+}
+
+#[test]
+fn mutation_created_router_processes_items_without_manual_wake() {
+    let mut segment = empty_segment();
+
+    // Create a complete routing setup via mutation: source storage → router → dest storage
+    {
+        let mut mutation = segment.begin_mutation();
+
+        let source = mutation.add_storage(StorageSpec::with_contents(
+            1000,
+            10,
+            vec![Stack::new(ITEM_A, 20)],
+        ));
+        let dest = mutation.add_storage(StorageSpec::new(1000, 10));
+
+        // Belt from source to dangling (router input)
+        let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(source),
+                index: 0,
+            },
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // Belt from dangling to dest (router output)
+        let output_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Connected {
+                node: NodeRef::PendingStorage(dest),
+                index: 0,
+            },
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        mutation.add_router(RouterSpec {
+            priority_inputs: vec![input_belt],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![output_belt],
+        });
+
+        mutation.commit().unwrap();
+    }
+
+    // Do NOT manually wake the router — the mutation should have handled it
+    // Run simulation
+    for _ in 0..2000 {
+        segment.run(&[]);
+    }
+
+    // Items should have flowed through: source → belt → router → belt → dest
+    let dest_count = segment.storages()[1].total_item_count();
+    assert_eq!(
+        dest_count, 20,
+        "all 20 items should have reached destination via mutation-created router"
+    );
+}
+
+// =========================================================================
+// Generic Connect Rejects Router Nodes
+// =========================================================================
+
+#[test]
+fn connect_dangling_end_rejects_router_node() {
+    let mut segment = empty_segment();
+
+    // Create a router and a dangling belt
+    let (router_id, belt_id) = {
+        let mut mutation = segment.begin_mutation();
+
+        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let other_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let router = mutation.add_router(RouterSpec {
+            priority_inputs: vec![other_belt],
+            rr_inputs: vec![],
+            priority_outputs: vec![],
+            rr_outputs: vec![],
+        });
+
+        let result = mutation.commit().unwrap();
+        (result.router(router).unwrap(), result.belt(belt).unwrap())
+    };
+
+    // Attempting to connect via connect_dangling_end (generic Connect path) should fail
+    let err = {
+        let mut mutation = segment.begin_mutation();
+        mutation.connect_dangling_end(
+            belt_id,
+            BeltEnd::Front,
+            NodeRef::ExistingRouter(router_id, RouterPortKind::RoundRobin),
+            0,
+        );
+        mutation.commit().unwrap_err()
+    };
+
+    assert!(
+        matches!(err, MutationError::UseConnectRouterApi { .. }),
+        "expected UseConnectRouterApi error, got: {err}"
+    );
 }

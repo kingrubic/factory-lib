@@ -293,6 +293,9 @@ pub enum MutationError {
         factory: FactoryId,
         source: RecipeChangeError,
     },
+    /// Attempted to connect a belt to a router via generic `Connect` instead of
+    /// `ConnectRouter`. Use `connect_belt_to_router()` for proper port registration.
+    UseConnectRouterApi { belt: BeltId },
 }
 
 impl std::fmt::Display for MutationError {
@@ -375,6 +378,13 @@ impl std::fmt::Display for MutationError {
                     f,
                     "Recipe operation failed on factory {:?}: {:?}",
                     factory, source
+                )
+            }
+            Self::UseConnectRouterApi { belt } => {
+                write!(
+                    f,
+                    "Belt {:?} targets a router via generic Connect; use connect_belt_to_router() instead",
+                    belt
                 )
             }
         }
@@ -1208,6 +1218,7 @@ impl<'a> SegmentMutation<'a> {
         let mut reconnects = Vec::new();
         let mut recipe_ops = Vec::new();
         let mut belt_modifications = Vec::new();
+        let mut routers_to_wake: Vec<RouterId> = Vec::new();
 
         for op in pending {
             match op {
@@ -1456,6 +1467,17 @@ impl<'a> SegmentMutation<'a> {
             let belt = Belt::new(spec.belt_length, spec.belt_speed);
             let belt_id = segment.add_belt(belt);
 
+            // Track routers connected via ExistingRouter for waking
+            for endpoint in [&spec.from, &spec.to] {
+                if let BeltEndpointRef::Connected {
+                    node: NodeRef::ExistingRouter(router_id, _),
+                    ..
+                } = endpoint
+                {
+                    routers_to_wake.push(*router_id);
+                }
+            }
+
             // Resolve each endpoint
             let from_resolved = resolve_belt_endpoint(segment, &spec.from, &result, false)?;
             let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true)?;
@@ -1485,6 +1507,14 @@ impl<'a> SegmentMutation<'a> {
         // connection buffers into the router's port slots and fix up graph
         // connection kinds from generic Input/Output to router-specific kinds.
         for (router_id, spec) in &router_specs {
+            // Wake new routers that have any ports connected
+            if !spec.rr_inputs.is_empty()
+                || !spec.rr_outputs.is_empty()
+                || !spec.priority_inputs.is_empty()
+                || !spec.priority_outputs.is_empty()
+            {
+                routers_to_wake.push(*router_id);
+            }
             let port_groups: [(RouterPort, &[PendingBeltId]); 4] = [
                 (RouterPort::PRIORITY_INPUT, &spec.priority_inputs),
                 (RouterPort::RR_INPUT, &spec.rr_inputs),
@@ -2024,6 +2054,9 @@ impl<'a> SegmentMutation<'a> {
                         });
                     }
                     let node_id = resolve_node_ref(segment, *node, &result)?;
+                    if matches!(node_id, NodeId::Router(_)) {
+                        return Err(MutationError::UseConnectRouterApi { belt: belt_id });
+                    }
                     ResolvedEndpoint::Connect {
                         node_id,
                         index: *index,
@@ -2066,6 +2099,9 @@ impl<'a> SegmentMutation<'a> {
                         });
                     }
                     let node_id = resolve_node_ref(segment, *node, &result)?;
+                    if matches!(node_id, NodeId::Router(_)) {
+                        return Err(MutationError::UseConnectRouterApi { belt: belt_id });
+                    }
                     ResolvedEndpoint::Connect {
                         node_id,
                         index: *index,
@@ -2131,14 +2167,8 @@ impl<'a> SegmentMutation<'a> {
                 ResolvedEndpoint::Connect { node_id, index } => {
                     let graph_node: GraphNode = node_id.into();
                     let buffer = allocate_buffer_for_node(segment, node_id, index, false);
-                    let kind = if matches!(node_id, NodeId::Router(_)) {
-                        // For routers via generic Connect, use Output (caller should
-                        // prefer ConnectRouter for proper port-type semantics)
-                        GraphConnectionKind::Output
-                    } else {
-                        GraphConnectionKind::Output
-                    };
-                    let handle = GraphConnectionHandle::new(graph_node, kind, index);
+                    let handle =
+                        GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
                     segment
                         .graph_edge_mut(resolved.belt_id)
                         .unwrap()
@@ -2198,11 +2228,27 @@ impl<'a> SegmentMutation<'a> {
                 }
             }
 
+            // Track routers connected via ConnectRouter for waking
+            if let ResolvedEndpoint::ConnectRouter { router_id, .. } = &resolved.from {
+                routers_to_wake.push(*router_id);
+            }
+            if let ResolvedEndpoint::ConnectRouter { router_id, .. } = &resolved.to {
+                routers_to_wake.push(*router_id);
+            }
+
             // Wake belt so it resumes execution
             let next_tick = segment.current_tick + 1;
             segment
                 .belt_sleep_arrays_mut()
                 .wake(resolved.belt_id, next_tick);
+        }
+
+        // Wake all routers that had ports connected in this mutation
+        {
+            let next_tick = segment.current_tick + 1;
+            for router_id in &routers_to_wake {
+                segment.router_arrays_mut().wake(*router_id, next_tick);
+            }
         }
 
         // Mark execution order as dirty
