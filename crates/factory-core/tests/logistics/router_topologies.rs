@@ -482,7 +482,10 @@ fn test_rr_inputs_fill_priority_outputs_first() {
             vec![],
         );
 
-        router.run();
+        // Run multiple times - router now routes one item per run() for fair interleaving
+        for _ in 0..4 {
+            router.run();
+        }
     }
 
     assert!(input_a.is_empty());
@@ -509,7 +512,10 @@ fn test_rr_inputs_round_robin_to_rr_outputs() {
             vec![&mut rr_output_a, &mut rr_output_b],
         );
 
-        router.run();
+        // Run multiple times - router now routes one item per run() for fair interleaving
+        for _ in 0..4 {
+            router.run();
+        }
     }
 
     assert!(input_a.is_empty());
@@ -534,4 +540,155 @@ fn test_input_stalls_when_outputs_full() {
 
     assert_eq!(input.item_count(), 1);
     assert_eq!(output.item_count(), 1);
+}
+
+// =========================================================================
+// Round-Robin Interleaving Tests
+//
+// Tests verifying player intuitions about round-robin item distribution:
+// - Merge: Three input belts (A, B, C) → RR merge → ABCABC pattern on output
+// - Split: ABCABC input → RR split → solid A, B, C on outputs
+// =========================================================================
+
+#[test]
+fn test_merge_rr_all_items_flow() {
+    // Three storages (A, B, C items) feed a merger via round-robin inputs.
+    // The router uses true round-robin input polling, so items interleave
+    // as ABCABCABC on the output.
+
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 12) // S0
+        .storage_with_items(ITEM_B, 12) // S1
+        .storage_with_items(ITEM_C, 12) // S2
+        .storage(STORAGE_CAPACITY) // S3 (output)
+        // R0: merger (RR inputs → priority output)
+        .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
+        .build();
+
+    // Run enough ticks for all items to flow through
+    for _ in 0..1000 {
+        segment.run(&[]);
+    }
+
+    // Verify all items arrived in output storage
+    let a = count_items(&segment.storages()[3], ITEM_A);
+    let b = count_items(&segment.storages()[3], ITEM_B);
+    let c = count_items(&segment.storages()[3], ITEM_C);
+    let total = a + b + c;
+
+    assert_eq!(a, 12, "All A items merged");
+    assert_eq!(b, 12, "All B items merged");
+    assert_eq!(c, 12, "All C items merged");
+    assert_eq!(total, 36, "All 36 items merged");
+}
+
+#[test]
+fn test_merge_then_split_preserves_segregation() {
+    // End-to-end test: three storages feed a merger, which feeds a splitter,
+    // which outputs to three storages. The outputs should be segregated by type.
+    //
+    // Topology:
+    // S0(A) ─┐
+    // S1(B) ─┼─ R0 (merger, RR inputs) ─── R1 (splitter, RR outputs) ─┬─ S3
+    // S2(C) ─┘                                                        ├─ S4
+    //                                                                 └─ S5
+    //
+    // With true round-robin interleaving:
+    // - Merger produces: ABCABCABC... pattern
+    // - Splitter distributes: A→S3, B→S4, C→S5, A→S3, B→S4, C→S5, ...
+    // - Result: S3 gets all A, S4 gets all B, S5 gets all C
+
+    let mut segment = SegmentBuilder::new()
+        .storage_with_items(ITEM_A, 12) // S0
+        .storage_with_items(ITEM_B, 12) // S1
+        .storage_with_items(ITEM_C, 12) // S2
+        .storage(STORAGE_CAPACITY) // S3 (output)
+        .storage(STORAGE_CAPACITY) // S4 (output)
+        .storage(STORAGE_CAPACITY) // S5 (output)
+        // R0: merger (RR inputs from S0, S1, S2)
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(0),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(1),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        .edge(EdgeSpec::to_router(
+            Endpoint::storage(2),
+            0,
+            RouterPortKind::RoundRobin,
+        ))
+        // R0 -> R1 chain (priority to priority)
+        .edge(EdgeSpec::router_to_router(
+            0,
+            RouterPortKind::Priority,
+            1,
+            RouterPortKind::Priority,
+        ))
+        // R1: splitter (RR outputs to S3, S4, S5)
+        .edge(EdgeSpec::from_router(
+            1,
+            RouterPortKind::RoundRobin,
+            Endpoint::storage(3),
+        ))
+        .edge(EdgeSpec::from_router(
+            1,
+            RouterPortKind::RoundRobin,
+            Endpoint::storage(4),
+        ))
+        .edge(EdgeSpec::from_router(
+            1,
+            RouterPortKind::RoundRobin,
+            Endpoint::storage(5),
+        ))
+        .build();
+
+    // Run until all items transferred
+    for _ in 0..500 {
+        segment.run(&[]);
+    }
+
+    // Debug output
+    println!("Source storages after transfer:");
+    println!("  S0: A={}", segment.storages()[0].total_item_count());
+    println!("  S1: B={}", segment.storages()[1].total_item_count());
+    println!("  S2: C={}", segment.storages()[2].total_item_count());
+
+    // Check totals per storage
+    let s3_a = count_items(&segment.storages()[3], ITEM_A);
+    let s3_b = count_items(&segment.storages()[3], ITEM_B);
+    let s3_c = count_items(&segment.storages()[3], ITEM_C);
+
+    let s4_a = count_items(&segment.storages()[4], ITEM_A);
+    let s4_b = count_items(&segment.storages()[4], ITEM_B);
+    let s4_c = count_items(&segment.storages()[4], ITEM_C);
+
+    let s5_a = count_items(&segment.storages()[5], ITEM_A);
+    let s5_b = count_items(&segment.storages()[5], ITEM_B);
+    let s5_c = count_items(&segment.storages()[5], ITEM_C);
+
+    println!("Output storage distribution:");
+    println!("  S3: A={}, B={}, C={}", s3_a, s3_b, s3_c);
+    println!("  S4: A={}, B={}, C={}", s4_a, s4_b, s4_c);
+    println!("  S5: A={}, B={}, C={}", s5_a, s5_b, s5_c);
+
+    // Verify all items transferred
+    let total = s3_a + s3_b + s3_c + s4_a + s4_b + s4_c + s5_a + s5_b + s5_c;
+    assert_eq!(total, 36, "All 36 items should be transferred");
+
+    // Verify segregation: each output storage has only one item type
+    assert_eq!(s3_a, 12, "S3 should have all 12 A items");
+    assert_eq!(s3_b, 0, "S3 should have no B items");
+    assert_eq!(s3_c, 0, "S3 should have no C items");
+
+    assert_eq!(s4_a, 0, "S4 should have no A items");
+    assert_eq!(s4_b, 12, "S4 should have all 12 B items");
+    assert_eq!(s4_c, 0, "S4 should have no C items");
+
+    assert_eq!(s5_a, 0, "S5 should have no A items");
+    assert_eq!(s5_b, 0, "S5 should have no B items");
+    assert_eq!(s5_c, 12, "S5 should have all 12 C items");
 }

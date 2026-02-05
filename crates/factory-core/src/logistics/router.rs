@@ -1002,31 +1002,44 @@ impl RouterArrays {
         }
 
         // Phase 2: RR inputs → Priority outputs (fill remaining priority space)
-        if !priority_outputs.is_empty() {
-            for &input_conn in &rr_inputs {
+        // Uses round-robin input polling to ensure fair interleaving (A, B, C, A, B, C, ...)
+        // Only advances index on successful routing to preserve round-robin order across ticks.
+        if !priority_outputs.is_empty() && !rr_inputs.is_empty() {
+            for _ in 0..rr_inputs.len() {
+                let input_conn = rr_inputs[input_rr_idx];
                 if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
                     if Self::try_assign_buffer_to_priority(pool, &stack, &priority_outputs) {
                         routed_any = true;
+                        input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
+                        break; // Single-item output buffer, try next input next tick
                     } else {
                         // Put the stack back if we couldn't route it
                         Self::put_to_input_buffer(pool, input_conn, stack);
+                        break; // Output full, stop trying
                     }
                 }
+                // Input empty, try next input this tick (don't advance persisted index)
+                input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
             }
         }
 
         // Phase 3: RR inputs → RR outputs (round-robin distribution)
+        // Only advances index on successful routing to preserve round-robin order across ticks.
         if !rr_inputs.is_empty() && !rr_outputs.is_empty() {
             for _ in 0..rr_inputs.len() {
                 let input_conn = rr_inputs[input_rr_idx];
                 if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
                     if Self::try_assign_buffer_rr(pool, &stack, &rr_outputs, &mut output_rr_idx) {
                         routed_any = true;
+                        input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
+                        break; // Single-item output buffer, try next input next tick
                     } else {
                         // Put the stack back if we couldn't route it
                         Self::put_to_input_buffer(pool, input_conn, stack);
+                        break; // Outputs full, stop trying
                     }
                 }
+                // Input empty, try next input this tick (don't advance persisted index)
                 input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
             }
         }
@@ -1307,22 +1320,39 @@ impl<'a> Router<'a> {
             return;
         }
 
-        let mut progress = true;
-        while progress {
-            progress = false;
-            for input_idx in 0..self.rr_inputs.len() {
-                loop {
-                    let Some(stack) = self.rr_inputs[input_idx].peek_front_stack() else {
-                        break;
-                    };
+        let input_len = self.rr_inputs.len();
+        if input_len == 0 {
+            return;
+        }
 
-                    if !self.try_assign_priority(&stack) {
-                        break;
+        if self.input_rr_index >= input_len {
+            self.input_rr_index %= input_len;
+        }
+
+        // Use round-robin input polling to ensure fair interleaving (A, B, C, A, B, C, ...)
+        // Advances index after each successful route to maintain round-robin order.
+        loop {
+            let start_idx = self.input_rr_index;
+
+            loop {
+                let idx = self.input_rr_index;
+
+                if let Some(stack) = self.rr_inputs[idx].peek_front_stack() {
+                    if self.try_assign_priority(&stack) {
+                        let removed = self.rr_inputs[idx].remove_item();
+                        debug_assert!(removed.is_some());
+                        self.input_rr_index = (self.input_rr_index + 1) % input_len;
+                        break; // After success, restart scan from new index
+                    } else {
+                        return; // Output full, stop entirely
                     }
+                }
 
-                    let removed = self.rr_inputs[input_idx].remove_item();
-                    debug_assert!(removed.is_some());
-                    progress = true;
+                // Input empty, try next
+                self.input_rr_index = (self.input_rr_index + 1) % input_len;
+                if self.input_rr_index == start_idx {
+                    // Checked all inputs, none had items
+                    return;
                 }
             }
         }
@@ -1338,27 +1368,22 @@ impl<'a> Router<'a> {
             self.input_rr_index %= input_len;
         }
 
-        let mut progress = true;
-        while progress {
-            progress = false;
+        // Only advances index on successful routing to preserve round-robin order across calls.
+        for _ in 0..input_len {
+            let idx = self.input_rr_index;
 
-            for _ in 0..input_len {
-                let idx = self.input_rr_index;
-
-                let assigned = if let Some(stack) = self.rr_inputs[idx].peek_front_stack() {
-                    self.try_assign_rr(&stack)
-                } else {
-                    false
-                };
-
-                if assigned {
+            if let Some(stack) = self.rr_inputs[idx].peek_front_stack() {
+                if self.try_assign_rr(&stack) {
                     let removed = self.rr_inputs[idx].remove_item();
                     debug_assert!(removed.is_some());
-                    progress = true;
+                    self.input_rr_index = (self.input_rr_index + 1) % input_len;
+                    return; // Routed one item, try next input next call
+                } else {
+                    return; // Outputs full, stop trying
                 }
-
-                self.input_rr_index = (self.input_rr_index + 1) % input_len;
             }
+            // Input empty, try next input (don't advance persisted index)
+            self.input_rr_index = (self.input_rr_index + 1) % input_len;
         }
     }
 
