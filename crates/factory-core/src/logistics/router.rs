@@ -284,11 +284,9 @@ pub struct RouterClassificationResult {
 ///
 /// let mut router_arrays = RouterArrays::new();
 ///
-/// // Create a splitter with 1 priority input and 2 RR outputs
-/// let splitter = router_arrays.add_buffer_only(1, 0, 0, 2);
-///
-/// // Create a merger with 2 RR inputs and 1 priority output
-/// let merger = router_arrays.add_buffer_only(0, 2, 1, 0);
+/// // Create routers — ports start empty, added as belts connect
+/// let splitter = router_arrays.add_buffer_only();
+/// let merger = router_arrays.add_buffer_only();
 ///
 /// // Wake both routers for initial execution at tick 1
 /// router_arrays.wake(splitter, 1);
@@ -298,10 +296,6 @@ pub struct RouterClassificationResult {
 /// let (input_idx, output_idx) = router_arrays.rr_indices(splitter);
 /// assert_eq!(input_idx, 0);
 /// assert_eq!(output_idx, 0);
-///
-/// // Check that they use buffer model
-/// assert!(router_arrays.uses_buffer_model(splitter));
-/// assert!(router_arrays.uses_buffer_model(merger));
 /// ```
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct RouterArrays {
@@ -335,6 +329,16 @@ pub struct RouterArrays {
     priority_output_connections: Vec<Vec<ConnectionBufferId>>,
     /// Connection IDs for round-robin output buffers (stored in segment's ConnectionBufferArrays).
     rr_output_connections: Vec<Vec<ConnectionBufferId>>,
+
+    // === PRE-ALLOCATED BUFFERS (not yet connected to belts) ===
+    /// Pre-allocated priority input buffers awaiting belt connection.
+    preallocated_priority_inputs: Vec<Vec<ConnectionBufferId>>,
+    /// Pre-allocated round-robin input buffers awaiting belt connection.
+    preallocated_rr_inputs: Vec<Vec<ConnectionBufferId>>,
+    /// Pre-allocated priority output buffers awaiting belt connection.
+    preallocated_priority_outputs: Vec<Vec<ConnectionBufferId>>,
+    /// Pre-allocated round-robin output buffers awaiting belt connection.
+    preallocated_rr_outputs: Vec<Vec<ConnectionBufferId>>,
 }
 
 impl RouterArrays {
@@ -353,20 +357,13 @@ impl RouterArrays {
         self.wake_at_tick.is_empty()
     }
 
-    /// Adds a router with the specified connection counts.
+    /// Adds a router with empty port lists.
     ///
     /// This creates a router that will use the segment's `ConnectionBufferArrays` pool.
-    /// Connection buffer IDs should be assigned later via `set_port_connections` after
-    /// allocating buffers from the pool.
+    /// Ports are registered dynamically via `append_port` as belts connect to them.
     ///
     /// Returns the RouterId for the new router.
-    pub fn add_buffer_only(
-        &mut self,
-        num_priority_inputs: usize,
-        num_rr_inputs: usize,
-        num_priority_outputs: usize,
-        num_rr_outputs: usize,
-    ) -> RouterId {
+    pub fn add_buffer_only(&mut self) -> RouterId {
         let idx = self.wake_at_tick.len();
         let id = RouterId::new(idx as u32, 0);
         self.is_alive.resize(idx + 1);
@@ -374,82 +371,20 @@ impl RouterArrays {
         self.generations.push(0);
         self.wake_at_tick.push(1); // Schedule for tick 1
 
-        // Pre-allocate connection ID vectors (to be populated later)
-        self.priority_input_connections
-            .push(vec![ConnectionBufferId::default(); num_priority_inputs]);
-        self.rr_input_connections
-            .push(vec![ConnectionBufferId::default(); num_rr_inputs]);
-        self.priority_output_connections
-            .push(vec![ConnectionBufferId::default(); num_priority_outputs]);
-        self.rr_output_connections
-            .push(vec![ConnectionBufferId::default(); num_rr_outputs]);
+        // Empty connection lists — ports added via append_port when belts connect
+        self.priority_input_connections.push(Vec::new());
+        self.rr_input_connections.push(Vec::new());
+        self.priority_output_connections.push(Vec::new());
+        self.rr_output_connections.push(Vec::new());
+
+        // Empty pre-allocated buffer lists
+        self.preallocated_priority_inputs.push(Vec::new());
+        self.preallocated_rr_inputs.push(Vec::new());
+        self.preallocated_priority_outputs.push(Vec::new());
+        self.preallocated_rr_outputs.push(Vec::new());
 
         self.input_rr_indices.push(0);
         self.output_rr_indices.push(0);
-
-        id
-    }
-
-    /// Sets the connection buffer ID for a specific router port.
-    ///
-    /// This is called by SegmentBuilder after allocating router buffers from the pool.
-    pub(crate) fn set_port_connection(
-        &mut self,
-        router_id: RouterId,
-        port: RouterPort,
-        port_index: usize,
-        buffer_id: ConnectionBufferId,
-    ) {
-        let idx = router_id.idx();
-        let connections = match (port.kind, port.direction) {
-            (RouterPortKind::Priority, PortDirection::Input) => {
-                &mut self.priority_input_connections
-            }
-            (RouterPortKind::RoundRobin, PortDirection::Input) => &mut self.rr_input_connections,
-            (RouterPortKind::Priority, PortDirection::Output) => {
-                &mut self.priority_output_connections
-            }
-            (RouterPortKind::RoundRobin, PortDirection::Output) => &mut self.rr_output_connections,
-        };
-        if let Some(slot) = connections
-            .get_mut(idx)
-            .and_then(|conns| conns.get_mut(port_index))
-        {
-            *slot = buffer_id;
-        }
-    }
-
-    /// Adds a buffer-only router with explicit state (for deserialization).
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_buffer_only_with_state(
-        &mut self,
-        num_priority_inputs: usize,
-        num_rr_inputs: usize,
-        num_priority_outputs: usize,
-        num_rr_outputs: usize,
-        input_rr_index: usize,
-        output_rr_index: usize,
-        wake_at_tick: Ticks,
-    ) -> RouterId {
-        let idx = self.wake_at_tick.len();
-        let id = RouterId::new(idx as u32, 0);
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(wake_at_tick);
-
-        // Pre-allocate connection ID vectors (to be populated later)
-        self.priority_input_connections
-            .push(vec![ConnectionBufferId::default(); num_priority_inputs]);
-        self.rr_input_connections
-            .push(vec![ConnectionBufferId::default(); num_rr_inputs]);
-        self.priority_output_connections
-            .push(vec![ConnectionBufferId::default(); num_priority_outputs]);
-        self.rr_output_connections
-            .push(vec![ConnectionBufferId::default(); num_rr_outputs]);
-
-        self.input_rr_indices.push(input_rr_index);
-        self.output_rr_indices.push(output_rr_index);
 
         id
     }
@@ -477,12 +412,20 @@ impl RouterArrays {
         buffer_ids.extend(self.rr_input_connections[idx].iter().copied());
         buffer_ids.extend(self.priority_output_connections[idx].iter().copied());
         buffer_ids.extend(self.rr_output_connections[idx].iter().copied());
+        buffer_ids.extend(self.preallocated_priority_inputs[idx].iter().copied());
+        buffer_ids.extend(self.preallocated_rr_inputs[idx].iter().copied());
+        buffer_ids.extend(self.preallocated_priority_outputs[idx].iter().copied());
+        buffer_ids.extend(self.preallocated_rr_outputs[idx].iter().copied());
 
-        // Clear connection lists
+        // Clear connection and pre-allocated lists
         self.priority_input_connections[idx].clear();
         self.rr_input_connections[idx].clear();
         self.priority_output_connections[idx].clear();
         self.rr_output_connections[idx].clear();
+        self.preallocated_priority_inputs[idx].clear();
+        self.preallocated_rr_inputs[idx].clear();
+        self.preallocated_priority_outputs[idx].clear();
+        self.preallocated_rr_outputs[idx].clear();
 
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
@@ -641,39 +584,50 @@ impl RouterArrays {
         port_index
     }
 
-    /// Inserts a port at a specific position in a router's port list.
+    /// Stores a pre-allocated buffer for a router port that doesn't have a belt yet.
     ///
-    /// For priority ports, inserts at `position`, shifting subsequent elements.
-    /// For round-robin ports, ignores `position` and appends (same as `append_port`).
-    ///
-    /// Returns the actual index where the port was inserted.
-    ///
-    /// # Panics
-    /// Panics if `id` is not a valid router, or if `position > len` for priority ports.
-    pub(crate) fn insert_port(
+    /// The buffer is added to a queue for the given `(router_id, port)` combination.
+    /// When a belt later connects to this port kind, `claim_preallocated_buffer`
+    /// returns the buffer instead of requiring a fresh allocation.
+    pub(crate) fn store_preallocated_buffer(
         &mut self,
-        id: RouterId,
+        router_id: RouterId,
         port: RouterPort,
-        position: usize,
         buffer_id: ConnectionBufferId,
-    ) -> usize {
-        assert!(self.is_valid(id), "insert_port: invalid router ID {id:?}");
-        let idx = id.idx();
-        let connections = self.port_connections_mut(idx, port);
-        match port.kind {
-            RouterPortKind::Priority => {
-                assert!(
-                    position <= connections.len(),
-                    "insert_port: position {position} out of bounds for len {}",
-                    connections.len()
-                );
-                connections.insert(position, buffer_id);
-                position
+    ) {
+        self.preallocated_buffers_mut(router_id.idx(), port)
+            .push(buffer_id);
+    }
+
+    /// Claims a pre-allocated buffer for a router port, if one is available.
+    ///
+    /// Returns `Some(buffer_id)` and removes it from the queue, or `None` if
+    /// no pre-allocated buffer exists for this `(router_id, port)`.
+    pub(crate) fn claim_preallocated_buffer(
+        &mut self,
+        router_id: RouterId,
+        port: RouterPort,
+    ) -> Option<ConnectionBufferId> {
+        self.preallocated_buffers_mut(router_id.idx(), port).pop()
+    }
+
+    fn preallocated_buffers_mut(
+        &mut self,
+        idx: usize,
+        port: RouterPort,
+    ) -> &mut Vec<ConnectionBufferId> {
+        match (port.kind, port.direction) {
+            (RouterPortKind::Priority, PortDirection::Input) => {
+                &mut self.preallocated_priority_inputs[idx]
             }
-            RouterPortKind::RoundRobin => {
-                let actual = connections.len();
-                connections.push(buffer_id);
-                actual
+            (RouterPortKind::RoundRobin, PortDirection::Input) => {
+                &mut self.preallocated_rr_inputs[idx]
+            }
+            (RouterPortKind::Priority, PortDirection::Output) => {
+                &mut self.preallocated_priority_outputs[idx]
+            }
+            (RouterPortKind::RoundRobin, PortDirection::Output) => {
+                &mut self.preallocated_rr_outputs[idx]
             }
         }
     }
@@ -682,9 +636,6 @@ impl RouterArrays {
     ///
     /// Searches the port list for a matching buffer ID and removes it.
     /// Returns the `ConnectionBufferId` if found, or `None` if not found.
-    ///
-    /// This is preferred over index-based `remove_port` when positional indices
-    /// may be stale (e.g., after `insert_port` operations on the same port list).
     pub(crate) fn remove_port_by_buffer(
         &mut self,
         id: RouterId,
@@ -1443,13 +1394,13 @@ mod tests {
     #[test]
     fn router_info_returns_correct_counts() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(2, 1, 3, 0);
-        arrays.set_port_connection(id, RouterPort::PRIORITY_INPUT, 0, buf(10));
-        arrays.set_port_connection(id, RouterPort::PRIORITY_INPUT, 1, buf(11));
-        arrays.set_port_connection(id, RouterPort::RR_INPUT, 0, buf(12));
-        arrays.set_port_connection(id, RouterPort::PRIORITY_OUTPUT, 0, buf(20));
-        arrays.set_port_connection(id, RouterPort::PRIORITY_OUTPUT, 1, buf(21));
-        arrays.set_port_connection(id, RouterPort::PRIORITY_OUTPUT, 2, buf(22));
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(11));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(12));
+        arrays.append_port(id, RouterPort::PRIORITY_OUTPUT, buf(20));
+        arrays.append_port(id, RouterPort::PRIORITY_OUTPUT, buf(21));
+        arrays.append_port(id, RouterPort::PRIORITY_OUTPUT, buf(22));
 
         let info = arrays.router_info(id).unwrap();
         assert_eq!(info.num_priority_inputs, 2);
@@ -1470,7 +1421,7 @@ mod tests {
     #[test]
     fn router_info_returns_none_for_removed_router() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(1, 0, 1, 0);
+        let id = arrays.add_buffer_only();
         arrays.remove(id);
         assert!(arrays.router_info(id).is_none());
     }
@@ -1482,7 +1433,7 @@ mod tests {
     #[test]
     fn append_port_grows_port_list() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
+        let id = arrays.add_buffer_only();
 
         let idx0 = arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
         assert_eq!(idx0, 0);
@@ -1498,7 +1449,7 @@ mod tests {
     #[test]
     fn append_port_handles_multiple_port_types() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
+        let id = arrays.add_buffer_only();
 
         arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(1));
         arrays.append_port(id, RouterPort::RR_INPUT, buf(2));
@@ -1513,76 +1464,13 @@ mod tests {
     }
 
     // =========================================================================
-    // insert_port Tests
-    // =========================================================================
-
-    #[test]
-    fn insert_port_priority_at_beginning() {
-        let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
-        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(20));
-
-        let idx = arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 0, buf(5));
-        assert_eq!(idx, 0);
-        let info = arrays.router_info(id).unwrap();
-        assert_eq!(info.num_priority_inputs, 3);
-    }
-
-    #[test]
-    fn insert_port_priority_in_middle() {
-        let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
-        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(30));
-
-        let idx = arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 1, buf(20));
-        assert_eq!(idx, 1);
-        let info = arrays.router_info(id).unwrap();
-        assert_eq!(info.num_priority_inputs, 3);
-    }
-
-    #[test]
-    fn insert_port_priority_at_end() {
-        let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
-
-        let idx = arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 1, buf(20));
-        assert_eq!(idx, 1);
-        let info = arrays.router_info(id).unwrap();
-        assert_eq!(info.num_priority_inputs, 2);
-    }
-
-    #[test]
-    fn insert_port_rr_ignores_position() {
-        let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
-
-        // Position 0 is ignored for RR — always appends
-        let idx = arrays.insert_port(id, RouterPort::RR_INPUT, 0, buf(20));
-        assert_eq!(idx, 1);
-        let info = arrays.router_info(id).unwrap();
-        assert_eq!(info.num_rr_inputs, 2);
-    }
-
-    #[test]
-    #[should_panic(expected = "out of bounds")]
-    fn insert_port_priority_out_of_bounds_panics() {
-        let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
-        arrays.insert_port(id, RouterPort::PRIORITY_INPUT, 5, buf(10));
-    }
-
-    // =========================================================================
     // remove_port_by_buffer Tests
     // =========================================================================
 
     #[test]
     fn remove_port_by_buffer_finds_and_removes() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
+        let id = arrays.add_buffer_only();
         arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
         arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(20));
         arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(30));
@@ -1596,7 +1484,7 @@ mod tests {
     #[test]
     fn remove_port_by_buffer_returns_none_for_missing() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
+        let id = arrays.add_buffer_only();
         arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
 
         let removed = arrays.remove_port_by_buffer(id, RouterPort::PRIORITY_INPUT, buf(99));
@@ -1614,7 +1502,7 @@ mod tests {
     #[test]
     fn remove_port_by_buffer_resets_rr_index() {
         let mut arrays = RouterArrays::new();
-        let id = arrays.add_buffer_only(0, 0, 0, 0);
+        let id = arrays.add_buffer_only();
         arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
         arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
         arrays.set_rr_indices(id, 1, 0);

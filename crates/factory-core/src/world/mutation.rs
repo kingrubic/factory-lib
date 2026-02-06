@@ -14,10 +14,8 @@
 //!
 //! // Connect with pending IDs
 //! mutation.add_edge(PendingEdgeSpec {
-//!     from: BufferedNodeRef::PendingFactory(factory),
-//!     from_index: 0,
-//!     to: BufferedNodeRef::PendingStorage(storage),
-//!     to_index: 0,
+//!     from: BeltEndpointRef::pending_factory(factory, 0),
+//!     to: BeltEndpointRef::pending_storage(storage),
 //!     belt_length: 1000,
 //!     belt_speed: 100,
 //! });
@@ -110,7 +108,6 @@ pub struct PendingBeltId(pub usize);
 /// Reference to a buffered node (factory, storage, station slot).
 ///
 /// Buffered nodes have pre-allocated connection buffers that are selected by index.
-/// This is in contrast to routers, which dynamically create ports on connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BufferedNodeRef {
     /// An existing factory in the segment.
@@ -172,11 +169,11 @@ impl From<PendingRouterId> for RouterRef {
 
 /// Connection target specifying both the node and connection-type-specific information.
 ///
-/// This enum encodes the two fundamentally different connection models:
-/// - **Buffered**: Factory, storage, and station slot connections select a pre-allocated
-///   buffer by index.
+/// Both variants select a pre-allocated buffer:
+/// - **Buffered**: Factory, storage, and station slot connections select a buffer by index.
 /// - **Router**: Router connections specify the port kind (priority vs round-robin);
-///   the direction (input/output) is determined by context.
+///   the direction (input/output) is determined by context. Ports are assigned
+///   sequentially during commit for pending routers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionTarget {
     /// Connect to a buffered node at a specific port index.
@@ -263,21 +260,17 @@ impl ConnectionTarget {
 // Edge Specification
 // =============================================================================
 
-/// Specification for a pending edge (belt connection) between buffered nodes.
+/// Specification for a pending edge (belt connection) between any two endpoints.
 ///
-/// This is used for factory-to-factory, factory-to-storage, and similar connections
-/// where both endpoints are buffered nodes. For connections involving routers,
-/// use [`DanglingBeltSpec`] with [`ConnectionTarget::Router`].
+/// Each endpoint can be connected to a buffered node (factory, storage, station slot),
+/// a router port, or left dangling (unconnected). Router ports are assigned
+/// sequentially within each `(router_id, port_kind, direction)` group during commit.
 #[derive(Debug, Clone)]
 pub struct PendingEdgeSpec {
-    /// Source node for items (must be a buffered node).
-    pub from: BufferedNodeRef,
-    /// Output connection index on the source node.
-    pub from_index: usize,
-    /// Destination node for items (must be a buffered node).
-    pub to: BufferedNodeRef,
-    /// Input connection index on the destination node.
-    pub to_index: usize,
+    /// Source endpoint (where items enter the belt).
+    pub from: BeltEndpointRef,
+    /// Destination endpoint (where items leave the belt).
+    pub to: BeltEndpointRef,
     /// Belt length in distance units.
     pub belt_length: u32,
     /// Belt speed (distance units per tick).
@@ -285,7 +278,7 @@ pub struct PendingEdgeSpec {
 }
 
 // =============================================================================
-// Dangling Belt Types
+// Belt Endpoint Types
 // =============================================================================
 
 /// Reference to a belt endpoint, which may be connected or dangling.
@@ -297,21 +290,50 @@ pub enum BeltEndpointRef {
     Dangling,
 }
 
-/// Spec for creating a belt with optional endpoints.
-///
-/// This is the general-purpose belt creation API that supports all connection types,
-/// including routers. For simple factory-to-factory connections, [`PendingEdgeSpec`]
-/// provides a more concise API.
-#[derive(Debug, Clone)]
-pub struct DanglingBeltSpec {
-    /// Source endpoint (where items enter the belt).
-    pub from: BeltEndpointRef,
-    /// Destination endpoint (where items leave the belt).
-    pub to: BeltEndpointRef,
-    /// Belt length in distance units.
-    pub belt_length: u32,
-    /// Belt speed (distance units per tick).
-    pub belt_speed: u32,
+impl BeltEndpointRef {
+    /// Creates a connected endpoint targeting a pending factory at the given port index.
+    pub fn pending_factory(id: PendingFactoryId, index: usize) -> Self {
+        Self::Connected(ConnectionTarget::pending_factory(id, index))
+    }
+
+    /// Creates a connected endpoint targeting a pending storage.
+    pub fn pending_storage(id: PendingStorageId) -> Self {
+        Self::Connected(ConnectionTarget::pending_storage(id, 0))
+    }
+
+    /// Creates a connected endpoint targeting an existing factory at the given port index.
+    pub fn factory(id: FactoryId, index: usize) -> Self {
+        Self::Connected(ConnectionTarget::factory(id, index))
+    }
+
+    /// Creates a connected endpoint targeting an existing storage.
+    pub fn storage(id: StorageId) -> Self {
+        Self::Connected(ConnectionTarget::storage(id, 0))
+    }
+
+    /// Creates a connected endpoint targeting a router with the given port kind.
+    pub fn router(router: impl Into<RouterRef>, kind: RouterPortKind) -> Self {
+        Self::Connected(ConnectionTarget::Router {
+            router: router.into(),
+            kind,
+        })
+    }
+
+    /// Creates a connected endpoint targeting a pending router with round-robin port kind.
+    pub fn pending_router_rr(id: PendingRouterId) -> Self {
+        Self::Connected(ConnectionTarget::pending_router(
+            id,
+            RouterPortKind::RoundRobin,
+        ))
+    }
+
+    /// Creates a connected endpoint targeting a pending router with priority port kind.
+    pub fn pending_router_priority(id: PendingRouterId) -> Self {
+        Self::Connected(ConnectionTarget::pending_router(
+            id,
+            RouterPortKind::Priority,
+        ))
+    }
 }
 
 /// Which end of a belt.
@@ -854,16 +876,20 @@ impl StorageSpec {
 }
 
 /// Specification for creating a new router.
+///
+/// Declares the number of ports per kind. Stack buffers are pre-allocated for each port
+/// during commit. Belts connect to router ports via `ConnectionTarget::Router` in
+/// `PendingEdgeSpec`, with ports assigned sequentially in edge order.
 #[derive(Debug, Clone)]
 pub struct RouterSpec {
-    /// Belt IDs for priority inputs (processed first, in order).
-    pub priority_inputs: Vec<PendingBeltId>,
-    /// Belt IDs for round-robin inputs.
-    pub rr_inputs: Vec<PendingBeltId>,
-    /// Belt IDs for priority outputs (filled first, in order).
-    pub priority_outputs: Vec<PendingBeltId>,
-    /// Belt IDs for round-robin outputs.
-    pub rr_outputs: Vec<PendingBeltId>,
+    /// Number of priority input ports (processed first, in order).
+    pub priority_input_count: usize,
+    /// Number of round-robin input ports.
+    pub rr_input_count: usize,
+    /// Number of priority output ports (filled first, in order).
+    pub priority_output_count: usize,
+    /// Number of round-robin output ports.
+    pub rr_output_count: usize,
 }
 
 // =============================================================================
@@ -921,11 +947,6 @@ pub(crate) enum PendingOperation {
     },
     /// Clear a factory's recipe (returns it to idle state, preserves buffers).
     ClearFactoryRecipe { id: FactoryId },
-    /// Add a belt with optional endpoints (supports dangling).
-    AddDanglingBelt {
-        pending_id: PendingBeltId,
-        spec: DanglingBeltSpec,
-    },
     /// Extend a belt from the specified end.
     ExtendBelt {
         belt: BeltId,
@@ -999,7 +1020,9 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues an edge (belt connection) to be added.
-    /// Returns a pending ID that can be used in router specifications.
+    ///
+    /// Each endpoint can be connected to a buffered node (factory, storage, station slot),
+    /// a router port, or left dangling. Returns a pending belt ID.
     pub fn add_edge(&mut self, spec: PendingEdgeSpec) -> PendingBeltId {
         let id = PendingBeltId(self.pending_belt_count);
         self.pending_belt_count += 1;
@@ -1011,7 +1034,10 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a router to be added.
-    /// Note: Router belt references must be pending belt IDs from add_edge calls.
+    ///
+    /// Port counts declare how many connections the router supports. Stack buffers
+    /// are pre-allocated for each port during commit. Belts connect to router ports
+    /// via `ConnectionTarget::Router` in `PendingEdgeSpec`.
     pub fn add_router(&mut self, spec: RouterSpec) -> PendingRouterId {
         let id = PendingRouterId(self.pending_router_count);
         self.pending_router_count += 1;
@@ -1206,22 +1232,8 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
-    // Dangling Belt / Extend / Shrink
+    // Belt Extend / Shrink
     // =========================================================================
-
-    /// Queues a belt with optional endpoints to be added.
-    ///
-    /// Each endpoint can be `Connected` to a node or `Dangling` (unconnected).
-    /// Returns a pending belt ID.
-    pub fn add_dangling_belt(&mut self, spec: DanglingBeltSpec) -> PendingBeltId {
-        let id = PendingBeltId(self.pending_belt_count);
-        self.pending_belt_count += 1;
-        self.pending.push(PendingOperation::AddDanglingBelt {
-            pending_id: id,
-            spec,
-        });
-        id
-    }
 
     /// Queues a belt extension from the specified end.
     ///
@@ -1283,7 +1295,6 @@ impl<'a> SegmentMutation<'a> {
         let mut factory_adds = Vec::new();
         let mut storage_adds = Vec::new();
         let mut edge_adds = Vec::new();
-        let mut dangling_belt_adds = Vec::new();
         let mut router_adds = Vec::new();
         let mut removals = Vec::new();
         let mut reconnects = Vec::new();
@@ -1340,9 +1351,6 @@ impl<'a> SegmentMutation<'a> {
                 }
                 PendingOperation::ClearFactoryRecipe { id } => {
                     recipe_ops.push(RecipeOp::Clear(id));
-                }
-                PendingOperation::AddDanglingBelt { pending_id, spec } => {
-                    dangling_belt_adds.push((pending_id, spec));
                 }
                 PendingOperation::ExtendBelt { belt, end, amount } => {
                     belt_modifications.push((belt, end, amount, true)); // true = extend
@@ -1427,115 +1435,51 @@ impl<'a> SegmentMutation<'a> {
             result.storage_id_map.insert(pending_id, storage_id);
         }
 
-        // Step 2.5: Create router array entries (before edges so edges can reference PendingRouter)
-        // Port wiring happens in step 4 after edges exist.
-        let router_specs: Vec<_> = router_adds
-            .into_iter()
-            .map(|(pending_id, spec)| {
-                let router_id = segment.router_arrays_mut().add_buffer_only(
-                    spec.priority_inputs.len(),
-                    spec.rr_inputs.len(),
-                    spec.priority_outputs.len(),
-                    spec.rr_outputs.len(),
-                );
-                result.router_id_map.insert(pending_id, router_id);
-                (router_id, spec)
-            })
-            .collect();
+        // Step 2.5: Create routers and pre-allocate stack buffers.
+        // Routers start with empty port lists. Buffers are pre-allocated and stored
+        // in `RouterArrays::preallocated_buffers` so they persist for later runtime
+        // connection. Ports are only registered (via append_port) when a belt connects.
+        for (pending_id, spec) in router_adds {
+            let router_id = segment.router_arrays_mut().add_buffer_only();
 
-        // Step 3: Add edges (belts)
-        // Factories already have buffers pre-allocated. Belt connections reference existing buffers.
-        // Note: PendingEdgeSpec only supports buffered nodes (factory, storage, station slot).
-        // For router connections, use DanglingBeltSpec with ConnectionTarget::Router.
-        for (pending_id, spec) in edge_adds {
-            // Resolve node refs to actual NodeIds
-            let from_node = resolve_buffered_node_ref(segment, spec.from, &result)?;
-            let to_node = resolve_buffered_node_ref(segment, spec.to, &result)?;
-
-            // Create belt
-            let belt = Belt::new(spec.belt_length, spec.belt_speed);
-            let belt_id = segment.add_belt(belt);
-
-            // Get buffer for source (from) based on node type
-            // Factories use their pre-allocated output buffers; other types allocate on demand
-            // Note: PendingEdgeSpec only supports buffered nodes, so Router case is impossible
-            let from_buffer = match from_node {
-                NodeId::Storage(id) => BufferRef::Storage(id),
-                NodeId::Factory(fid) => {
-                    // Use factory's pre-allocated output buffer at the specified index
-                    let output_ids = segment.factory_arrays().output_buffer_ids(fid);
-                    let id = output_ids
-                        .get(spec.from_index)
-                        .copied()
-                        .expect("factory output buffer at from_index should exist");
-                    BufferRef::Buffer(id)
+            // Pre-allocate stack buffers and store them in the router
+            let port_groups: [(RouterPort, usize); 4] = [
+                (RouterPort::PRIORITY_INPUT, spec.priority_input_count),
+                (RouterPort::RR_INPUT, spec.rr_input_count),
+                (RouterPort::PRIORITY_OUTPUT, spec.priority_output_count),
+                (RouterPort::RR_OUTPUT, spec.rr_output_count),
+            ];
+            for (port, count) in port_groups {
+                for _ in 0..count {
+                    let buffer_id = if port.is_input() {
+                        segment.connection_buffers_mut().allocate_input_stack()
+                    } else {
+                        segment.connection_buffers_mut().allocate_output_stack()
+                    };
+                    segment
+                        .router_arrays_mut()
+                        .store_preallocated_buffer(router_id, port, buffer_id);
                 }
-                NodeId::StationSlot(_, _) => {
-                    let id = segment.connection_buffers_mut().allocate_output_item(
-                        DEFAULT_BUFFER_LIMIT,
-                        DEFAULT_OUTPUT_STACK_SIZE,
-                        None,
-                    );
-                    BufferRef::Buffer(id)
-                }
-                NodeId::Router(_) => unreachable!("PendingEdgeSpec cannot target routers"),
-            };
+            }
 
-            // Get buffer for destination (to) based on node type
-            // Factories use their pre-allocated input buffers; other types allocate on demand
-            let to_buffer = match to_node {
-                NodeId::Storage(id) => BufferRef::Storage(id),
-                NodeId::Factory(fid) => {
-                    // Use factory's pre-allocated input buffer at the specified index
-                    let input_ids = segment.factory_arrays().input_buffer_ids(fid);
-                    let id = input_ids
-                        .get(spec.to_index)
-                        .copied()
-                        .expect("factory input buffer at to_index should exist");
-                    BufferRef::Buffer(id)
-                }
-                NodeId::StationSlot(_, _) => {
-                    let id = segment
-                        .connection_buffers_mut()
-                        .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
-                    BufferRef::Buffer(id)
-                }
-                NodeId::Router(_) => unreachable!("PendingEdgeSpec cannot target routers"),
-            };
+            result.router_id_map.insert(pending_id, router_id);
 
-            // Create graph edge
-            let from_graph_node: GraphNode = from_node.into();
-            let to_graph_node: GraphNode = to_node.into();
-            let graph_edge = GraphEdge::new(
-                belt_id,
-                GraphEndpoint::new(
-                    GraphConnectionHandle::new(
-                        from_graph_node,
-                        GraphConnectionKind::Output,
-                        spec.from_index,
-                    ),
-                    from_buffer,
-                ),
-                GraphEndpoint::new(
-                    GraphConnectionHandle::new(
-                        to_graph_node,
-                        GraphConnectionKind::Input,
-                        spec.to_index,
-                    ),
-                    to_buffer,
-                ),
-            );
-
-            segment.add_graph_edge(graph_edge);
-            result.belt_id_map.insert(pending_id, belt_id);
+            if spec.priority_input_count > 0
+                || spec.rr_input_count > 0
+                || spec.priority_output_count > 0
+                || spec.rr_output_count > 0
+            {
+                routers_to_wake.push(router_id);
+            }
         }
 
-        // Step 3b: Add dangling belts
-        for (pending_id, spec) in dangling_belt_adds {
+        // Step 3: Add edges (belts)
+        // All endpoint types (buffered nodes, routers, dangling) are handled uniformly.
+        for (pending_id, spec) in edge_adds {
             let belt = Belt::new(spec.belt_length, spec.belt_speed);
             let belt_id = segment.add_belt(belt);
 
-            // Track routers connected for waking
+            // Track existing routers connected for waking
             for endpoint in [&spec.from, &spec.to] {
                 if let BeltEndpointRef::Connected(ConnectionTarget::Router {
                     router: RouterRef::Existing(router_id),
@@ -1568,91 +1512,6 @@ impl<'a> SegmentMutation<'a> {
 
             segment.add_graph_edge(graph_edge);
             result.belt_id_map.insert(pending_id, belt_id);
-        }
-
-        // Step 4: Wire router ports
-        // Routers were created in step 2.5. Now that edges exist, wire the
-        // connection buffers into the router's port slots and fix up graph
-        // connection kinds from generic Input/Output to router-specific kinds.
-        for (router_id, spec) in &router_specs {
-            // Wake new routers that have any ports connected
-            if !spec.rr_inputs.is_empty()
-                || !spec.rr_outputs.is_empty()
-                || !spec.priority_inputs.is_empty()
-                || !spec.priority_outputs.is_empty()
-            {
-                routers_to_wake.push(*router_id);
-            }
-            let port_groups: [(RouterPort, &[PendingBeltId]); 4] = [
-                (RouterPort::PRIORITY_INPUT, &spec.priority_inputs),
-                (RouterPort::RR_INPUT, &spec.rr_inputs),
-                (RouterPort::PRIORITY_OUTPUT, &spec.priority_outputs),
-                (RouterPort::RR_OUTPUT, &spec.rr_outputs),
-            ];
-            let graph_node = GraphNode::Router(*router_id);
-            for (port, pending_belts) in port_groups {
-                for (port_index, pending_belt) in pending_belts.iter().enumerate() {
-                    let belt_id = *result
-                        .belt_id_map
-                        .get(pending_belt)
-                        .expect("RouterSpec references belt that wasn't created");
-
-                    let kind = GraphConnectionKind::from(port);
-
-                    // Determine which end of the belt connects to the router
-                    // and extract (or allocate) the buffer ID.
-                    let buffer_id = if port.is_input() {
-                        // Router input: belt feeds INTO router → belt's sink (to) is the router
-                        let edge = segment
-                            .graph_edge_mut(belt_id)
-                            .expect("graph edge should exist for belt");
-                        if let Some(endpoint) = edge.to.as_mut() {
-                            // Endpoint already exists (edge was created with PendingRouter target).
-                            // Just fix the GraphConnectionKind.
-                            endpoint.handle.kind = kind;
-                            match endpoint.buffer {
-                                BufferRef::Buffer(id) => id,
-                                _ => panic!("router input belt should have a buffer ref"),
-                            }
-                        } else {
-                            // Endpoint is dangling — belt was created without a sink
-                            // but referenced by RouterSpec. Allocate a buffer and connect.
-                            let buffer_id = segment.connection_buffers_mut().allocate_input_stack();
-                            let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
-                            segment.graph_edge_mut(belt_id).unwrap().connect_sink(
-                                GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)),
-                            );
-                            buffer_id
-                        }
-                    } else {
-                        // Router output: belt takes FROM router → belt's source (from) is the router
-                        let edge = segment
-                            .graph_edge_mut(belt_id)
-                            .expect("graph edge should exist for belt");
-                        if let Some(endpoint) = edge.from.as_mut() {
-                            // Endpoint already exists — fix the GraphConnectionKind.
-                            endpoint.handle.kind = kind;
-                            match endpoint.buffer {
-                                BufferRef::Buffer(id) => id,
-                                _ => panic!("router output belt should have a buffer ref"),
-                            }
-                        } else {
-                            // Endpoint is dangling — allocate a buffer and connect.
-                            let buffer_id =
-                                segment.connection_buffers_mut().allocate_output_stack();
-                            let handle = GraphConnectionHandle::new(graph_node, kind, port_index);
-                            segment.graph_edge_mut(belt_id).unwrap().connect_source(
-                                GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)),
-                            );
-                            buffer_id
-                        }
-                    };
-
-                    segment
-                        .router_arrays_mut()
-                        .set_port_connection(*router_id, port, port_index, buffer_id);
-                }
-            }
         }
 
         // Step 5: Apply recipe modifications in caller-specified order.
@@ -2228,7 +2087,12 @@ impl<'a> SegmentMutation<'a> {
                     // Source side of belt → router output port
                     let port = RouterPort::new(kind, PortDirection::Output);
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
-                    let buffer_id = segment.connection_buffers_mut().allocate_output_stack();
+                    let buffer_id = segment
+                        .router_arrays_mut()
+                        .claim_preallocated_buffer(router_id, port)
+                        .unwrap_or_else(|| {
+                            segment.connection_buffers_mut().allocate_output_stack()
+                        });
                     let graph_kind = GraphConnectionKind::from(port);
                     let port_index = segment
                         .router_arrays_mut()
@@ -2265,7 +2129,10 @@ impl<'a> SegmentMutation<'a> {
                     // Sink side of belt → router input port
                     let port = RouterPort::new(kind, PortDirection::Input);
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
-                    let buffer_id = segment.connection_buffers_mut().allocate_input_stack();
+                    let buffer_id = segment
+                        .router_arrays_mut()
+                        .claim_preallocated_buffer(router_id, port)
+                        .unwrap_or_else(|| segment.connection_buffers_mut().allocate_input_stack());
                     let graph_kind = GraphConnectionKind::from(port);
                     let port_index = segment
                         .router_arrays_mut()
@@ -2317,7 +2184,7 @@ fn disconnect_source_with_router_cleanup(
 ) -> Option<(RouterId, Stack)> {
     // Extract router cleanup info from the graph edge (immutable borrow).
     // We use the buffer ID (not positional index) because indices can become
-    // stale after insert_port operations.
+    // stale after append_port operations.
     let router_cleanup = {
         let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
         let edge = &segment.graph_edges[edge_idx];
@@ -2362,7 +2229,7 @@ fn disconnect_sink_with_router_cleanup(
 ) -> Option<(RouterId, Stack)> {
     // Extract router cleanup info from the graph edge (immutable borrow).
     // We use the buffer ID (not positional index) because indices can become
-    // stale after insert_port operations.
+    // stale after append_port operations.
     let router_cleanup = {
         let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
         let edge = &segment.graph_edges[edge_idx];
@@ -2554,6 +2421,9 @@ fn allocate_buffer_for_node(
 ///
 /// Returns `Ok(None)` for dangling endpoints, `Ok(Some(...))` for connected ones.
 /// `is_sink` indicates whether this is the destination (input) side of the belt.
+///
+/// For routers with pre-allocated buffers, claims one from the router's pool.
+/// Otherwise allocates a new buffer. In both cases, registers the port via `append_port`.
 fn resolve_belt_endpoint(
     segment: &mut Segment,
     endpoint: &BeltEndpointRef,
@@ -2576,16 +2446,20 @@ fn resolve_belt_endpoint(
             };
             let port = RouterPort::new(*kind, direction);
 
-            let buffer_id = if is_sink {
+            // Claim a pre-allocated buffer if available, otherwise allocate a new one
+            let buffer_id = if let Some(buf) = segment
+                .router_arrays_mut()
+                .claim_preallocated_buffer(router_id, port)
+            {
+                buf
+            } else if is_sink {
                 segment.connection_buffers_mut().allocate_input_stack()
             } else {
                 segment.connection_buffers_mut().allocate_output_stack()
             };
-
-            // For routers, insert_port returns the port index (position doesn't apply to RR)
             let port_index = segment
                 .router_arrays_mut()
-                .insert_port(router_id, port, 0, buffer_id);
+                .append_port(router_id, port, buffer_id);
 
             let graph_node = GraphNode::Router(router_id);
             let graph_kind = GraphConnectionKind::from(port);
@@ -2833,10 +2707,8 @@ mod tests {
 
         // Connect factory output to storage input
         let belt = mutation.add_edge(PendingEdgeSpec {
-            from: BufferedNodeRef::PendingFactory(factory),
-            from_index: 0,
-            to: BufferedNodeRef::PendingStorage(storage),
-            to_index: 0,
+            from: BeltEndpointRef::pending_factory(factory, 0),
+            to: BeltEndpointRef::pending_storage(storage),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -2865,10 +2737,8 @@ mod tests {
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
             mutation.add_edge(PendingEdgeSpec {
-                from: BufferedNodeRef::PendingFactory(factory),
-                from_index: 0,
-                to: BufferedNodeRef::PendingStorage(storage),
-                to_index: 0,
+                from: BeltEndpointRef::pending_factory(factory, 0),
+                to: BeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -2983,7 +2853,7 @@ mod tests {
         let (_factory_id, belt_id, storage_id) = {
             let mut mutation = segment.begin_mutation();
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: 1000,
@@ -3032,7 +2902,7 @@ mod tests {
         let (factory_id, belt_id, _storage_id) = {
             let mut mutation = segment.begin_mutation();
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
-            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 belt_length: 1000,
@@ -3083,10 +2953,8 @@ mod tests {
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
             let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BufferedNodeRef::PendingFactory(factory),
-                from_index: 0,
-                to: BufferedNodeRef::PendingStorage(storage),
-                to_index: 0,
+                from: BeltEndpointRef::pending_factory(factory, 0),
+                to: BeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -3124,10 +2992,8 @@ mod tests {
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
             let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BufferedNodeRef::PendingFactory(factory),
-                from_index: 0,
-                to: BufferedNodeRef::PendingStorage(storage),
-                to_index: 0,
+                from: BeltEndpointRef::pending_factory(factory, 0),
+                to: BeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -3167,7 +3033,7 @@ mod tests {
         // Create disconnected belt
         let belt_id = {
             let mut mutation = segment.begin_mutation();
-            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Dangling,
                 belt_length: 1000,
@@ -3201,10 +3067,8 @@ mod tests {
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
             let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BufferedNodeRef::PendingFactory(factory),
-                from_index: 0,
-                to: BufferedNodeRef::PendingStorage(storage),
-                to_index: 0,
+                from: BeltEndpointRef::pending_factory(factory, 0),
+                to: BeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -3257,7 +3121,7 @@ mod tests {
         // Create a completely disconnected belt, a factory, and a storage
         let (belt_id, factory_id, storage_id) = {
             let mut mutation = segment.begin_mutation();
-            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Dangling,
                 belt_length: 1000,
@@ -3311,34 +3175,36 @@ mod tests {
     fn router_creation_wires_dangling_belt_endpoints() {
         let mut segment = empty_segment();
 
-        // Create a storage with dangling belts + a router that references them.
-        // The wiring step should connect the dangling ends to the router.
+        // Create a storage with belts connecting through a router.
+        // Router ports are pre-allocated; belts connect via ConnectionTarget::Router.
         let (belt_id, belt2_id, router_id) = {
             let mut mutation = segment.begin_mutation();
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
-            // Belt from storage, dangling at front → will be wired as router input
-            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                to: BeltEndpointRef::Dangling,
-                belt_length: 1000,
-                belt_speed: 100,
-            });
-
-            // Fully dangling belt → source will be wired as router output
-            let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Dangling,
-                belt_length: 1000,
-                belt_speed: 100,
-            });
-
+            // Create router with 1 priority input and 1 priority output
             let router = mutation.add_router(RouterSpec {
-                priority_inputs: vec![belt],
-                rr_inputs: vec![],
-                priority_outputs: vec![belt2],
-                rr_outputs: vec![],
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
             });
+
+            // Belt from storage to router priority input
+            let belt = mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+                to: BeltEndpointRef::pending_router_priority(router),
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+
+            // Belt from router priority output, dangling at sink
+            let belt2 = mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_router_priority(router),
+                to: BeltEndpointRef::Dangling,
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+
             let result = mutation.commit().unwrap();
             (
                 result.belt(belt).unwrap(),
@@ -3347,7 +3213,7 @@ mod tests {
             )
         };
 
-        // Belt 1: source → storage, sink → router (wired as priority input)
+        // Belt 1: source → storage, sink → router (priority input)
         let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
@@ -3361,7 +3227,7 @@ mod tests {
         );
         assert!(matches!(edge.to_buffer(), Some(BufferRef::Buffer(_))));
 
-        // Belt 2: source → router (wired as priority output), sink → dangling
+        // Belt 2: source → router (priority output), sink → dangling
         let edge2 = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt2_id).unwrap()];
         assert!(edge2.has_source());
         assert!(!edge2.has_sink());
@@ -3375,7 +3241,7 @@ mod tests {
         );
         assert!(matches!(edge2.from_buffer(), Some(BufferRef::Buffer(_))));
 
-        // Verify router info reflects the wired ports
+        // Verify router info reflects the ports
         let info = segment.router_info(router_id).unwrap();
         assert_eq!(info.num_priority_inputs, 1);
         assert_eq!(info.num_priority_outputs, 1);
@@ -3393,10 +3259,8 @@ mod tests {
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
             let storage = mutation.add_storage(StorageSpec::new(100, 10));
             let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BufferedNodeRef::PendingFactory(factory),
-                from_index: 0,
-                to: BufferedNodeRef::PendingStorage(storage),
-                to_index: 0,
+                from: BeltEndpointRef::pending_factory(factory, 0),
+                to: BeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -3461,7 +3325,7 @@ mod tests {
             });
 
             // Belt from source, dangling at front
-            let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: 512,

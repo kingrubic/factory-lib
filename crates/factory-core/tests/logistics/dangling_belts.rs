@@ -8,7 +8,7 @@ use factory_core::logistics::Stack;
 use factory_core::utils::WakeableArrays;
 use factory_core::world::World;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, DanglingBeltSpec, FactorySpec, RouterSpec, StorageSpec,
+    BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_types::{ITEM_SIZE, ItemBatch, TICK_NEVER};
 
@@ -55,7 +55,7 @@ fn dangling_belt_fills_from_storage() {
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
@@ -167,7 +167,7 @@ fn dangling_belt_fills_from_factory() {
                 0,
                 1,
             ));
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
@@ -268,7 +268,7 @@ fn dangling_belt_stalls_when_full() {
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
@@ -363,36 +363,36 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
                 vec![Stack::new(ITEM_A, num_items as u16)],
             ));
 
-            // Input belt: Storage → Router
-            let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+            // Router: 1 priority input, 2 round-robin outputs
+            let router = mutation.add_router(RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 0,
+                rr_output_count: 2,
+            });
+
+            // Input belt: Storage → Router (priority input)
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+                to: BeltEndpointRef::pending_router_priority(router),
+                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_speed: ITEM_SIZE,
+            });
+
+            // Output belt A: Router (rr output) → Dangling
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_router_rr(router),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
             });
 
-            // Output belt A: Router → Dangling
-            let output_belt_a = mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Dangling,
+            // Output belt B: Router (rr output) → Dangling
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_router_rr(router),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
                 belt_speed: ITEM_SIZE,
-            });
-
-            // Output belt B: Router → Dangling
-            let output_belt_b = mutation.add_dangling_belt(DanglingBeltSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
-            });
-
-            // Router: priority input, round-robin outputs
-            mutation.add_router(RouterSpec {
-                priority_inputs: vec![input_belt],
-                rr_inputs: vec![],
-                priority_outputs: vec![],
-                rr_outputs: vec![output_belt_a, output_belt_b],
             });
         })
         .unwrap()
@@ -535,7 +535,7 @@ fn full_dangling_belt_wake_is_tick_never() {
             ));
 
             // Belt that will become full
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
@@ -603,7 +603,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
             ));
 
             // Slow belt
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,
@@ -695,7 +695,7 @@ fn slow_belt_pull_rate_matches_speed() {
             ));
 
             // Slow belt
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * belt_slots as u32,

@@ -9,7 +9,7 @@ use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
-    BeltEnd, BeltEndpointRef, ConnectionTarget, DanglingBeltSpec, RouterSpec, StorageSpec,
+    BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, World};
 use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER};
@@ -83,27 +83,27 @@ fn mutation_created_router_has_correct_info() {
         let mut mutation = segment.begin_mutation();
         let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
-        // Belt from storage, dangling at front → router input
-        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        // Belt dangling at back → router output
-        let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
         let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt1],
-            rr_inputs: vec![],
-            priority_outputs: vec![belt2],
-            rr_outputs: vec![],
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        // Belt from storage → router priority input
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // Belt from router priority output → dangling
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
 
         let result = mutation.commit().unwrap();
@@ -129,25 +129,25 @@ fn connect_belt_to_router_updates_info() {
     let (router_id, extra_belt_id) = {
         let mut mutation = segment.begin_mutation();
 
-        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let extra_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
         let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt1],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let extra_belt = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
 
         let result = mutation.commit().unwrap();
@@ -192,25 +192,25 @@ fn disconnect_belt_from_router_updates_info() {
     let (router_id, belt1_id) = {
         let mut mutation = segment.begin_mutation();
 
-        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
         let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt1, belt2],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+            priority_input_count: 2,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+
+        let belt1 = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
 
         let result = mutation.commit().unwrap();
@@ -243,18 +243,18 @@ fn disconnect_belt_from_router_reports_buffered_item() {
     let (router_id, belt_id) = {
         let mut mutation = segment.begin_mutation();
 
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
         });
 
-        let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
 
         let result = mutation.commit().unwrap();
@@ -303,18 +303,18 @@ fn disconnect_belt_from_router_empty_buffer_no_loss() {
     let belt_id = {
         let mut mutation = segment.begin_mutation();
 
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
         });
 
-        mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
 
         let result = mutation.commit().unwrap();
@@ -388,25 +388,25 @@ fn world_mutate_segment_creates_router() {
 
     // Add a router via World::mutate_segment
     world.mutate_segment(segment_id, |mutation| {
-        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
 
-        let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
             to: BeltEndpointRef::Dangling,
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
-        });
-
-        mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt1],
-            rr_inputs: vec![],
-            priority_outputs: vec![belt2],
-            rr_outputs: vec![],
         });
     });
 
@@ -428,17 +428,17 @@ fn belt_connected_to_existing_router_rr() {
     // Mutation 1: create a router with one RR output
     let router_id = {
         let mut mutation = segment.begin_mutation();
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 0,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 1,
+        });
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_rr(router),
             to: BeltEndpointRef::Dangling,
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
-        });
-        let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![belt],
         });
         let result = mutation.commit().unwrap();
         result.router(router).unwrap()
@@ -450,7 +450,7 @@ fn belt_connected_to_existing_router_rr() {
     // Mutation 2: create a belt with sink connected to the existing router (RR input)
     {
         let mut mutation = segment.begin_mutation();
-        mutation.add_dangling_belt(DanglingBeltSpec {
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
@@ -475,23 +475,23 @@ fn belt_connected_to_existing_router_priority_insert() {
     // Mutation 1: create a router with 2 priority inputs
     let router_id = {
         let mut mutation = segment.begin_mutation();
-        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-        let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
         let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt1, belt2],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+            priority_input_count: 2,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
         let result = mutation.commit().unwrap();
         result.router(router).unwrap()
@@ -505,7 +505,7 @@ fn belt_connected_to_existing_router_priority_insert() {
     // Mutation 2: insert a third priority input at position 1
     {
         let mut mutation = segment.begin_mutation();
-        mutation.add_dangling_belt(DanglingBeltSpec {
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
@@ -530,17 +530,17 @@ fn disconnect_after_priority_insert() {
     // Create router with 1 priority input
     let (router_id, original_belt_id) = {
         let mut mutation = segment.begin_mutation();
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+        let belt = mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
-        });
-        let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
         });
         let result = mutation.commit().unwrap();
         (result.router(router).unwrap(), result.belt(belt).unwrap())
@@ -549,7 +549,7 @@ fn disconnect_after_priority_insert() {
     // Insert a second priority input at position 0 (before the original)
     {
         let mut mutation = segment.begin_mutation();
-        mutation.add_dangling_belt(DanglingBeltSpec {
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
@@ -588,29 +588,29 @@ fn existing_router_belt_both_ends() {
     // Create two routers
     let (router_a, router_b) = {
         let mut mutation = segment.begin_mutation();
-        let belt_a = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-        let belt_b = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Dangling,
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
         let ra = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt_a],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
         });
         let rb = mutation.add_router(RouterSpec {
-            priority_inputs: vec![],
-            rr_inputs: vec![],
-            priority_outputs: vec![belt_b],
-            rr_outputs: vec![],
+            priority_input_count: 0,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(ra),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(rb),
+            to: BeltEndpointRef::Dangling,
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
         });
         let result = mutation.commit().unwrap();
         (result.router(ra).unwrap(), result.router(rb).unwrap())
@@ -619,7 +619,7 @@ fn existing_router_belt_both_ends() {
     // Create a belt connecting router_b (output, source) → router_a (input, sink)
     {
         let mut mutation = segment.begin_mutation();
-        mutation.add_dangling_belt(DanglingBeltSpec {
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_b,
                 RouterPortKind::RoundRobin,
@@ -704,7 +704,7 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
         let new_dest = mutation.add_storage(StorageSpec::new(1000, 10));
 
         // Belt from new source → router (new RR input)
-        mutation.add_dangling_belt(DanglingBeltSpec {
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_source, 0)),
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
@@ -715,7 +715,7 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
         });
 
         // Belt from router → new destination (new RR output)
-        mutation.add_dangling_belt(DanglingBeltSpec {
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
                 RouterPortKind::RoundRobin,
@@ -760,7 +760,7 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
         let new_dest = mutation.add_storage(StorageSpec::new(1000, 10));
 
         // Create dangling belt ending at new storage
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        let belt = mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_dest, 0)),
             belt_length: BELT_LENGTH,
@@ -816,27 +816,27 @@ fn mutation_created_router_processes_items_without_manual_wake() {
         ));
         let dest = mutation.add_storage(StorageSpec::new(1000, 10));
 
-        // Belt from source to dangling (router input)
-        let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 1,
+        });
+
+        // Belt from source → router priority input
+        mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-            to: BeltEndpointRef::Dangling,
+            to: BeltEndpointRef::pending_router_priority(router),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
 
-        // Belt from dangling to dest (router output)
-        let output_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Dangling,
+        // Belt from router rr output → dest
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_rr(router),
             to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
-        });
-
-        mutation.add_router(RouterSpec {
-            priority_inputs: vec![input_belt],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![output_belt],
         });
 
         mutation.commit().unwrap();

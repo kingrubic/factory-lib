@@ -10,8 +10,8 @@ use factory_core::logistics::Stack;
 use factory_core::utils::{TombstonedArrays, WakeableArrays};
 use factory_core::world::Segment;
 use factory_core::world::mutation::{
-    BeltEndpointRef, BufferedNodeRef, ConnectionTarget, DanglingBeltSpec, FactorySpec,
-    MutationError, PendingEdgeSpec, RouterSpec, StorageSpec,
+    BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
+    PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_types::{FactoryId, RouterId, StorageId};
 
@@ -133,28 +133,28 @@ fn test_add_router_via_mutation() {
     let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
     let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
 
-    // Belt from storage1, dangling at front (router will wire it as input)
-    let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
+    // Create a router first (edges will reference it)
+    let router = mutation.add_router(RouterSpec {
+        priority_input_count: 1,
+        rr_input_count: 0,
+        priority_output_count: 1,
+        rr_output_count: 0,
+    });
+
+    // Belt from storage1 to router (priority input)
+    mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-        to: BeltEndpointRef::Dangling,
+        to: BeltEndpointRef::pending_router_priority(router),
         belt_length: 1000,
         belt_speed: 100,
     });
 
-    // Belt to storage2, dangling at back (router will wire it as output)
-    let belt2 = mutation.add_dangling_belt(DanglingBeltSpec {
-        from: BeltEndpointRef::Dangling,
+    // Belt from router (priority output) to storage2
+    mutation.add_edge(PendingEdgeSpec {
+        from: BeltEndpointRef::pending_router_priority(router),
         to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
         belt_length: 1000,
         belt_speed: 100,
-    });
-
-    // Create a router with these belts
-    let router = mutation.add_router(RouterSpec {
-        priority_inputs: vec![belt1],
-        rr_inputs: vec![],
-        priority_outputs: vec![belt2],
-        rr_outputs: vec![],
     });
 
     let result = mutation.commit().unwrap();
@@ -167,24 +167,24 @@ fn test_add_router_via_mutation() {
 fn test_remove_router_cascade() {
     let mut segment = empty_segment();
 
-    // Create a router with a dangling belt as input
+    // Create a router with a belt as input
     let router_id = {
         let mut mutation = segment.begin_mutation();
 
         let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
 
-        let belt1 = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-            to: BeltEndpointRef::Dangling,
-            belt_length: 1000,
-            belt_speed: 100,
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
         });
 
-        let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt1],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: 1000,
+            belt_speed: 100,
         });
 
         let result = mutation.commit().unwrap();
@@ -214,18 +214,18 @@ fn test_remove_router_only() {
 
         let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
 
-        let belt = mutation.add_dangling_belt(DanglingBeltSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-            to: BeltEndpointRef::Dangling,
-            belt_length: 1000,
-            belt_speed: 100,
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
         });
 
-        let router = mutation.add_router(RouterSpec {
-            priority_inputs: vec![belt],
-            rr_inputs: vec![],
-            priority_outputs: vec![],
-            rr_outputs: vec![],
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: 1000,
+            belt_speed: 100,
         });
 
         let result = mutation.commit().unwrap();
@@ -261,10 +261,8 @@ fn test_invalid_edge_endpoint_pending_factory() {
     let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
     mutation.add_edge(PendingEdgeSpec {
-        from: BufferedNodeRef::PendingFactory(invalid_factory),
-        from_index: 0,
-        to: BufferedNodeRef::PendingStorage(storage),
-        to_index: 0,
+        from: BeltEndpointRef::pending_factory(invalid_factory, 0),
+        to: BeltEndpointRef::pending_storage(storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -292,10 +290,8 @@ fn test_invalid_edge_endpoint_pending_storage() {
     let invalid_storage = factory_core::world::mutation::PendingStorageId(999);
 
     mutation.add_edge(PendingEdgeSpec {
-        from: BufferedNodeRef::PendingFactory(factory),
-        from_index: 0,
-        to: BufferedNodeRef::PendingStorage(invalid_storage),
-        to_index: 0,
+        from: BeltEndpointRef::pending_factory(factory, 0),
+        to: BeltEndpointRef::pending_storage(invalid_storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -323,10 +319,8 @@ fn test_storage_not_found_error() {
     let nonexistent_storage = StorageId::new(999, 0);
 
     mutation.add_edge(PendingEdgeSpec {
-        from: BufferedNodeRef::PendingFactory(factory),
-        from_index: 0,
-        to: BufferedNodeRef::ExistingStorage(nonexistent_storage),
-        to_index: 0,
+        from: BeltEndpointRef::pending_factory(factory, 0),
+        to: BeltEndpointRef::storage(nonexistent_storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -351,10 +345,8 @@ fn test_factory_not_found_error() {
     let nonexistent_factory = FactoryId::new(999, 0);
 
     mutation.add_edge(PendingEdgeSpec {
-        from: BufferedNodeRef::ExistingFactory(nonexistent_factory),
-        from_index: 0,
-        to: BufferedNodeRef::PendingStorage(storage),
-        to_index: 0,
+        from: BeltEndpointRef::factory(nonexistent_factory, 0),
+        to: BeltEndpointRef::pending_storage(storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -466,10 +458,8 @@ fn test_remove_storage_only() {
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0));
 
         mutation.add_edge(PendingEdgeSpec {
-            from: BufferedNodeRef::PendingStorage(storage),
-            from_index: 0,
-            to: BufferedNodeRef::PendingFactory(factory),
-            to_index: 0,
+            from: BeltEndpointRef::pending_storage(storage),
+            to: BeltEndpointRef::pending_factory(factory, 0),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -506,10 +496,8 @@ fn test_remove_factory_only() {
         let storage = mutation.add_storage(StorageSpec::new(100, 10));
 
         mutation.add_edge(PendingEdgeSpec {
-            from: BufferedNodeRef::PendingFactory(factory),
-            from_index: 0,
-            to: BufferedNodeRef::PendingStorage(storage),
-            to_index: 0,
+            from: BeltEndpointRef::pending_factory(factory, 0),
+            to: BeltEndpointRef::pending_storage(storage),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -546,10 +534,8 @@ fn test_remove_belt() {
         let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
 
         let belt = mutation.add_edge(PendingEdgeSpec {
-            from: BufferedNodeRef::PendingStorage(storage1),
-            from_index: 0,
-            to: BufferedNodeRef::PendingStorage(storage2),
-            to_index: 0,
+            from: BeltEndpointRef::pending_storage(storage1),
+            to: BeltEndpointRef::pending_storage(storage2),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -877,7 +863,7 @@ fn add_dangling_belt_fully_disconnected() {
     let mut segment = empty_segment();
 
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -897,7 +883,7 @@ fn add_dangling_belt_from_factory() {
     // First add a factory
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
-    let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+    let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -919,7 +905,7 @@ fn add_dangling_belt_to_factory() {
 
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 0));
-    let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+    let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         belt_length: ITEM_SIZE * 4,
@@ -938,7 +924,7 @@ fn extend_dangling_belt_back() {
 
     // Create a disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -970,7 +956,7 @@ fn extend_connected_end_errors() {
     // Create a belt connected to a factory on the source side
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
-    let belt = mutation.add_dangling_belt(DanglingBeltSpec {
+    let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -1001,7 +987,7 @@ fn shrink_belt_displaces_items() {
 
     // Create a disconnected belt and add items to it
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -1036,7 +1022,7 @@ fn shrink_exceeds_length_errors() {
     let mut segment = empty_segment();
 
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 2,
@@ -1064,7 +1050,7 @@ fn dangling_belt_ticks_without_panic() {
 
     // Create a fully disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -1112,7 +1098,7 @@ fn dangling_belt_from_factory_receives_items() {
                 0,
                 1,
             ));
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE * 8,
@@ -1167,7 +1153,7 @@ fn dangling_belt_to_factory_delivers_items() {
                 1,
                 1,
             ));
-            mutation.add_dangling_belt(DanglingBeltSpec {
+            mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 belt_length: ITEM_SIZE * 4,
@@ -1215,7 +1201,7 @@ fn extend_belt_then_tick() {
 
     // Create a disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 4,
@@ -1252,7 +1238,7 @@ fn shrink_belt_then_tick() {
 
     // Create a disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 6,
@@ -1292,7 +1278,7 @@ fn shrink_displaces_multiple_items() {
 
     // Create a long belt (8 item slots)
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 8,
@@ -1367,7 +1353,7 @@ fn shrink_from_front_displaces_items() {
 
     // Create a belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_dangling_belt(DanglingBeltSpec {
+    let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE * 6,

@@ -299,24 +299,24 @@ Routers can be created, connected, and disconnected at runtime:
 
 ```rust
 world.mutate_segment(segment_id, |mutation| {
-    // Create dangling belts (endpoints connected to router later)
-    let input_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-        from: BeltEndpointRef::Connected { node: NodeRef::Storage(storage_id), index: 0 },
-        to: BeltEndpointRef::Dangling,
-        belt_length: 1280, belt_speed: 128,
-    });
-    let output_belt = mutation.add_dangling_belt(DanglingBeltSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Connected { node: NodeRef::Storage(dest_id), index: 0 },
-        belt_length: 1280, belt_speed: 128,
+    // Create router with port counts (buffers pre-allocated)
+    let router = mutation.add_router(RouterSpec {
+        priority_input_count: 1,
+        rr_input_count: 0,
+        priority_output_count: 0,
+        rr_output_count: 1,
     });
 
-    // Create router with port assignments
-    mutation.add_router(RouterSpec {
-        priority_inputs: vec![input_belt],
-        rr_inputs: vec![],
-        priority_outputs: vec![],
-        rr_outputs: vec![output_belt],
+    // Create belts referencing the router's ports
+    mutation.add_edge(PendingEdgeSpec {
+        from: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id)),
+        to: BeltEndpointRef::pending_router_priority(router),
+        belt_length: 1280, belt_speed: 128,
+    });
+    mutation.add_edge(PendingEdgeSpec {
+        from: BeltEndpointRef::pending_router_rr(router),
+        to: BeltEndpointRef::Connected(ConnectionTarget::storage(dest_id)),
+        belt_length: 1280, belt_speed: 128,
     });
 });
 
