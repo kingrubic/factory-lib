@@ -106,6 +106,20 @@ pub struct BeltClassificationResult {
     pub scalar: Vec<BeltId>,
 }
 
+impl BeltClassificationResult {
+    /// Clears all vectors without deallocating, preserving capacity for reuse.
+    pub fn clear(&mut self) {
+        self.sleeping.clear();
+        self.empty_no_input.clear();
+        self.empty_with_input.clear();
+        self.can_advance.clear();
+        self.needs_endpoint_run.clear();
+        self.needs_output.clear();
+        self.stalled.clear();
+        self.scalar.clear();
+    }
+}
+
 /// Result from running a belt with external sleep state (SoA pattern).
 #[derive(Debug, Clone, Copy)]
 pub struct BeltRunResult {

@@ -268,9 +268,14 @@ impl BeltStateSnapshot {
 #[derive(Debug, Clone)]
 struct BeltItem {
     stack: MultiStack,
-    // distance to the next item on the belt
+    /// Distance to the next item/group on the belt.
+    ///
+    /// - Within a group (non-tail position): always `Some(0)` (contiguous).
+    /// - At group tail (non-last group): `Some(d)` where `d > 0` (gap to next group).
+    /// - At group tail (last item on belt): `None`.
     next_item_dist: Option<u32>,
-    // Track the group size
+    /// Number of contiguous BeltItem entries in this group (same value on head and tail;
+    /// intermediate items may be stale as an intentional O(1) optimization).
     group_size: u32,
 }
 
@@ -341,6 +346,9 @@ pub struct Belt {
     /// `into_run_result()` to override wake to `TICK_NEVER` so the belt sleeps
     /// until event-woken rather than busy-waiting every tick.
     output_blocked: bool,
+    /// Cached sum of all `stack.multiplicity` values across items. Maintained
+    /// incrementally to make `item_count()` and `is_full()` O(1).
+    total_items: u32,
 }
 
 impl Belt {
@@ -364,6 +372,7 @@ impl Belt {
             empty_space_front: length,
             empty_space_back: length,
             output_blocked: false,
+            total_items: 0,
         }
     }
 
@@ -396,6 +405,7 @@ impl Belt {
                 {
                     item.stack.multiplicity += 1;
                     self.empty_space_back = 0;
+                    self.total_items += 1;
                     return true;
                 }
                 item.next_item_dist = Some(spacing);
@@ -418,6 +428,7 @@ impl Belt {
             next_item_dist: None,
             group_size,
         });
+        self.total_items += 1;
 
         // Update group_size values after releasing the borrow (O(1) - only head and tail)
         if extending_group {
@@ -466,6 +477,7 @@ impl Belt {
                 next_item_dist: None,
                 group_size: 1,
             });
+            self.total_items += 1;
             self.sanity_check();
             return true;
         }
@@ -508,6 +520,7 @@ impl Belt {
                 }
             }
             self.empty_space_front = distance_from_front;
+            self.total_items += 1;
             self.sanity_check();
             return true;
         }
@@ -597,6 +610,7 @@ impl Belt {
                         }
                     }
 
+                    self.total_items += 1;
                     self.sanity_check();
                     return true;
                 }
@@ -639,6 +653,7 @@ impl Belt {
                 }
             }
             self.empty_space_back = self.length - new_item_end;
+            self.total_items += 1;
             self.sanity_check();
             return true;
         }
@@ -657,6 +672,7 @@ impl Belt {
         debug_assert!(front_item.stack.multiplicity > 0);
         let stack = Stack::new(front_item.stack.item_type, front_item.stack.item_count);
         front_item.stack.multiplicity -= 1;
+        self.total_items -= 1;
         self.empty_space_front = ITEM_SIZE;
         if front_item.stack.multiplicity == 0 {
             self.pop_front_entry(true).expect(
@@ -925,6 +941,7 @@ impl Belt {
                 blocked = true;
                 break;
             }
+            self.total_items -= removable;
 
             let moved = removable * ITEM_SIZE;
             // When the full entry is popped (below), pop_front_entry updates
@@ -1166,6 +1183,8 @@ impl Belt {
     }
 
     fn append_stack_from_connection(&mut self, stack: MultiStack) {
+        self.total_items += stack.multiplicity;
+
         if self.items.is_empty() {
             // Empty belt: item enters at the back and must travel to reach the front.
             // This matches add_item behavior - items don't teleport to the front.
@@ -1219,12 +1238,9 @@ impl Belt {
         self.items.is_empty()
     }
 
-    /// Returns the number of stack entries currently tracked on the belt.
+    /// Returns the total number of individual items on the belt (sum of multiplicities).
     pub fn item_count(&self) -> usize {
-        self.items
-            .iter()
-            .map(|item| item.stack.multiplicity as usize)
-            .sum()
+        self.total_items as usize
     }
 
     /// Returns the empty space at the front of the belt.
@@ -1311,16 +1327,15 @@ impl Belt {
 
     /// Returns true if items have gaps that need compacting.
     ///
-    /// A belt needs compaction when items are not fully packed at the front.
-    /// This occurs when any item has a non-zero distance to the next item
-    /// (`next_item_dist > 0`), meaning there's a gap between items.
-    ///
-    /// Used to determine if a belt with an item at front should continue
-    /// running (to compact) or can sleep (already fully compacted).
+    /// Belts compact front-to-back: the head group is guaranteed contiguous,
+    /// so the first gap (if any) is at the head group's tail boundary. This
+    /// makes the check O(1) — just inspect the head group tail's `next_item_dist`.
     pub(crate) fn needs_compaction(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| item.next_item_dist.is_some_and(|d| d > 0))
+        let Some(head) = self.items.front() else {
+            return false;
+        };
+        let tail_idx = head.group_size as usize - 1;
+        self.items[tail_idx].next_item_dist.is_some()
     }
 
     /// Returns true if the belt cannot accept any more items.
@@ -1521,6 +1536,8 @@ impl Belt {
             })
             .collect();
 
+        let total_items: u32 = belt_items.iter().map(|i| i.stack.multiplicity).sum();
+
         Self {
             length,
             speed,
@@ -1528,6 +1545,7 @@ impl Belt {
             empty_space_front,
             empty_space_back,
             output_blocked: false,
+            total_items,
         }
     }
 
@@ -1631,7 +1649,19 @@ impl Belt {
 
                 let remaining_multiplicity = item.stack.multiplicity - stacks_to_remove;
                 if remaining_multiplicity > 0 {
-                    // Put back the surviving portion (it's now the last item)
+                    // Check if predecessor is contiguous (was in same group before pop)
+                    let new_gs = if self
+                        .items
+                        .back()
+                        .is_some_and(|pred| pred.next_item_dist == Some(0))
+                    {
+                        let pred_gs = self.items.back().unwrap().group_size;
+                        pred_gs + 1
+                    } else {
+                        1
+                    };
+
+                    // Put back the surviving portion
                     self.items.push_back(BeltItem {
                         stack: MultiStack::with_multiplicity(
                             item.stack.item_type,
@@ -1639,8 +1669,18 @@ impl Belt {
                             remaining_multiplicity,
                         ),
                         next_item_dist: None,
-                        group_size: 1,
+                        group_size: new_gs,
                     });
+
+                    // Update group head and predecessor if re-merging
+                    if new_gs > 1 {
+                        let len = self.items.len();
+                        let head_idx = len - new_gs as usize;
+                        self.items[head_idx].group_size = new_gs;
+                        // Predecessor (len-2) also needs the new group_size
+                        self.items[len - 2].group_size = new_gs;
+                    }
+
                     self.empty_space_back = overhang;
                 } else {
                     // div_ceil consumed the entire item — handle predecessor gap
@@ -1667,6 +1707,9 @@ impl Belt {
                 self.empty_space_back += last.next_item_dist.take().unwrap();
             }
         }
+
+        let lost: u32 = displaced.iter().map(|d| d.multiplicity).sum();
+        self.total_items -= lost;
 
         displaced
     }
@@ -1740,6 +1783,17 @@ impl Belt {
 
                 let remaining_multiplicity = item.stack.multiplicity - stacks_to_remove;
                 if remaining_multiplicity > 0 {
+                    // Check if successor is contiguous (was in same group before pop)
+                    let new_gs = if item.next_item_dist == Some(0) {
+                        if let Some(succ) = self.items.front() {
+                            succ.group_size + 1
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+
                     // Put back the surviving portion
                     self.items.push_front(BeltItem {
                         stack: MultiStack::with_multiplicity(
@@ -1748,8 +1802,17 @@ impl Belt {
                             remaining_multiplicity,
                         ),
                         next_item_dist: item.next_item_dist,
-                        group_size: 1,
+                        group_size: new_gs,
                     });
+
+                    // Update group tail and successor if re-merging
+                    if new_gs > 1 {
+                        let tail_idx = new_gs as usize - 1;
+                        self.items[tail_idx].group_size = new_gs;
+                        // Successor (index 1) also needs the new group_size
+                        self.items[1].group_size = new_gs;
+                    }
+
                     self.empty_space_front = overhang;
                 } else {
                     // div_ceil consumed the entire item — handle successor gap
@@ -1764,6 +1827,9 @@ impl Belt {
                 remaining = 0;
             }
         }
+
+        let lost: u32 = displaced.iter().map(|d| d.multiplicity).sum();
+        self.total_items -= lost;
 
         displaced
     }
@@ -1796,10 +1862,14 @@ impl Belt {
     pub fn sanity_check(&self) {
         debug_assert!(self.empty_space_front <= self.length);
         debug_assert!(self.empty_space_back <= self.length);
-        let occupied_length = self
-            .items
-            .iter()
-            .fold(0u32, |acc, item| acc + item.stack.multiplicity * ITEM_SIZE);
+        let computed_total_items: u32 = self.items.iter().map(|i| i.stack.multiplicity).sum();
+        debug_assert_eq!(
+            self.total_items, computed_total_items,
+            "total_items cache out of sync: cached={}, actual={}",
+            self.total_items, computed_total_items
+        );
+
+        let occupied_length = computed_total_items * ITEM_SIZE;
         debug_assert!(occupied_length <= self.length);
 
         if self.items.is_empty() {
@@ -1829,6 +1899,60 @@ impl Belt {
         }
 
         debug_assert_eq!(cur_pos + self.empty_space_back, self.length);
+
+        // === Group structure invariants ===
+        // Walk items by group, validating group_size and next_item_dist semantics.
+        // Note: intermediate group_size values may be stale (intentional O(1)
+        // optimization — only head and tail are maintained). We assert head and tail only.
+        let len = self.items.len();
+        let mut idx = 0;
+        while idx < len {
+            let group_size = self.items[idx].group_size as usize;
+            debug_assert!(group_size > 0, "group_size must be positive at index {idx}");
+            debug_assert!(
+                idx + group_size <= len,
+                "group at index {idx} with group_size={group_size} extends beyond items (len={len})"
+            );
+
+            let tail_idx = idx + group_size - 1;
+
+            // Tail group_size must match head
+            debug_assert_eq!(
+                self.items[tail_idx].group_size as usize, group_size,
+                "group tail at {tail_idx} has group_size={}, expected {group_size} (head at {idx})",
+                self.items[tail_idx].group_size
+            );
+
+            // Internal items (non-tail) must have next_item_dist == Some(0)
+            for inner in idx..tail_idx {
+                debug_assert_eq!(
+                    self.items[inner].next_item_dist,
+                    Some(0),
+                    "internal item at index {inner} (group head={idx}, group_size={group_size}) \
+                     has next_item_dist={:?}, expected Some(0)",
+                    self.items[inner].next_item_dist
+                );
+            }
+
+            // Tail next_item_dist: Some(d > 0) for non-last groups, None for last item
+            if tail_idx == len - 1 {
+                debug_assert_eq!(
+                    self.items[tail_idx].next_item_dist, None,
+                    "last item at index {tail_idx} must have next_item_dist=None, \
+                     got {:?}",
+                    self.items[tail_idx].next_item_dist
+                );
+            } else {
+                debug_assert!(
+                    self.items[tail_idx].next_item_dist.is_some_and(|d| d > 0),
+                    "group tail at index {tail_idx} (non-last) must have next_item_dist=Some(d > 0), \
+                     got {:?}",
+                    self.items[tail_idx].next_item_dist
+                );
+            }
+
+            idx += group_size;
+        }
     }
 
     /// No-op when sanity-check feature is disabled.

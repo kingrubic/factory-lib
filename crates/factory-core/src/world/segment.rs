@@ -6,13 +6,17 @@ use crate::execution::{
 };
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, BeltEndpoints, BeltSleepArrays, RouterArrays, RouterInfo, Storage};
+use crate::logistics::{
+    Belt, BeltClassificationResult, BeltEndpoints, BeltSleepArrays, RouterArrays, RouterInfo,
+    Storage,
+};
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
     BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryConfig,
     FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
 };
+use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
@@ -108,6 +112,8 @@ pub struct Segment {
     /// Pre-computed downstream belts for each factory (edges where from.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     pub(super) factory_to_downstream_belts: Vec<Vec<BeltId>>,
+    /// Reusable belt classification result (avoids per-tick allocation).
+    pub(super) belt_classification: BeltClassificationResult,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -132,6 +138,14 @@ pub struct Segment {
     /// Precomputed output belts for each station slot (belts that slot feeds into).
     pub(super) station_slot_output_belts:
         HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
+
+    // === Pre-computed Belt Endpoint Flags ===
+    /// Cached bitmap: belt at index `bid.idx()` has an input source.
+    /// Rebuilt when topology changes (in `recompute_execution_order`).
+    pub(super) belt_has_input_cache: PackedBitmap,
+    /// Cached bitmap: belt at index `bid.idx()` has an output sink.
+    /// Rebuilt when topology changes (in `recompute_execution_order`).
+    pub(super) belt_has_output_cache: PackedBitmap,
 
     // === Router Belt Endpoint Overrides ===
     /// Explicit source nodes for router input belts (from router EdgeSpecs).
@@ -214,6 +228,8 @@ impl Segment {
         // Power buffers are used for stations only (factories use network satisfaction directly)
         let power_buffers = StationPowerBuffers::new();
 
+        let belt_count = belts.len();
+
         // Initialize belt sleep arrays with default state (wake at tick 1)
         let mut belt_sleep_arrays = BeltSleepArrays::new();
         for _belt in &belts {
@@ -241,6 +257,7 @@ impl Segment {
             // Factory-to-belt indices (will be computed below)
             factory_to_upstream_belts: Vec::new(),
             factory_to_downstream_belts: Vec::new(),
+            belt_classification: BeltClassificationResult::default(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
@@ -250,6 +267,9 @@ impl Segment {
             station_slot_to_order_index: HashMap::new(),
             station_slot_input_belts: HashMap::new(),
             station_slot_output_belts: HashMap::new(),
+            // Belt endpoint caches (rebuilt in recompute_execution_order)
+            belt_has_input_cache: PackedBitmap::new(belt_count),
+            belt_has_output_cache: PackedBitmap::new(belt_count),
             // Router belt endpoint overrides (set via set_router_belt_endpoints)
             router_belt_sources: HashMap::new(),
             router_belt_destinations: HashMap::new(),
@@ -345,12 +365,6 @@ impl Segment {
     }
 
     /// Marks the execution order as dirty, requiring recomputation.
-    ///
-    /// This should be called after any topology changes (adding/removing nodes or edges).
-    pub(crate) fn mark_order_dirty(&mut self) {
-        self.order_dirty = true;
-    }
-
     /// Begins a batched mutation transaction on this segment.
     ///
     /// Returns a mutation handle that can be used to queue additions and removals.
@@ -1315,27 +1329,34 @@ impl Segment {
     /// Check if belt has an input source (node outputs to belt).
     #[inline]
     pub fn belt_has_input(&self, belt_id: BeltId) -> bool {
-        if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
-            && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
-            && let Some(ref from) = graph_edge.from
-            && from.kind().is_output()
-        {
-            return true;
-        }
-        false
+        self.belt_has_input_cache.get(belt_id.idx())
     }
 
     /// Check if belt has an output sink (belt outputs to node).
     #[inline]
     pub fn belt_has_output(&self, belt_id: BeltId) -> bool {
-        if let Some(&graph_edge_idx) = self.belt_to_graph_edge.get(&belt_id)
-            && let Some(graph_edge) = self.graph_edges.get(graph_edge_idx)
-            && let Some(ref to) = graph_edge.to
-            && to.kind().is_input()
-        {
-            return true;
+        self.belt_has_output_cache.get(belt_id.idx())
+    }
+
+    /// Rebuild the belt endpoint caches from graph edges.
+    /// Called after topology changes (in `recompute_execution_order`).
+    fn rebuild_belt_endpoint_cache(&mut self) {
+        let len = self.belts.len();
+        self.belt_has_input_cache.clear_and_resize(len);
+        self.belt_has_output_cache.clear_and_resize(len);
+
+        for ge in &self.graph_edges {
+            let idx = ge.belt.idx();
+            if idx >= len {
+                continue;
+            }
+            if ge.from.as_ref().is_some_and(|f| f.kind().is_output()) {
+                self.belt_has_input_cache.set(idx);
+            }
+            if ge.to.as_ref().is_some_and(|t| t.kind().is_input()) {
+                self.belt_has_output_cache.set(idx);
+            }
         }
-        false
     }
 
     // === Unified Graph Edge Methods ===
@@ -1388,6 +1409,7 @@ impl Segment {
             // Empty graph - clear everything
             self.execution_order.clear();
             self.rebuild_station_slot_index();
+            self.rebuild_belt_endpoint_cache();
             self.batch_schedule = BatchSchedule::default();
             self.order_dirty = false;
             return;
@@ -1422,6 +1444,9 @@ impl Segment {
             scc_blocks,
             order_to_batch,
         };
+
+        // Rebuild belt endpoint caches for O(1) classify lookups
+        self.rebuild_belt_endpoint_cache();
 
         self.order_dirty = false;
     }

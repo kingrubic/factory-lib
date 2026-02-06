@@ -2168,8 +2168,9 @@ impl<'a> SegmentMutation<'a> {
             }
         }
 
-        // Mark execution order as dirty
-        segment.mark_order_dirty();
+        // Rebuild execution order and caches eagerly so callers can query
+        // topology-derived state (e.g. belt_has_input) immediately after commit.
+        segment.recompute_execution_order();
 
         Ok(result)
     }

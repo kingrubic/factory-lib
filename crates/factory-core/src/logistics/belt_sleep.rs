@@ -139,6 +139,7 @@ impl BeltSleepArrays {
     /// * `has_input_fn` - Returns true if belt has an input source (edge or router)
     /// * `has_output_fn` - Returns true if belt has an output sink (edge or router)
     /// * `is_batchable_fn` - Returns true if belt can be batched (not in SCC, no conflicts)
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn classify_batch(
         &self,
         belt_ids: &[BeltId],
@@ -147,8 +148,9 @@ impl BeltSleepArrays {
         has_input_fn: impl Fn(BeltId) -> bool,
         has_output_fn: impl Fn(BeltId) -> bool,
         is_batchable_fn: impl Fn(BeltId) -> bool,
-    ) -> BeltClassificationResult {
-        let mut result = BeltClassificationResult::default();
+        result: &mut BeltClassificationResult,
+    ) {
+        result.clear();
 
         for &bid in belt_ids {
             // Note: Caller is responsible for pre-filtering to due belts.
@@ -178,8 +180,6 @@ impl BeltSleepArrays {
                 BeltBatchClassification::NeedsScalar => result.scalar.push(bid),
             }
         }
-
-        result
     }
 
     /// Apply batch results from belt advancement.
@@ -277,7 +277,7 @@ impl WakeableArrays for BeltSleepArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::belt_endpoints::BeltAdvanceResult;
+    use crate::logistics::belt_endpoints::{BeltAdvanceResult, BeltClassificationResult};
     use crate::logistics::{Belt, Stack};
     use crate::utils::WakeableArrays;
     use factory_types::ITEM_SIZE;
@@ -302,13 +302,15 @@ mod tests {
 
         let belt_ids = vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)];
         // Use current_tick = 1 so belts are due (wake_at_tick <= current_tick)
-        let result = arrays.classify_batch(
+        let mut result = BeltClassificationResult::default();
+        arrays.classify_batch(
             &belt_ids,
             &belts,
             1,                    // current_tick = 1, belts scheduled at tick 1 are due
             |bid| bid.idx() == 1, // Belt 1 has input
             |_| false,            // No outputs
             |_| true,             // All batchable
+            &mut result,
         );
 
         assert_eq!(result.empty_no_input.len(), 1);
@@ -331,7 +333,16 @@ mod tests {
         let belt_ids = vec![BeltId::new(0, 0)];
         // Even though belt has no wake scheduled, it will be classified
         // (caller is responsible for pre-filtering via drain_due_belts)
-        let result = arrays.classify_batch(&belt_ids, &belts, 0, |_| false, |_| false, |_| true);
+        let mut result = BeltClassificationResult::default();
+        arrays.classify_batch(
+            &belt_ids,
+            &belts,
+            0,
+            |_| false,
+            |_| false,
+            |_| true,
+            &mut result,
+        );
 
         // Belt is empty with no input, so classified as empty_no_input
         assert_eq!(result.empty_no_input.len(), 1);
@@ -421,13 +432,15 @@ mod tests {
         arrays.add();
 
         let belt_ids = vec![BeltId::new(0, 0)];
-        let result = arrays.classify_batch(
+        let mut result = BeltClassificationResult::default();
+        arrays.classify_batch(
             &belt_ids,
             &[belt],
             1,
             |_| true,  // has input
             |_| false, // no output (dangling)
             |_| true,
+            &mut result,
         );
 
         // Should NOT be stalled — should route to endpoint run to pull more items
@@ -459,13 +472,15 @@ mod tests {
         arrays.add();
 
         let belt_ids = vec![BeltId::new(0, 0)];
-        let result = arrays.classify_batch(
+        let mut result = BeltClassificationResult::default();
+        arrays.classify_batch(
             &belt_ids,
             &[belt],
             1,
             |_| false, // no input
             |_| false, // no output
             |_| true,
+            &mut result,
         );
 
         assert_eq!(

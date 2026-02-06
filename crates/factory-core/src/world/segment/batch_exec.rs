@@ -240,27 +240,32 @@ impl Segment {
 
         // === Phase 1: Classify using BeltSleepArrays::classify_batch() ===
         let classify_belts_span = tracing::trace_span!("classify_belts").entered();
-        let classified = self.belt_sleep_arrays.classify_batch(
+        let input_cache = &self.belt_has_input_cache;
+        let output_cache = &self.belt_has_output_cache;
+        self.belt_sleep_arrays.classify_batch(
             &due_belts,
             &self.belts,
             current_tick,
-            |bid| self.belt_has_input(bid),
-            |bid| self.belt_has_output(bid),
+            |bid| input_cache.get(bid.idx()),
+            |bid| output_cache.get(bid.idx()),
             |_bid| true, // For now, all are batchable (conflict detection done at schedule build)
+            &mut self.belt_classification,
         );
         classify_belts_span.exit();
 
-        // Record metrics
-        self.batch_metrics.belts_empty +=
-            (classified.empty_no_input.len() + classified.empty_with_input.len()) as u64;
-        self.batch_metrics.belts_can_advance += classified.can_advance.len() as u64;
-        self.batch_metrics.belts_endpoint_run += classified.needs_endpoint_run.len() as u64;
-        self.batch_metrics.belts_needs_output += classified.needs_output.len() as u64;
-        self.batch_metrics.belts_stalled += classified.stalled.len() as u64;
-        self.batch_metrics.scalar_fallbacks += classified.scalar.len() as u64;
+        // Record metrics (access belt_classification directly to avoid borrow conflicts)
+        self.batch_metrics.belts_empty += (self.belt_classification.empty_no_input.len()
+            + self.belt_classification.empty_with_input.len())
+            as u64;
+        self.batch_metrics.belts_can_advance += self.belt_classification.can_advance.len() as u64;
+        self.batch_metrics.belts_endpoint_run +=
+            self.belt_classification.needs_endpoint_run.len() as u64;
+        self.batch_metrics.belts_needs_output += self.belt_classification.needs_output.len() as u64;
+        self.batch_metrics.belts_stalled += self.belt_classification.stalled.len() as u64;
+        self.batch_metrics.scalar_fallbacks += self.belt_classification.scalar.len() as u64;
 
         // Track belt can_advance batch size (for SIMD viability analysis)
-        let can_advance_len = classified.can_advance.len();
+        let can_advance_len = self.belt_classification.can_advance.len();
         if can_advance_len > 0 {
             self.batch_metrics.belts_can_advance_batch_size_sum += can_advance_len as u64;
             self.batch_metrics.belts_can_advance_batch_invocations += 1;
@@ -270,10 +275,10 @@ impl Segment {
                 .max(can_advance_len as u64);
         }
 
-        let batch_size = classified.can_advance.len()
-            + classified.needs_endpoint_run.len()
-            + classified.needs_output.len()
-            + classified.empty_with_input.len();
+        let batch_size = self.belt_classification.can_advance.len()
+            + self.belt_classification.needs_endpoint_run.len()
+            + self.belt_classification.needs_output.len()
+            + self.belt_classification.empty_with_input.len();
         if batch_size > 0 {
             self.batch_metrics.batches_executed += 1;
             self.batch_metrics.total_batch_size += batch_size as u64;
@@ -285,6 +290,9 @@ impl Segment {
         self.batch_metrics.components_executed += due_belts.len() as u64;
 
         // === Phase 2: Execute by classification ===
+        // Take ownership of classification vectors (swap with empty) to avoid
+        // borrow conflicts when calling &mut self methods during execution.
+        let classified = std::mem::take(&mut self.belt_classification);
 
         // 1. Empty belts with no input → batch set sleeping
         self.belt_sleep_arrays
@@ -347,6 +355,9 @@ impl Segment {
         io_belts.extend(&classified.needs_endpoint_run);
         io_belts.extend(&classified.needs_output);
         io_belts.extend(&classified.scalar);
+
+        // Move classification back for reuse next tick (preserves heap capacity)
+        self.belt_classification = classified;
 
         if !io_belts.is_empty() {
             self.execute_belt_io_batch(&io_belts, current_tick);
