@@ -4,7 +4,6 @@
 //! when batch execution is not applicable.
 
 use crate::execution::ExecutionStep;
-use crate::logistics::BeltEndpoints;
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
@@ -12,7 +11,7 @@ use factory_types::{BeltId, NodeId, RouterId, TICK_NEVER, Ticks};
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
-use super::endpoints_for_graph_edge;
+use super::endpoints_for_buffer_refs;
 
 impl Segment {
     /// Scalar fallback for a single execution step.
@@ -177,21 +176,20 @@ impl Segment {
         _order_idx: usize,
     ) {
         let _span = tracing::trace_span!("run_belt_scalar").entered();
-        // Find the graph edge for this belt to get endpoints (using unified graph model)
+        // Find the graph edge for this belt to get endpoints (using unified graph model).
+        // Extract only buffer refs to avoid cloning the full GraphEdge.
         let graph_edge_idx = self.belt_to_graph_edge.get(&belt_id).copied();
-        let graph_edge = graph_edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
+        let (from_buf, to_buf) = graph_edge_idx
+            .and_then(|idx| self.graph_edges.get(idx))
+            .map(|e| (e.from_buffer(), e.to_buffer()))
+            .unwrap_or((None, None));
 
-        let endpoints = if let Some(ref edge) = graph_edge {
-            // All edges now use the unified buffer-based endpoint resolution.
-            // Factory, Router, and Station buffers are all stored in ConnectionBufferArrays.
-            // Storage nodes are special: they act as direct source/sink without a buffer wrapper.
-            endpoints_for_graph_edge(edge, &mut self.connection_buffers, &mut self.storages)
-        } else {
-            BeltEndpoints {
-                input: None,
-                output: None,
-            }
-        };
+        let endpoints = endpoints_for_buffer_refs(
+            from_buf,
+            to_buf,
+            &mut self.connection_buffers,
+            &mut self.storages,
+        );
 
         // Run the belt (computes elapsed ticks from BeltSleepArrays' last_computed_tick)
         let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);
@@ -210,30 +208,44 @@ impl Segment {
         // Mark the belt as computed
         self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
 
-        // Wake downstream/upstream based on state changes
-        if let Some(edge) = graph_edge {
+        // Wake downstream/upstream based on state changes.
+        // Extract wake targets from graph_edges first, then wake (avoids borrow conflict).
+        let wake_targets = graph_edge_idx
+            .and_then(|idx| self.graph_edges.get(idx))
+            .map(|edge| {
+                let downstream = if result.transferred {
+                    edge.to.as_ref().map(|e| e.node())
+                } else {
+                    None
+                };
+                let front_item = if result.item_newly_at_front {
+                    edge.wake_on_front_item()
+                } else {
+                    None
+                };
+                let back_space = if result.space_newly_at_back {
+                    edge.wake_on_back_space()
+                } else {
+                    None
+                };
+                (downstream, front_item, back_space)
+            });
+
+        if let Some((downstream, front_item, back_space)) = wake_targets {
             let next_tick = current_tick + 1;
 
             // If transferred items, wake downstream consumer
-            // Note: We use `transferred` rather than `item_newly_at_front` because
-            // `transferred` indicates items were pushed to the sink (e.g., router buffer),
-            // which is when the consumer should be woken.
-            if result.transferred
-                && let Some(ref to) = edge.to
-            {
-                match to.node() {
+            if let Some(node) = downstream {
+                match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
-                        self.wake_graph_node(to.node(), next_tick);
+                        self.wake_graph_node(node, next_tick);
                     }
                     GraphNode::StationSlot(_, _) => {} // Handled at World level
                 }
             }
 
-            // If item newly at front, also wake downstream (redundant for most cases,
-            // but needed for belts that advance items without pulling from a sink)
-            if result.item_newly_at_front
-                && let Some(node) = edge.wake_on_front_item()
-            {
+            // If item newly at front, also wake downstream
+            if let Some(node) = front_item {
                 match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
@@ -243,9 +255,7 @@ impl Segment {
             }
 
             // If space newly at back, wake upstream producer
-            if result.space_newly_at_back
-                && let Some(node) = edge.wake_on_back_space()
-            {
+            if let Some(node) = back_space {
                 match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);

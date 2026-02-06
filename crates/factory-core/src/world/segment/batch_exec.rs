@@ -4,7 +4,7 @@
 //! for cache-efficient parallel processing.
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
-use crate::logistics::BeltEndpoints;
+use crate::logistics::buffer::BufferRef;
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
@@ -12,7 +12,7 @@ use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, TICK_NEVE
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
-use super::endpoints_for_graph_edge;
+use super::endpoints_for_buffer_refs;
 
 /// Result of processing completed factories through the streaming pipeline.
 #[derive(Debug, Default)]
@@ -367,48 +367,76 @@ impl Segment {
     /// Execute a batch of belts that need I/O (endpoint interactions).
     ///
     /// This is optimized for batch execution by:
-    /// 1. Pre-gathering edge indices (avoids HashMap lookups in hot loop)
+    /// 1. Pre-gathering edge indices and buffer refs (avoids HashMap lookups and
+    ///    GraphEdge clones in hot loop)
     /// 2. Running I/O in a tight loop with single tracing span
     /// 3. Batching post-I/O operations (wake scheduling, mark_computed)
     /// 4. Batching wake propagation
     pub(super) fn execute_belt_io_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
-        use crate::logistics::BeltRunResult;
-
         let _span = tracing::trace_span!("execute_belt_io_batch", count = belt_ids.len()).entered();
 
-        // Phase 1: Pre-gather edge indices to avoid HashMap lookups in hot loop
-        let edge_indices: Vec<Option<usize>> = belt_ids
-            .iter()
-            .map(|bid| self.belt_to_graph_edge.get(bid).copied())
-            .collect();
+        // Phase 1: Pre-gather edge indices and buffer refs to avoid HashMap lookups
+        // and GraphEdge clones in the hot loop. Only the BufferRef pair is needed for
+        // endpoint resolution; wake propagation in Phase 4 re-reads graph_edges cheaply.
+        let pre_gathered: Vec<(Option<usize>, Option<BufferRef>, Option<BufferRef>)> = {
+            let _gather_span = tracing::trace_span!("pre_gather_edge_data").entered();
+            belt_ids
+                .iter()
+                .map(|bid| {
+                    let edge_idx = self.belt_to_graph_edge.get(bid).copied();
+                    let (from_buf, to_buf) = edge_idx
+                        .and_then(|idx| self.graph_edges.get(idx))
+                        .map(|e| (e.from_buffer(), e.to_buffer()))
+                        .unwrap_or((None, None));
+                    (edge_idx, from_buf, to_buf)
+                })
+                .collect()
+        };
 
         // Phase 2: Run I/O for each belt, collecting results
         // This is the unavoidably scalar part - each belt has different endpoints
-        let mut results: Vec<(BeltId, BeltRunResult, Option<usize>)> =
-            Vec::with_capacity(belt_ids.len());
+        self.belt_io_results.clear();
+        {
+            let _io_span = tracing::trace_span!("belt_io_loop", count = belt_ids.len()).entered();
+            let mut belts_with_endpoints = 0u32;
+            let mut belts_disconnected = 0u32;
 
-        for (i, &belt_id) in belt_ids.iter().enumerate() {
-            let edge_idx = edge_indices[i];
-            let graph_edge = edge_idx.and_then(|idx| self.graph_edges.get(idx).cloned());
+            for (i, &belt_id) in belt_ids.iter().enumerate() {
+                let (edge_idx, from_buf, to_buf) = pre_gathered[i];
 
-            let endpoints = if let Some(ref edge) = graph_edge {
-                endpoints_for_graph_edge(edge, &mut self.connection_buffers, &mut self.storages)
-            } else {
-                BeltEndpoints {
-                    input: None,
-                    output: None,
+                let has_endpoint = from_buf.is_some() || to_buf.is_some();
+                if has_endpoint {
+                    belts_with_endpoints += 1;
+                } else {
+                    belts_disconnected += 1;
                 }
-            };
 
-            let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);
-            let belt = match self.belts.get_mut(belt_id.idx()) {
-                Some(b) => b,
-                None => continue,
-            };
+                let endpoints = endpoints_for_buffer_refs(
+                    from_buf,
+                    to_buf,
+                    &mut self.connection_buffers,
+                    &mut self.storages,
+                );
 
-            let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
-            results.push((belt_id, result, edge_idx));
+                let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);
+                let belt = match self.belts.get_mut(belt_id.idx()) {
+                    Some(b) => b,
+                    None => continue,
+                };
+
+                let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
+                self.belt_io_results.push((belt_id, result, edge_idx));
+            }
+
+            tracing::trace!(
+                belts_with_endpoints,
+                belts_disconnected,
+                "belt_io_loop summary"
+            );
         }
+
+        // Take ownership of results for Phase 3-4 (avoids borrow conflicts with &mut self)
+        let results = std::mem::take(&mut self.belt_io_results);
 
         // Phase 3: Batch update wake scheduling and mark_computed
         // This avoids per-belt method call overhead
@@ -487,6 +515,10 @@ impl Segment {
                 self.wake_graph_node(node, next_tick);
             }
         }
+
+        // Restore results buffer capacity for reuse next tick
+        self.belt_io_results = results;
+        self.belt_io_results.clear();
     }
 
     /// Execute belts that can advance internally (no I/O needed).

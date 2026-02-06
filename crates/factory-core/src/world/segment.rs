@@ -7,8 +7,8 @@ use crate::execution::{
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{
-    Belt, BeltClassificationResult, BeltEndpoints, BeltSleepArrays, RouterArrays, RouterInfo,
-    Storage,
+    Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, RouterArrays,
+    RouterInfo, Storage,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -114,6 +114,8 @@ pub struct Segment {
     pub(super) factory_to_downstream_belts: Vec<Vec<BeltId>>,
     /// Reusable belt classification result (avoids per-tick allocation).
     pub(super) belt_classification: BeltClassificationResult,
+    /// Reusable buffer for belt I/O results (avoids per-tick allocation).
+    pub(super) belt_io_results: Vec<(BeltId, BeltRunResult, Option<usize>)>,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -258,6 +260,7 @@ impl Segment {
             factory_to_upstream_belts: Vec::new(),
             factory_to_downstream_belts: Vec::new(),
             belt_classification: BeltClassificationResult::default(),
+            belt_io_results: Vec::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
@@ -2392,12 +2395,28 @@ fn storage_pair_endpoints<'a>(
 /// a buffer wrapper, so they use `BufferRef::Storage(StorageId)`.
 ///
 /// If either endpoint is dangling (None), returns None for that endpoint.
+#[inline]
+#[cfg(test)]
 fn endpoints_for_graph_edge<'a>(
     edge: &GraphEdge,
     buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
 ) -> BeltEndpoints<'a> {
-    match (edge.from_buffer(), edge.to_buffer()) {
+    endpoints_for_buffer_refs(edge.from_buffer(), edge.to_buffer(), buffers, storages)
+}
+
+/// Resolve belt endpoints from pre-extracted buffer references.
+///
+/// This is the core endpoint resolution logic, separated from `endpoints_for_graph_edge`
+/// so callers can pre-extract `BufferRef` values and avoid cloning full `GraphEdge` structs.
+#[inline]
+fn endpoints_for_buffer_refs<'a>(
+    from_buffer: Option<BufferRef>,
+    to_buffer: Option<BufferRef>,
+    buffers: &'a mut ConnectionBufferArrays,
+    storages: &'a mut [Storage],
+) -> BeltEndpoints<'a> {
+    match (from_buffer, to_buffer) {
         // Both connected in buffers - need safe pair access
         (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Buffer(to_id))) => {
             let (source, sink) = buffers.get_pair_mut(from_id, to_id);
