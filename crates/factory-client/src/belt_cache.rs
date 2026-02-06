@@ -62,9 +62,11 @@ use crate::RenderTick;
 ///
 /// ## Stalled Belt Handling
 ///
-/// When a belt has items stalled at the front (no output to drain them), interpolation
-/// is disabled. Items maintain their synced positions regardless of elapsed time.
-/// This prevents visual artifacts where items appear to "pile up" at distance 0.
+/// When a belt has items at the front with no output to drain them, the `is_stalled`
+/// flag is set. Renderers can use this to display stall indicators. Interpolation
+/// uses a clamping algorithm: each item moves forward by `elapsed * speed` but is
+/// clamped to be at least `ITEM_SIZE` behind the previous item. This produces smooth
+/// compression of trailing items toward the front group.
 #[derive(Debug, Clone)]
 pub struct BeltCacheEntry {
     /// Belt ID for correlation.
@@ -114,8 +116,8 @@ impl BeltCacheEntry {
     /// positions (spaced by `ITEM_SIZE`).
     ///
     /// Automatically detects if the belt is stalled (items at front with no room
-    /// to move forward). When stalled, interpolation is disabled to prevent
-    /// items from visually piling up at distance 0.
+    /// to move forward). The stall flag is exposed to renderers for visual
+    /// indicators but does not disable interpolation.
     pub fn sync(&mut self, belt: &Belt, tick: Ticks) {
         self.sync_tick = tick;
         self.speed = belt.speed();
@@ -176,7 +178,8 @@ impl BeltCacheEntry {
 
     /// Returns whether the belt is stalled (items at front, can't move forward).
     ///
-    /// When stalled, interpolation is disabled and items stay at their synced positions.
+    /// Useful for renderers to display stall indicators. Interpolation still
+    /// runs with clamping even when stalled, so trailing items may move forward.
     pub fn is_stalled(&self) -> bool {
         self.is_stalled
     }
@@ -219,25 +222,27 @@ impl BeltCacheEntry {
     }
 
     /// Recomputes cached distances for the given render tick.
+    ///
+    /// Each item moves forward by `elapsed * speed`, but is clamped so it cannot
+    /// overlap the item in front of it (minimum spacing = `ITEM_SIZE`). This
+    /// produces smooth compression of trailing items toward the front group on
+    /// stalled belts, while behaving identically to simple subtraction on
+    /// freely-flowing belts where the constraints are non-binding.
     fn recompute_distances(&mut self, render: RenderTick) {
-        // Resize cached_distances to match base_distances
         self.cached_distances.clear();
         self.cached_distances.reserve(self.base_distances.len());
 
-        if self.is_stalled {
-            // Belt is stalled: items can't move forward, so skip interpolation.
-            // Just copy base distances to prevent visual piling at distance 0.
-            self.cached_distances
-                .extend_from_slice(&self.base_distances);
-        } else {
-            // Normal interpolation: subtract elapsed distance from base positions
-            let elapsed = render.elapsed_from(self.sync_tick);
-            let offset = (elapsed * self.speed as f32) as u32;
+        let elapsed = render.elapsed_from(self.sync_tick);
+        let offset = (elapsed * self.speed as f32) as u32;
 
-            // SIMD-friendly loop: subtract offset from all base distances
-            for &base in &self.base_distances {
-                self.cached_distances.push(base.saturating_sub(offset));
-            }
+        for (i, &base) in self.base_distances.iter().enumerate() {
+            let moved = base.saturating_sub(offset);
+            let clamped = if i == 0 {
+                moved
+            } else {
+                moved.max(self.cached_distances[i - 1] + ITEM_SIZE)
+            };
+            self.cached_distances.push(clamped);
         }
 
         self.cached_render = render;
@@ -593,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_belt_skips_interpolation() {
+    fn stalled_packed_belt_maintains_positions() {
         use factory_core::logistics::MultiStack;
 
         // Create a belt with items at front (stalled state)
@@ -767,6 +772,198 @@ mod tests {
                 ITEM_SIZE * 7 - expected_offset
             ]
         );
+    }
+
+    // =========================================================================
+    // Compression Interpolation Tests
+    // =========================================================================
+
+    /// Head group at front + trailing items with a gap: trailing items smoothly
+    /// interpolate toward the head group via clamping.
+    #[test]
+    fn compression_interpolation_trailing_items_move() {
+        use factory_core::logistics::MultiStack;
+
+        // 8-slot belt: head group at [0, IS], gap of 3*IS, trailing group at [5*IS, 6*IS]
+        let belt = Belt::with_state(
+            ITEM_SIZE * 8,
+            ITEM_SIZE,
+            0,         // items at front (stalled)
+            ITEM_SIZE, // 1 slot empty at back
+            vec![
+                (MultiStack::new(1, 1), Some(0), 1), // at 0, gap 0 to next
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3), 1), // at IS, gap 3*IS
+                (MultiStack::new(1, 1), Some(0), 1), // at 5*IS, gap 0
+                (MultiStack::new(1, 1), None, 1),    // at 6*IS
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("cached");
+        assert!(entry.is_stalled());
+
+        // Base: [0, 128, 640, 768]
+        let base = entry.base_distances().to_vec();
+        assert_eq!(base, vec![0, ITEM_SIZE, ITEM_SIZE * 5, ITEM_SIZE * 6]);
+
+        // After 2 ticks (offset = 256):
+        //   Item 0: sat_sub(0, 256) = 0
+        //   Item 1: max(sat_sub(128, 256)=0, 0+128) = 128
+        //   Item 2: max(sat_sub(640, 256)=384, 128+128=256) = 384
+        //   Item 3: max(sat_sub(768, 256)=512, 384+128=512) = 512
+        let d = entry.distances(RenderTick::at_tick(102)).to_vec();
+        assert_eq!(d, vec![0, ITEM_SIZE, ITEM_SIZE * 3, ITEM_SIZE * 4]);
+
+        // Head group [0, IS] stayed put; trailing group moved from [5*IS, 6*IS] to [3*IS, 4*IS]
+    }
+
+    /// Three single-item groups separated by gaps all compress to the front.
+    #[test]
+    fn compression_multiple_groups_with_gaps() {
+        use factory_core::logistics::MultiStack;
+
+        // 10-slot belt: item at [0], gap 2*IS, item at [3*IS], gap 3*IS, item at [7*IS]
+        let belt = Belt::with_state(
+            ITEM_SIZE * 10,
+            ITEM_SIZE,
+            0,
+            ITEM_SIZE * 2, // 2 slots empty at back
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2), 1), // at 0, gap 2*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3), 1), // at 3*IS, gap 3*IS
+                (MultiStack::new(1, 1), None, 1),                // at 7*IS
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("cached");
+
+        let base = entry.base_distances().to_vec();
+        assert_eq!(base, vec![0, ITEM_SIZE * 3, ITEM_SIZE * 7]);
+
+        // After 5 ticks (offset = 5*IS = 640):
+        //   Item 0: sat_sub(0, 640) = 0
+        //   Item 1: max(sat_sub(384, 640)=0, 0+128) = 128
+        //   Item 2: max(sat_sub(896, 640)=256, 128+128=256) = 256
+        let d = entry.distances(RenderTick::at_tick(105)).to_vec();
+        assert_eq!(d, vec![0, ITEM_SIZE, ITEM_SIZE * 2]);
+    }
+
+    /// After enough elapsed time, scattered items fully compress to packed positions.
+    #[test]
+    fn full_compression_packs_at_front() {
+        use factory_core::logistics::MultiStack;
+
+        // 10-slot belt with 4 items at every-other slot: [0, 2*IS, 4*IS, 6*IS]
+        let belt = Belt::with_state(
+            ITEM_SIZE * 10,
+            ITEM_SIZE,
+            0,
+            ITEM_SIZE * 3,
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at 0, gap IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at 2*IS, gap IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at 4*IS, gap IS
+                (MultiStack::new(1, 1), None, 1),            // at 6*IS
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("cached");
+
+        // After 100 ticks (offset far exceeds all base distances):
+        // All sat_sub to 0, then clamp to packed [0, IS, 2*IS, 3*IS]
+        let d = entry.distances(RenderTick::at_tick(200)).to_vec();
+        assert_eq!(d, vec![0, ITEM_SIZE, ITEM_SIZE * 2, ITEM_SIZE * 3]);
+    }
+
+    /// Sub-tick interpolation works correctly during compression.
+    #[test]
+    fn compression_fractional_tick() {
+        use factory_core::logistics::MultiStack;
+
+        // Belt with item at front and trailing item at 4*IS
+        let belt = Belt::with_state(
+            ITEM_SIZE * 8,
+            ITEM_SIZE,
+            0,
+            ITEM_SIZE * 3,
+            vec![
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3), 1), // at 0, gap 3*IS
+                (MultiStack::new(1, 1), None, 1),                // at 4*IS
+            ],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("cached");
+
+        // At tick 101.5 (offset = 1.5 * 128 = 192):
+        //   Item 0: sat_sub(0, 192) = 0
+        //   Item 1: max(sat_sub(512, 192)=320, 0+128) = 320
+        let d = entry.distances(RenderTick::new(101, 0.5)).to_vec();
+        assert_eq!(d[0], 0);
+        assert_eq!(d[1], ITEM_SIZE * 4 - 192); // 512 - 192 = 320
+    }
+
+    /// Regression: fully packed belt at front stays packed (same as before the fix).
+    #[test]
+    fn already_packed_belt_stays_packed() {
+        use factory_core::logistics::MultiStack;
+
+        let belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            0,
+            0,
+            vec![(MultiStack::with_multiplicity(1, 1, 5), None, 5)],
+        );
+        let belt_id = BeltId::new(0, 0);
+
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("cached");
+        assert!(entry.is_stalled());
+
+        let expected = vec![0, ITEM_SIZE, ITEM_SIZE * 2, ITEM_SIZE * 3, ITEM_SIZE * 4];
+
+        let d = entry.distances(RenderTick::at_tick(200)).to_vec();
+        assert_eq!(d, expected);
+
+        let d = entry.distances(RenderTick::new(150, 0.75)).to_vec();
+        assert_eq!(d, expected);
+    }
+
+    /// Regression: a normal flowing belt (no items at front) behaves identically.
+    #[test]
+    fn normal_flowing_belt_unchanged() {
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+
+        let belt_id = BeltId::new(0, 0);
+        let mut cache = LocalBeltCache::new();
+        cache.sync(belt_id, &belt, 100);
+
+        let entry = cache.get_mut(belt_id).expect("cached");
+        assert!(!entry.is_stalled());
+
+        let base = entry.base_distances()[0];
+
+        // After 3 ticks: simple subtraction, no clamping needed
+        let d = entry.distances(RenderTick::at_tick(103));
+        assert_eq!(d[0], base.saturating_sub(3 * ITEM_SIZE));
     }
 
     /// Test that sync panics (via debug_assert) when given an invalid belt state
