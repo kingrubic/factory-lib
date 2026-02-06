@@ -77,8 +77,9 @@ impl Segment {
                     return;
                 }
 
-                // Collect downstream belt IDs for wake
-                let (_, downstream_belt_ids) = self.collect_factory_belt_neighbors(factory_id);
+                // Collect both upstream and downstream belt IDs for wake
+                let (upstream_belt_ids, downstream_belt_ids) =
+                    self.collect_factory_belt_neighbors(factory_id);
 
                 // Get power delivered for this factory's network
                 let power_delivered = self.factory_power_delivered(factory_id);
@@ -93,10 +94,16 @@ impl Segment {
                     &mut self.connection_buffers,
                 );
 
-                // If produced items, wake downstream belts for next tick
+                // If produced items, wake downstream belts for next tick.
+                // Also wake upstream belts — the factory likely consumed inputs
+                // (started a new cycle), freeing space in input buffers.
                 if produced {
                     let next_tick = current_tick + 1;
                     for belt_id in downstream_belt_ids {
+                        self.belt_sleep_arrays.wake(belt_id, next_tick);
+                        self.batch_metrics.belts_event_wakes += 1;
+                    }
+                    for belt_id in upstream_belt_ids {
                         self.belt_sleep_arrays.wake(belt_id, next_tick);
                         self.batch_metrics.belts_event_wakes += 1;
                     }
@@ -104,27 +111,52 @@ impl Segment {
             }
             NodeId::Storage(storage_id) => {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
-                // Storages are passive containers, but when they receive items,
-                // we need to wake downstream belts that pull from this storage.
-                // This is triggered when the storage was woken (items arrived via a belt).
-                // Collect belt IDs first to avoid borrow issues
-                let graph_node = GraphNode::Storage(storage_id);
-                let downstream_belts: Vec<BeltId> = self
-                    .graph_edges
-                    .iter()
-                    .filter(|edge| {
-                        edge.from
-                            .as_ref()
-                            .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
-                    })
-                    .map(|edge| edge.belt)
-                    .collect();
+                // Event-driven storage wake: only wake neighbors on state transitions.
+                let storage = &mut self.storages[storage_id.idx()];
+                let wake_downstream = storage.became_non_empty();
+                let wake_upstream = storage.became_non_full();
+                storage.clear_transition_flags();
 
-                // Wake all downstream belts for next tick
-                let next_tick = current_tick + 1;
-                for belt_id in downstream_belts {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
-                    self.batch_metrics.belts_event_wakes += 1;
+                if wake_downstream || wake_upstream {
+                    let graph_node = GraphNode::Storage(storage_id);
+                    let next_tick = current_tick + 1;
+
+                    if wake_downstream {
+                        let downstream_belts: Vec<BeltId> = self
+                            .graph_edges
+                            .iter()
+                            .filter(|edge| {
+                                edge.from
+                                    .as_ref()
+                                    .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
+                            })
+                            .map(|edge| edge.belt)
+                            .collect();
+
+                        for belt_id in downstream_belts {
+                            if let Some(belt) = self.belts.get(belt_id.idx())
+                                && belt.is_full()
+                            {
+                                continue;
+                            }
+                            self.belt_sleep_arrays.wake(belt_id, next_tick);
+                            self.batch_metrics.belts_event_wakes += 1;
+                        }
+                    }
+
+                    if wake_upstream {
+                        let upstream_belts: Vec<BeltId> = self
+                            .graph_edges
+                            .iter()
+                            .filter(|edge| edge.to.as_ref().is_some_and(|t| t.node() == graph_node))
+                            .map(|edge| edge.belt)
+                            .collect();
+
+                        for belt_id in upstream_belts {
+                            self.belt_sleep_arrays.wake(belt_id, next_tick);
+                            self.batch_metrics.belts_event_wakes += 1;
+                        }
+                    }
                 }
             }
             NodeId::StationSlot(_, _) => {
@@ -250,30 +282,38 @@ impl Segment {
             return;
         }
 
-        // Collect downstream belt IDs before executing (to avoid borrow issues)
-        let downstream_belts: Vec<BeltId> = self
-            .graph_edges
-            .iter()
-            .filter_map(|edge| {
-                if let Some(ref from) = edge.from
-                    && let GraphNode::Router(rid) = from.node()
-                    && rid == router_id
-                {
-                    return Some(edge.belt);
-                }
-                None
-            })
-            .collect();
+        // Collect downstream and upstream belt IDs before executing (to avoid borrow issues)
+        let mut downstream_belts: Vec<BeltId> = Vec::new();
+        let mut upstream_belts: Vec<BeltId> = Vec::new();
+        for edge in self.graph_edges.iter() {
+            if let Some(ref from) = edge.from
+                && let GraphNode::Router(rid) = from.node()
+                && rid == router_id
+            {
+                downstream_belts.push(edge.belt);
+            }
+            if let Some(ref to) = edge.to
+                && let GraphNode::Router(rid) = to.node()
+                && rid == router_id
+            {
+                upstream_belts.push(edge.belt);
+            }
+        }
 
         // Execute buffer-based routing
         let routed = self
             .router_arrays
             .execute_buffer_routing(router_id, &mut self.connection_buffers);
 
-        // If items were routed, wake downstream belts for next tick
+        // If items were routed, wake downstream belts (router filled output buffers)
+        // and upstream belts (router consumed from input buffers, freeing space).
         if routed {
             let next_tick = current_tick + 1;
             for belt_id in downstream_belts {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
+            }
+            for belt_id in upstream_belts {
                 self.belt_sleep_arrays.wake(belt_id, next_tick);
                 self.batch_metrics.belts_event_wakes += 1;
             }

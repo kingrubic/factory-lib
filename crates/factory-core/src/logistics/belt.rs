@@ -239,11 +239,22 @@ impl BeltStateSnapshot {
     fn into_run_result(self, belt: &Belt, current_tick: Ticks, transferred: bool) -> BeltRunResult {
         let has_front_item = belt.empty_space_front == 0 && !belt.items.is_empty();
         let has_back_space = belt.empty_space_back >= ITEM_SIZE;
+
+        // When the output endpoint blocked (buffer full, filter mismatch, etc.),
+        // sleep until event-woken rather than busy-waiting at current_tick + 1.
+        // Lazy evaluation will fast-forward belt state when eventually woken.
+        let wake_at_tick = if belt.output_blocked && has_front_item {
+            TICK_NEVER
+        } else {
+            belt.compute_next_wake(current_tick)
+        };
+
         BeltRunResult {
             transferred,
-            wake_at_tick: belt.compute_next_wake(current_tick),
+            wake_at_tick,
             item_newly_at_front: !self.had_front_item && has_front_item,
             space_newly_at_back: !self.had_back_space && has_back_space,
+            output_blocked: belt.output_blocked,
         }
     }
 }
@@ -325,6 +336,11 @@ pub struct Belt {
     /// sub-`ITEM_SIZE` remainders accumulate across ticks. For empty belts, equals
     /// `length` (restored after each run to maintain the invariant).
     empty_space_back: u32,
+    /// Transient flag set during `drain_to_output()` when the output endpoint
+    /// rejected items (buffer full, filter mismatch, etc.). Read by
+    /// `into_run_result()` to override wake to `TICK_NEVER` so the belt sleeps
+    /// until event-woken rather than busy-waiting every tick.
+    output_blocked: bool,
 }
 
 impl Belt {
@@ -347,6 +363,7 @@ impl Belt {
             items: VecDeque::new(),
             empty_space_front: length,
             empty_space_back: length,
+            output_blocked: false,
         }
     }
 
@@ -763,9 +780,11 @@ impl Belt {
 
         let mut distance_remaining = total_distance;
         let mut transferred = false;
+        self.output_blocked = false;
 
         if let Some(connection) = endpoints.output {
             let (consumed, blocked) = self.drain_to_output(distance_remaining, connection);
+            self.output_blocked = blocked;
             if consumed > 0 {
                 transferred = true;
             }
@@ -935,6 +954,7 @@ impl Belt {
             self.pop_front_entry(false);
             if self.items.is_empty() {
                 self.empty_space_back = self.length;
+                break;
             }
         }
 
@@ -1118,8 +1138,8 @@ impl Belt {
                 // Set the gap for the first appended item: the distance from
                 // the existing tail to the back entrance of the belt.
                 self.empty_space_back = total_space.saturating_sub(consumed_space);
-                is_first_append = false;
             }
+            is_first_append = false;
             self.append_stack_from_connection(stack);
         }
 
@@ -1507,6 +1527,7 @@ impl Belt {
             items: belt_items,
             empty_space_front,
             empty_space_back,
+            output_blocked: false,
         }
     }
 

@@ -1224,13 +1224,21 @@ impl Segment {
         recipe: Recipe,
         ticks_per_cycle: Ticks,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
-        self.factory_arrays.set_recipe(
+        let result = self.factory_arrays.set_recipe(
             id,
             recipe,
             ticks_per_cycle,
             &mut self.connection_buffers,
             self.current_tick,
-        )
+        )?;
+        // Wake upstream belts feeding the factory's input buffers.
+        // The recipe change updates buffer filters, so belts that were
+        // sleeping due to filter rejection may now be able to drain.
+        let input_ids: Vec<ConnectionBufferId> = self.factory_arrays.input_buffer_ids(id).to_vec();
+        if !input_ids.is_empty() {
+            self.wake_belts_feeding_buffers(&input_ids);
+        }
+        Ok(result)
     }
 
     /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
@@ -1257,7 +1265,29 @@ impl Segment {
         ids: &[ConnectionBufferId],
         filters: &[Option<Vec<ItemType>>],
     ) -> usize {
-        self.connection_buffers.set_buffer_filters(ids, filters)
+        let updated = self.connection_buffers.set_buffer_filters(ids, filters);
+        // Wake upstream belts feeding the changed buffers so they can
+        // retry draining if they were sleeping due to filter rejection.
+        if updated > 0 {
+            self.wake_belts_feeding_buffers(ids);
+        }
+        updated
+    }
+
+    /// Wakes belts whose output endpoint feeds into any of the given buffers.
+    ///
+    /// Used when buffer filters change (via `set_buffer_filters` or `set_factory_recipe`)
+    /// to unblock belts that were sleeping due to filter rejection.
+    fn wake_belts_feeding_buffers(&mut self, buffer_ids: &[ConnectionBufferId]) {
+        let next_tick = self.current_tick + 1;
+        for edge in &self.graph_edges {
+            if let Some(ref to) = edge.to
+                && let BufferRef::Buffer(buf_id) = to.buffer
+                && buffer_ids.contains(&buf_id)
+            {
+                self.belt_sleep_arrays.wake(edge.belt, next_tick);
+            }
+        }
     }
 
     /// Returns a reference to the segment's belt sleep arrays (SoA execution state).

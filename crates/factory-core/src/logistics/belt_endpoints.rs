@@ -118,6 +118,10 @@ pub struct BeltRunResult {
     pub item_newly_at_front: bool,
     /// Whether space newly opened at the back (for upstream wake).
     pub space_newly_at_back: bool,
+    /// Whether the output endpoint blocked (buffer full, filter rejection, etc.).
+    /// When true, `wake_at_tick` is set to `TICK_NEVER` so the belt sleeps
+    /// until event-woken rather than busy-waiting.
+    pub output_blocked: bool,
 }
 
 // ============================================================================

@@ -279,6 +279,12 @@ pub struct Storage {
     mode: StorageMode,
     /// Output stack size limit for extraction operations.
     output_stack_size: u16,
+    /// Set when storage transitions from empty to non-empty (items arrived).
+    /// Consumed by `execute_storage()` to wake downstream belts.
+    became_non_empty: bool,
+    /// Set when storage transitions from full to non-full (space opened).
+    /// Consumed by `execute_storage()` to wake upstream belts.
+    became_non_full: bool,
 }
 
 impl Storage {
@@ -292,6 +298,10 @@ impl Storage {
             default_stack_limit,
             mode: StorageMode::Fifo,
             output_stack_size: 1,
+            // Initialize to true so newly-created storages with pre-loaded
+            // items trigger downstream wake on first execution.
+            became_non_empty: true,
+            became_non_full: true,
         }
     }
 
@@ -372,6 +382,35 @@ impl Storage {
     /// Returns `true` if the storage has no items.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Returns `true` if the storage has no free slots.
+    pub fn is_full(&self) -> bool {
+        self.used_slots() >= self.capacity
+    }
+
+    /// Returns `true` if the storage has a pending state transition
+    /// (empty→non-empty or full→non-full) that needs to wake neighbors.
+    pub fn has_transition(&self) -> bool {
+        self.became_non_empty || self.became_non_full
+    }
+
+    /// Returns whether the storage transitioned from empty to non-empty
+    /// since the last clear.
+    pub fn became_non_empty(&self) -> bool {
+        self.became_non_empty
+    }
+
+    /// Returns whether the storage transitioned from full to non-full
+    /// since the last clear.
+    pub fn became_non_full(&self) -> bool {
+        self.became_non_full
+    }
+
+    /// Clears transition flags after they have been consumed by execute_storage().
+    pub fn clear_transition_flags(&mut self) {
+        self.became_non_empty = false;
+        self.became_non_full = false;
     }
 
     /// Returns the total item count across all slots.
@@ -565,6 +604,8 @@ impl BeltSink for Storage {
             return false;
         }
 
+        let was_empty = self.is_empty();
+
         let mut remaining = stack.multiplicity;
         while remaining > 0 {
             let leftover = self.push(stack.item_type, stack.item_count);
@@ -573,6 +614,11 @@ impl BeltSink for Storage {
             }
             remaining -= 1;
         }
+
+        if was_empty && !self.is_empty() {
+            self.became_non_empty = true;
+        }
+
         true
     }
 }
@@ -583,9 +629,17 @@ impl BeltSource for Storage {
     }
 
     fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
+        let was_full = self.is_full();
+
         // Use the configured output_stack_size to control how items are batched.
         // Default of 1 allows routers to distribute items evenly across outputs.
-        self.pull(max_stacks, self.output_stack_size)
+        let result = self.pull(max_stacks, self.output_stack_size);
+
+        if was_full && !self.is_full() {
+            self.became_non_full = true;
+        }
+
+        result
     }
 }
 

@@ -980,35 +980,63 @@ impl Segment {
     }
 
     /// Execute a storage.
-    /// Storages are passive containers, but when they receive items,
-    /// we need to wake downstream belts that pull from this storage.
+    ///
+    /// Storages are passive containers. Instead of waking neighbors every tick,
+    /// we only wake on state transitions:
+    /// - **empty → non-empty**: wake downstream belts (they can now pull items)
+    /// - **full → non-full**: wake upstream belts (they can now push items)
     pub(super) fn execute_storage(&mut self, storage_id: StorageId, _current_tick: Ticks) {
+        let storage = &mut self.storages[storage_id.idx()];
+        let wake_downstream = storage.became_non_empty();
+        let wake_upstream = storage.became_non_full();
+        storage.clear_transition_flags();
+
+        if !wake_downstream && !wake_upstream {
+            return;
+        }
+
         self.batch_metrics.components_executed += 1;
-
-        // Collect belt IDs that pull FROM this storage
         let graph_node = GraphNode::Storage(storage_id);
-        let downstream_belts: Vec<BeltId> = self
-            .graph_edges
-            .iter()
-            .filter(|edge| {
-                edge.from
-                    .as_ref()
-                    .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
-            })
-            .map(|edge| edge.belt)
-            .collect();
-
-        // Wake downstream belts for next tick, but only if they can accept items
         let next_tick = self.current_tick + 1;
-        for belt_id in downstream_belts {
-            // Skip waking full belts - they can't pull anything anyway
-            if let Some(belt) = self.belts.get(belt_id.idx())
-                && belt.is_full()
-            {
-                continue;
+
+        if wake_downstream {
+            // Collect belts pulling FROM this storage (edge.from == this storage)
+            let downstream_belts: Vec<BeltId> = self
+                .graph_edges
+                .iter()
+                .filter(|edge| {
+                    edge.from
+                        .as_ref()
+                        .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
+                })
+                .map(|edge| edge.belt)
+                .collect();
+
+            for belt_id in downstream_belts {
+                // Skip waking full belts - they can't pull anything anyway
+                if let Some(belt) = self.belts.get(belt_id.idx())
+                    && belt.is_full()
+                {
+                    continue;
+                }
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
-            self.belt_sleep_arrays.wake(belt_id, next_tick);
-            self.batch_metrics.belts_event_wakes += 1;
+        }
+
+        if wake_upstream {
+            // Collect belts pushing INTO this storage (edge.to == this storage)
+            let upstream_belts: Vec<BeltId> = self
+                .graph_edges
+                .iter()
+                .filter(|edge| edge.to.as_ref().is_some_and(|t| t.node() == graph_node))
+                .map(|edge| edge.belt)
+                .collect();
+
+            for belt_id in upstream_belts {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
+            }
         }
     }
 }
