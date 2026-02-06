@@ -151,7 +151,7 @@ fn world_mutable_access() {
 }
 
 #[test]
-fn tick_completed_contains_woken_entities() {
+fn tick_completed_contains_entities_to_sync() {
     let mut subsystem = FactorySubsystem::new(test_world());
 
     let outputs = subsystem.force_tick();
@@ -162,10 +162,14 @@ fn tick_completed_contains_woken_entities() {
         .find(|o| matches!(o, FactoryOutput::TickCompleted { .. }));
 
     assert!(tick_completed.is_some());
-    if let Some(FactoryOutput::TickCompleted { tick, woken }) = tick_completed {
+    if let Some(FactoryOutput::TickCompleted {
+        tick,
+        entities_to_sync,
+    }) = tick_completed
+    {
         assert_eq!(*tick, 1);
-        // Woken map should have entries for the segments we have
-        // (empty segments won't have anything woken, but the map exists)
-        assert!(woken.is_empty() || woken.len() <= 2);
+        // Entities-to-sync map should have entries for the segments we have
+        // (empty segments won't have anything to sync, but the map exists)
+        assert!(entities_to_sync.is_empty() || entities_to_sync.len() <= 2);
     }
 }

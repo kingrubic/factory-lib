@@ -29,7 +29,7 @@
 //! let entities = segment.run(networks);
 //!
 //! // Sync executed belts to cache
-//! belt_cache.sync_woken(&entities.belts, &segment.belts, segment.current_tick());
+//! belt_cache.sync_executed(&entities.belts, &segment.belts, segment.current_tick());
 //!
 //! // Per-frame: get mutable state and query distances with fractional tick
 //! let render = RenderTick::new(current_tick, frame_fraction);
@@ -111,7 +111,7 @@ impl BeltCacheEntry {
 
     /// Syncs from authoritative Belt state.
     ///
-    /// Call this when the belt is woken (executed) to update base positions.
+    /// Call this when the belt has executed to update base positions.
     /// Items with multiplicity > 1 are expanded into separate entries at adjacent
     /// positions (spaced by `ITEM_SIZE`).
     ///
@@ -339,7 +339,7 @@ impl LocalBeltCache {
 
     /// Syncs a single belt to the cache.
     ///
-    /// Call this when a belt is woken to update its cached positions.
+    /// Call this when a belt has executed to update its cached positions.
     pub fn sync(&mut self, belt_id: BeltId, belt: &Belt, tick: Ticks) {
         let entry = self
             .belts
@@ -348,16 +348,16 @@ impl LocalBeltCache {
         entry.sync(belt, tick);
     }
 
-    /// Syncs multiple belts that were woken this tick.
+    /// Syncs multiple belts that were executed this tick.
     ///
-    /// Call this after `segment.run()` with the woken belt IDs.
+    /// Call this after `segment.run()` with the executed belt IDs.
     ///
     /// # Arguments
-    /// * `woken_ids` - Belt IDs that were executed this tick
+    /// * `belt_ids` - Belt IDs that were executed this tick
     /// * `belts` - Reference to segment's belt storage
     /// * `tick` - Current simulation tick
-    pub fn sync_woken(&mut self, woken_ids: &[BeltId], belts: &[Belt], tick: Ticks) {
-        for &belt_id in woken_ids {
+    pub fn sync_executed(&mut self, belt_ids: &[BeltId], belts: &[Belt], tick: Ticks) {
+        for &belt_id in belt_ids {
             if let Some(belt) = belts.get(belt_id.idx()) {
                 self.sync(belt_id, belt, tick);
             }
@@ -480,14 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn sync_woken_updates_multiple_belts() {
+    fn sync_executed_updates_multiple_belts() {
         let belt1 = make_test_belt();
         let belt2 = make_test_belt();
         let belts = vec![belt1, belt2];
-        let woken = vec![BeltId::new(0, 0), BeltId::new(1, 0)];
+        let executed = vec![BeltId::new(0, 0), BeltId::new(1, 0)];
 
         let mut cache = LocalBeltCache::new();
-        cache.sync_woken(&woken, &belts, 50);
+        cache.sync_executed(&executed, &belts, 50);
 
         assert_eq!(cache.len(), 2);
         assert!(cache.get(BeltId::new(0, 0)).is_some());

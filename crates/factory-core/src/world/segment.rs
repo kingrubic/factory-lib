@@ -26,7 +26,7 @@ use tracing::trace_span;
 /// Entities that need cache synchronization after a tick.
 ///
 /// Contains:
-/// - Entities that executed (woken) this tick
+/// - Entities that executed this tick
 /// - Factories whose power satisfaction changed (even if not executed)
 ///
 /// Used by clients to sync rendering state only for entities that changed.
@@ -713,7 +713,7 @@ impl Segment {
         if self.compiled_state.is_some() {
             // Run in compiled mode
             match self.run_compiled(networks) {
-                Ok(woken) => woken,
+                Ok(entities) => entities,
                 Err(reason) => {
                     // Need to decompile
                     self.decompile(reason);
@@ -860,7 +860,7 @@ impl Segment {
         // 5. Execute components using batched execution
         self.run_batched(networks, &due_factories, &due_belts, &due_routers);
 
-        // Return woken entities for client sync
+        // Return executed entities for client cache sync
         // satisfaction_changed_factories is populated by World::run() after segment execution
         EntitiesToSync {
             factories: due_factories,

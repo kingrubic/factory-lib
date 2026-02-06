@@ -31,7 +31,7 @@
 //! for output in client.process(ClientInput::ReceiveTick { tick, incoming_flights }) {
 //!     match output {
 //!         ClientOutput::SendTickAck { tick } => send_to_server(tick),
-//!         ClientOutput::TickCompleted { woken, .. } => update_game(woken),
+//!         ClientOutput::TickCompleted { entities_to_sync, .. } => update_game(entities_to_sync),
 //!         _ => {}
 //!     }
 //! }
@@ -52,7 +52,7 @@
 //! loop {
 //!     let outputs = client.tick();
 //!     for output in outputs {
-//!         if let ClientOutput::TickCompleted { woken, .. } = output {
+//!         if let ClientOutput::TickCompleted { entities_to_sync, .. } = output {
 //!             // Update game state
 //!         }
 //!     }
@@ -69,7 +69,7 @@
 //!
 //! For rendering, use the cache-based observation APIs with sub-tick interpolation:
 //!
-//! - **Factories**: `set_observed_factories()` + sync-on-wake + `factory_cache().get(id).progress(render)`
+//! - **Factories**: `set_observed_factories()` + sync-on-execute + `factory_cache().get(id).progress(render)`
 //! - **Belts**: `belt_cache_mut().get_mut(belt_id).distances(render)`
 //!
 //! Use [`RenderTick`] for sub-tick interpolation (combines integer tick + fractional component).
@@ -155,7 +155,7 @@ pub enum ClientOutput {
     /// Tick completed locally.
     TickCompleted {
         tick: Ticks,
-        woken: HashMap<SegmentId, EntitiesToSync>,
+        entities_to_sync: HashMap<SegmentId, EntitiesToSync>,
     },
 }
 
@@ -460,13 +460,13 @@ impl ClientSubsystem {
         // Run the full world simulation
         let world_run_span =
             tracing::info_span!("world_run", tick = self.world.current_tick()).entered();
-        let all_woken = self.world.run();
+        let all_entities_to_sync = self.world.run();
         world_run_span.exit();
 
         // Sync entities to caches for rendering
         // Includes executed entities and factories with satisfaction changes
         let sync_span = tracing::info_span!("sync_entities").entered();
-        for (segment_id, entities) in &all_woken {
+        for (segment_id, entities) in &all_entities_to_sync {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
                 self.services
@@ -478,7 +478,7 @@ impl ClientSubsystem {
         let tick = self.current_tick();
         vec![ClientOutput::TickCompleted {
             tick,
-            woken: all_woken,
+            entities_to_sync: all_entities_to_sync,
         }]
     }
 }

@@ -12,8 +12,11 @@ fn extract_entities(
     outputs: Vec<ClientOutput>,
 ) -> std::collections::HashMap<SegmentId, factory_core::world::segment::EntitiesToSync> {
     for output in outputs {
-        if let ClientOutput::TickCompleted { woken, .. } = output {
-            return woken;
+        if let ClientOutput::TickCompleted {
+            entities_to_sync, ..
+        } = output
+        {
+            return entities_to_sync;
         }
     }
     std::collections::HashMap::new()
@@ -43,11 +46,11 @@ fn offline_client_runs_ticks() {
     // Run 100 ticks without any networking
     for i in 0..100 {
         let outputs = client.tick();
-        let woken = extract_entities(outputs);
+        let synced = extract_entities(outputs);
 
-        // Should have one segment's woken entities
-        assert_eq!(woken.len(), 1);
-        assert!(woken.contains_key(&SegmentId::new(0, 0)));
+        // Should have one segment's entities to sync
+        assert_eq!(synced.len(), 1);
+        assert!(synced.contains_key(&SegmentId::new(0, 0)));
 
         // Verify tick progression via segment
         let segment = client.world().segment(SegmentId::new(0, 0)).unwrap();
@@ -75,10 +78,10 @@ fn offline_client_multiple_segments() {
 
     // Run a tick
     let outputs = client.tick();
-    let woken = extract_entities(outputs);
+    let synced = extract_entities(outputs);
 
-    // Should have woken entities for all segments
-    assert_eq!(woken.len(), 3);
+    // Should have entities to sync for all segments
+    assert_eq!(synced.len(), 3);
 }
 
 #[test]

@@ -53,7 +53,7 @@ impl FactoryCacheEntry {
 
     /// Syncs this entry from the authoritative segment state.
     ///
-    /// Call this when the factory is woken (executed) to update cached values.
+    /// Call this when the factory has executed to update cached values.
     /// The `factory_id` parameter should match the ID this entry was created for.
     pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
         // Update factory_id in case entry was created via Default

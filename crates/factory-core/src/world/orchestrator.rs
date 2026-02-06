@@ -1085,7 +1085,7 @@ impl World {
     ///    - Drone Networks: process pending requests, advance flights
     /// 3. Sync barrier: swap outgoing -> pending queues
     ///
-    /// Returns the woken entities for each segment, for client cache synchronization.
+    /// Returns the entities to sync for each segment, for client cache synchronization.
     pub fn run(&mut self) -> HashMap<SegmentId, EntitiesToSync> {
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
@@ -1141,7 +1141,7 @@ impl World {
 
         self.current_tick = self.current_tick.wrapping_add(1);
 
-        let _span = trace_span!("woken_results_extract").entered();
+        let _span = trace_span!("sync_results_extract").entered();
         let mut results = Arc::try_unwrap(results)
             .expect("results should have single owner")
             .into_inner()
@@ -1287,15 +1287,15 @@ impl World {
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id) {
                         let mut segment = segment_arc.lock().unwrap();
-                        let woken = Self::prepare_and_run_segment(
+                        let entities_to_sync = Self::prepare_and_run_segment(
                             &mut segment,
                             satisfactions,
                             power_delivered,
                             &network_refs,
                         );
                         let _span =
-                            trace_span!("woken_results_insert", segment = seg_id.idx()).entered();
-                        results.lock().unwrap().insert(*seg_id, woken);
+                            trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
+                        results.lock().unwrap().insert(*seg_id, entities_to_sync);
                     }
                 }
             }
@@ -1348,15 +1348,15 @@ impl World {
                         network_guards.iter().map(|g| &**g).collect();
 
                     let mut segment = segment_arc.lock().unwrap();
-                    let woken = Self::prepare_and_run_segment(
+                    let entities_to_sync = Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
                     );
                     let _span =
-                        trace_span!("woken_results_insert", segment = seg_id.idx()).entered();
-                    results.lock().unwrap().insert(seg_id, woken);
+                        trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
+                    results.lock().unwrap().insert(seg_id, entities_to_sync);
                 }
             })
             .collect();

@@ -20,7 +20,7 @@
 //! for output in outputs {
 //!     match output {
 //!         FactoryOutput::SendTick { client, .. } => { /* send via your network */ }
-//!         FactoryOutput::TickCompleted { woken, .. } => { /* update caches */ }
+//!         FactoryOutput::TickCompleted { entities_to_sync, .. } => { /* update caches */ }
 //!         _ => {}
 //!     }
 //! }
@@ -73,7 +73,7 @@ pub enum FactoryOutput {
     /// A tick has completed.
     TickCompleted {
         tick: Ticks,
-        woken: HashMap<SegmentId, EntitiesToSync>,
+        entities_to_sync: HashMap<SegmentId, EntitiesToSync>,
     },
 }
 
@@ -235,7 +235,7 @@ impl FactorySubsystem {
 
     fn execute_tick(&mut self) -> Vec<FactoryOutput> {
         // Run the simulation
-        let woken = self.world.run();
+        let entities_to_sync = self.world.run();
         let current = self.current_tick();
 
         // Build outputs
@@ -244,7 +244,7 @@ impl FactorySubsystem {
         // TickCompleted event
         outputs.push(FactoryOutput::TickCompleted {
             tick: current,
-            woken: woken.clone(),
+            entities_to_sync: entities_to_sync.clone(),
         });
 
         // SendTick for each client

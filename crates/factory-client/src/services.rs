@@ -97,17 +97,22 @@ impl ClientServices {
         self.factory_caches.get(&segment_id).map(|c| c.observed())
     }
 
-    /// Syncs factory caches for woken factories after a tick runs.
+    /// Syncs factory caches for executed factories after a tick runs.
     ///
-    /// Only syncs factories that are both woken AND observed.
+    /// Only syncs factories that are both executed AND observed.
     /// Call this after `segment.run()` to update factory caches.
-    pub fn sync_woken_factories(&mut self, woken: &EntitiesToSync, segment: &Segment, tick: Ticks) {
+    pub fn sync_executed_factories(
+        &mut self,
+        entities: &EntitiesToSync,
+        segment: &Segment,
+        tick: Ticks,
+    ) {
         let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
         };
 
-        // Only sync factories that are both woken and observed
-        for &id in &woken.factories {
+        // Only sync factories that are both executed and observed
+        for &id in &entities.factories {
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, segment, tick);
@@ -134,19 +139,19 @@ impl ClientServices {
         self.belt_caches.entry(segment_id).or_default()
     }
 
-    /// Syncs belt caches for woken belts after a tick runs.
+    /// Syncs belt caches for executed belts after a tick runs.
     ///
-    /// Call this after `segment_id.run()` to update belt caches with the latest
+    /// Call this after `segment.run()` to update belt caches with the latest
     /// positions for belts that changed this tick.
-    pub fn sync_woken_belts(
+    pub fn sync_executed_belts(
         &mut self,
         segment_id: SegmentId,
-        woken: &EntitiesToSync,
+        entities: &EntitiesToSync,
         belts: &[Belt],
         tick: Ticks,
     ) {
         let cache = self.belt_caches.entry(segment_id).or_default();
-        cache.sync_woken(&woken.belts, belts, tick);
+        cache.sync_executed(&entities.belts, belts, tick);
     }
 
     // === Combined Sync ===
@@ -154,8 +159,8 @@ impl ClientServices {
     /// Syncs all caches for entities that need updating after a tick runs.
     ///
     /// Syncs:
-    /// - Belt caches for woken belts
-    /// - Factory caches for woken factories (observed only)
+    /// - Belt caches for executed belts
+    /// - Factory caches for executed factories (observed only)
     /// - Factory caches for factories with satisfaction changes (observed only)
     ///
     /// Call this after `segment.run()` to update all caches in one call.
@@ -164,7 +169,7 @@ impl ClientServices {
 
         // Sync belts
         let belt_cache = self.belt_caches.entry(segment_id).or_default();
-        belt_cache.sync_woken(&entities.belts, segment.belts(), tick);
+        belt_cache.sync_executed(&entities.belts, segment.belts(), tick);
 
         // Sync factories (only observed ones)
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
