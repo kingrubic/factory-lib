@@ -1,32 +1,11 @@
 use crate::logistics::ConnectionBufferArrays;
 use crate::power::POWER_SCALE;
-use crate::production::{FactoryArrays, FactoryConfig, Recipe};
+use crate::production::FactoryArrays;
+use crate::production::factory::tests::sample_factory_legacy;
 use crate::utils::WakeableArrays;
-use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
+use factory_types::{FactoryId, ItemType, Ticks};
 
 const INPUT_TYPE: ItemType = 1;
-const OUTPUT_TYPE: ItemType = 2;
-
-fn sample_factory_legacy(arrays: &mut FactoryArrays, ticks_per_cycle: Ticks) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![ItemBatch {
-                    item_type: INPUT_TYPE,
-                    quantity: 2,
-                }],
-                vec![ItemBatch {
-                    item_type: OUTPUT_TYPE,
-                    quantity: 3,
-                }],
-            )),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-        },
-        ticks_per_cycle,
-    )
-}
 
 fn sample_factory_with_buffers(
     arrays: &mut FactoryArrays,

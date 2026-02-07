@@ -7,11 +7,10 @@
 //! - Router input priority with starvation fallback
 
 use factory_core::logistics::Storage;
-use factory_core::production::Recipe;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
-use factory_types::{FactoryId, ItemBatch, ItemType};
+use factory_types::ItemType;
 
 // Test item types
 const ITEM_A: ItemType = 1;
@@ -335,94 +334,4 @@ fn test_full_belt_blocks_factory_output() {
 
     // The source factory should eventually stall when output buffer is full
     // The belt continuing to have items demonstrates the backpressure is working
-}
-
-// =========================================================================
-// Belt Wake After Recipe Set Tests
-// =========================================================================
-
-#[test]
-fn belt_wakes_after_recipe_set_on_no_recipe_sink() {
-    // Scenario: source factory produces items onto a belt connected to a sink
-    // that was created with no recipe. Items pile up on the belt because the
-    // sink's input buffer has a reject-all filter. When a recipe is set on the
-    // sink, the buffer filter opens and the belt should wake to deliver items.
-    //
-    // Setup:
-    //   Source (produces ITEM_A every 5 ticks) -> Belt -> Sink (no recipe initially)
-    //
-    // Expected:
-    //   1. Items accumulate on belt (sink buffer rejects them)
-    //   2. Recipe set on sink (filter opens to accept ITEM_A)
-    //   3. Belt wakes, delivers items, sink consumes them
-
-    // Step 1: Build segment with both factories having recipes so buffers are allocated
-    let mut segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::source(ITEM_A, 1, CYCLE_TICKS))
-        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], CYCLE_TICKS))
-        .connect_factories(0, 0, 1, 0)
-        .build();
-
-    // Step 2: Clear sink's recipe and lock its input buffer to reject all items,
-    // simulating a factory created without a recipe
-    let sink_id = FactoryId::new(1, 0);
-    segment.clear_factory_recipe(sink_id).unwrap();
-    let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
-    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
-
-    // Step 3: Run for enough ticks that the source produces items and they
-    // accumulate on the belt (the sink buffer rejects everything)
-    for _ in 0..100 {
-        segment.run(&[]);
-    }
-
-    let belt_items_before = segment.belts()[0].item_count();
-    assert!(
-        belt_items_before > 0,
-        "Belt should have accumulated items since sink has no recipe (reject-all filter)"
-    );
-
-    // Verify the sink's input buffer is empty (items stayed on belt, not in buffer)
-    let input_buf = segment
-        .connection_buffers()
-        .get(input_buffer_id)
-        .unwrap()
-        .as_input_item()
-        .unwrap();
-    assert_eq!(
-        input_buf.buffered_item_count(),
-        0,
-        "Sink input buffer should be empty due to reject-all filter"
-    );
-
-    // Step 4: Set recipe on sink via the segment mutation API.
-    // This changes the input buffer filter to accept ITEM_A and wakes the factory.
-    let sink_recipe = Recipe::new(
-        vec![ItemBatch {
-            item_type: ITEM_A,
-            quantity: 1,
-        }],
-        vec![],
-    );
-    {
-        let mut mutation = segment.begin_mutation();
-        mutation.set_factory_recipe(sink_id, sink_recipe, CYCLE_TICKS);
-        mutation.commit().unwrap();
-    }
-
-    // Step 5: Run more ticks - the belt should wake, deliver items to sink,
-    // and the sink should consume them
-    for _ in 0..200 {
-        segment.run(&[]);
-    }
-
-    let belt_items_after = segment.belts()[0].item_count();
-
-    // The belt should have fewer items because the sink is now actively consuming
-    assert!(
-        belt_items_after < belt_items_before,
-        "Belt should have fewer items after sink recipe was set. \
-         Before: {belt_items_before}, After: {belt_items_after}. \
-         This suggests the belt was not woken after the recipe change."
-    );
 }

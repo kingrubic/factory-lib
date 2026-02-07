@@ -256,14 +256,6 @@ impl SlotStateArrays {
         }
     }
 
-    /// Returns the flat index for a (station, slot) pair.
-    /// Panics if out of bounds - use after validating with `try_flat_idx()`.
-    #[inline]
-    #[allow(dead_code)] // Reserved for future unchecked access optimization
-    fn flat_idx(&self, station_idx: usize, slot_idx: usize) -> usize {
-        self.station_base_offsets[station_idx] + slot_idx
-    }
-
     // -------------------------------------------------------------------------
     // Field Accessors (checked)
     // -------------------------------------------------------------------------

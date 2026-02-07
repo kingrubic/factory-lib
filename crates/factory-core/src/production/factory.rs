@@ -2560,7 +2560,7 @@ impl WakeableArrays for FactoryArrays {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::logistics::ConnectionBufferArrays;
     use crate::utils::WakeableArrays;
@@ -2573,7 +2573,10 @@ mod tests {
     // Uses add_from_config for tests that only exercise non-I/O behavior
     // (e.g., wake scheduling tests, power accounting tests)
 
-    fn sample_factory_legacy(arrays: &mut FactoryArrays, ticks_per_cycle: Ticks) -> FactoryId {
+    pub(crate) fn sample_factory_legacy(
+        arrays: &mut FactoryArrays,
+        ticks_per_cycle: Ticks,
+    ) -> FactoryId {
         arrays.add_from_config(
             FactoryConfig {
                 recipe: Some(Recipe::new(
