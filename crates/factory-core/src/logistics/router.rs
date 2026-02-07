@@ -912,7 +912,6 @@ impl RouterArrays {
         }
 
         let (mut input_rr_idx, mut output_rr_idx) = self.rr_indices(id);
-        let mut routed_any = false;
 
         // Normalize RR indices
         let rr_input_count = self.rr_input_connections[idx].len();
@@ -928,74 +927,91 @@ impl RouterArrays {
             output_rr_idx %= rr_output_count;
         }
 
-        // Clone connection ID lists to avoid borrow conflicts
-        let priority_inputs = self.priority_input_connections[idx].clone();
-        let rr_inputs = self.rr_input_connections[idx].clone();
-        let priority_outputs = self.priority_output_connections[idx].clone();
-        let rr_outputs = self.rr_output_connections[idx].clone();
+        // Pass connection slices by reference — pool is a separate &mut parameter,
+        // so borrowing self's connection Vecs immutably doesn't conflict.
+        let routed = Self::route_buffers(
+            pool,
+            &self.priority_input_connections[idx],
+            &self.rr_input_connections[idx],
+            &self.priority_output_connections[idx],
+            &self.rr_output_connections[idx],
+            &mut input_rr_idx,
+            &mut output_rr_idx,
+        );
+
+        self.set_rr_indices(id, input_rr_idx, output_rr_idx);
+        routed
+    }
+
+    /// Core routing logic operating on connection slices by reference.
+    ///
+    /// Separated from `execute_buffer_routing` to avoid cloning 4 Vec<ConnectionBufferId>
+    /// per router per tick. The caller passes immutable slices from `self` and a separate
+    /// `&mut pool`, which the borrow checker accepts as disjoint.
+    fn route_buffers(
+        pool: &mut ConnectionBufferArrays,
+        priority_inputs: &[ConnectionBufferId],
+        rr_inputs: &[ConnectionBufferId],
+        priority_outputs: &[ConnectionBufferId],
+        rr_outputs: &[ConnectionBufferId],
+        input_rr_idx: &mut usize,
+        output_rr_idx: &mut usize,
+    ) -> bool {
+        let mut routed_any = false;
 
         // Phase 1: Priority inputs → Priority outputs → RR outputs
-        for &input_conn in &priority_inputs {
+        for &input_conn in priority_inputs {
             if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
                 if Self::try_assign_buffer_to_outputs(
                     pool,
                     &stack,
-                    &priority_outputs,
-                    &rr_outputs,
-                    &mut output_rr_idx,
+                    priority_outputs,
+                    rr_outputs,
+                    output_rr_idx,
                 ) {
                     routed_any = true;
                 } else {
-                    // Put the stack back if we couldn't route it
                     Self::put_to_input_buffer(pool, input_conn, stack);
                 }
             }
         }
 
         // Phase 2: RR inputs → Priority outputs (fill remaining priority space)
-        // Uses round-robin input polling to ensure fair interleaving (A, B, C, A, B, C, ...)
-        // Only advances index on successful routing to preserve round-robin order across ticks.
         if !priority_outputs.is_empty() && !rr_inputs.is_empty() {
             for _ in 0..rr_inputs.len() {
-                let input_conn = rr_inputs[input_rr_idx];
+                let input_conn = rr_inputs[*input_rr_idx];
                 if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
-                    if Self::try_assign_buffer_to_priority(pool, &stack, &priority_outputs) {
+                    if Self::try_assign_buffer_to_priority(pool, &stack, priority_outputs) {
                         routed_any = true;
-                        input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
-                        break; // Single-item output buffer, try next input next tick
+                        *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
+                        break;
                     } else {
-                        // Put the stack back if we couldn't route it
                         Self::put_to_input_buffer(pool, input_conn, stack);
-                        break; // Output full, stop trying
+                        break;
                     }
                 }
-                // Input empty, try next input this tick (don't advance persisted index)
-                input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
+                *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
             }
         }
 
         // Phase 3: RR inputs → RR outputs (round-robin distribution)
-        // Only advances index on successful routing to preserve round-robin order across ticks.
         if !rr_inputs.is_empty() && !rr_outputs.is_empty() {
             for _ in 0..rr_inputs.len() {
-                let input_conn = rr_inputs[input_rr_idx];
+                let input_conn = rr_inputs[*input_rr_idx];
                 if let Some(stack) = Self::take_from_input_buffer(pool, input_conn) {
-                    if Self::try_assign_buffer_rr(pool, &stack, &rr_outputs, &mut output_rr_idx) {
+                    if Self::try_assign_buffer_rr(pool, &stack, rr_outputs, output_rr_idx) {
                         routed_any = true;
-                        input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
-                        break; // Single-item output buffer, try next input next tick
+                        *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
+                        break;
                     } else {
-                        // Put the stack back if we couldn't route it
                         Self::put_to_input_buffer(pool, input_conn, stack);
-                        break; // Outputs full, stop trying
+                        break;
                     }
                 }
-                // Input empty, try next input this tick (don't advance persisted index)
-                input_rr_idx = (input_rr_idx + 1) % rr_inputs.len();
+                *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
             }
         }
 
-        self.set_rr_indices(id, input_rr_idx, output_rr_idx);
         routed_any
     }
 
