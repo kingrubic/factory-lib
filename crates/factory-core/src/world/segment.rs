@@ -24,6 +24,7 @@ use factory_types::{
     BeltId, Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, RouterId, SegmentId,
     SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
 };
+use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
 
@@ -132,6 +133,9 @@ pub struct Segment {
     pub(super) belt_classification: BeltClassificationResult,
     /// Reusable buffer for belt I/O results (avoids per-tick allocation).
     pub(super) belt_io_results: Vec<(BeltId, BeltRunResult, Option<usize>)>,
+    /// Reusable scratch bitset for fast-forward completed factory tracking.
+    /// Avoids per-batch allocation in `execute_factory_batch`.
+    pub(super) ff_completed_scratch: FixedBitSet,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -220,6 +224,7 @@ impl PartialEq for Segment {
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
         // - station_slot_* maps (cached topology)
         // - router_belt_sources, router_belt_destinations (cached topology)
+        // - ff_completed_scratch (reusable scratch buffer, not state)
         // - compiled_state (compilation is deterministic given same input state)
     }
 }
@@ -286,6 +291,7 @@ impl Segment {
             router_to_downstream_belts: Vec::new(),
             belt_classification: BeltClassificationResult::default(),
             belt_io_results: Vec::new(),
+            ff_completed_scratch: FixedBitSet::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),

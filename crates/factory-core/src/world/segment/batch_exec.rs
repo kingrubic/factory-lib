@@ -624,9 +624,15 @@ impl Segment {
 
         // ff_result.completed are factories that fast-forwarded from remaining>0 to 0.
         // They need emission even though remaining is now 0.
-        let mut ff_completed_set = FixedBitSet::with_capacity(self.factory_arrays.len());
+        // Reuse scratch bitset to avoid per-batch allocation (this method runs multiple
+        // times per tick — once per factory batch per layer).
+        self.ff_completed_scratch.clear();
+        self.ff_completed_scratch.grow(self.factory_arrays.len());
         for &fid in &ff_result.completed {
-            ff_completed_set.insert(fid.idx());
+            // Index-only insert is safe: IDs come from fast_forward_mid_cycle_batch which
+            // operates on due_factories (validated by drain_due), and factory slots cannot
+            // be reused within a single tick (no mutations during execution).
+            self.ff_completed_scratch.insert(fid.idx());
         }
 
         for &fid in &due_factories {
@@ -655,7 +661,7 @@ impl Segment {
             if remaining == 0 {
                 if satisfaction == 0 {
                     no_power.push(fid);
-                } else if ff_completed_set.contains(fid.idx()) {
+                } else if self.ff_completed_scratch.contains(fid.idx()) {
                     // Just completed via fast-forward — needs emission
                     completing_this_tick.push(fid);
                 } else {
