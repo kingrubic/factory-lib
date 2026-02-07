@@ -130,8 +130,9 @@ pub struct Segment {
     /// This is the primary source of truth for topology; edges and router belt lists
     /// are derived caches.
     pub(super) graph_edges: Vec<GraphEdge>,
-    /// Maps belt ID to graph edge index for O(1) lookup.
-    pub(super) belt_to_graph_edge: HashMap<BeltId, usize>,
+    /// Maps belt ID index to graph edge index for O(1) lookup.
+    /// Indexed by `BeltId.idx()`. `None` means no edge for that belt slot.
+    pub(super) belt_to_graph_edge: Vec<Option<usize>>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
     pub(super) station_slot_to_order_index: HashMap<(SegmentLocalStationId, StationSlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
@@ -221,10 +222,12 @@ impl Segment {
         connection_buffers: ConnectionBufferArrays,
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
-        // Build belt-to-graph-edge index
-        let mut belt_to_graph_edge: HashMap<BeltId, usize> = HashMap::new();
+        // Build belt-to-graph-edge index (dense Vec indexed by BeltId.idx())
+        let mut belt_to_graph_edge: Vec<Option<usize>> = vec![None; belts.len()];
         for (idx, edge) in graph_edges.iter().enumerate() {
-            belt_to_graph_edge.insert(edge.belt, idx);
+            if edge.belt.idx() < belt_to_graph_edge.len() {
+                belt_to_graph_edge[edge.belt.idx()] = Some(idx);
+            }
         }
 
         // Power buffers are used for stations only (factories use network satisfaction directly)
@@ -417,8 +420,11 @@ impl Segment {
     /// creates a GraphEdge without going through the legacy Edge type.
     pub fn add_graph_edge(&mut self, graph_edge: GraphEdge) {
         let belt_id = graph_edge.belt;
-        self.belt_to_graph_edge
-            .insert(belt_id, self.graph_edges.len());
+        let edge_idx = self.graph_edges.len();
+        if belt_id.idx() >= self.belt_to_graph_edge.len() {
+            self.belt_to_graph_edge.resize(belt_id.idx() + 1, None);
+        }
+        self.belt_to_graph_edge[belt_id.idx()] = Some(edge_idx);
         self.graph_edges.push(graph_edge);
         self.order_dirty = true;
     }
@@ -1373,13 +1379,17 @@ impl Segment {
     ///
     /// Used by mutation commit to reconnect dangling belt ends.
     pub(crate) fn graph_edge_mut(&mut self, belt_id: BeltId) -> Option<&mut GraphEdge> {
-        let &edge_idx = self.belt_to_graph_edge.get(&belt_id)?;
+        let edge_idx = self
+            .belt_to_graph_edge
+            .get(belt_id.idx())
+            .copied()
+            .flatten()?;
         self.graph_edges.get_mut(edge_idx)
     }
 
     /// Returns a reference to the belt-to-graph-edge index map.
     #[cfg(test)]
-    pub fn belt_to_graph_edge(&self) -> &HashMap<BeltId, usize> {
+    pub fn belt_to_graph_edge(&self) -> &[Option<usize>] {
         &self.belt_to_graph_edge
     }
 

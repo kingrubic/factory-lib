@@ -178,7 +178,11 @@ impl Segment {
         let _span = tracing::trace_span!("run_belt_scalar").entered();
         // Find the graph edge for this belt to get endpoints (using unified graph model).
         // Extract only buffer refs to avoid cloning the full GraphEdge.
-        let graph_edge_idx = self.belt_to_graph_edge.get(&belt_id).copied();
+        let graph_edge_idx = self
+            .belt_to_graph_edge
+            .get(belt_id.idx())
+            .copied()
+            .flatten();
         let (from_buf, to_buf) = graph_edge_idx
             .and_then(|idx| self.graph_edges.get(idx))
             .map(|e| (e.from_buffer(), e.to_buffer()))

@@ -11,11 +11,14 @@ use std::collections::{HashMap, HashSet};
 use super::Segment;
 
 impl Segment {
-    /// Rebuilds the belt-to-graph-edge index map from current graph_edges.
+    /// Rebuilds the belt-to-graph-edge index Vec from current graph_edges.
     pub(super) fn build_graph_edges(&mut self) {
         self.belt_to_graph_edge.clear();
+        self.belt_to_graph_edge.resize(self.belts.len(), None);
         for (idx, ge) in self.graph_edges.iter().enumerate() {
-            self.belt_to_graph_edge.insert(ge.belt, idx);
+            if ge.belt.idx() < self.belt_to_graph_edge.len() {
+                self.belt_to_graph_edge[ge.belt.idx()] = Some(idx);
+            }
         }
     }
 

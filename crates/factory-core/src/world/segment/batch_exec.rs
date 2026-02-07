@@ -313,7 +313,7 @@ impl Segment {
         let wake_targets: Vec<(Option<GraphNode>, Option<GraphNode>)> = advance_results
             .iter()
             .map(|(bid, result)| {
-                if let Some(&edge_idx) = self.belt_to_graph_edge.get(bid)
+                if let Some(edge_idx) = self.belt_to_graph_edge.get(bid.idx()).copied().flatten()
                     && let Some(edge) = self.graph_edges.get(edge_idx)
                 {
                     let front_target = if result.item_newly_at_front {
@@ -383,7 +383,7 @@ impl Segment {
             belt_ids
                 .iter()
                 .map(|bid| {
-                    let edge_idx = self.belt_to_graph_edge.get(bid).copied();
+                    let edge_idx = self.belt_to_graph_edge.get(bid.idx()).copied().flatten();
                     let (from_buf, to_buf) = edge_idx
                         .and_then(|idx| self.graph_edges.get(idx))
                         .map(|e| (e.from_buffer(), e.to_buffer()))

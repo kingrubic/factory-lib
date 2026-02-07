@@ -1674,7 +1674,12 @@ impl<'a> SegmentMutation<'a> {
 
             if is_extend {
                 // Validate the end is dangling (read-only check first)
-                if let Some(&edge_idx) = segment.belt_to_graph_edge.get(&belt_id) {
+                if let Some(edge_idx) = segment
+                    .belt_to_graph_edge
+                    .get(belt_id.idx())
+                    .copied()
+                    .flatten()
+                {
                     let edge: &GraphEdge = &segment.graph_edges[edge_idx];
                     match end {
                         BeltEnd::Back => {
@@ -1954,9 +1959,11 @@ impl<'a> SegmentMutation<'a> {
             let edge = segment
                 .graph_edges()
                 .get(
-                    *segment
+                    segment
                         .belt_to_graph_edge
-                        .get(&belt_id)
+                        .get(belt_id.idx())
+                        .copied()
+                        .flatten()
                         .ok_or(MutationError::BeltNotFound(belt_id))?,
                 )
                 .ok_or(MutationError::BeltNotFound(belt_id))?;
@@ -2187,7 +2194,12 @@ fn disconnect_source_with_router_cleanup(
     // We use the buffer ID (not positional index) because indices can become
     // stale after append_port operations.
     let router_cleanup = {
-        let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
+        let edge_idx = segment
+            .belt_to_graph_edge
+            .get(belt_id.idx())
+            .copied()
+            .flatten()
+            .unwrap();
         let edge = &segment.graph_edges[edge_idx];
         edge.from.as_ref().and_then(|endpoint| {
             if let GraphNode::Router(router_id) = endpoint.node() {
@@ -2232,7 +2244,12 @@ fn disconnect_sink_with_router_cleanup(
     // We use the buffer ID (not positional index) because indices can become
     // stale after append_port operations.
     let router_cleanup = {
-        let &edge_idx = segment.belt_to_graph_edge.get(&belt_id).unwrap();
+        let edge_idx = segment
+            .belt_to_graph_edge
+            .get(belt_id.idx())
+            .copied()
+            .flatten()
+            .unwrap();
         let edge = &segment.graph_edges[edge_idx];
         edge.to.as_ref().and_then(|endpoint| {
             if let GraphNode::Router(router_id) = endpoint.node() {
@@ -2870,7 +2887,7 @@ mod tests {
         };
 
         // Verify belt is dangling on front
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(!edge.has_sink());
 
@@ -2886,7 +2903,7 @@ mod tests {
         }
 
         // Verify belt is now fully connected
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
@@ -2919,7 +2936,7 @@ mod tests {
         };
 
         // Verify belt is dangling on back
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(!edge.has_source());
         assert!(edge.has_sink());
 
@@ -2935,7 +2952,7 @@ mod tests {
         }
 
         // Verify belt is now fully connected
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
@@ -2964,7 +2981,7 @@ mod tests {
         };
 
         // Verify fully connected
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
 
@@ -2976,7 +2993,7 @@ mod tests {
         }
 
         // Verify front is now dangling
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(!edge.has_sink());
         assert!(edge.to_buffer().is_none());
@@ -3102,7 +3119,7 @@ mod tests {
         };
 
         // Verify belt is reconnected to new factory
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
@@ -3139,7 +3156,7 @@ mod tests {
         };
 
         // Verify fully disconnected
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(!edge.has_source());
         assert!(!edge.has_sink());
 
@@ -3155,7 +3172,7 @@ mod tests {
         }
 
         // Verify fully connected
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
@@ -3215,7 +3232,7 @@ mod tests {
         };
 
         // Belt 1: source → storage, sink → router (priority input)
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
@@ -3229,7 +3246,7 @@ mod tests {
         assert!(matches!(edge.to_buffer(), Some(BufferRef::Buffer(_))));
 
         // Belt 2: source → router (priority output), sink → dangling
-        let edge2 = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt2_id).unwrap()];
+        let edge2 = &segment.graph_edges()[segment.belt_to_graph_edge()[belt2_id.idx()].unwrap()];
         assert!(edge2.has_source());
         assert!(!edge2.has_sink());
         assert_eq!(
@@ -3285,7 +3302,7 @@ mod tests {
         };
 
         // Verify belt now points to the new factory
-        let edge = &segment.graph_edges()[*segment.belt_to_graph_edge().get(&belt_id).unwrap()];
+        let edge = &segment.graph_edges()[segment.belt_to_graph_edge()[belt_id.idx()].unwrap()];
         assert!(edge.has_source());
         assert!(edge.has_sink());
         assert_eq!(
