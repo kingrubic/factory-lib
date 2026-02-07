@@ -70,6 +70,13 @@ impl Segment {
         }
         build_due_sets_span.exit();
 
+        // Cache network power delivered once per tick (reused across all factory batches).
+        // World normally calls set_network_power_delivered before run(), but direct
+        // segment.run() callers may skip it, so we always refresh from networks here.
+        self.network_power_delivered.clear();
+        self.network_power_delivered
+            .extend(networks.iter().map(|n| n.power_delivered(current_tick)));
+
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
 
@@ -588,15 +595,13 @@ impl Segment {
 
         // === Phase 0: Fast-forward mid-cycle factories ===
         // Catch up factories that have been sleeping by advancing their remaining ticks.
+        // Reuse self.network_power_delivered (cached by World before run()) instead of
+        // recomputing from networks per batch.
         let fast_forward_span = tracing::trace_span!("fast_forward_mid_cycle").entered();
-        let network_power_delivered: Vec<u64> = networks
-            .iter()
-            .map(|n| n.power_delivered(current_tick))
-            .collect();
         let ff_result = self.factory_arrays.fast_forward_mid_cycle_batch(
             &due_factories,
             current_tick,
-            &network_power_delivered,
+            &self.network_power_delivered,
         );
         if ff_result.processed > 0 {
             self.batch_metrics.simd_factories_processed += ff_result.processed as u64;

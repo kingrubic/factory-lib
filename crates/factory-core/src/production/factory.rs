@@ -2232,7 +2232,7 @@ impl FactoryArrays {
                 // Track only completed factories - classification handles mid_cycle naturally
                 for &idx in &factory_indices {
                     if self.remaining_ticks_in_cycle[idx] == 0 {
-                        let fid = FactoryId::new(idx as u32, 0);
+                        let fid = FactoryId::new(idx as u32, self.generations[idx]);
                         result.completed.push(fid);
                     }
                 }
