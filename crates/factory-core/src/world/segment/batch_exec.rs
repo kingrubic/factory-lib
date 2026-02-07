@@ -8,6 +8,8 @@ use crate::logistics::buffer::BufferRef;
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
+
+use super::NO_EDGE;
 use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, TICK_NEVER, Ticks};
 use fixedbitset::FixedBitSet;
 
@@ -293,7 +295,10 @@ impl Segment {
         let wake_targets: Vec<(Option<GraphNode>, Option<GraphNode>)> = advance_results
             .iter()
             .map(|(bid, result)| {
-                if let Some(edge_idx) = self.belt_to_graph_edge.get(bid.idx()).copied().flatten()
+                if let Some(&edge_idx) = self
+                    .belt_to_graph_edge
+                    .get(bid.idx())
+                    .filter(|&&v| v != NO_EDGE)
                     && let Some(edge) = self.graph_edges.get(edge_idx)
                 {
                     let front_target = if result.item_newly_at_front {
@@ -363,7 +368,11 @@ impl Segment {
             belt_ids
                 .iter()
                 .map(|bid| {
-                    let edge_idx = self.belt_to_graph_edge.get(bid.idx()).copied().flatten();
+                    let edge_idx = self
+                        .belt_to_graph_edge
+                        .get(bid.idx())
+                        .copied()
+                        .filter(|&v| v != NO_EDGE);
                     let (from_buf, to_buf) = edge_idx
                         .and_then(|idx| self.graph_edges.get(idx))
                         .map(|e| (e.from_buffer(), e.to_buffer()))

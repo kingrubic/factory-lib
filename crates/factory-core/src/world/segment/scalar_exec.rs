@@ -8,6 +8,8 @@ use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, NodeId, RouterId, TICK_NEVER, Ticks};
+
+use super::NO_EDGE;
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
@@ -175,7 +177,7 @@ impl Segment {
             .belt_to_graph_edge
             .get(belt_id.idx())
             .copied()
-            .flatten();
+            .filter(|&v| v != NO_EDGE);
         let (from_buf, to_buf) = graph_edge_idx
             .and_then(|idx| self.graph_edges.get(idx))
             .map(|e| (e.from_buffer(), e.to_buffer()))

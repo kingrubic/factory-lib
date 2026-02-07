@@ -68,6 +68,10 @@ mod scalar_exec;
 mod topology;
 use graph_algorithms::{SccAnalysis, analyze_scc_dag, tarjan_scc};
 
+/// Sentinel value for `belt_to_graph_edge` slots with no associated edge.
+/// Uses `usize::MAX` instead of `Option<usize>` to keep entries at 8 bytes (vs 16).
+pub(crate) const NO_EDGE: usize = usize::MAX;
+
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     /// This segment's ID (for StationRef construction).
@@ -143,8 +147,8 @@ pub struct Segment {
     /// are derived caches.
     pub(super) graph_edges: Vec<GraphEdge>,
     /// Maps belt ID index to graph edge index for O(1) lookup.
-    /// Indexed by `BeltId.idx()`. `None` means no edge for that belt slot.
-    pub(super) belt_to_graph_edge: Vec<Option<usize>>,
+    /// Indexed by `BeltId.idx()`. `NO_EDGE` sentinel means no edge for that belt slot.
+    pub(super) belt_to_graph_edge: Vec<usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
     pub(super) station_slot_to_order_index: HashMap<(SegmentLocalStationId, StationSlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
@@ -237,10 +241,10 @@ impl Segment {
         graph_edges: Vec<GraphEdge>,
     ) -> Self {
         // Build belt-to-graph-edge index (dense Vec indexed by BeltId.idx())
-        let mut belt_to_graph_edge: Vec<Option<usize>> = vec![None; belts.len()];
+        let mut belt_to_graph_edge: Vec<usize> = vec![NO_EDGE; belts.len()];
         for (idx, edge) in graph_edges.iter().enumerate() {
             if edge.belt.idx() < belt_to_graph_edge.len() {
-                belt_to_graph_edge[edge.belt.idx()] = Some(idx);
+                belt_to_graph_edge[edge.belt.idx()] = idx;
             }
         }
 
@@ -440,9 +444,9 @@ impl Segment {
         let belt_id = graph_edge.belt;
         let edge_idx = self.graph_edges.len();
         if belt_id.idx() >= self.belt_to_graph_edge.len() {
-            self.belt_to_graph_edge.resize(belt_id.idx() + 1, None);
+            self.belt_to_graph_edge.resize(belt_id.idx() + 1, NO_EDGE);
         }
-        self.belt_to_graph_edge[belt_id.idx()] = Some(edge_idx);
+        self.belt_to_graph_edge[belt_id.idx()] = edge_idx;
         self.graph_edges.push(graph_edge);
         self.order_dirty = true;
     }
@@ -1393,18 +1397,22 @@ impl Segment {
     /// Returns a mutable reference to the graph edge for a belt.
     ///
     /// Used by mutation commit to reconnect dangling belt ends.
+    /// Validates that the edge's stored BeltId matches the requested one (generation check).
     pub(crate) fn graph_edge_mut(&mut self, belt_id: BeltId) -> Option<&mut GraphEdge> {
-        let edge_idx = self
-            .belt_to_graph_edge
-            .get(belt_id.idx())
-            .copied()
-            .flatten()?;
-        self.graph_edges.get_mut(edge_idx)
+        let &edge_idx = self.belt_to_graph_edge.get(belt_id.idx())?;
+        if edge_idx == NO_EDGE {
+            return None;
+        }
+        let edge = self.graph_edges.get_mut(edge_idx)?;
+        if edge.belt != belt_id {
+            return None;
+        }
+        Some(edge)
     }
 
     /// Returns a reference to the belt-to-graph-edge index map.
     #[cfg(test)]
-    pub fn belt_to_graph_edge(&self) -> &[Option<usize>] {
+    pub fn belt_to_graph_edge(&self) -> &[usize] {
         &self.belt_to_graph_edge
     }
 

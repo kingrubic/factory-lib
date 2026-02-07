@@ -8,16 +8,16 @@ use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
-use super::Segment;
+use super::{NO_EDGE, Segment};
 
 impl Segment {
     /// Rebuilds the belt-to-graph-edge index Vec from current graph_edges.
     pub(super) fn build_graph_edges(&mut self) {
         self.belt_to_graph_edge.clear();
-        self.belt_to_graph_edge.resize(self.belts.len(), None);
+        self.belt_to_graph_edge.resize(self.belts.len(), NO_EDGE);
         for (idx, ge) in self.graph_edges.iter().enumerate() {
             if ge.belt.idx() < self.belt_to_graph_edge.len() {
-                self.belt_to_graph_edge[ge.belt.idx()] = Some(idx);
+                self.belt_to_graph_edge[ge.belt.idx()] = idx;
             }
         }
     }
