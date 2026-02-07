@@ -112,6 +112,18 @@ pub struct Segment {
     /// Pre-computed downstream belts for each factory (edges where from.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     pub(super) factory_to_downstream_belts: Vec<Vec<BeltId>>,
+    /// Pre-computed upstream belts for each storage (edges where to.node == Storage(id)).
+    /// Indexed by StorageId.idx() for O(1) lookup, replacing O(E) edge scans.
+    pub(super) storage_to_upstream_belts: Vec<Vec<BeltId>>,
+    /// Pre-computed downstream belts for each storage (edges where from.node == Storage(id)).
+    /// Indexed by StorageId.idx() for O(1) lookup, replacing O(E) edge scans.
+    pub(super) storage_to_downstream_belts: Vec<Vec<BeltId>>,
+    /// Pre-computed upstream belts for each router (edges where to.node == Router(id)).
+    /// Indexed by RouterId.idx() for O(1) lookup, replacing O(E) edge scans.
+    pub(super) router_to_upstream_belts: Vec<Vec<BeltId>>,
+    /// Pre-computed downstream belts for each router (edges where from.node == Router(id)).
+    /// Indexed by RouterId.idx() for O(1) lookup, replacing O(E) edge scans.
+    pub(super) router_to_downstream_belts: Vec<Vec<BeltId>>,
     /// Reusable belt classification result (avoids per-tick allocation).
     pub(super) belt_classification: BeltClassificationResult,
     /// Reusable buffer for belt I/O results (avoids per-tick allocation).
@@ -199,6 +211,8 @@ impl PartialEq for Segment {
         // - *_to_order_index maps (cached indices)
         // - batch_schedule, batch_metrics (execution optimization, not state)
         // - factory_to_upstream_belts, factory_to_downstream_belts (cached)
+        // - storage_to_upstream_belts, storage_to_downstream_belts (cached)
+        // - router_to_upstream_belts, router_to_downstream_belts (cached)
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
         // - station_slot_* maps (cached topology)
         // - router_belt_sources, router_belt_destinations (cached topology)
@@ -259,9 +273,13 @@ impl Segment {
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
-            // Factory-to-belt indices (will be computed below)
+            // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: Vec::new(),
             factory_to_downstream_belts: Vec::new(),
+            storage_to_upstream_belts: Vec::new(),
+            storage_to_downstream_belts: Vec::new(),
+            router_to_upstream_belts: Vec::new(),
+            router_to_downstream_belts: Vec::new(),
             belt_classification: BeltClassificationResult::default(),
             belt_io_results: Vec::new(),
             // Power satisfaction (populated by World before run)
@@ -893,21 +911,18 @@ impl Segment {
         }
     }
 
-    fn collect_factory_belt_neighbors(&self, factory_id: FactoryId) -> (Vec<BeltId>, Vec<BeltId>) {
-        let graph_node = GraphNode::Factory(factory_id);
-        let mut upstream_belt_ids = Vec::new();
-        let mut downstream_belt_ids = Vec::new();
-
-        for edge in &self.graph_edges {
-            if edge.to.as_ref().is_some_and(|t| t.node() == graph_node) {
-                upstream_belt_ids.push(edge.belt);
-            }
-            if edge.from.as_ref().is_some_and(|f| f.node() == graph_node) {
-                downstream_belt_ids.push(edge.belt);
-            }
-        }
-
-        (upstream_belt_ids, downstream_belt_ids)
+    fn collect_factory_belt_neighbors(&self, factory_id: FactoryId) -> (&[BeltId], &[BeltId]) {
+        let upstream = self
+            .factory_to_upstream_belts
+            .get(factory_id.idx())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let downstream = self
+            .factory_to_downstream_belts
+            .get(factory_id.idx())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        (upstream, downstream)
     }
 
     /// Wakes a graph node for a specific tick.
@@ -1403,8 +1418,10 @@ impl Segment {
         // Rebuild unified graph edges from current topology (edges + router arrays)
         self.build_graph_edges();
 
-        // Refresh factory-to-belt indices (topology may have changed)
+        // Refresh entity-to-belt indices (topology may have changed)
         self.compute_factory_belt_indices();
+        self.compute_storage_belt_indices();
+        self.compute_router_belt_indices();
 
         // Refresh station slot adjacency (topology may have changed)
         self.derive_station_slot_adjacency();

@@ -161,6 +161,66 @@ impl Segment {
         }
     }
 
+    /// Computes storage-to-belt indices for O(1) upstream/downstream belt lookup.
+    ///
+    /// Builds `storage_to_upstream_belts` and `storage_to_downstream_belts` from edges.
+    /// Called during segment construction and when topology changes.
+    pub(super) fn compute_storage_belt_indices(&mut self) {
+        let storage_count = self.storages.len();
+
+        self.storage_to_upstream_belts.clear();
+        self.storage_to_upstream_belts
+            .resize(storage_count, Vec::new());
+        self.storage_to_downstream_belts.clear();
+        self.storage_to_downstream_belts
+            .resize(storage_count, Vec::new());
+
+        for edge in &self.graph_edges {
+            if let Some(ref to) = edge.to
+                && let GraphNode::Storage(sid) = to.node()
+                && sid.idx() < storage_count
+            {
+                self.storage_to_upstream_belts[sid.idx()].push(edge.belt);
+            }
+            if let Some(ref from) = edge.from
+                && let GraphNode::Storage(sid) = from.node()
+                && sid.idx() < storage_count
+            {
+                self.storage_to_downstream_belts[sid.idx()].push(edge.belt);
+            }
+        }
+    }
+
+    /// Computes router-to-belt indices for O(1) upstream/downstream belt lookup.
+    ///
+    /// Builds `router_to_upstream_belts` and `router_to_downstream_belts` from edges.
+    /// Called during segment construction and when topology changes.
+    pub(super) fn compute_router_belt_indices(&mut self) {
+        let router_count = self.router_arrays.len();
+
+        self.router_to_upstream_belts.clear();
+        self.router_to_upstream_belts
+            .resize(router_count, Vec::new());
+        self.router_to_downstream_belts.clear();
+        self.router_to_downstream_belts
+            .resize(router_count, Vec::new());
+
+        for edge in &self.graph_edges {
+            if let Some(ref to) = edge.to
+                && let GraphNode::Router(rid) = to.node()
+                && rid.idx() < router_count
+            {
+                self.router_to_upstream_belts[rid.idx()].push(edge.belt);
+            }
+            if let Some(ref from) = edge.from
+                && let GraphNode::Router(rid) = from.node()
+                && rid.idx() < router_count
+            {
+                self.router_to_downstream_belts[rid.idx()].push(edge.belt);
+            }
+        }
+    }
+
     /// Derives station slot adjacency maps from graph_edges.
     ///
     /// Populates `station_slot_input_belts` and `station_slot_output_belts` for O(1)

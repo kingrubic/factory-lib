@@ -76,10 +76,6 @@ impl Segment {
                     return;
                 }
 
-                // Collect both upstream and downstream belt IDs for wake
-                let (upstream_belt_ids, downstream_belt_ids) =
-                    self.collect_factory_belt_neighbors(factory_id);
-
                 // Get power delivered for this factory's network
                 let power_delivered = self.factory_power_delivered(factory_id);
 
@@ -93,16 +89,19 @@ impl Segment {
                     &mut self.connection_buffers,
                 );
 
-                // If produced items, wake downstream belts for next tick.
-                // Also wake upstream belts — the factory likely consumed inputs
-                // (started a new cycle), freeing space in input buffers.
+                // If produced items, wake downstream and upstream belts for next tick.
+                // Upstream wakes because the factory likely consumed inputs, freeing space.
+                // Copy belt IDs to avoid borrow conflict with belt_sleep_arrays.
                 if produced {
                     let next_tick = current_tick + 1;
-                    for belt_id in downstream_belt_ids {
+                    let (upstream, downstream) = self.collect_factory_belt_neighbors(factory_id);
+                    let upstream = upstream.to_vec();
+                    let downstream = downstream.to_vec();
+                    for belt_id in downstream {
                         self.belt_sleep_arrays.wake(belt_id, next_tick);
                         self.batch_metrics.belts_event_wakes += 1;
                     }
-                    for belt_id in upstream_belt_ids {
+                    for belt_id in upstream {
                         self.belt_sleep_arrays.wake(belt_id, next_tick);
                         self.batch_metrics.belts_event_wakes += 1;
                     }
@@ -117,20 +116,15 @@ impl Segment {
                 storage.clear_transition_flags();
 
                 if wake_downstream || wake_upstream {
-                    let graph_node = GraphNode::Storage(storage_id);
+                    let sid_idx = storage_id.idx();
                     let next_tick = current_tick + 1;
 
                     if wake_downstream {
-                        let downstream_belts: Vec<BeltId> = self
-                            .graph_edges
-                            .iter()
-                            .filter(|edge| {
-                                edge.from
-                                    .as_ref()
-                                    .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
-                            })
-                            .map(|edge| edge.belt)
-                            .collect();
+                        let downstream_belts = self
+                            .storage_to_downstream_belts
+                            .get(sid_idx)
+                            .cloned()
+                            .unwrap_or_default();
 
                         for belt_id in downstream_belts {
                             if let Some(belt) = self.belts.get(belt_id.idx())
@@ -144,12 +138,11 @@ impl Segment {
                     }
 
                     if wake_upstream {
-                        let upstream_belts: Vec<BeltId> = self
-                            .graph_edges
-                            .iter()
-                            .filter(|edge| edge.to.as_ref().is_some_and(|t| t.node() == graph_node))
-                            .map(|edge| edge.belt)
-                            .collect();
+                        let upstream_belts = self
+                            .storage_to_upstream_belts
+                            .get(sid_idx)
+                            .cloned()
+                            .unwrap_or_default();
 
                         for belt_id in upstream_belts {
                             self.belt_sleep_arrays.wake(belt_id, next_tick);
@@ -296,23 +289,18 @@ impl Segment {
             return;
         }
 
-        // Collect downstream and upstream belt IDs before executing (to avoid borrow issues)
-        let mut downstream_belts: Vec<BeltId> = Vec::new();
-        let mut upstream_belts: Vec<BeltId> = Vec::new();
-        for edge in self.graph_edges.iter() {
-            if let Some(ref from) = edge.from
-                && let GraphNode::Router(rid) = from.node()
-                && rid == router_id
-            {
-                downstream_belts.push(edge.belt);
-            }
-            if let Some(ref to) = edge.to
-                && let GraphNode::Router(rid) = to.node()
-                && rid == router_id
-            {
-                upstream_belts.push(edge.belt);
-            }
-        }
+        // Copy pre-computed belt neighbors to avoid borrow conflict with execute_buffer_routing
+        let rid_idx = router_id.idx();
+        let downstream_belts = self
+            .router_to_downstream_belts
+            .get(rid_idx)
+            .cloned()
+            .unwrap_or_default();
+        let upstream_belts = self
+            .router_to_upstream_belts
+            .get(rid_idx)
+            .cloned()
+            .unwrap_or_default();
 
         // Execute buffer-based routing
         let routed = self

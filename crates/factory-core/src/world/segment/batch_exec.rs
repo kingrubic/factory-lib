@@ -1041,21 +1041,15 @@ impl Segment {
         }
 
         self.batch_metrics.components_executed += 1;
-        let graph_node = GraphNode::Storage(storage_id);
+        let sid_idx = storage_id.idx();
         let next_tick = self.current_tick + 1;
 
         if wake_downstream {
-            // Collect belts pulling FROM this storage (edge.from == this storage)
-            let downstream_belts: Vec<BeltId> = self
-                .graph_edges
-                .iter()
-                .filter(|edge| {
-                    edge.from
-                        .as_ref()
-                        .is_some_and(|f| f.node() == graph_node && f.kind().is_output())
-                })
-                .map(|edge| edge.belt)
-                .collect();
+            let downstream_belts = self
+                .storage_to_downstream_belts
+                .get(sid_idx)
+                .cloned()
+                .unwrap_or_default();
 
             for belt_id in downstream_belts {
                 // Skip waking full belts - they can't pull anything anyway
@@ -1070,13 +1064,11 @@ impl Segment {
         }
 
         if wake_upstream {
-            // Collect belts pushing INTO this storage (edge.to == this storage)
-            let upstream_belts: Vec<BeltId> = self
-                .graph_edges
-                .iter()
-                .filter(|edge| edge.to.as_ref().is_some_and(|t| t.node() == graph_node))
-                .map(|edge| edge.belt)
-                .collect();
+            let upstream_belts = self
+                .storage_to_upstream_belts
+                .get(sid_idx)
+                .cloned()
+                .unwrap_or_default();
 
             for belt_id in upstream_belts {
                 self.belt_sleep_arrays.wake(belt_id, next_tick);
