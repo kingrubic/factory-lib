@@ -93,19 +93,22 @@ impl Segment {
 
                 // If produced items, wake downstream and upstream belts for next tick.
                 // Upstream wakes because the factory likely consumed inputs, freeing space.
-                // Copy belt IDs to avoid borrow conflict with belt_sleep_arrays.
+                // Uses disjoint field borrows: factory_to_*_belts are read-only while
+                // belt_sleep_arrays and batch_metrics are mutated independently.
                 if produced {
                     let next_tick = current_tick + 1;
-                    let (upstream, downstream) = self.collect_factory_belt_neighbors(factory_id);
-                    let upstream = upstream.to_vec();
-                    let downstream = downstream.to_vec();
-                    for belt_id in downstream {
-                        self.belt_sleep_arrays.wake(belt_id, next_tick);
-                        self.batch_metrics.belts_event_wakes += 1;
+                    if let Some(downstream) = self.factory_to_downstream_belts.get(factory_id.idx())
+                    {
+                        for &belt_id in downstream {
+                            self.belt_sleep_arrays.wake(belt_id, next_tick);
+                            self.batch_metrics.belts_event_wakes += 1;
+                        }
                     }
-                    for belt_id in upstream {
-                        self.belt_sleep_arrays.wake(belt_id, next_tick);
-                        self.batch_metrics.belts_event_wakes += 1;
+                    if let Some(upstream) = self.factory_to_upstream_belts.get(factory_id.idx()) {
+                        for &belt_id in upstream {
+                            self.belt_sleep_arrays.wake(belt_id, next_tick);
+                            self.batch_metrics.belts_event_wakes += 1;
+                        }
                     }
                 }
             }
@@ -121,14 +124,11 @@ impl Segment {
                     let sid_idx = storage_id.idx();
                     let next_tick = current_tick + 1;
 
-                    if wake_downstream {
-                        let downstream_belts = self
-                            .storage_to_downstream_belts
-                            .get(sid_idx)
-                            .cloned()
-                            .unwrap_or_default();
-
-                        for belt_id in downstream_belts {
+                    if wake_downstream
+                        && let Some(downstream_belts) =
+                            self.storage_to_downstream_belts.get(sid_idx)
+                    {
+                        for &belt_id in downstream_belts {
                             if let Some(belt) = self.belts.get(belt_id.idx())
                                 && belt.is_full()
                             {
@@ -139,14 +139,10 @@ impl Segment {
                         }
                     }
 
-                    if wake_upstream {
-                        let upstream_belts = self
-                            .storage_to_upstream_belts
-                            .get(sid_idx)
-                            .cloned()
-                            .unwrap_or_default();
-
-                        for belt_id in upstream_belts {
+                    if wake_upstream
+                        && let Some(upstream_belts) = self.storage_to_upstream_belts.get(sid_idx)
+                    {
+                        for &belt_id in upstream_belts {
                             self.belt_sleep_arrays.wake(belt_id, next_tick);
                             self.batch_metrics.belts_event_wakes += 1;
                         }
@@ -291,19 +287,6 @@ impl Segment {
             return;
         }
 
-        // Copy pre-computed belt neighbors to avoid borrow conflict with execute_buffer_routing
-        let rid_idx = router_id.idx();
-        let downstream_belts = self
-            .router_to_downstream_belts
-            .get(rid_idx)
-            .cloned()
-            .unwrap_or_default();
-        let upstream_belts = self
-            .router_to_upstream_belts
-            .get(rid_idx)
-            .cloned()
-            .unwrap_or_default();
-
         // Execute buffer-based routing
         let routed = self
             .router_arrays
@@ -311,15 +294,22 @@ impl Segment {
 
         // If items were routed, wake downstream belts (router filled output buffers)
         // and upstream belts (router consumed from input buffers, freeing space).
+        // Uses disjoint field borrows: router_to_*_belts are read-only while
+        // belt_sleep_arrays and batch_metrics are mutated independently.
         if routed {
+            let rid_idx = router_id.idx();
             let next_tick = current_tick + 1;
-            for belt_id in downstream_belts {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
-                self.batch_metrics.belts_event_wakes += 1;
+            if let Some(downstream_belts) = self.router_to_downstream_belts.get(rid_idx) {
+                for &belt_id in downstream_belts {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
             }
-            for belt_id in upstream_belts {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
-                self.batch_metrics.belts_event_wakes += 1;
+            if let Some(upstream_belts) = self.router_to_upstream_belts.get(rid_idx) {
+                for &belt_id in upstream_belts {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
             }
         }
     }

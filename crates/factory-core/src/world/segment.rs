@@ -921,20 +921,6 @@ impl Segment {
         }
     }
 
-    fn collect_factory_belt_neighbors(&self, factory_id: FactoryId) -> (&[BeltId], &[BeltId]) {
-        let upstream = self
-            .factory_to_upstream_belts
-            .get(factory_id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let downstream = self
-            .factory_to_downstream_belts
-            .get(factory_id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        (upstream, downstream)
-    }
-
     /// Wakes a graph node for a specific tick.
     ///
     /// Dispatches to the appropriate SoA arrays based on node type.

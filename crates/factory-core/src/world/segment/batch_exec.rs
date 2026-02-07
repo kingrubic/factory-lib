@@ -1048,14 +1048,10 @@ impl Segment {
         let sid_idx = storage_id.idx();
         let next_tick = self.current_tick + 1;
 
-        if wake_downstream {
-            let downstream_belts = self
-                .storage_to_downstream_belts
-                .get(sid_idx)
-                .cloned()
-                .unwrap_or_default();
-
-            for belt_id in downstream_belts {
+        if wake_downstream
+            && let Some(downstream_belts) = self.storage_to_downstream_belts.get(sid_idx)
+        {
+            for &belt_id in downstream_belts {
                 // Skip waking full belts - they can't pull anything anyway
                 if let Some(belt) = self.belts.get(belt_id.idx())
                     && belt.is_full()
@@ -1067,14 +1063,8 @@ impl Segment {
             }
         }
 
-        if wake_upstream {
-            let upstream_belts = self
-                .storage_to_upstream_belts
-                .get(sid_idx)
-                .cloned()
-                .unwrap_or_default();
-
-            for belt_id in upstream_belts {
+        if wake_upstream && let Some(upstream_belts) = self.storage_to_upstream_belts.get(sid_idx) {
+            for &belt_id in upstream_belts {
                 self.belt_sleep_arrays.wake(belt_id, next_tick);
                 self.batch_metrics.belts_event_wakes += 1;
             }
