@@ -73,6 +73,23 @@ use graph_algorithms::{SccAnalysis, analyze_scc_dag, tarjan_scc};
 /// Uses `usize::MAX` instead of `Option<usize>` to keep entries at 8 bytes (vs 16).
 pub(crate) const NO_EDGE: usize = usize::MAX;
 
+/// Topology-derived belt execution cache entry.
+///
+/// Rebuilt when topology changes and reused by hot belt execution loops.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BeltIoTopologyCacheEntry {
+    /// Pre-resolved source-side buffer reference.
+    pub from_buffer: Option<BufferRef>,
+    /// Pre-resolved sink-side buffer reference.
+    pub to_buffer: Option<BufferRef>,
+    /// Wake target when transfer succeeds (downstream consumer).
+    pub wake_on_transfer: Option<GraphNode>,
+    /// Wake target when an item newly reaches front (downstream consumer).
+    pub wake_on_front_item: Option<GraphNode>,
+    /// Wake target when space newly opens at back (upstream producer).
+    pub wake_on_back_space: Option<GraphNode>,
+}
+
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
 pub struct Segment {
     /// This segment's ID (for StationRef construction).
@@ -132,7 +149,7 @@ pub struct Segment {
     /// Reusable belt classification result (avoids per-tick allocation).
     pub(super) belt_classification: BeltClassificationResult,
     /// Reusable buffer for belt I/O results (avoids per-tick allocation).
-    pub(super) belt_io_results: Vec<(BeltId, BeltRunResult, Option<usize>)>,
+    pub(super) belt_io_results: Vec<(BeltId, BeltRunResult)>,
     /// Reusable scratch bitset for fast-forward completed factory tracking.
     /// Avoids per-batch allocation in `execute_factory_batch`.
     pub(super) ff_completed_scratch: FixedBitSet,
@@ -169,6 +186,9 @@ pub struct Segment {
     /// Cached bitmap: belt at index `bid.idx()` has an output sink.
     /// Rebuilt when topology changes (in `recompute_execution_order`).
     pub(super) belt_has_output_cache: PackedBitmap,
+    /// Cached belt I/O endpoint and wake data, indexed by `BeltId.idx()`.
+    /// Rebuilt when topology changes (in `recompute_execution_order`).
+    pub(super) belt_io_topology_cache: Vec<BeltIoTopologyCacheEntry>,
 
     // === Router Belt Endpoint Overrides ===
     /// Explicit source nodes for router input belts (from router EdgeSpecs).
@@ -222,6 +242,7 @@ impl PartialEq for Segment {
         // - storage_to_upstream_belts, storage_to_downstream_belts (cached)
         // - router_to_upstream_belts, router_to_downstream_belts (cached)
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
+        // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
         // - station_slot_* maps (cached topology)
         // - router_belt_sources, router_belt_destinations (cached topology)
         // - ff_completed_scratch (reusable scratch buffer, not state)
@@ -304,6 +325,7 @@ impl Segment {
             // Belt endpoint caches (rebuilt in recompute_execution_order)
             belt_has_input_cache: PackedBitmap::new(belt_count),
             belt_has_output_cache: PackedBitmap::new(belt_count),
+            belt_io_topology_cache: vec![BeltIoTopologyCacheEntry::default(); belt_count],
             // Router belt endpoint overrides (set via set_router_belt_endpoints)
             router_belt_sources: HashMap::new(),
             router_belt_destinations: HashMap::new(),
@@ -1358,12 +1380,15 @@ impl Segment {
         self.belt_has_output_cache.get(belt_id.idx())
     }
 
-    /// Rebuild the belt endpoint caches from graph edges.
+    /// Rebuild belt topology-derived execution caches from graph edges.
     /// Called after topology changes (in `recompute_execution_order`).
-    fn rebuild_belt_endpoint_cache(&mut self) {
+    fn rebuild_belt_topology_caches(&mut self) {
         let len = self.belts.len();
         self.belt_has_input_cache.clear_and_resize(len);
         self.belt_has_output_cache.clear_and_resize(len);
+        self.belt_io_topology_cache.clear();
+        self.belt_io_topology_cache
+            .resize(len, BeltIoTopologyCacheEntry::default());
 
         for ge in &self.graph_edges {
             let idx = ge.belt.idx();
@@ -1376,6 +1401,21 @@ impl Segment {
             if ge.to.as_ref().is_some_and(|t| t.kind().is_input()) {
                 self.belt_has_output_cache.set(idx);
             }
+
+            let entry = &mut self.belt_io_topology_cache[idx];
+            entry.from_buffer = ge.from_buffer();
+            entry.to_buffer = ge.to_buffer();
+            entry.wake_on_transfer = ge
+                .to
+                .as_ref()
+                .map(|to| to.node())
+                .filter(|node| !matches!(node, GraphNode::StationSlot(_, _)));
+            entry.wake_on_front_item = ge
+                .wake_on_front_item()
+                .filter(|node| !matches!(node, GraphNode::StationSlot(_, _)));
+            entry.wake_on_back_space = ge
+                .wake_on_back_space()
+                .filter(|node| !matches!(node, GraphNode::StationSlot(_, _)));
         }
     }
 
@@ -1439,7 +1479,7 @@ impl Segment {
             // Empty graph - clear everything
             self.execution_order.clear();
             self.rebuild_station_slot_index();
-            self.rebuild_belt_endpoint_cache();
+            self.rebuild_belt_topology_caches();
             self.batch_schedule = BatchSchedule::default();
             self.order_dirty = false;
             return;
@@ -1475,8 +1515,8 @@ impl Segment {
             order_to_batch,
         };
 
-        // Rebuild belt endpoint caches for O(1) classify lookups
-        self.rebuild_belt_endpoint_cache();
+        // Rebuild belt endpoint + wake caches for O(1) hot-path lookups
+        self.rebuild_belt_topology_caches();
 
         self.order_dirty = false;
     }

@@ -4,12 +4,10 @@
 //! for cache-efficient parallel processing.
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
-use crate::logistics::buffer::BufferRef;
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 
-use super::NO_EDGE;
 use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, TICK_NEVER, Ticks};
 use fixedbitset::FixedBitSet;
 
@@ -302,25 +300,22 @@ impl Segment {
         let wake_targets: Vec<(Option<GraphNode>, Option<GraphNode>)> = advance_results
             .iter()
             .map(|(bid, result)| {
-                if let Some(&edge_idx) = self
-                    .belt_to_graph_edge
+                let cache = self
+                    .belt_io_topology_cache
                     .get(bid.idx())
-                    .filter(|&&v| v != NO_EDGE)
-                    && let Some(edge) = self.graph_edges.get(edge_idx)
-                {
-                    let front_target = if result.item_newly_at_front {
-                        edge.wake_on_front_item()
-                    } else {
-                        None
-                    };
-                    let back_target = if result.space_newly_at_back {
-                        edge.wake_on_back_space()
-                    } else {
-                        None
-                    };
-                    return (front_target, back_target);
-                }
-                (None, None)
+                    .copied()
+                    .unwrap_or_default();
+                let front_target = if result.item_newly_at_front {
+                    cache.wake_on_front_item
+                } else {
+                    None
+                };
+                let back_target = if result.space_newly_at_back {
+                    cache.wake_on_back_space
+                } else {
+                    None
+                };
+                (front_target, back_target)
             })
             .collect();
 
@@ -359,52 +354,39 @@ impl Segment {
     /// Execute a batch of belts that need I/O (endpoint interactions).
     ///
     /// This is optimized for batch execution by:
-    /// 1. Pre-gathering edge indices and buffer refs (avoids HashMap lookups and
-    ///    GraphEdge clones in hot loop)
-    /// 2. Running I/O in a tight loop with single tracing span
-    /// 3. Batching post-I/O operations (wake scheduling, mark_computed)
-    /// 4. Batching wake propagation
+    /// 1. Using topology-time cached endpoint/wake metadata (no per-tick edge traversal)
+    /// 2. Running belt I/O in a tight loop with a single tracing span
+    /// 3. Collapsing wake-state updates and wake-target extraction into one pass
+    /// 4. Applying wake propagation in a final compact pass
     pub(super) fn execute_belt_io_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
         let _span = tracing::trace_span!("execute_belt_io_batch", count = belt_ids.len()).entered();
 
-        // Phase 1: Pre-gather edge indices and buffer refs to avoid HashMap lookups
-        // and GraphEdge clones in the hot loop. Only the BufferRef pair is needed for
-        // endpoint resolution; wake propagation in Phase 4 re-reads graph_edges cheaply.
-        let pre_gathered: Vec<(Option<usize>, Option<BufferRef>, Option<BufferRef>)> = {
-            let _gather_span = tracing::trace_span!("pre_gather_edge_data").entered();
-            belt_ids
-                .iter()
-                .map(|bid| {
-                    let edge_idx = self
-                        .belt_to_graph_edge
-                        .get(bid.idx())
-                        .copied()
-                        .filter(|&v| v != NO_EDGE);
-                    let (from_buf, to_buf) = edge_idx
-                        .and_then(|idx| self.graph_edges.get(idx))
-                        .map(|e| (e.from_buffer(), e.to_buffer()))
-                        .unwrap_or((None, None));
-                    (edge_idx, from_buf, to_buf)
-                })
-                .collect()
-        };
-
-        // Phase 2: Run I/O for each belt, collecting results
-        // This is the unavoidably scalar part - each belt has different endpoints
+        // Phase 1: Run I/O for each belt, collecting results
+        // This is the unavoidably scalar part - each belt has different endpoints.
+        // Endpoint metadata is read from topology-time cache.
         self.belt_io_results.clear();
+        self.belt_io_results.reserve(belt_ids.len());
         {
             let _io_span = tracing::trace_span!("belt_io_loop", count = belt_ids.len()).entered();
+            let trace_summary_enabled = tracing::enabled!(tracing::Level::TRACE);
             let mut belts_with_endpoints = 0u32;
             let mut belts_disconnected = 0u32;
 
-            for (i, &belt_id) in belt_ids.iter().enumerate() {
-                let (edge_idx, from_buf, to_buf) = pre_gathered[i];
+            for &belt_id in belt_ids {
+                let cache = self
+                    .belt_io_topology_cache
+                    .get(belt_id.idx())
+                    .copied()
+                    .unwrap_or_default();
+                let from_buf = cache.from_buffer;
+                let to_buf = cache.to_buffer;
 
-                let has_endpoint = from_buf.is_some() || to_buf.is_some();
-                if has_endpoint {
-                    belts_with_endpoints += 1;
-                } else {
-                    belts_disconnected += 1;
+                if trace_summary_enabled {
+                    if from_buf.is_some() || to_buf.is_some() {
+                        belts_with_endpoints += 1;
+                    } else {
+                        belts_disconnected += 1;
+                    }
                 }
 
                 let endpoints = endpoints_for_buffer_refs(
@@ -421,24 +403,28 @@ impl Segment {
                 };
 
                 let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
-                self.belt_io_results.push((belt_id, result, edge_idx));
+                self.belt_io_results.push((belt_id, result));
             }
 
-            tracing::trace!(
-                belts_with_endpoints,
-                belts_disconnected,
-                "belt_io_loop summary"
-            );
+            if trace_summary_enabled {
+                tracing::trace!(
+                    belts_with_endpoints,
+                    belts_disconnected,
+                    "belt_io_loop summary"
+                );
+            }
         }
 
-        // Take ownership of results for Phase 3-4 (avoids borrow conflicts with &mut self)
+        // Take ownership of results for wake/state phases (avoids borrow conflicts with &mut self)
         let results = std::mem::take(&mut self.belt_io_results);
 
-        // Phase 3: Batch update wake scheduling and mark_computed
-        // This avoids per-belt method call overhead
+        let next_tick = current_tick + 1;
+        let mut wake_targets: Vec<GraphNode> = Vec::with_capacity(results.len() * 3);
+
+        // Phase 2: Collapse wake scheduling, mark_computed, and wake-target extraction
         {
             let _batch_span = tracing::trace_span!("batch_wake_update").entered();
-            for &(belt_id, ref result, _) in &results {
+            for &(belt_id, ref result) in &results {
                 // Clear the one-shot wake that was just processed
                 self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
                 // Schedule the next wake if provided
@@ -447,65 +433,34 @@ impl Segment {
                 }
                 // Mark as computed
                 self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+
+                // Wake target extraction from topology cache (already filters StationSlot).
+                let cache = self
+                    .belt_io_topology_cache
+                    .get(belt_id.idx())
+                    .copied()
+                    .unwrap_or_default();
+                if result.transferred
+                    && let Some(node) = cache.wake_on_transfer
+                {
+                    wake_targets.push(node);
+                }
+                if result.item_newly_at_front
+                    && let Some(node) = cache.wake_on_front_item
+                {
+                    wake_targets.push(node);
+                }
+                if result.space_newly_at_back
+                    && let Some(node) = cache.wake_on_back_space
+                {
+                    wake_targets.push(node);
+                }
             }
         }
 
-        // Phase 4: Batch wake propagation
-        // First collect all wake targets, then wake them (to avoid borrow conflicts)
+        // Phase 3: Batch wake propagation
         {
             let _wake_span = tracing::trace_span!("batch_wake_propagation").entered();
-            let next_tick = current_tick + 1;
-
-            // Collect wake targets
-            let mut wake_targets: Vec<GraphNode> = Vec::new();
-            for &(_, ref result, edge_idx) in &results {
-                if let Some(idx) = edge_idx
-                    && let Some(edge) = self.graph_edges.get(idx)
-                {
-                    // Wake downstream on transfer
-                    if result.transferred
-                        && let Some(ref to) = edge.to
-                    {
-                        match to.node() {
-                            GraphNode::Factory(_)
-                            | GraphNode::Storage(_)
-                            | GraphNode::Router(_) => {
-                                wake_targets.push(to.node());
-                            }
-                            GraphNode::StationSlot(_, _) => {}
-                        }
-                    }
-
-                    // Wake downstream on item at front
-                    if result.item_newly_at_front
-                        && let Some(node) = edge.wake_on_front_item()
-                    {
-                        match node {
-                            GraphNode::Factory(_)
-                            | GraphNode::Storage(_)
-                            | GraphNode::Router(_) => {
-                                wake_targets.push(node);
-                            }
-                            GraphNode::StationSlot(_, _) => {}
-                        }
-                    }
-
-                    // Wake upstream on space at back
-                    if result.space_newly_at_back
-                        && let Some(node) = edge.wake_on_back_space()
-                    {
-                        match node {
-                            GraphNode::Factory(_)
-                            | GraphNode::Storage(_)
-                            | GraphNode::Router(_) => {
-                                wake_targets.push(node);
-                            }
-                            GraphNode::StationSlot(_, _) => {}
-                        }
-                    }
-                }
-            }
-
             // Now wake all targets
             for node in wake_targets {
                 self.wake_graph_node(node, next_tick);
