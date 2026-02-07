@@ -71,49 +71,28 @@ impl Segment {
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
 
-        // Layer-by-Layer Execution
-        // No inter-layer flushing needed - work set is fixed at tick start
-        let num_layers = self.batch_schedule.layers.len();
-        for layer_idx in 0..num_layers {
-            self.execute_layer(
-                layer_idx,
-                current_tick,
-                networks,
-                &due_factory_set,
-                &due_belt_set,
-                &due_router_set,
-            );
-        }
-    }
+        // Take schedule out of self to iterate by reference without cloning layers.
+        // This avoids cloning BatchLayer (3 Vecs + Vec<BatchStep>) per layer per tick.
+        let schedule = std::mem::take(&mut self.batch_schedule);
 
-    /// Execute all components in a single layer using stable step order.
-    pub(super) fn execute_layer(
-        &mut self,
-        layer_idx: usize,
-        current_tick: Ticks,
-        networks: &[&PowerNetwork],
-        due_factory_set: &FixedBitSet,
-        due_belt_set: &FixedBitSet,
-        due_router_set: &FixedBitSet,
-    ) {
-        let _span = tracing::trace_span!("execute_layer", layer_idx).entered();
-        // Clone the layer to avoid borrow issues
-        let layer = match self.batch_schedule.layers.get(layer_idx) {
-            Some(l) => l.clone(),
-            None => return,
-        };
-
-        for step in &layer.steps {
-            self.execute_batch_step(
-                step,
-                current_tick,
-                &layer,
-                networks,
-                due_factory_set,
-                due_belt_set,
-                due_router_set,
-            );
+        for (layer_idx, layer) in schedule.layers.iter().enumerate() {
+            let _layer_span = tracing::trace_span!("execute_layer", layer_idx).entered();
+            for step in &layer.steps {
+                self.execute_batch_step(
+                    step,
+                    current_tick,
+                    layer,
+                    &schedule.scc_blocks,
+                    networks,
+                    &due_factory_set,
+                    &due_belt_set,
+                    &due_router_set,
+                );
+            }
         }
+
+        // Put the schedule back (preserves heap allocations for next tick)
+        self.batch_schedule = schedule;
     }
 
     /// Execute a single batch step.
@@ -123,6 +102,7 @@ impl Segment {
         step: &BatchStep,
         current_tick: Ticks,
         layer: &BatchLayer,
+        scc_blocks: &[SccBlock],
         networks: &[&PowerNetwork],
         due_factory_set: &FixedBitSet,
         due_belt_set: &FixedBitSet,
@@ -155,9 +135,9 @@ impl Segment {
                 due_router_set,
             ),
             BatchStep::SccBlock(idx) => {
-                if let Some(block) = self.batch_schedule.scc_blocks.get(idx).cloned() {
+                if let Some(block) = scc_blocks.get(idx) {
                     self.execute_scc_block(
-                        &block,
+                        block,
                         current_tick,
                         networks,
                         due_factory_set,
