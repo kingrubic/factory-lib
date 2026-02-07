@@ -623,16 +623,25 @@ impl Segment {
         for &fid in &due_factories {
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
 
-            // Check recipe and power first (applies to all states)
-            if self
-                .factory_arrays
-                .config(fid)
-                .is_some_and(|c| c.is_no_recipe())
-            {
+            // Fetch config once (used for recipe check + satisfaction)
+            let Some(config) = self.factory_arrays.config(fid) else {
+                continue;
+            };
+            if config.is_no_recipe() {
                 continue;
             }
 
-            let satisfaction = self.factory_satisfaction(fid);
+            // Inline satisfaction lookup using config we already have
+            let satisfaction = if !config.power_role.is_consumer() {
+                crate::power::POWER_SCALE
+            } else if let Some(network_id) = config.network_id {
+                self.network_satisfactions
+                    .get(network_id.0)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
 
             if remaining == 0 {
                 if satisfaction == 0 {

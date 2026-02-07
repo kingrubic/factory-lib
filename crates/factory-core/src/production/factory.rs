@@ -2388,7 +2388,7 @@ impl FactoryArrays {
         {
             let _scalar_span = tracing::trace_span!("scalar_emit_outputs").entered();
             for &fid in factories {
-                if let Some(config) = self.config(fid).cloned() {
+                if let Some(config) = self.config(fid) {
                     self.emit_outputs(fid, config.output_products(), buffers);
                     produced.push(fid);
                 }
@@ -2434,7 +2434,7 @@ impl FactoryArrays {
         // Pass 1: Scalar work - consume inputs, set remaining
         for &fid in factories {
             // Get config for this factory
-            let Some(config) = self.config(fid).cloned() else {
+            let Some(config) = self.config(fid) else {
                 failed_ids.push(fid);
                 continue;
             };
