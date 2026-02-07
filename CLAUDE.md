@@ -491,7 +491,7 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 - **Lazy evaluation**: Components sleep when idle and wake on events or scheduled ticks
 - **Segment-local data**: All mutable state lives in segments for future parallelism
 - **Compile-time checking**: Prefer compile-time over runtime checks (avoid `RefCell`)
-- **Safe borrowing**: Use `split_at_mut` for multiple mutable references, never `unsafe`
+- **Safe borrowing**: Use `split_at_mut` for multiple mutable references, or use disjoint field borrows, never `unsafe`
 - **Data-oriented design**: Keep systems modular; `World` orchestrates phases but doesn't absorb all storage
 
 ## Buffer Design
