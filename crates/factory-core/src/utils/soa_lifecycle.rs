@@ -187,29 +187,29 @@ pub trait WakeableArrays: TombstonedArrays {
         }
     }
 
+    /// Returns disjoint borrows for single-pass drain_due iteration.
+    ///
+    /// Implementors return `(&PackedBitmap, &[u32], &mut [Ticks])` giving
+    /// simultaneous read access to alive bitmap and generations, plus write
+    /// access to wake_at_tick for clearing one-shot wakes.
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]);
+
     /// Drains IDs that are due to run at the current tick.
     ///
     /// Returns IDs where `wake_at_tick <= current_tick`.
     /// Clears the wake (one-shot) for returned IDs.
     ///
     /// Uses bitmap-accelerated scan to skip dead slots efficiently.
+    /// Single-pass: no intermediate Vec<usize> allocation.
     fn drain_due(&mut self, current_tick: Ticks) -> Vec<Self::Id> {
-        // Collect due indices first to avoid borrow conflict
-        let due_indices: Vec<usize> = self
-            .is_alive()
-            .iter_set_bits()
-            .filter(|&idx| self.wake_at_tick_slice()[idx] <= current_tick)
-            .collect();
-
-        // Now mutate and build result
-        let mut result = Vec::with_capacity(due_indices.len());
-        for idx in due_indices {
-            // One-shot: clear after firing
-            self.wake_at_tick_slice_mut()[idx] = TICK_NEVER;
-            let id = Self::Id::from_parts(idx as u32, self.generations()[idx]);
-            result.push(id);
+        let (alive, generations, wake_ticks) = self.drain_due_parts();
+        let mut result = Vec::new();
+        for idx in alive.iter_set_bits() {
+            if wake_ticks[idx] <= current_tick {
+                wake_ticks[idx] = TICK_NEVER;
+                result.push(Self::Id::from_parts(idx as u32, generations[idx]));
+            }
         }
-
         result
     }
 }

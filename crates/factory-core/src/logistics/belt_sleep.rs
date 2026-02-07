@@ -268,6 +268,10 @@ impl WakeableArrays for BeltSleepArrays {
     fn wake_at_tick_slice_mut(&mut self) -> &mut [Ticks] {
         &mut self.wake_at_tick
     }
+
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]) {
+        (&self.is_alive, &self.generations, &mut self.wake_at_tick)
+    }
 }
 
 // =============================================================================
