@@ -635,8 +635,10 @@ impl Segment {
 
         // ff_result.completed are factories that fast-forwarded from remaining>0 to 0.
         // They need emission even though remaining is now 0.
-        let ff_completed_set: std::collections::HashSet<FactoryId> =
-            ff_result.completed.iter().copied().collect();
+        let mut ff_completed_set = FixedBitSet::with_capacity(self.factory_arrays.len());
+        for &fid in &ff_result.completed {
+            ff_completed_set.insert(fid.idx());
+        }
 
         for &fid in &due_factories {
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
@@ -655,7 +657,7 @@ impl Segment {
             if remaining == 0 {
                 if satisfaction == 0 {
                     no_power.push(fid);
-                } else if ff_completed_set.contains(&fid) {
+                } else if ff_completed_set.contains(fid.idx()) {
                     // Just completed via fast-forward — needs emission
                     completing_this_tick.push(fid);
                 } else {
