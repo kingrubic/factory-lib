@@ -724,6 +724,43 @@ impl World {
         self.network_stats(network_id)
     }
 
+    /// Pushes a stack into a factory's connection buffer.
+    ///
+    /// Respects the buffer's item filter. Returns the number of items that could
+    /// **not** fit (0 = fully accepted). The caller should treat the leftover as
+    /// items returned to the player's hand.
+    ///
+    /// Returns `None` if the factory, segment, or buffer doesn't exist, or the
+    /// buffer doesn't belong to the factory.
+    pub fn factory_buffer_push(
+        &self,
+        factory: FactoryRef,
+        buffer: ConnectionBufferId,
+        stack: Stack,
+    ) -> Option<u16> {
+        self.segment(factory.segment)?
+            .lock()
+            .ok()?
+            .factory_buffer_push(factory.local, buffer, stack)
+    }
+
+    /// Pulls items from a factory's connection buffer.
+    ///
+    /// Returns the pulled `Stack`, or inner `None` if the buffer is empty.
+    /// Returns outer `None` if the factory, segment, or buffer doesn't exist,
+    /// or the buffer doesn't belong to the factory.
+    pub fn factory_buffer_pull(
+        &self,
+        factory: FactoryRef,
+        buffer: ConnectionBufferId,
+        count: u16,
+    ) -> Option<Option<Stack>> {
+        self.segment(factory.segment)?
+            .lock()
+            .ok()?
+            .factory_buffer_pull(factory.local, buffer, count)
+    }
+
     // =========================================================================
     // Router Query Methods
     // =========================================================================

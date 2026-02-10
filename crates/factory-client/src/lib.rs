@@ -88,7 +88,9 @@ pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
 // Re-export types from factory-core for convenience
+pub use factory_core::logistics::buffer::ConnectionBufferId;
 pub use factory_core::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
+pub use factory_core::production::FactoryBufferInfo;
 pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::segment::EntitiesToSync;
 
@@ -99,7 +101,9 @@ use factory_core::power::PowerNetwork;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
-use factory_types::{FactoryId, ItemType, PowerNetworkId, RouterRef, SegmentId, StorageRef, Ticks};
+use factory_types::{
+    FactoryId, FactoryRef, ItemType, PowerNetworkId, RouterRef, SegmentId, StorageRef, Ticks,
+};
 use tracing::info;
 
 /// Current state of the client subsystem.
@@ -355,6 +359,35 @@ impl ClientSubsystem {
         stack_size: u16,
     ) -> Option<Vec<MultiStack>> {
         self.world.storage_pull(storage, max_stacks, stack_size)
+    }
+
+    // === Factory Buffer Access ===
+
+    /// Returns per-buffer information for a factory's input and output connections.
+    pub fn factory_buffer_info(&self, factory: FactoryRef) -> Option<FactoryBufferInfo> {
+        self.world.factory_buffer_info(factory)
+    }
+
+    /// Pushes a stack into a factory's connection buffer. Respects the buffer's item filter.
+    /// Returns the number of items that could not fit (0 = fully accepted).
+    pub fn factory_buffer_push(
+        &mut self,
+        factory: FactoryRef,
+        buffer: ConnectionBufferId,
+        stack: Stack,
+    ) -> Option<u16> {
+        self.world.factory_buffer_push(factory, buffer, stack)
+    }
+
+    /// Pulls items from a factory's connection buffer.
+    /// Returns the pulled Stack, or inner None if the buffer is empty.
+    pub fn factory_buffer_pull(
+        &mut self,
+        factory: FactoryRef,
+        buffer: ConnectionBufferId,
+        count: u16,
+    ) -> Option<Option<Stack>> {
+        self.world.factory_buffer_pull(factory, buffer, count)
     }
 
     // === Render Cache Access ===

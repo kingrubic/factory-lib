@@ -4,6 +4,7 @@
 mod common;
 
 mod production {
+    mod buffer_access;
     mod factory_arrays;
     mod parallel_execution;
     mod recipe_change;

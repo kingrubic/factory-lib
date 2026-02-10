@@ -627,7 +627,9 @@ Use for refactoring tasks that need to understand code structure across multiple
 | Take storage slot | both | `world.storage_take_slot(StorageRef, index)` |
 | Push stacks to storage | both | `world.storage_push_stacks(StorageRef, &[Stack])` |
 | Pull from storage | both | `world.storage_pull(StorageRef, max_stacks, stack_size)` |
-| Query factory buffers | factory-core | `world.factory_buffer_info(FactoryRef)` |
+| Query factory buffers | both | `world.factory_buffer_info(FactoryRef)` |
+| Push to factory buffer | both | `world.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
+| Pull from factory buffer | both | `world.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
 | Set buffer filters | factory-core | `world.set_buffer_filters(segment, ids, filters)` |
 | Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
 | Add router at runtime | factory-core | `segment.begin_mutation()` → `add_router(RouterSpec)` |
