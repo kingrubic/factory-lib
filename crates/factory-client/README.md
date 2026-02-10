@@ -138,10 +138,14 @@ let services = client.services_mut();
 services.set_observed_factories(segment_id, &visible_factory_ids);
 
 // Query cached state for rendering
-if let Some(cache) = services.factory_cache_mut(segment_id) {
-    let status = cache.factory_status(factory_id, render);
-    // status contains: progress (0.0-1.0), is_active, power_satisfaction
-    update_progress_bar(status.progress);
+if let Some(cache) = services.factory_cache(segment_id) {
+    if let Some(entry) = cache.get(factory_id) {
+        let status = entry.status();                    // FactoryStatus enum
+        let progress = entry.progress(render);          // f32, 0.0 to 1.0
+        let power_sat = entry.power_satisfaction();     // u64, 0-1024 scale
+        let is_producing = entry.is_producing();        // bool
+        update_progress_bar(progress);
+    }
 }
 ```
 

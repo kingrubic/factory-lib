@@ -604,14 +604,7 @@ Use rust-analyzer tools for accurate Rust code intelligence:
 - `find_references` - Find all usages of a symbol
 - `get_diagnostics` - Get compiler errors/warnings for a file
 
-Prefer these over guessing at types or searching manually.
-
-### tree-sitter
-Use tree-sitter for structural code analysis:
-- Register this project before use: `register_project`
-- `get_file_symbols` - List all functions, structs, etc in a file
-- `run_query` - Find patterns across the codebase
-- `search_project` - Text search with structural context
+Prefer this over guessing at types or searching manually.
 
 Use for refactoring tasks that need to understand code structure across multiple files.
 

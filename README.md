@@ -29,7 +29,8 @@ for _ in 0..100 {
 }
 
 // Query state
-let items = world.storage_item_count(segment_id, 0).unwrap();
+use factory_core::{StorageRef, StorageId};
+let items = world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap();
 ```
 
 ## API Layers

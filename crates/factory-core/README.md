@@ -61,13 +61,36 @@ Only access `FactoryArrays`, `RouterArrays`, etc. directly when:
 
 ```
 src/
-├── logistics/     # Item transport: belts, buffers, routers, storage
-├── production/    # Factory systems with SoA layout
-├── power/         # Power networks and distribution
-├── drone/         # Point-to-point drone logistics
-├── execution/     # Lazy eval, batch scheduling
-├── world/         # Segment orchestration
-└── utils/         # Builders and test helpers
+├── logistics/          # Item transport: belts, buffers, routers, storage
+│   ├── belt.rs              # Belt implementation (FIFO conveyor)
+│   ├── belt_endpoints.rs    # BeltEndpoints struct
+│   ├── belt_sleep.rs        # BeltSleepArrays SoA
+│   ├── buffer.rs            # ConnectionBufferArrays pool
+│   ├── router.rs            # RouterArrays, Router, port types
+│   ├── stack.rs             # Stack, MultiStack
+│   └── storage.rs           # Storage struct
+├── production/         # Factory systems with SoA layout
+├── power/              # Power networks and distribution
+├── drone/              # Point-to-point drone logistics
+├── execution/          # Lazy eval, batch scheduling
+├── world/              # Segment orchestration
+│   ├── segment.rs           # Segment struct, topology caches
+│   ├── segment/             # Execution submodules
+│   │   ├── batch_exec.rs         # Batch execution core
+│   │   ├── scalar_exec.rs        # Scalar component execution
+│   │   ├── topology.rs           # Graph building, node indices
+│   │   └── graph_algorithms.rs   # SCC, Tarjan's algorithm
+│   ├── compiled_state.rs   # Compiled (mega-factory) execution mode
+│   ├── graph.rs             # GraphNode, GraphEdge, GraphEndpoint
+│   ├── mutation.rs          # SegmentMutation, RouterSpec
+│   ├── orchestrator.rs      # World orchestrator
+│   └── ...
+└── utils/              # Builders, metrics, and test helpers
+    ├── builders.rs          # SegmentBuilder, FactoryBuilder
+    ├── metrics.rs           # Batch execution metrics printing
+    ├── packed_bitmap.rs     # PackedBitmap
+    ├── simd.rs              # SIMD helpers
+    └── soa_lifecycle.rs     # TombstonedArrays, WakeableArrays traits
 ```
 
 ### logistics
@@ -78,10 +101,13 @@ Item transport primitives for conveyor belt systems:
 |------|-------------|
 | `Stack` | Batch of homogeneous items with `multiplicity` for efficient repeated stacks |
 | `Belt` | FIFO conveyor tracking items with gaps; merges adjacent identical stacks |
-| `BeltSleepArrays` | SoA storage for belt sleep/wake state |
+| `BeltEndpoints` | Belt endpoint connection state |
+| `BeltSleepArrays` | SoA storage for belt sleep/wake state (in `belt_sleep.rs`) |
 | `ConnectionBufferArrays` | Unified SoA storage for all connection buffers |
 | `Router` | Routes items from priority inputs to priority outputs, then round-robin |
 | `RouterArrays` | SoA storage for router configuration and state |
+| `RouterPortKind` | Priority or RoundRobin port classification |
+| `PortDirection` | Input or Output direction |
 | `Storage` | Item storage containers with configurable capacity |
 
 ### production
@@ -129,6 +155,7 @@ Lazy evaluation and batch scheduling:
 |------|-------------|
 | `BatchSchedule` | Pre-computed batch groups for layer-based execution |
 | `ExecutionStep` | Individual execution step in topological order |
+| `CompiledSegmentState` | Compiled (mega-factory) mode for balanced steady-state segments |
 
 ### world
 
@@ -138,7 +165,8 @@ Segment orchestration and graph structure:
 |------|-------------|
 | `World` | Contains segments, power networks, drone networks |
 | `Segment` | Self-contained execution unit (see below) |
-| `GraphEdge` | Unified edge type connecting belts between endpoints |
+| `GraphEdge` | Unified edge type: belt + optional `GraphEndpoint` (handle + buffer) at each end |
+| `GraphEndpoint` | Pairs `GraphConnectionHandle` with `BufferRef` (enforces invariant) |
 
 ## Key Types
 
@@ -163,12 +191,29 @@ pub struct Segment {
 
     // Graph and scheduling
     graph_edges: Vec<GraphEdge>,
+    belt_to_graph_edge: Vec<usize>,       // O(1) dense index (NO_EDGE sentinel)
     execution_order: Vec<ExecutionStep>,
     batch_schedule: BatchSchedule,
 
-    // O(1) lookup indices
-    factory_to_upstream_belts: ...,
-    factory_to_downstream_belts: ...,
+    // Pre-computed neighbor indices (O(1) adjacency lookups)
+    factory_to_upstream_belts: Vec<Vec<BeltId>>,
+    factory_to_downstream_belts: Vec<Vec<BeltId>>,
+    storage_to_upstream_belts: Vec<Vec<BeltId>>,
+    storage_to_downstream_belts: Vec<Vec<BeltId>>,
+    router_to_upstream_belts: Vec<Vec<BeltId>>,
+    router_to_downstream_belts: Vec<Vec<BeltId>>,
+
+    // Topology-time caches (rebuilt on mutation, eliminates per-tick lookups)
+    belt_has_input_cache: PackedBitmap,
+    belt_has_output_cache: PackedBitmap,
+    belt_io_topology_cache: Vec<BeltIoTopologyCacheEntry>,
+
+    // Reusable scratch buffers (zero per-tick allocation)
+    ff_completed_scratch: FixedBitSet,
+    belt_classification: BeltClassificationResult,
+
+    // Compiled execution
+    compiled_state: Option<CompiledSegmentState>,
 
     current_tick: Ticks,
 }
@@ -190,7 +235,7 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
-    StationSlot(StationRef, StationSlotId),
+    StationSlot(SegmentLocalStationId, StationSlotId),
     Router(RouterId),
 }
 ```
@@ -237,7 +282,8 @@ SoA types belong in their domain module, not in `world/segment.rs`:
 |--------|----------|----------|
 | Factory | `FactoryArrays` | `production/factory.rs` |
 | Router | `RouterArrays` | `logistics/router.rs` |
-| Belt | `BeltSleepArrays` | `logistics/belt.rs` |
+| Belt | `BeltSleepArrays` | `logistics/belt_sleep.rs` |
+| Belt | `BeltEndpoints` | `logistics/belt_endpoints.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
 | Station (world) | `StationArrays` | `drone/station.rs` |
@@ -263,20 +309,37 @@ New buffers default to reject-all. `set_recipe()` opens used buffers to their re
 
 ## Test Organization
 
+### External tests (`tests/`)
+
+Tests compiled as a separate crate using only the public API:
+
 ```
 tests/
-├── common/       # Shared test utilities
-├── drone/        # Drone logistics tests
-├── execution/    # Batch scheduling, determinism tests
-├── logistics/    # Belt + buffer interaction tests
-├── power/        # Power systems tests
-├── production/   # Factory + buffer chain tests
-└── world/        # World orchestration tests
+├── common/           # Shared test utilities (assertions, segment helpers)
+├── drone/            # Drone logistics (inter-segment, coordinates)
+├── execution/        # Batch scheduling, compiled mode, determinism
+├── logistics/        # Belt + buffer interactions (backpressure, routers, dangling belts)
+├── power/            # Power systems (fuel bootstrap, partial satisfaction)
+├── production/       # Factory + buffer chains (recipe change, stress test)
+├── world/            # World orchestration (cross-segment, orchestrator)
+├── mutation_coverage.rs
+├── validation_coverage.rs
+└── full_factory_manifold.rs
 ```
 
-**Integration tests** (in `tests/`): Test 2+ components interacting, multi-tick simulations, world orchestration.
+### Internal tests (`src/tests/`)
 
-**Unit tests** (inline `#[cfg(test)]`): Test single struct/function in isolation, require private field access.
+Tests needing `pub(crate)` access:
+
+```
+src/tests/
+├── belt/             # Belt connection I/O, shrink group tests
+└── factory/          # Brownout, batch execution, recipe change
+```
+
+### Inline tests
+
+Simple, focused tests of a single struct or function stay inline in their source file.
 
 ## Building Segments
 
