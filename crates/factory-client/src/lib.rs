@@ -88,7 +88,7 @@ pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
 // Re-export types from factory-core for convenience
-pub use factory_core::logistics::RouterInfo;
+pub use factory_core::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
 pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::segment::EntitiesToSync;
 
@@ -99,7 +99,7 @@ use factory_core::power::PowerNetwork;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
-use factory_types::{FactoryId, PowerNetworkId, RouterRef, SegmentId, Ticks};
+use factory_types::{FactoryId, ItemType, PowerNetworkId, RouterRef, SegmentId, StorageRef, Ticks};
 use tracing::info;
 
 /// Current state of the client subsystem.
@@ -296,6 +296,65 @@ impl ClientSubsystem {
     /// changes infrequently and the query is cheap.
     pub fn router_info(&self, router: RouterRef) -> Option<RouterInfo> {
         self.world.router_info(router)
+    }
+
+    // === Storage Access ===
+
+    /// Returns full storage state including raw slot contents.
+    pub fn storage_info(&self, storage: StorageRef) -> Option<ObservedStorageState> {
+        self.world.storage_info(storage)
+    }
+
+    /// Returns the total item count in a storage.
+    pub fn storage_item_count(&self, storage: StorageRef) -> Option<u32> {
+        self.world.storage_item_count(storage)
+    }
+
+    /// Returns the item count for a specific type in a storage.
+    pub fn storage_item_count_by_type(
+        &self,
+        storage: StorageRef,
+        item_type: ItemType,
+    ) -> Option<u32> {
+        self.world.storage_item_count_by_type(storage, item_type)
+    }
+
+    /// Places a stack at a specific slot in a storage (merge or swap).
+    pub fn storage_set_slot(
+        &mut self,
+        storage: StorageRef,
+        index: usize,
+        stack: Stack,
+    ) -> Option<Option<Stack>> {
+        self.world.storage_set_slot(storage, index, stack)
+    }
+
+    /// Removes and returns the stack at a specific slot in a storage.
+    pub fn storage_take_slot(
+        &mut self,
+        storage: StorageRef,
+        index: usize,
+    ) -> Option<Option<Stack>> {
+        self.world.storage_take_slot(storage, index)
+    }
+
+    /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
+    pub fn storage_push_stacks(
+        &mut self,
+        storage: StorageRef,
+        stacks: &[Stack],
+    ) -> Option<Vec<Stack>> {
+        self.world.storage_push_stacks(storage, stacks)
+    }
+
+    /// Pulls items from a storage as stacks.
+    pub fn storage_pull(
+        &mut self,
+        storage: StorageRef,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> Option<Vec<MultiStack>> {
+        self.world.storage_pull(storage, max_stacks, stack_size)
     }
 
     // === Render Cache Access ===

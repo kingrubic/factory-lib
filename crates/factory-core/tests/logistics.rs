@@ -12,4 +12,5 @@ mod logistics {
     mod router_mutation;
     mod router_topologies;
     mod storage_buffering;
+    mod storage_external_access;
 }

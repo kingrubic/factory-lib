@@ -622,6 +622,11 @@ Use for refactoring tasks that need to understand code structure across multiple
 | Query power satisfaction | factory-core | `world.power_satisfaction(network_id)` |
 | Query factory power | factory-core | `world.factory_satisfaction(FactoryRef)` |
 | Query storage count | factory-core | `world.storage_item_count(StorageRef)` |
+| Query storage info | both | `world.storage_info(StorageRef)` / `client.storage_info(StorageRef)` |
+| Set storage slot | both | `world.storage_set_slot(StorageRef, index, Stack)` |
+| Take storage slot | both | `world.storage_take_slot(StorageRef, index)` |
+| Push stacks to storage | both | `world.storage_push_stacks(StorageRef, &[Stack])` |
+| Pull from storage | both | `world.storage_pull(StorageRef, max_stacks, stack_size)` |
 | Query factory buffers | factory-core | `world.factory_buffer_info(FactoryRef)` |
 | Set buffer filters | factory-core | `world.set_buffer_filters(segment, ids, filters)` |
 | Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |

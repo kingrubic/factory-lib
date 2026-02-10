@@ -5,8 +5,8 @@
 
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
-use crate::logistics::RouterInfo;
 use crate::logistics::buffer::ConnectionBufferId;
+use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
 use crate::power::{
     ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
     PowerNodeGraph,
@@ -797,6 +797,71 @@ impl World {
             .storages()
             .get(storage.local.idx())
             .map(|s| s.item_count(item_type))
+    }
+
+    /// Returns full storage state including raw slot contents.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn storage_info(&self, storage: StorageRef) -> Option<ObservedStorageState> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_info(storage.local)
+    }
+
+    /// Places a stack at a specific slot in a storage.
+    ///
+    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
+    /// Returns the displaced/overflow stack, or `None` if fully placed.
+    ///
+    /// Returns outer `None` if the segment or storage doesn't exist.
+    pub fn storage_set_slot(
+        &self,
+        storage: StorageRef,
+        index: usize,
+        stack: Stack,
+    ) -> Option<Option<Stack>> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_set_slot(storage.local, index, stack)
+    }
+
+    /// Removes and returns the stack at a specific slot in a storage.
+    ///
+    /// Returns outer `None` if the segment or storage doesn't exist.
+    /// Returns inner `None` if the slot index is empty.
+    pub fn storage_take_slot(&self, storage: StorageRef, index: usize) -> Option<Option<Stack>> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_take_slot(storage.local, index)
+    }
+
+    /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn storage_push_stacks(&self, storage: StorageRef, stacks: &[Stack]) -> Option<Vec<Stack>> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_push_stacks(storage.local, stacks)
+    }
+
+    /// Pulls items from a storage as stacks.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn storage_pull(
+        &self,
+        storage: StorageRef,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> Option<Vec<MultiStack>> {
+        self.segment(storage.segment)?.lock().ok()?.storage_pull(
+            storage.local,
+            max_stacks,
+            stack_size,
+        )
     }
 
     /// Returns the count of cross-segment edges with pending items.

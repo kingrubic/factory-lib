@@ -7,8 +7,8 @@ use crate::execution::{
 use crate::logistics::buffer::{BeltSink, BeltSource};
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
 use crate::logistics::{
-    Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, RouterArrays,
-    RouterInfo, Storage,
+    Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
+    ObservedStorageState, RouterArrays, RouterInfo, Stack, Storage,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -418,6 +418,99 @@ impl Segment {
         self.storages.push(storage);
         self.order_dirty = true;
         id
+    }
+
+    /// Returns observed storage state including raw slot contents.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn storage_info(&self, storage_id: StorageId) -> Option<ObservedStorageState> {
+        self.storages
+            .get(storage_id.idx())
+            .map(|s| s.observe(storage_id))
+    }
+
+    /// Places a stack at a specific slot index, returning any displaced or overflow stack.
+    ///
+    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
+    /// Handles transition flags for wake propagation on the next tick.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn storage_set_slot(
+        &mut self,
+        storage_id: StorageId,
+        index: usize,
+        stack: Stack,
+    ) -> Option<Option<Stack>> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        let was_empty = storage.is_empty();
+        let was_full = storage.is_full();
+        let result = storage.set_slot(index, stack);
+        if was_empty && !storage.is_empty() {
+            storage.set_became_non_empty();
+        }
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    /// Removes and returns the stack at a specific slot index.
+    ///
+    /// Handles transition flags for wake propagation on the next tick.
+    ///
+    /// Returns outer `None` if the storage ID is out of range.
+    /// Returns inner `None` if the slot index is empty.
+    pub fn storage_take_slot(
+        &mut self,
+        storage_id: StorageId,
+        index: usize,
+    ) -> Option<Option<Stack>> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        let was_full = storage.is_full();
+        let result = storage.take_slot(index);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
+    ///
+    /// Handles transition flags for wake propagation on the next tick.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn storage_push_stacks(
+        &mut self,
+        storage_id: StorageId,
+        stacks: &[Stack],
+    ) -> Option<Vec<Stack>> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        let was_empty = storage.is_empty();
+        let result = storage.push_stacks(stacks);
+        if was_empty && !storage.is_empty() {
+            storage.set_became_non_empty();
+        }
+        Some(result)
+    }
+
+    /// Pulls items from storage as stacks.
+    ///
+    /// Handles transition flags for wake propagation on the next tick.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn storage_pull(
+        &mut self,
+        storage_id: StorageId,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> Option<Vec<MultiStack>> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        let was_full = storage.is_full();
+        let result = storage.pull(max_stacks, stack_size);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
     }
 
     /// Marks the execution order as dirty, requiring recomputation.
