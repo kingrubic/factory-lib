@@ -10,7 +10,7 @@ use crate::logistics::buffer::{
 };
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
-    ObservedStorageState, RouterArrays, RouterInfo, Stack, Storage,
+    ObservedStorageState, RouterArrays, RouterInfo, Stack, Storage, StorageMode,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -474,6 +474,15 @@ impl Segment {
             storage.set_became_non_full();
         }
         Some(result)
+    }
+
+    /// Sets the extraction mode (FIFO or LIFO) for a storage.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        storage.set_mode(mode);
+        Some(())
     }
 
     /// Pushes multiple stacks into storage. Returns any stacks that could not fit.

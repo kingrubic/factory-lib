@@ -846,6 +846,20 @@ impl World {
             .storage_info(storage.local)
     }
 
+    /// Sets the extraction mode (FIFO or LIFO) for a storage.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn set_storage_mode(
+        &self,
+        storage: StorageRef,
+        mode: crate::logistics::StorageMode,
+    ) -> Option<()> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .set_storage_mode(storage.local, mode)
+    }
+
     /// Places a stack at a specific slot in a storage.
     ///
     /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
