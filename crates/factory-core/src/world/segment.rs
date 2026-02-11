@@ -485,6 +485,45 @@ impl Segment {
         Some(())
     }
 
+    /// Moves a stack from one slot to another within a storage.
+    ///
+    /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
+    /// A full merge frees a slot, so we set `became_non_full` if the storage was full.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn storage_move_stack(
+        &mut self,
+        storage_id: StorageId,
+        from: usize,
+        to: usize,
+    ) -> Option<Option<Stack>> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        let was_full = storage.is_full();
+        let result = storage.move_stack(from, to);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    /// Splits items from one slot into another within a storage.
+    ///
+    /// Fails silently if: from is empty, count >= from.item_count, to has different type.
+    /// Merges into same-type target up to stack limit.
+    /// No transition flags — this is a rearrangement, not an item count change.
+    ///
+    /// Returns `None` if the storage ID is out of range.
+    pub fn storage_split_stack(
+        &mut self,
+        storage_id: StorageId,
+        from: usize,
+        count: u16,
+        to: usize,
+    ) -> Option<Option<Stack>> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        Some(storage.split_stack(from, count, to))
+    }
+
     /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
     ///
     /// Handles transition flags for wake propagation on the next tick.

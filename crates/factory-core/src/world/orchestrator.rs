@@ -889,6 +889,37 @@ impl World {
             .storage_take_slot(storage.local, index)
     }
 
+    /// Moves a stack from one slot to another within a storage.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn storage_move_stack(
+        &self,
+        storage: StorageRef,
+        from: usize,
+        to: usize,
+    ) -> Option<Option<Stack>> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_move_stack(storage.local, from, to)
+    }
+
+    /// Splits items from one slot into another within a storage.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn storage_split_stack(
+        &self,
+        storage: StorageRef,
+        from: usize,
+        count: u16,
+        to: usize,
+    ) -> Option<Option<Stack>> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_split_stack(storage.local, from, count, to)
+    }
+
     /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
     ///
     /// Returns `None` if the segment or storage doesn't exist.

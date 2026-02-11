@@ -342,6 +342,27 @@ impl ClientSubsystem {
         self.world.storage_take_slot(storage, index)
     }
 
+    /// Moves a stack from one slot to another within a storage.
+    pub fn storage_move_stack(
+        &mut self,
+        storage: StorageRef,
+        from: usize,
+        to: usize,
+    ) -> Option<Option<Stack>> {
+        self.world.storage_move_stack(storage, from, to)
+    }
+
+    /// Splits items from one slot into another within a storage.
+    pub fn storage_split_stack(
+        &mut self,
+        storage: StorageRef,
+        from: usize,
+        count: u16,
+        to: usize,
+    ) -> Option<Option<Stack>> {
+        self.world.storage_split_stack(storage, from, count, to)
+    }
+
     /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
     pub fn storage_push_stacks(
         &mut self,

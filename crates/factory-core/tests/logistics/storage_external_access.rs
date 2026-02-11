@@ -31,9 +31,11 @@ fn storage_info_returns_raw_slots() {
 
     let info = world.storage_info(storage_ref).unwrap();
     assert_eq!(info.capacity, 100);
-    assert_eq!(info.slots.len(), 2);
-    assert_eq!(info.slots[0], Stack::new(ITEM_A, 50));
-    assert_eq!(info.slots[1], Stack::new(ITEM_B, 30));
+    assert_eq!(info.slots.len(), 100); // Full capacity, most are None
+    assert_eq!(info.occupied_count, 2);
+    assert_eq!(info.slots[0], Some(Stack::new(ITEM_A, 50)));
+    assert_eq!(info.slots[1], Some(Stack::new(ITEM_B, 30)));
+    assert_eq!(info.slots[2], None);
 }
 
 #[test]
@@ -53,6 +55,30 @@ fn storage_info_nonexistent_returns_none() {
             .storage_info(StorageRef::new(segment_id, StorageId::new(99, 0)))
             .is_none()
     );
+}
+
+#[test]
+fn storage_info_includes_cursor_positions() {
+    let mut world = World::new();
+
+    let segment = SegmentBuilder::new().storage(10).build();
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    // Empty storage: no drain, fill at 0
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.next_drain, None);
+    assert_eq!(info.next_fill, Some(0));
+
+    // Push one item
+    world
+        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 10)])
+        .unwrap();
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.next_drain, Some(0));
+    assert_eq!(info.next_fill, Some(1));
+    assert_eq!(info.mode, StorageMode::Fifo);
 }
 
 // =========================================================================
@@ -77,7 +103,7 @@ fn storage_set_slot_swap_different_type() {
     assert_eq!(displaced, Some(Stack::new(ITEM_A, 20)));
 
     let info = world.storage_info(storage_ref).unwrap();
-    assert_eq!(info.slots[0], Stack::new(ITEM_B, 10));
+    assert_eq!(info.slots[0], Some(Stack::new(ITEM_B, 10)));
 }
 
 #[test]
@@ -98,25 +124,26 @@ fn storage_set_slot_merge_same_type() {
     assert_eq!(overflow, Some(Stack::new(ITEM_A, 6)));
 
     let info = world.storage_info(storage_ref).unwrap();
-    assert_eq!(info.slots[0], Stack::new(ITEM_A, 64));
+    assert_eq!(info.slots[0], Some(Stack::new(ITEM_A, 64)));
 }
 
 #[test]
-fn storage_set_slot_append_to_empty_position() {
+fn storage_set_slot_places_at_exact_index() {
     let mut world = World::new();
     let segment = SegmentBuilder::new().storage(10).build();
     let segment_id = world.add_segment(segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
 
-    // Set on empty storage at any index → appends
+    // Set on empty storage at index 5 → places at index 5
     let result = world
         .storage_set_slot(storage_ref, 5, Stack::new(ITEM_A, 15))
         .unwrap();
     assert_eq!(result, None);
 
     let info = world.storage_info(storage_ref).unwrap();
-    assert_eq!(info.slots.len(), 1);
-    assert_eq!(info.slots[0], Stack::new(ITEM_A, 15));
+    assert_eq!(info.occupied_count, 1);
+    assert_eq!(info.slots[5], Some(Stack::new(ITEM_A, 15)));
+    assert_eq!(info.slots[0], None); // Gap preserved
 }
 
 // =========================================================================
@@ -141,8 +168,9 @@ fn storage_take_slot_removes_stack() {
     assert_eq!(taken, Some(Stack::new(ITEM_A, 20)));
 
     let info = world.storage_info(storage_ref).unwrap();
-    assert_eq!(info.slots.len(), 1);
-    assert_eq!(info.slots[0], Stack::new(ITEM_B, 30));
+    assert_eq!(info.occupied_count, 1);
+    assert_eq!(info.slots[0], None); // Gap left behind (no shift)
+    assert_eq!(info.slots[1], Some(Stack::new(ITEM_B, 30)));
 }
 
 #[test]
@@ -215,6 +243,123 @@ fn storage_pull_extracts_items() {
     assert_eq!(pulled[0].item_count, 10);
 
     assert_eq!(world.storage_item_count(storage_ref).unwrap(), 30);
+}
+
+// =========================================================================
+// storage_move_stack Tests
+// =========================================================================
+
+#[test]
+fn storage_move_stack_to_empty_slot() {
+    let mut world = World::new();
+    let segment = SegmentBuilder::new().storage(10).build();
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    world
+        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
+        .unwrap();
+
+    let result = world.storage_move_stack(storage_ref, 0, 5).unwrap();
+    assert_eq!(result, None);
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.slots[0], None);
+    assert_eq!(info.slots[5], Some(Stack::new(ITEM_A, 20)));
+    assert_eq!(info.occupied_count, 1);
+}
+
+#[test]
+fn storage_move_stack_swap_different_type() {
+    let mut world = World::new();
+    let segment = SegmentBuilder::new().storage(10).build();
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    world
+        .storage_push_stacks(
+            storage_ref,
+            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
+        )
+        .unwrap();
+
+    let result = world.storage_move_stack(storage_ref, 0, 1).unwrap();
+    assert_eq!(result, Some(Stack::new(ITEM_B, 30)));
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.slots[0], Some(Stack::new(ITEM_B, 30)));
+    assert_eq!(info.slots[1], Some(Stack::new(ITEM_A, 20)));
+}
+
+#[test]
+fn storage_move_stack_merge_same_type() {
+    let mut world = World::new();
+    let segment = SegmentBuilder::new().storage(10).build();
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    world
+        .storage_push_stacks(
+            storage_ref,
+            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_A, 30)],
+        )
+        .unwrap();
+
+    let result = world.storage_move_stack(storage_ref, 0, 1).unwrap();
+    assert_eq!(result, None); // Full merge
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.slots[0], None);
+    assert_eq!(info.slots[1], Some(Stack::new(ITEM_A, 50)));
+    assert_eq!(info.occupied_count, 1);
+}
+
+// =========================================================================
+// storage_split_stack Tests
+// =========================================================================
+
+#[test]
+fn storage_split_stack_to_empty_slot() {
+    let mut world = World::new();
+    let segment = SegmentBuilder::new().storage(10).build();
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    world
+        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
+        .unwrap();
+
+    let result = world.storage_split_stack(storage_ref, 0, 8, 3).unwrap();
+    assert_eq!(result, None);
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.slots[0], Some(Stack::new(ITEM_A, 12)));
+    assert_eq!(info.slots[3], Some(Stack::new(ITEM_A, 8)));
+    assert_eq!(info.occupied_count, 2);
+}
+
+#[test]
+fn storage_split_stack_rejects_different_type_target() {
+    let mut world = World::new();
+    let segment = SegmentBuilder::new().storage(10).build();
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    world
+        .storage_push_stacks(
+            storage_ref,
+            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
+        )
+        .unwrap();
+
+    // Split A into slot with B → rejected silently
+    let result = world.storage_split_stack(storage_ref, 0, 5, 1).unwrap();
+    assert_eq!(result, None);
+
+    // Nothing changed
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.slots[0], Some(Stack::new(ITEM_A, 20)));
+    assert_eq!(info.slots[1], Some(Stack::new(ITEM_B, 30)));
 }
 
 // =========================================================================
@@ -297,6 +442,77 @@ fn pull_from_full_storage_wakes_upstream_belt() {
     assert!(
         count_after > 0,
         "expected items to flow back into storage after pull, but count is {count_after}"
+    );
+}
+
+#[test]
+fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
+    let mut world = World::new();
+    let (power_node, _network) = add_power_network(&mut world, 10_000);
+
+    // Layout: Source Factory (produces ITEM_B) -> Belt -> Storage (capacity 2)
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_B, 1, 5).with_power_consumer(power_node, 100))
+        .storage(2)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    // Run until source has produced items (they merge into slot 0)
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let count_b = world
+        .storage_item_count_by_type(storage_ref, ITEM_B)
+        .unwrap();
+    assert!(count_b > 0, "storage should have ITEM_B from source");
+
+    // Manually fill slot 1 with a different type to make storage full (2/2)
+    world
+        .storage_set_slot(storage_ref, 1, Stack::new(ITEM_A, 10))
+        .unwrap();
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.occupied_count, 2, "storage should be full (2/2 slots)");
+
+    // Now take slot 1 (ITEM_A) and set both slots to ITEM_A so we can merge
+    world.storage_take_slot(storage_ref, 0).unwrap();
+    world.storage_take_slot(storage_ref, 1).unwrap();
+    world
+        .storage_set_slot(storage_ref, 0, Stack::new(ITEM_A, 10))
+        .unwrap();
+    world
+        .storage_set_slot(storage_ref, 1, Stack::new(ITEM_A, 10))
+        .unwrap();
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.occupied_count, 2, "storage should be full (2/2 slots)");
+
+    // Clear transition flags by running one tick
+    world.run();
+
+    // Full-merge move: merge slot 1 into slot 0 (same type), freeing one slot
+    let result = world.storage_move_stack(storage_ref, 1, 0).unwrap();
+    assert_eq!(result, None, "same type should fully merge");
+
+    let info = world.storage_info(storage_ref).unwrap();
+    assert_eq!(info.occupied_count, 1, "one slot freed by merge");
+
+    let count_after_merge = world.storage_item_count(storage_ref).unwrap();
+
+    // Run more ticks — upstream belt should wake and deliver ITEM_B items
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let count_after = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        count_after > count_after_merge,
+        "expected items to flow into storage after merge freed a slot, \
+         but count went from {count_after_merge} to {count_after}"
     );
 }
 

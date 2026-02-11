@@ -1,257 +1,38 @@
 //! Item storage containers with configurable capacity and stack limits.
 //!
-//! Storage provides flexible item containment with FIFO/LIFO extraction modes, per-item-type
-//! stack limits, and configurable output batch sizes. Storage acts as both a `BeltSource`
-//! and `BeltSink`, allowing it to integrate seamlessly with the belt and router systems.
+//! Storage uses a fixed-size slot array where each slot can be empty or hold a `Stack`.
+//! Supports FIFO/LIFO extraction modes, per-item-type stack limits, and player interaction
+//! APIs (move, split) for inventory management.
 //!
-//! # Core Concepts
+//! # Storage Modes
 //!
-//! ## Storage Structure
+//! **FIFO** (default): Uses circular fill/drain cursors. Items are pushed at the fill cursor
+//! and pulled from the drain cursor. Cursors advance forward, wrapping at capacity.
 //!
-//! Storage containers manage items in slots, where each slot contains a stack of a single item type:
-//!
-//! - **Capacity**: Maximum number of item slots (not individual items)
-//! - **Stack Limits**: Maximum items per stack (configurable per item type)
-//! - **Mode**: FIFO (first-in-first-out) or LIFO (last-in-first-out) extraction
-//! - **Output Stack Size**: How many items to bundle per stack when extracting
-//!
-//! ## Slot-Based Storage
-//!
-//! Unlike belts which track items with gaps, storage uses a slot-based model:
-//! - Each slot holds one `Stack` (item type + count + multiplicity)
-//! - Slots are stored in a `VecDeque` for efficient front/back access
-//! - Items of the same type can occupy multiple slots if they exceed stack limits
-//! - Partial stacks at slot boundaries are emitted during extraction
-//!
-//! ## Storage Modes
-//!
-//! **FIFO Mode** (default):
-//! - Push items to back
-//! - Pull items from front
-//! - Items are extracted in the order they were added
-//! - Common for queue-like behavior
-//!
-//! **LIFO Mode**:
-//! - Push items to back
-//! - Pull items from back
-//! - Most recently added items are extracted first
-//! - Useful for stack-like behavior
-//!
-//! ## Stack Limits
-//!
-//! Storage enforces maximum stack sizes:
-//! - **Default Limit**: Applied to all item types unless overridden
-//! - **Per-Item Limits**: Custom limits for specific item types via `set_item_stack_limit()`
-//! - When pushing items exceeding the limit, multiple slots are created
-//! - Prevents overly large stacks that could cause throughput issues
-//!
-//! ## Output Stack Size
-//!
-//! The `output_stack_size` controls how items are batched during extraction:
-//! - Default: 1 (compatible with router round-robin distribution)
-//! - Configurable via `set_output_stack_size()`
-//! - Affects `pull_for_belt()` but not direct `pull()` calls
-//! - Smaller sizes enable finer-grained distribution across router outputs
-//!
-//! # Common Usage Patterns
-//!
-//! ## Basic Storage Creation
-//!
-//! ```
-//! use factory_core::logistics::Storage;
-//!
-//! // Create storage with 100 slots, max 64 items per stack
-//! let storage = Storage::new(100, 64);
-//!
-//! assert_eq!(storage.capacity(), 100);
-//! assert_eq!(storage.free_slots(), 100);
-//! assert_eq!(storage.default_stack_limit(), 64);
-//! ```
-//!
-//! ## Adding Items
-//!
-//! ```
-//! use factory_core::logistics::Storage;
-//!
-//! let mut storage = Storage::new(10, 64);
-//!
-//! // Add 100 items of type 1
-//! let leftover = storage.push(1, 100);
-//! assert_eq!(leftover, 0); // All items stored
-//!
-//! // Storage created 2 slots: [64 items] [36 items]
-//! assert_eq!(storage.used_slots(), 2);
-//! assert_eq!(storage.item_count(1), 100);
-//! ```
-//!
-//! ## Removing Items (FIFO)
-//!
-//! ```
-//! use factory_core::logistics::{Storage, StorageMode};
-//!
-//! let mut storage = Storage::new(10, 64);
-//! storage.push(1, 50);
-//! storage.push(2, 30);
-//!
-//! // Pull 2 stacks of size 10 (FIFO mode)
-//! let stacks = storage.pull(2, 10);
-//! assert_eq!(stacks.len(), 2);
-//!
-//! // First stack: 10 items of type 1
-//! assert_eq!(stacks[0].item_type, 1);
-//! assert_eq!(stacks[0].item_count, 10);
-//!
-//! // Second stack: 10 items of type 1
-//! assert_eq!(stacks[1].item_type, 1);
-//! assert_eq!(stacks[1].item_count, 10);
-//!
-//! // 30 items of type 1 remain, plus 30 items of type 2
-//! assert_eq!(storage.item_count(1), 30);
-//! assert_eq!(storage.item_count(2), 30);
-//! ```
-//!
-//! ## LIFO Mode
-//!
-//! ```
-//! use factory_core::logistics::{Storage, StorageMode};
-//!
-//! let mut storage = Storage::new(10, 64);
-//! storage.set_mode(StorageMode::Lifo);
-//!
-//! storage.push(1, 20);
-//! storage.push(2, 15);
-//!
-//! // Pull from back (most recently added)
-//! let stacks = storage.pull(1, 10);
-//! assert_eq!(stacks[0].item_type, 2); // Type 2 was added last
-//! assert_eq!(stacks[0].item_count, 10);
-//! ```
-//!
-//! ## Custom Stack Limits
-//!
-//! ```
-//! use factory_core::logistics::Storage;
-//!
-//! let mut storage = Storage::new(10, 64);
-//!
-//! // Set custom limit for item type 1
-//! storage.set_item_stack_limit(1, 10);
-//!
-//! // Pushing 25 items creates 3 slots: [10] [10] [5]
-//! storage.push(1, 25);
-//! assert_eq!(storage.used_slots(), 3);
-//! ```
-//!
-//! ## Integration with Belts and Routers
-//!
-//! Storage implements `BeltSource` and `BeltSink`, so it can connect to belts:
-//!
-//! ```
-//! use factory_core::logistics::{Storage, Belt, Stack};
-//! use factory_core::logistics::buffer::{BeltSource, BeltSink};
-//! use factory_types::ITEM_SIZE;
-//!
-//! let mut storage = Storage::new(100, 64);
-//! storage.push(1, 50);
-//!
-//! let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
-//!
-//! // Pull items from storage to belt
-//! let stacks = storage.pull_for_belt(5);
-//! for stack in stacks {
-//!     // Convert MultiStack to Stack for add_item
-//!     belt.add_item(Stack::new(stack.item_type, stack.item_count));
-//! }
-//! ```
-//!
-//! ## Output Stack Size for Routers
-//!
-//! When feeding routers, use `output_stack_size = 1` for even distribution:
-//!
-//! ```ignore
-//! use factory_core::logistics::Storage;
-//!
-//! let mut storage = Storage::new(100, 64);
-//! storage.set_output_stack_size(1); // Default, but shown for clarity
-//!
-//! storage.push(1, 100);
-//!
-//! // Each pull returns single-item stacks
-//! let stacks = storage.pull_for_belt(10);
-//! assert_eq!(stacks.len(), 10);
-//! for stack in stacks {
-//!     assert_eq!(stack.item_count, 1);
-//! }
-//! ```
-//!
-//! # Integration with Segment Execution
-//!
-//! Storage integrates with the segment's execution system:
-//!
-//! - **As BeltSink**: Belts and routers can push items into storage
-//! - **As BeltSource**: Belts can pull items from storage
-//! - **Wake Events**: Storage doesn't actively wake - connected belts/routers handle flow
-//! - **Capacity Limits**: Storage reports available space via `max_acceptable_stacks()`
-//!
-//! Storage is used as endpoints in the segment graph, typically connected via edges.
-//!
-//! # Performance Considerations
-//!
-//! - **VecDeque**: Efficient front/back access for FIFO/LIFO operations
-//! - **Stack Merging**: Pushes attempt to merge with the back slot when possible
-//! - **Slot Cleanup**: Empty slots are removed automatically during pull operations
-//! - **Partial Stacks**: Emitted at slot boundaries to maintain type homogeneity
-//!
-//! # Common Patterns
-//!
-//! **Buffer between production stages:**
-//! ```text
-//! Factory → Belt → Storage → Belt → Factory
-//! ```
-//!
-//! **Multi-output distribution:**
-//! ```text
-//! Storage → Router → [Belt → Factory 1]
-//!                   [Belt → Factory 2]
-//!                   [Belt → Factory 3]
-//! ```
-//!
-//! **Input aggregation:**
-//! ```text
-//! [Factory 1 → Belt] → Router → Storage → Belt → Factory
-//! [Factory 2 → Belt] ↗
-//! [Factory 3 → Belt] ↗
-//! ```
-//!
-//! # See Also
-//!
-//! - `Stack`: The item representation used in storage slots
-//! - `BeltSource` / `BeltSink`: Traits for belt integration
-//! - `StorageMode`: FIFO vs LIFO extraction modes
-//! - `Router`: For distributing storage outputs to multiple destinations
-//! - Integration tests in `factory-core/tests/logistics_tests.rs`
+//! **LIFO**: Uses positional scanning. Items are pushed after the highest occupied slot and
+//! pulled from the highest occupied slot.
 
 use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, StorageId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
-/// Observed storage state at a specific tick, suitable for rendering.
+/// Observed storage state suitable for rendering.
 ///
-/// Storage state is discrete (changes only on push/pull events), so there's no
-/// time-dependent interpolation. This provides a snapshot for UI rendering.
-///
-/// Contains raw slot data — each slot is a [`Stack`] with item type and count.
-/// Derived values like `used_slots`, `total_item_count`, and `fill_ratio` can be
-/// computed from `slots.len()` and `capacity`.
+/// Contains the full slot array (including empty slots) and computed
+/// cursor positions for showing where items will enter and leave.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObservedStorageState {
-    /// Storage ID for correlation with rendering entities.
     pub storage_id: StorageId,
-    /// Maximum slot capacity.
     pub capacity: u32,
-    /// Raw slot contents, in storage order.
-    pub slots: Vec<Stack>,
+    pub mode: StorageMode,
+    pub occupied_count: u32,
+    /// Full slot array indexed by position. Length equals capacity.
+    pub slots: Vec<Option<Stack>>,
+    /// Index of the next slot that would be drained (`None` if empty).
+    pub next_drain: Option<u32>,
+    /// Index of the next slot that would be filled (`None` if full).
+    pub next_fill: Option<u32>,
 }
 
 /// Controls whether items are pulled from the front (FIFO) or back (LIFO) of storage.
@@ -262,38 +43,38 @@ pub enum StorageMode {
     Lifo,
 }
 
-/// A storage container that holds item stacks with configurable stack limits.
-/// Items can be pushed in and pulled out in configurable batch sizes.
-/// Supports both FIFO and LIFO extraction modes.
+/// A storage container with fixed-size indexed slots.
+///
+/// Each slot can hold one `Stack` or be empty. Supports FIFO/LIFO extraction modes,
+/// per-item-type stack limits, and player interaction APIs (move, split).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Storage {
-    /// Maximum number of item slots in the storage.
     capacity: u32,
-    /// Current item slots stored as a deque for efficient front/back access.
-    slots: VecDeque<Stack>,
-    /// Maximum stack size for each item type. Items not in this map use `default_stack_limit`.
+    /// Fixed-size slot array. Length always equals capacity.
+    slots: Vec<Option<Stack>>,
+    /// Cached count of occupied (`Some`) slots for O(1) queries.
+    occupied_count: u32,
+    /// FIFO: scan-start for finding the next empty slot on push.
+    fill_cursor: u32,
+    /// FIFO: scan-start for finding the next occupied slot on pull.
+    drain_cursor: u32,
     item_stack_limits: HashMap<ItemType, u16>,
-    /// Default stack limit for item types not specified in `item_stack_limits`.
     default_stack_limit: u16,
-    /// Whether to pull from front (FIFO) or back (LIFO).
     mode: StorageMode,
-    /// Output stack size limit for extraction operations.
     output_stack_size: u16,
-    /// Set when storage transitions from empty to non-empty (items arrived).
-    /// Consumed by `execute_storage()` to wake downstream belts.
     became_non_empty: bool,
-    /// Set when storage transitions from full to non-full (space opened).
-    /// Consumed by `execute_storage()` to wake upstream belts.
     became_non_full: bool,
 }
 
 impl Storage {
     /// Creates a new empty storage with the given capacity and default stack limit.
-    /// Output stack size defaults to 1 for compatibility with router round-robin distribution.
     pub fn new(capacity: u32, default_stack_limit: u16) -> Self {
         Self {
             capacity,
-            slots: VecDeque::with_capacity(capacity as usize),
+            slots: vec![None; capacity as usize],
+            occupied_count: 0,
+            fill_cursor: 0,
+            drain_cursor: 0,
             item_stack_limits: HashMap::new(),
             default_stack_limit,
             mode: StorageMode::Fifo,
@@ -305,58 +86,57 @@ impl Storage {
         }
     }
 
-    /// Creates a storage with pre-populated slots.
+    /// Creates a storage with pre-populated slots placed at indices 0..n.
     pub fn with_contents(
         capacity: u32,
         default_stack_limit: u16,
         initial_contents: Vec<Stack>,
     ) -> Self {
         let mut storage = Self::new(capacity, default_stack_limit);
-        for stack in initial_contents {
-            if storage.slots.len() < capacity as usize {
-                storage.slots.push_back(stack);
+        for (i, stack) in initial_contents.into_iter().enumerate() {
+            if (i as u32) < capacity {
+                storage.slots[i] = Some(stack);
+                storage.occupied_count += 1;
             }
+        }
+        if capacity > 0 {
+            storage.fill_cursor = storage.occupied_count % capacity;
         }
         storage
     }
 
-    /// Sets the output stack size for extraction operations.
-    /// This controls how many items are bundled into each stack when pulling from storage.
+    // =========================================================================
+    // Configuration
+    // =========================================================================
+
     pub fn set_output_stack_size(&mut self, size: u16) {
         self.output_stack_size = size;
     }
 
-    /// Returns the output stack size.
     pub fn output_stack_size(&self) -> u16 {
         self.output_stack_size
     }
 
-    /// Sets the storage mode (FIFO or LIFO).
     pub fn set_mode(&mut self, mode: StorageMode) {
         self.mode = mode;
     }
 
-    /// Returns the current storage mode.
     pub fn mode(&self) -> StorageMode {
         self.mode
     }
 
-    /// Returns the default stack limit.
     pub fn default_stack_limit(&self) -> u16 {
         self.default_stack_limit
     }
 
-    /// Returns the custom item stack limits.
     pub fn item_stack_limits(&self) -> &HashMap<ItemType, u16> {
         &self.item_stack_limits
     }
 
-    /// Sets a custom stack limit for a specific item type.
     pub fn set_item_stack_limit(&mut self, item_type: ItemType, limit: u16) {
         self.item_stack_limits.insert(item_type, limit);
     }
 
-    /// Returns the stack limit for a given item type.
     pub fn stack_limit_for(&self, item_type: ItemType) -> u16 {
         self.item_stack_limits
             .get(&item_type)
@@ -364,179 +144,408 @@ impl Storage {
             .unwrap_or(self.default_stack_limit)
     }
 
-    /// Returns the number of slots currently occupied.
+    // =========================================================================
+    // Capacity and State
+    // =========================================================================
+
     pub fn used_slots(&self) -> u32 {
-        self.slots.len() as u32
+        self.occupied_count
     }
 
-    /// Returns the number of empty slots available.
     pub fn free_slots(&self) -> u32 {
-        self.capacity - self.used_slots()
+        self.capacity - self.occupied_count
     }
 
-    /// Returns the storage capacity.
     pub fn capacity(&self) -> u32 {
         self.capacity
     }
 
-    /// Returns `true` if the storage has no items.
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.occupied_count == 0
     }
 
-    /// Returns `true` if the storage has no free slots.
     pub fn is_full(&self) -> bool {
-        self.used_slots() >= self.capacity
+        self.occupied_count >= self.capacity
     }
 
-    /// Returns `true` if the storage has a pending state transition
-    /// (empty→non-empty or full→non-full) that needs to wake neighbors.
+    // =========================================================================
+    // Transition Flags
+    // =========================================================================
+
     pub fn has_transition(&self) -> bool {
         self.became_non_empty || self.became_non_full
     }
 
-    /// Returns whether the storage transitioned from empty to non-empty
-    /// since the last clear.
     pub fn became_non_empty(&self) -> bool {
         self.became_non_empty
     }
 
-    /// Returns whether the storage transitioned from full to non-full
-    /// since the last clear.
     pub fn became_non_full(&self) -> bool {
         self.became_non_full
     }
 
-    /// Clears transition flags after they have been consumed by execute_storage().
     pub fn clear_transition_flags(&mut self) {
         self.became_non_empty = false;
         self.became_non_full = false;
     }
 
-    /// Sets the became_non_empty transition flag.
-    ///
-    /// Use this when externally pushing items into storage (outside the belt system)
-    /// to ensure downstream belts wake on the next tick.
     pub fn set_became_non_empty(&mut self) {
         self.became_non_empty = true;
     }
 
-    /// Sets the became_non_full transition flag.
-    ///
-    /// Use this when externally pulling items from storage (outside the belt system)
-    /// to ensure upstream belts wake on the next tick.
     pub fn set_became_non_full(&mut self) {
         self.became_non_full = true;
     }
 
-    /// Returns the total item count across all slots.
+    // =========================================================================
+    // Item Counts
+    // =========================================================================
+
     pub fn total_item_count(&self) -> u32 {
-        self.slots.iter().map(|stack| stack.item_count as u32).sum()
+        self.slots
+            .iter()
+            .flatten()
+            .map(|stack| stack.item_count as u32)
+            .sum()
     }
 
-    /// Returns the count of a specific item type across all slots.
     pub fn item_count(&self, item_type: ItemType) -> u32 {
         self.slots
             .iter()
+            .flatten()
             .filter(|stack| stack.item_type == item_type)
             .map(|stack| stack.item_count as u32)
             .sum()
     }
 
-    /// Returns a reference to the slots.
-    pub fn slots(&self) -> &VecDeque<Stack> {
+    // =========================================================================
+    // Slot and Cursor Access
+    // =========================================================================
+
+    /// Returns the full slot array including empty slots.
+    pub fn slots(&self) -> &[Option<Stack>] {
         &self.slots
     }
 
-    // === Observation API (for rendering) ===
+    pub fn fill_cursor(&self) -> u32 {
+        self.fill_cursor
+    }
 
-    /// Observe storage state for rendering.
-    ///
-    /// Storage state is discrete (changes only on push/pull events), so there's
-    /// no time interpolation. This returns a snapshot suitable for UI rendering.
-    ///
-    /// # Arguments
-    /// * `storage_id` - ID for correlation with rendering entities
-    ///
-    /// # Use Case
-    /// Call this for visible storage containers to render fill indicators.
+    pub fn drain_cursor(&self) -> u32 {
+        self.drain_cursor
+    }
+
+    /// Returns the index where the next pull would drain from, or `None` if empty.
+    pub fn next_drain_index(&self) -> Option<u32> {
+        if self.occupied_count == 0 {
+            return None;
+        }
+        match self.mode {
+            StorageMode::Fifo => self.find_next_occupied_from(self.drain_cursor),
+            StorageMode::Lifo => self.find_highest_occupied(),
+        }
+    }
+
+    /// Returns the index where the next push would fill to, or `None` if full.
+    pub fn next_fill_index(&self) -> Option<u32> {
+        if self.occupied_count >= self.capacity {
+            return None;
+        }
+        match self.mode {
+            StorageMode::Fifo => self.find_next_empty_from(self.fill_cursor),
+            StorageMode::Lifo => {
+                if let Some(top) = self.find_highest_occupied() {
+                    self.find_next_empty_after(top)
+                } else {
+                    Some(0)
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Observation (for rendering)
+    // =========================================================================
+
     pub fn observe(&self, storage_id: StorageId) -> ObservedStorageState {
         ObservedStorageState {
             storage_id,
             capacity: self.capacity,
-            slots: self.slots.iter().cloned().collect(),
+            mode: self.mode,
+            occupied_count: self.occupied_count,
+            slots: self.slots.clone(),
+            next_drain: self.next_drain_index(),
+            next_fill: self.next_fill_index(),
         }
     }
 
+    // =========================================================================
+    // Internal Helpers
+    // =========================================================================
+
+    /// Scan forward from `start` for the next empty slot, wrapping at capacity.
+    fn find_next_empty_from(&self, start: u32) -> Option<u32> {
+        for i in 0..self.capacity {
+            let idx = (start + i) % self.capacity;
+            if self.slots[idx as usize].is_none() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Scan forward from `start` for the next occupied slot, wrapping at capacity.
+    fn find_next_occupied_from(&self, start: u32) -> Option<u32> {
+        for i in 0..self.capacity {
+            let idx = (start + i) % self.capacity;
+            if self.slots[idx as usize].is_some() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Find the highest-index occupied slot (for LIFO).
+    fn find_highest_occupied(&self) -> Option<u32> {
+        (0..self.capacity)
+            .rev()
+            .find(|&idx| self.slots[idx as usize].is_some())
+    }
+
+    /// Find the first empty slot after `start` (not including `start`), wrapping.
+    fn find_next_empty_after(&self, start: u32) -> Option<u32> {
+        for i in 1..self.capacity {
+            let idx = (start + i) % self.capacity;
+            if self.slots[idx as usize].is_none() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Reset cursors to 0 when storage becomes empty.
+    fn maybe_reset_cursors(&mut self) {
+        if self.occupied_count == 0 {
+            self.fill_cursor = 0;
+            self.drain_cursor = 0;
+        }
+    }
+
+    /// Try to merge items into the most recently filled slot on push.
+    fn try_merge_on_push(&mut self, item_type: ItemType, remaining: u16, stack_limit: u16) -> u16 {
+        let merge_idx = match self.mode {
+            StorageMode::Fifo => {
+                if self.occupied_count == 0 {
+                    return remaining;
+                }
+                if self.fill_cursor == 0 {
+                    self.capacity - 1
+                } else {
+                    self.fill_cursor - 1
+                }
+            }
+            StorageMode::Lifo => match self.find_highest_occupied() {
+                Some(idx) => idx,
+                None => return remaining,
+            },
+        };
+
+        if let Some(ref mut slot) = self.slots[merge_idx as usize]
+            && slot.item_type == item_type
+        {
+            let space = stack_limit.saturating_sub(slot.item_count);
+            if space > 0 {
+                let to_add = remaining.min(space);
+                slot.item_count += to_add;
+                return remaining - to_add;
+            }
+        }
+        remaining
+    }
+
+    // =========================================================================
+    // Push
+    // =========================================================================
+
+    /// Pushes items into storage, merging with existing stacks when possible.
+    ///
+    /// Returns the number of items that could not be stored (due to capacity limits).
+    pub fn push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        if item_count == 0 || self.capacity == 0 {
+            return item_count;
+        }
+
+        let stack_limit = self.stack_limit_for(item_type);
+        let mut remaining = item_count;
+
+        // Try to merge with the most recent slot
+        remaining = self.try_merge_on_push(item_type, remaining, stack_limit);
+
+        // Place remaining in empty slots
+        match self.mode {
+            StorageMode::Fifo => {
+                while remaining > 0 && self.occupied_count < self.capacity {
+                    let Some(idx) = self.find_next_empty_from(self.fill_cursor) else {
+                        break;
+                    };
+                    let to_add = remaining.min(stack_limit);
+                    self.slots[idx as usize] = Some(Stack::new(item_type, to_add));
+                    self.occupied_count += 1;
+                    self.fill_cursor = (idx + 1) % self.capacity;
+                    remaining -= to_add;
+                }
+            }
+            StorageMode::Lifo => {
+                let mut top = self.find_highest_occupied();
+                while remaining > 0 && self.occupied_count < self.capacity {
+                    let idx = if let Some(t) = top {
+                        self.find_next_empty_after(t)
+                    } else {
+                        Some(0)
+                    };
+                    let Some(idx) = idx else { break };
+                    let to_add = remaining.min(stack_limit);
+                    self.slots[idx as usize] = Some(Stack::new(item_type, to_add));
+                    self.occupied_count += 1;
+                    top = Some(idx);
+                    remaining -= to_add;
+                }
+            }
+        }
+
+        remaining
+    }
+
+    // =========================================================================
+    // Pull
+    // =========================================================================
+
+    /// Pulls items from storage as stacks suitable for belt transport.
+    ///
+    /// In FIFO mode, items are pulled starting from the drain cursor.
+    /// In LIFO mode, items are pulled from the highest occupied slot.
+    pub fn pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
+        if max_stacks == 0 || stack_size == 0 || self.occupied_count == 0 {
+            return Vec::new();
+        }
+
+        let mut result = Vec::new();
+        let mut stacks_remaining = max_stacks;
+
+        match self.mode {
+            StorageMode::Fifo => {
+                while stacks_remaining > 0 && self.occupied_count > 0 {
+                    let Some(idx) = self.find_next_occupied_from(self.drain_cursor) else {
+                        break;
+                    };
+                    let slot = self.slots[idx as usize].as_mut().unwrap();
+                    let to_take = slot.item_count.min(stack_size);
+                    let item_type = slot.item_type;
+                    slot.item_count -= to_take;
+
+                    result.push(MultiStack {
+                        item_type,
+                        item_count: to_take,
+                        multiplicity: 1,
+                    });
+                    stacks_remaining -= 1;
+
+                    if slot.item_count == 0 {
+                        self.slots[idx as usize] = None;
+                        self.occupied_count -= 1;
+                        self.drain_cursor = (idx + 1) % self.capacity;
+                    } else {
+                        self.drain_cursor = idx;
+                    }
+                }
+            }
+            StorageMode::Lifo => {
+                while stacks_remaining > 0 && self.occupied_count > 0 {
+                    let Some(idx) = self.find_highest_occupied() else {
+                        break;
+                    };
+                    let slot = self.slots[idx as usize].as_mut().unwrap();
+                    let to_take = slot.item_count.min(stack_size);
+                    let item_type = slot.item_type;
+                    slot.item_count -= to_take;
+
+                    result.push(MultiStack {
+                        item_type,
+                        item_count: to_take,
+                        multiplicity: 1,
+                    });
+                    stacks_remaining -= 1;
+
+                    if slot.item_count == 0 {
+                        self.slots[idx as usize] = None;
+                        self.occupied_count -= 1;
+                    }
+                }
+            }
+        }
+
+        self.maybe_reset_cursors();
+        result
+    }
+
+    // =========================================================================
+    // Slot Manipulation
+    // =========================================================================
+
     /// Places a stack at the given slot index.
     ///
-    /// Behavior depends on the index and existing contents:
-    /// - If `index < used_slots()` and **same item type**: merges up to stack limit,
+    /// - If the slot is occupied with the **same item type**: merges up to stack limit,
     ///   returns overflow as `Some(Stack)` or `None` if fully merged.
-    /// - If `index < used_slots()` and **different item type**: swaps, returns displaced stack.
-    /// - If `index >= used_slots()` and not full: appends stack, returns `None`.
-    /// - If full and `index >= used_slots()`: cannot place, returns `Some(stack)`.
-    ///
-    /// Does not set transition flags — callers that need wake propagation
-    /// should use `Segment::storage_set_slot()` instead.
+    /// - If the slot is occupied with a **different item type**: swaps, returns displaced stack.
+    /// - If the slot is empty: places the stack, returns `None`.
+    /// - If `index >= capacity`: cannot place, returns `Some(stack)`.
     pub fn set_slot(&mut self, index: usize, stack: Stack) -> Option<Stack> {
-        let used = self.slots.len();
+        if index >= self.capacity as usize {
+            return Some(stack);
+        }
 
-        if index < used {
-            let existing_type = self.slots[index].item_type;
-            if existing_type == stack.item_type {
-                // Same type: merge up to stack limit
-                let limit = self.stack_limit_for(stack.item_type);
-                let existing = &mut self.slots[index];
-                let space = limit.saturating_sub(existing.item_count);
-                if space >= stack.item_count {
-                    // Fully merged
-                    existing.item_count += stack.item_count;
-                    None
+        match &self.slots[index] {
+            Some(existing) => {
+                if existing.item_type == stack.item_type {
+                    let limit = self.stack_limit_for(stack.item_type);
+                    let existing = self.slots[index].as_mut().unwrap();
+                    let space = limit.saturating_sub(existing.item_count);
+                    if space >= stack.item_count {
+                        existing.item_count += stack.item_count;
+                        None
+                    } else {
+                        existing.item_count = limit;
+                        Some(Stack::new(stack.item_type, stack.item_count - space))
+                    }
                 } else {
-                    // Partial merge: fill to limit, return overflow
-                    existing.item_count = limit;
-                    let overflow = stack.item_count - space;
-                    Some(Stack::new(stack.item_type, overflow))
+                    let displaced = self.slots[index].clone().unwrap();
+                    self.slots[index] = Some(stack);
+                    Some(displaced)
                 }
-            } else {
-                // Different type: swap
-                let displaced = self.slots[index].clone();
-                self.slots[index] = stack;
-                Some(displaced)
             }
-        } else if (used as u32) < self.capacity {
-            // Empty slot, storage has room: append
-            self.slots.push_back(stack);
-            None
-        } else {
-            // Storage full, can't place
-            Some(stack)
+            None => {
+                self.slots[index] = Some(stack);
+                self.occupied_count += 1;
+                None
+            }
         }
     }
 
     /// Removes and returns the stack at the given slot index.
-    ///
-    /// If `index < used_slots()`, removes the slot (subsequent slots shift down)
-    /// and returns the stack. If `index >= used_slots()`, returns `None`.
-    ///
-    /// Does not set transition flags — callers that need wake propagation
-    /// should use `Segment::storage_take_slot()` instead.
+    /// The slot becomes empty. No shifting of subsequent slots.
     pub fn take_slot(&mut self, index: usize) -> Option<Stack> {
-        if index < self.slots.len() {
-            self.slots.remove(index)
-        } else {
-            None
+        if index >= self.capacity as usize {
+            return None;
         }
+        let taken = self.slots[index].take();
+        if taken.is_some() {
+            self.occupied_count -= 1;
+            self.maybe_reset_cursors();
+        }
+        taken
     }
 
     /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
-    ///
-    /// Each stack is pushed individually using the existing merge logic (merges with
-    /// the back slot when possible, creates new slots respecting stack limits).
-    ///
-    /// Does not set transition flags — callers that need wake propagation
-    /// should use `Segment::storage_push_stacks()` instead.
     pub fn push_stacks(&mut self, stacks: &[Stack]) -> Vec<Stack> {
         let mut overflow = Vec::new();
         for stack in stacks {
@@ -548,111 +557,124 @@ impl Storage {
         overflow
     }
 
-    /// Pushes items into storage, merging with existing stacks when possible.
+    // =========================================================================
+    // Player Interaction APIs
+    // =========================================================================
+
+    /// Moves the stack at `from_index` to `to_index`.
     ///
-    /// Items are added to the back of the storage. If there's an existing stack
-    /// of the same type at the back that isn't full, items are added there first.
-    /// Otherwise, new slots are created as needed.
+    /// - Empty target: moves the stack, clears source
+    /// - Same item type: merges up to stack limit, overflow stays at source
+    /// - Different item type: swaps the two stacks
     ///
-    /// Returns the number of items that could not be stored (due to capacity limits).
-    pub fn push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
-        if item_count == 0 {
-            return 0;
+    /// Returns what remains at `from_index` after the operation:
+    /// - `None` if source is now empty (moved or fully merged)
+    /// - `Some(stack)` if source still has items (overflow or swapped stack)
+    ///
+    /// No-op (returns `None`) if source is empty or indices are equal/out of bounds.
+    pub fn move_stack(&mut self, from_index: usize, to_index: usize) -> Option<Stack> {
+        if from_index >= self.capacity as usize
+            || to_index >= self.capacity as usize
+            || from_index == to_index
+        {
+            return None;
         }
 
-        let stack_limit = self.stack_limit_for(item_type);
-        let mut remaining = item_count;
+        let from_stack = self.slots[from_index].take()?;
 
-        // Try to add to the back slot if it's the same type and not full
-        if let Some(back) = self.slots.back_mut()
-            && back.item_type == item_type
-        {
-            let space = stack_limit.saturating_sub(back.item_count);
-            if space > 0 {
-                let to_add = remaining.min(space);
-                back.item_count += to_add;
-                remaining -= to_add;
+        match &self.slots[to_index] {
+            None => {
+                // Move to empty slot (occupied_count unchanged)
+                self.slots[to_index] = Some(from_stack);
+                None
+            }
+            Some(existing) if existing.item_type == from_stack.item_type => {
+                let limit = self.stack_limit_for(from_stack.item_type);
+                let to_slot = self.slots[to_index].as_mut().unwrap();
+                let space = limit.saturating_sub(to_slot.item_count);
+                if space >= from_stack.item_count {
+                    // Full merge: source cleared
+                    to_slot.item_count += from_stack.item_count;
+                    self.occupied_count -= 1;
+                    self.maybe_reset_cursors();
+                    None
+                } else {
+                    // Partial merge: overflow stays at source
+                    to_slot.item_count = limit;
+                    let overflow = Stack::new(from_stack.item_type, from_stack.item_count - space);
+                    self.slots[from_index] = Some(overflow.clone());
+                    Some(overflow)
+                }
+            }
+            _ => {
+                // Swap different types (occupied_count unchanged)
+                let displaced = self.slots[to_index].take().unwrap();
+                self.slots[to_index] = Some(from_stack);
+                self.slots[from_index] = Some(displaced.clone());
+                Some(displaced)
             }
         }
-
-        // Create new slots for remaining items
-        while remaining > 0 && (self.slots.len() as u32) < self.capacity {
-            let to_add = remaining.min(stack_limit);
-            self.slots.push_back(Stack {
-                item_type,
-                item_count: to_add,
-            });
-            remaining -= to_add;
-        }
-
-        remaining
     }
 
-    /// Pulls items from storage as stacks suitable for belt transport.
+    /// Splits `count` items from the stack at `from_index` into `to_index`.
     ///
-    /// Extracts up to `max_stacks` stacks, each with up to `stack_size` items.
-    /// Each stack contains only one item type. If a slot's quantity doesn't
-    /// fill a complete stack, a partial stack is emitted before moving to
-    /// the next slot (which may contain a different item type).
+    /// - Empty target: places the split items there
+    /// - Same-type target: merges up to stack limit
+    /// - Different-type target: rejects (no modification)
     ///
-    /// In FIFO mode, items are pulled from the front. In LIFO mode, from the back.
+    /// Returns `None` on success (no overflow) or if the operation was rejected/invalid.
+    /// Returns `Some(overflow)` if a same-type merge overflowed.
     ///
-    /// Returns a vector of stacks ready for belt insertion.
-    pub fn pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
-        if max_stacks == 0 || stack_size == 0 || self.slots.is_empty() {
-            return Vec::new();
+    /// No-op if: source empty, `count` is 0, `count >= source.item_count`,
+    /// indices out of bounds/equal, or target has a different item type.
+    pub fn split_stack(&mut self, from_index: usize, count: u16, to_index: usize) -> Option<Stack> {
+        if from_index >= self.capacity as usize
+            || to_index >= self.capacity as usize
+            || from_index == to_index
+            || count == 0
+        {
+            return None;
         }
 
-        let mut result = Vec::new();
-        let mut stacks_remaining = max_stacks;
+        let from_stack = match &self.slots[from_index] {
+            Some(s) => s.clone(),
+            None => return None,
+        };
 
-        while stacks_remaining > 0 && !self.slots.is_empty() {
-            // Get the slot we're pulling from based on mode
-            let slot = match self.mode {
-                StorageMode::Fifo => self.slots.front_mut(),
-                StorageMode::Lifo => self.slots.back_mut(),
-            };
-
-            let slot = match slot {
-                Some(s) => s,
-                None => break,
-            };
-
-            let item_type = slot.item_type;
-            let available = slot.item_count;
-
-            if available == 0 {
-                // Remove empty slot
-                match self.mode {
-                    StorageMode::Fifo => self.slots.pop_front(),
-                    StorageMode::Lifo => self.slots.pop_back(),
-                };
-                continue;
-            }
-
-            // Calculate how many items to take for this stack
-            let to_take = available.min(stack_size);
-            slot.item_count -= to_take;
-
-            result.push(MultiStack {
-                item_type,
-                item_count: to_take,
-                multiplicity: 1,
-            });
-            stacks_remaining -= 1;
-
-            // Remove the slot if it's now empty
-            if slot.item_count == 0 {
-                match self.mode {
-                    StorageMode::Fifo => self.slots.pop_front(),
-                    StorageMode::Lifo => self.slots.pop_back(),
-                };
-            }
+        if count >= from_stack.item_count {
+            return None;
         }
 
-        result
+        let item_type = from_stack.item_type;
+
+        match &self.slots[to_index] {
+            None => {
+                self.slots[to_index] = Some(Stack::new(item_type, count));
+                self.slots[from_index].as_mut().unwrap().item_count -= count;
+                self.occupied_count += 1;
+                None
+            }
+            Some(existing) if existing.item_type == item_type => {
+                let limit = self.stack_limit_for(item_type);
+                let to_slot = self.slots[to_index].as_mut().unwrap();
+                let space = limit.saturating_sub(to_slot.item_count);
+                let placed = count.min(space);
+                to_slot.item_count += placed;
+                self.slots[from_index].as_mut().unwrap().item_count -= placed;
+                if placed < count {
+                    Some(Stack::new(item_type, count - placed))
+                } else {
+                    None
+                }
+            }
+            _ => None, // Different type: reject silently
+        }
     }
 }
+
+// =========================================================================
+// Belt Integration
+// =========================================================================
 
 impl Buffer for Storage {
     fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
@@ -672,12 +694,26 @@ impl BeltSink for Storage {
 
         let mut capacity = self.free_slots();
 
-        // If the tail slot matches the item type and has room, we can squeeze one extra stack in.
-        if let Some(back) = self.slots.back()
-            && back.item_type == stack.item_type
+        // Check merge candidate (the slot we'd merge with on push)
+        let merge_idx = match self.mode {
+            StorageMode::Fifo => {
+                if self.occupied_count == 0 || self.capacity == 0 {
+                    None
+                } else if self.fill_cursor == 0 {
+                    Some((self.capacity - 1) as usize)
+                } else {
+                    Some((self.fill_cursor - 1) as usize)
+                }
+            }
+            StorageMode::Lifo => self.find_highest_occupied().map(|i| i as usize),
+        };
+
+        if let Some(idx) = merge_idx
+            && let Some(existing) = &self.slots[idx]
+            && existing.item_type == stack.item_type
         {
             let limit = self.stack_limit_for(stack.item_type);
-            if back.item_count < limit {
+            if existing.item_count < limit {
                 capacity = capacity.saturating_add(1);
             }
         }
@@ -717,8 +753,6 @@ impl BeltSource for Storage {
     fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
         let was_full = self.is_full();
 
-        // Use the configured output_stack_size to control how items are batched.
-        // Default of 1 allows routers to distribute items evenly across outputs.
         let result = self.pull(max_stacks, self.output_stack_size);
 
         if was_full && !self.is_full() {
@@ -733,9 +767,13 @@ impl BeltSource for Storage {
 mod tests {
     use super::*;
 
-    fn sample_stack(item_type: u16, count: u16) -> Stack {
+    fn s(item_type: u16, count: u16) -> Stack {
         Stack::new(item_type, count)
     }
+
+    // =========================================================================
+    // Constructor Tests
+    // =========================================================================
 
     #[test]
     fn new_storage_is_empty() {
@@ -745,18 +783,28 @@ mod tests {
         assert_eq!(storage.used_slots(), 0);
         assert_eq!(storage.free_slots(), 10);
         assert_eq!(storage.mode(), StorageMode::Fifo);
+        assert_eq!(storage.slots().len(), 10);
+        assert!(storage.slots().iter().all(|s| s.is_none()));
     }
 
     #[test]
     fn with_contents_initializes_slots() {
-        let storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 10), sample_stack(2, 20)]);
+        let storage = Storage::with_contents(10, 64, vec![s(1, 10), s(2, 20)]);
         assert!(!storage.is_empty());
         assert_eq!(storage.used_slots(), 2);
         assert_eq!(storage.item_count(1), 10);
         assert_eq!(storage.item_count(2), 20);
         assert_eq!(storage.total_item_count(), 30);
+        assert_eq!(storage.slots()[0], Some(s(1, 10)));
+        assert_eq!(storage.slots()[1], Some(s(2, 20)));
+        assert_eq!(storage.slots()[2], None);
+        assert_eq!(storage.fill_cursor(), 2);
+        assert_eq!(storage.drain_cursor(), 0);
     }
+
+    // =========================================================================
+    // Push Tests
+    // =========================================================================
 
     #[test]
     fn push_adds_items_to_storage() {
@@ -765,19 +813,21 @@ mod tests {
         assert_eq!(leftover, 0);
         assert_eq!(storage.used_slots(), 1);
         assert_eq!(storage.item_count(1), 32);
+        assert_eq!(storage.slots()[0], Some(s(1, 32)));
     }
 
     #[test]
-    fn push_merges_with_existing_back_stack() {
+    fn push_merges_with_previous_slot() {
         let mut storage = Storage::new(5, 64);
         storage.push(1, 32);
         storage.push(1, 16);
         assert_eq!(storage.used_slots(), 1);
         assert_eq!(storage.item_count(1), 48);
+        assert_eq!(storage.slots()[0], Some(s(1, 48)));
     }
 
     #[test]
-    fn push_creates_new_slot_when_back_full() {
+    fn push_creates_new_slot_when_previous_full() {
         let mut storage = Storage::new(5, 64);
         storage.push(1, 64);
         storage.push(1, 10);
@@ -810,51 +860,58 @@ mod tests {
         let mut storage = Storage::new(5, 10);
         let leftover = storage.push(1, 25);
         assert_eq!(leftover, 0);
-        // Should create 3 slots: 10 + 10 + 5
         assert_eq!(storage.used_slots(), 3);
         assert_eq!(storage.item_count(1), 25);
     }
 
     #[test]
-    fn pull_fifo_extracts_from_front() {
-        let mut storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 20), sample_stack(2, 30)]);
+    fn push_advances_fill_cursor() {
+        let mut storage = Storage::new(5, 64);
+        assert_eq!(storage.fill_cursor(), 0);
+        storage.push(1, 10);
+        assert_eq!(storage.fill_cursor(), 1);
+        storage.push(2, 20);
+        assert_eq!(storage.fill_cursor(), 2);
+    }
+
+    #[test]
+    fn custom_stack_limits_affect_push() {
+        let mut storage = Storage::new(5, 64);
+        storage.set_item_stack_limit(1, 10);
+        storage.push(1, 25);
+        assert_eq!(storage.used_slots(), 3);
+        assert_eq!(storage.item_count(1), 25);
+    }
+
+    // =========================================================================
+    // Pull Tests (FIFO)
+    // =========================================================================
+
+    #[test]
+    fn pull_fifo_extracts_from_drain_cursor() {
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
 
         let stacks = storage.pull(1, 10);
         assert_eq!(stacks.len(), 1);
         assert_eq!(stacks[0].item_type, 1);
         assert_eq!(stacks[0].item_count, 10);
-
-        // Front slot should still have 10 items
         assert_eq!(storage.item_count(1), 10);
         assert_eq!(storage.item_count(2), 30);
     }
 
     #[test]
-    fn pull_lifo_extracts_from_back() {
-        let mut storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 20), sample_stack(2, 30)]);
-        storage.set_mode(StorageMode::Lifo);
+    fn pull_fifo_advances_drain_cursor() {
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 10), s(2, 30)]);
 
-        let stacks = storage.pull(1, 10);
-        assert_eq!(stacks.len(), 1);
-        assert_eq!(stacks[0].item_type, 2);
-        assert_eq!(stacks[0].item_count, 10);
-
-        // Back slot should still have 20 items
-        assert_eq!(storage.item_count(1), 20);
-        assert_eq!(storage.item_count(2), 20);
+        storage.pull(1, 10); // Takes all of slot 0
+        assert_eq!(storage.drain_cursor(), 1);
+        assert_eq!(storage.slots()[0], None);
     }
 
     #[test]
-    fn pull_emits_partial_stack_at_slot_boundary() {
-        let mut storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 15), sample_stack(2, 30)]);
+    fn pull_fifo_emits_partial_stack_at_slot_boundary() {
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 15), s(2, 30)]);
 
-        // Request 3 stacks of size 10:
-        // - Stack 1: 10 items of type 1
-        // - Stack 2: 5 items of type 1 (partial, depletes slot)
-        // - Stack 3: 10 items of type 2 (continues to next slot)
         let stacks = storage.pull(3, 10);
         assert_eq!(stacks.len(), 3);
         assert_eq!(stacks[0].item_type, 1);
@@ -863,15 +920,13 @@ mod tests {
         assert_eq!(stacks[1].item_count, 5);
         assert_eq!(stacks[2].item_type, 2);
         assert_eq!(stacks[2].item_count, 10);
-
         assert_eq!(storage.item_count(1), 0);
         assert_eq!(storage.item_count(2), 20);
     }
 
     #[test]
     fn pull_respects_max_stacks() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 100)]);
-
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 100)]);
         let stacks = storage.pull(2, 10);
         assert_eq!(stacks.len(), 2);
         assert_eq!(storage.item_count(1), 80);
@@ -879,25 +934,15 @@ mod tests {
 
     #[test]
     fn pull_across_different_item_types() {
-        let mut storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 8), sample_stack(2, 20)]);
-
-        // Pull 3 stacks of size 10
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 8), s(2, 20)]);
         let stacks = storage.pull(3, 10);
         assert_eq!(stacks.len(), 3);
-
-        // First stack: 8 items of type 1 (partial, slot depleted)
         assert_eq!(stacks[0].item_type, 1);
         assert_eq!(stacks[0].item_count, 8);
-
-        // Second stack: 10 items of type 2
         assert_eq!(stacks[1].item_type, 2);
         assert_eq!(stacks[1].item_count, 10);
-
-        // Third stack: 10 items of type 2
         assert_eq!(stacks[2].item_type, 2);
         assert_eq!(stacks[2].item_count, 10);
-
         assert!(storage.is_empty());
     }
 
@@ -910,8 +955,7 @@ mod tests {
 
     #[test]
     fn pull_clears_empty_slots() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 10)]);
-
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 10)]);
         let stacks = storage.pull(1, 10);
         assert_eq!(stacks.len(), 1);
         assert!(storage.is_empty());
@@ -919,22 +963,8 @@ mod tests {
     }
 
     #[test]
-    fn custom_stack_limits_affect_push() {
-        let mut storage = Storage::new(5, 64);
-        storage.set_item_stack_limit(1, 10);
-
-        storage.push(1, 25);
-        // Should create 3 slots: 10 + 10 + 5
-        assert_eq!(storage.used_slots(), 3);
-        assert_eq!(storage.item_count(1), 25);
-    }
-
-    #[test]
     fn pull_with_small_stack_size() {
-        // Simulates belt stack size smaller than storage stack size
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 50)]);
-
-        // Pull stacks of size 5 (smaller than storage)
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 50)]);
         let stacks = storage.pull(4, 5);
         assert_eq!(stacks.len(), 4);
         for stack in &stacks {
@@ -944,73 +974,184 @@ mod tests {
         assert_eq!(storage.item_count(1), 30);
     }
 
+    #[test]
+    fn pull_resets_cursors_when_empty() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10)]);
+        storage.pull(1, 10);
+        assert_eq!(storage.drain_cursor(), 0);
+        assert_eq!(storage.fill_cursor(), 0);
+    }
+
+    // =========================================================================
+    // Pull Tests (LIFO)
+    // =========================================================================
+
+    #[test]
+    fn pull_lifo_extracts_from_highest() {
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
+        storage.set_mode(StorageMode::Lifo);
+
+        let stacks = storage.pull(1, 10);
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].item_type, 2);
+        assert_eq!(stacks[0].item_count, 10);
+        assert_eq!(storage.item_count(1), 20);
+        assert_eq!(storage.item_count(2), 20);
+    }
+
+    #[test]
+    fn pull_lifo_skips_gaps() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20), s(3, 30)]);
+        storage.set_mode(StorageMode::Lifo);
+        // Create a gap by taking slot 1
+        storage.take_slot(1);
+        // Storage: [Some(1,10), None, Some(3,30), None, None]
+
+        let stacks = storage.pull(1, 30);
+        assert_eq!(stacks[0].item_type, 3); // Highest occupied is index 2
+        assert_eq!(stacks[0].item_count, 30);
+    }
+
+    // =========================================================================
+    // FIFO Cursor Wrap-Around Tests
+    // =========================================================================
+
+    #[test]
+    fn fifo_cursors_wrap_around() {
+        let mut storage = Storage::new(3, 64);
+        // Fill all slots
+        storage.push(1, 10); // slot 0
+        storage.push(2, 10); // slot 1
+        storage.push(3, 10); // slot 2
+        assert_eq!(storage.fill_cursor(), 0); // Wrapped
+
+        // Drain slot 0
+        storage.pull(1, 10);
+        assert_eq!(storage.drain_cursor(), 1);
+
+        // Push new item: should go to slot 0 (fill_cursor wraps)
+        storage.push(4, 10);
+        assert_eq!(storage.slots()[0], Some(s(4, 10)));
+    }
+
+    #[test]
+    fn fifo_drain_wraps_and_finds_items() {
+        let mut storage = Storage::new(4, 64);
+        // Place items at slots 2 and 3
+        storage.slots[2] = Some(s(1, 10));
+        storage.slots[3] = Some(s(2, 20));
+        storage.occupied_count = 2;
+        storage.drain_cursor = 2;
+
+        let stacks = storage.pull(2, 64);
+        assert_eq!(stacks.len(), 2);
+        assert_eq!(stacks[0].item_type, 1);
+        assert_eq!(stacks[1].item_type, 2);
+    }
+
+    #[test]
+    fn fifo_reset_on_empty() {
+        let mut storage = Storage::new(5, 64);
+        storage.push(1, 10);
+        storage.push(2, 10);
+        // fill_cursor is now 2, drain_cursor is 0
+        storage.pull(2, 10); // Drain both
+        assert_eq!(storage.fill_cursor(), 0);
+        assert_eq!(storage.drain_cursor(), 0);
+    }
+
+    #[test]
+    fn fifo_drain_skips_gaps() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20), s(3, 30)]);
+        // Create gap at slot 1
+        storage.take_slot(1);
+        // [Some(1,10), None, Some(3,30), None, None], drain_cursor=0
+
+        let stacks = storage.pull(2, 64);
+        assert_eq!(stacks.len(), 2);
+        assert_eq!(stacks[0].item_type, 1); // slot 0
+        assert_eq!(stacks[1].item_type, 3); // slot 2 (skipped gap at 1)
+    }
+
+    // =========================================================================
+    // LIFO Push Tests
+    // =========================================================================
+
+    #[test]
+    fn lifo_push_places_after_top() {
+        let mut storage = Storage::new(5, 64);
+        storage.set_mode(StorageMode::Lifo);
+        storage.push(1, 10); // Should go to slot 0
+        assert_eq!(storage.slots()[0], Some(s(1, 10)));
+
+        storage.push(2, 20); // Should go to slot 1
+        assert_eq!(storage.slots()[1], Some(s(2, 20)));
+    }
+
+    #[test]
+    fn lifo_push_merges_with_top() {
+        let mut storage = Storage::new(5, 64);
+        storage.set_mode(StorageMode::Lifo);
+        storage.push(1, 10);
+        storage.push(1, 20);
+        assert_eq!(storage.used_slots(), 1);
+        assert_eq!(storage.slots()[0], Some(s(1, 30)));
+    }
+
     // =========================================================================
     // set_slot Tests
     // =========================================================================
 
     #[test]
     fn set_slot_swap_different_type() {
-        let mut storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 20), sample_stack(2, 30)]);
-
-        // Swap slot 0 (type 1, count 20) with type 3
-        let displaced = storage.set_slot(0, sample_stack(3, 10));
-        assert_eq!(displaced, Some(sample_stack(1, 20)));
-        assert_eq!(storage.slots()[0], sample_stack(3, 10));
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
+        let displaced = storage.set_slot(0, s(3, 10));
+        assert_eq!(displaced, Some(s(1, 20)));
+        assert_eq!(storage.slots()[0], Some(s(3, 10)));
         assert_eq!(storage.used_slots(), 2);
     }
 
     #[test]
     fn set_slot_merge_same_type_fully() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 20)]);
-
-        // Merge 30 items of type 1 into slot with 20 (limit 64, so 50 total fits)
-        let overflow = storage.set_slot(0, sample_stack(1, 30));
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
+        let overflow = storage.set_slot(0, s(1, 30));
         assert_eq!(overflow, None);
-        assert_eq!(storage.slots()[0], sample_stack(1, 50));
+        assert_eq!(storage.slots()[0], Some(s(1, 50)));
     }
 
     #[test]
     fn set_slot_merge_same_type_with_overflow() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 40)]);
-
-        // Merge 30 items of type 1 into slot with 40 (limit 64, overflow 6)
-        let overflow = storage.set_slot(0, sample_stack(1, 30));
-        assert_eq!(overflow, Some(sample_stack(1, 6)));
-        assert_eq!(storage.slots()[0], sample_stack(1, 64));
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 40)]);
+        let overflow = storage.set_slot(0, s(1, 30));
+        assert_eq!(overflow, Some(s(1, 6)));
+        assert_eq!(storage.slots()[0], Some(s(1, 64)));
     }
 
     #[test]
     fn set_slot_merge_respects_custom_stack_limit() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 8)]);
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 8)]);
         storage.set_item_stack_limit(1, 10);
-
-        // Merge 5 items, limit is 10, so 8+5=13, overflow 3
-        let overflow = storage.set_slot(0, sample_stack(1, 5));
-        assert_eq!(overflow, Some(sample_stack(1, 3)));
-        assert_eq!(storage.slots()[0], sample_stack(1, 10));
+        let overflow = storage.set_slot(0, s(1, 5));
+        assert_eq!(overflow, Some(s(1, 3)));
+        assert_eq!(storage.slots()[0], Some(s(1, 10)));
     }
 
     #[test]
-    fn set_slot_append_to_empty_position() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 20)]);
-
-        // Place at empty position (index >= used_slots)
-        let result = storage.set_slot(5, sample_stack(2, 15));
+    fn set_slot_places_at_exact_empty_index() {
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
+        let result = storage.set_slot(5, s(2, 15));
         assert_eq!(result, None);
         assert_eq!(storage.used_slots(), 2);
-        assert_eq!(storage.slots()[1], sample_stack(2, 15)); // appended at end
+        assert_eq!(storage.slots()[5], Some(s(2, 15))); // At exact index
+        assert_eq!(storage.slots()[1], None); // Gaps preserved
     }
 
     #[test]
-    fn set_slot_full_storage_rejects() {
-        let mut storage =
-            Storage::with_contents(2, 64, vec![sample_stack(1, 10), sample_stack(2, 20)]);
-
-        // Storage is full, try to place at empty position
-        let result = storage.set_slot(5, sample_stack(3, 5));
-        assert_eq!(result, Some(sample_stack(3, 5)));
-        assert_eq!(storage.used_slots(), 2);
+    fn set_slot_out_of_bounds_rejects() {
+        let mut storage = Storage::new(2, 64);
+        let result = storage.set_slot(5, s(3, 5));
+        assert_eq!(result, Some(s(3, 5)));
+        assert_eq!(storage.used_slots(), 0);
     }
 
     // =========================================================================
@@ -1018,20 +1159,18 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn take_slot_removes_and_returns() {
-        let mut storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 20), sample_stack(2, 30)]);
-
+    fn take_slot_removes_without_shifting() {
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
         let taken = storage.take_slot(0);
-        assert_eq!(taken, Some(sample_stack(1, 20)));
+        assert_eq!(taken, Some(s(1, 20)));
         assert_eq!(storage.used_slots(), 1);
-        assert_eq!(storage.slots()[0], sample_stack(2, 30)); // shifted down
+        assert_eq!(storage.slots()[0], None); // Now empty (no shift)
+        assert_eq!(storage.slots()[1], Some(s(2, 30))); // Stays at index 1
     }
 
     #[test]
     fn take_slot_empty_index_returns_none() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 20)]);
-
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
         let taken = storage.take_slot(5);
         assert_eq!(taken, None);
         assert_eq!(storage.used_slots(), 1);
@@ -1039,10 +1178,9 @@ mod tests {
 
     #[test]
     fn take_slot_last_item_empties_storage() {
-        let mut storage = Storage::with_contents(10, 64, vec![sample_stack(1, 20)]);
-
+        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
         let taken = storage.take_slot(0);
-        assert_eq!(taken, Some(sample_stack(1, 20)));
+        assert_eq!(taken, Some(s(1, 20)));
         assert!(storage.is_empty());
     }
 
@@ -1053,8 +1191,7 @@ mod tests {
     #[test]
     fn push_stacks_all_fit() {
         let mut storage = Storage::new(10, 64);
-
-        let overflow = storage.push_stacks(&[sample_stack(1, 20), sample_stack(2, 30)]);
+        let overflow = storage.push_stacks(&[s(1, 20), s(2, 30)]);
         assert!(overflow.is_empty());
         assert_eq!(storage.item_count(1), 20);
         assert_eq!(storage.item_count(2), 30);
@@ -1063,26 +1200,185 @@ mod tests {
     #[test]
     fn push_stacks_partial_overflow() {
         let mut storage = Storage::new(2, 64);
-
-        let overflow = storage.push_stacks(&[
-            sample_stack(1, 20),
-            sample_stack(2, 30),
-            sample_stack(3, 10),
-        ]);
+        let overflow = storage.push_stacks(&[s(1, 20), s(2, 30), s(3, 10)]);
         assert_eq!(overflow.len(), 1);
-        assert_eq!(overflow[0], sample_stack(3, 10));
+        assert_eq!(overflow[0], s(3, 10));
         assert_eq!(storage.used_slots(), 2);
     }
 
     #[test]
     fn push_stacks_respects_stack_limits() {
         let mut storage = Storage::new(10, 10);
-
-        // Push 25 items with stack limit 10 → creates 3 slots: 10+10+5
-        let overflow = storage.push_stacks(&[sample_stack(1, 25)]);
+        let overflow = storage.push_stacks(&[s(1, 25)]);
         assert!(overflow.is_empty());
         assert_eq!(storage.used_slots(), 3);
         assert_eq!(storage.item_count(1), 25);
+    }
+
+    // =========================================================================
+    // move_stack Tests
+    // =========================================================================
+
+    #[test]
+    fn move_stack_to_empty_slot() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let result = storage.move_stack(0, 3);
+        assert_eq!(result, None);
+        assert_eq!(storage.slots()[0], None);
+        assert_eq!(storage.slots()[3], Some(s(1, 20)));
+        assert_eq!(storage.used_slots(), 1);
+    }
+
+    #[test]
+    fn move_stack_merge_same_type() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(1, 30)]);
+        let result = storage.move_stack(0, 1);
+        assert_eq!(result, None); // Full merge
+        assert_eq!(storage.slots()[0], None);
+        assert_eq!(storage.slots()[1], Some(s(1, 50)));
+        assert_eq!(storage.used_slots(), 1);
+    }
+
+    #[test]
+    fn move_stack_merge_with_overflow() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 40), s(1, 40)]);
+        let result = storage.move_stack(0, 1);
+        assert_eq!(result, Some(s(1, 16))); // 40+40=80, limit 64, overflow 16
+        assert_eq!(storage.slots()[0], Some(s(1, 16)));
+        assert_eq!(storage.slots()[1], Some(s(1, 64)));
+        assert_eq!(storage.used_slots(), 2);
+    }
+
+    #[test]
+    fn move_stack_swap_different_type() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(2, 30)]);
+        let result = storage.move_stack(0, 1);
+        assert_eq!(result, Some(s(2, 30)));
+        assert_eq!(storage.slots()[0], Some(s(2, 30)));
+        assert_eq!(storage.slots()[1], Some(s(1, 20)));
+    }
+
+    #[test]
+    fn move_stack_from_empty_is_noop() {
+        let mut storage = Storage::new(5, 64);
+        let result = storage.move_stack(0, 1);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn move_stack_same_index_is_noop() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let result = storage.move_stack(0, 0);
+        assert_eq!(result, None);
+        assert_eq!(storage.slots()[0], Some(s(1, 20)));
+    }
+
+    // =========================================================================
+    // split_stack Tests
+    // =========================================================================
+
+    #[test]
+    fn split_stack_to_empty_slot() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let result = storage.split_stack(0, 8, 2);
+        assert_eq!(result, None);
+        assert_eq!(storage.slots()[0], Some(s(1, 12)));
+        assert_eq!(storage.slots()[2], Some(s(1, 8)));
+        assert_eq!(storage.used_slots(), 2);
+    }
+
+    #[test]
+    fn split_stack_merge_same_type() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(1, 10)]);
+        let result = storage.split_stack(0, 5, 1);
+        assert_eq!(result, None);
+        assert_eq!(storage.slots()[0], Some(s(1, 15)));
+        assert_eq!(storage.slots()[1], Some(s(1, 15)));
+    }
+
+    #[test]
+    fn split_stack_merge_overflow() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(1, 60)]);
+        let result = storage.split_stack(0, 10, 1);
+        // Target has 60, limit 64, space=4. Can only place 4, overflow 6.
+        assert_eq!(result, Some(s(1, 6)));
+        assert_eq!(storage.slots()[0], Some(s(1, 16))); // 20 - 4 = 16
+        assert_eq!(storage.slots()[1], Some(s(1, 64)));
+    }
+
+    #[test]
+    fn split_stack_different_type_rejected() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(2, 30)]);
+        let result = storage.split_stack(0, 5, 1);
+        assert_eq!(result, None); // Rejected silently
+        // Nothing changed
+        assert_eq!(storage.slots()[0], Some(s(1, 20)));
+        assert_eq!(storage.slots()[1], Some(s(2, 30)));
+    }
+
+    #[test]
+    fn split_stack_invalid_count_rejected() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        // Can't split 0
+        assert_eq!(storage.split_stack(0, 0, 2), None);
+        // Can't split entire stack
+        assert_eq!(storage.split_stack(0, 20, 2), None);
+        // Can't split more than stack
+        assert_eq!(storage.split_stack(0, 25, 2), None);
+        assert_eq!(storage.slots()[0], Some(s(1, 20))); // Unchanged
+    }
+
+    #[test]
+    fn split_stack_from_empty_is_noop() {
+        let mut storage = Storage::new(5, 64);
+        let result = storage.split_stack(0, 5, 1);
+        assert_eq!(result, None);
+    }
+
+    // =========================================================================
+    // next_drain/next_fill Tests
+    // =========================================================================
+
+    #[test]
+    fn next_drain_fifo_follows_cursor() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20)]);
+        assert_eq!(storage.next_drain_index(), Some(0));
+        storage.pull(1, 10); // Drain slot 0
+        assert_eq!(storage.next_drain_index(), Some(1));
+    }
+
+    #[test]
+    fn next_drain_lifo_finds_highest() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20)]);
+        storage.set_mode(StorageMode::Lifo);
+        assert_eq!(storage.next_drain_index(), Some(1));
+    }
+
+    #[test]
+    fn next_fill_fifo_follows_cursor() {
+        let mut storage = Storage::new(5, 64);
+        assert_eq!(storage.next_fill_index(), Some(0));
+        storage.push(1, 10);
+        assert_eq!(storage.next_fill_index(), Some(1));
+    }
+
+    #[test]
+    fn next_fill_lifo_after_top() {
+        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20)]);
+        storage.set_mode(StorageMode::Lifo);
+        assert_eq!(storage.next_fill_index(), Some(2));
+    }
+
+    #[test]
+    fn next_drain_empty_is_none() {
+        let storage = Storage::new(5, 64);
+        assert_eq!(storage.next_drain_index(), None);
+    }
+
+    #[test]
+    fn next_fill_full_is_none() {
+        let storage = Storage::with_contents(2, 64, vec![s(1, 10), s(2, 20)]);
+        assert_eq!(storage.next_fill_index(), None);
     }
 
     // =========================================================================
@@ -1090,23 +1386,28 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn observe_returns_raw_slots() {
-        let storage =
-            Storage::with_contents(10, 64, vec![sample_stack(1, 20), sample_stack(2, 30)]);
-
+    fn observe_returns_full_slot_array() {
+        let storage = Storage::with_contents(5, 64, vec![s(1, 20), s(2, 30)]);
         let state = storage.observe(StorageId::new(0, 0));
-        assert_eq!(state.capacity, 10);
-        assert_eq!(state.slots.len(), 2);
-        assert_eq!(state.slots[0], sample_stack(1, 20));
-        assert_eq!(state.slots[1], sample_stack(2, 30));
+        assert_eq!(state.capacity, 5);
+        assert_eq!(state.slots.len(), 5);
+        assert_eq!(state.slots[0], Some(s(1, 20)));
+        assert_eq!(state.slots[1], Some(s(2, 30)));
+        assert_eq!(state.slots[2], None);
+        assert_eq!(state.occupied_count, 2);
+        assert_eq!(state.mode, StorageMode::Fifo);
+        assert_eq!(state.next_drain, Some(0));
+        assert_eq!(state.next_fill, Some(2));
     }
 
     #[test]
     fn observe_empty_storage() {
         let storage = Storage::new(5, 64);
-
         let state = storage.observe(StorageId::new(0, 0));
         assert_eq!(state.capacity, 5);
-        assert!(state.slots.is_empty());
+        assert_eq!(state.occupied_count, 0);
+        assert!(state.slots.iter().all(|s| s.is_none()));
+        assert_eq!(state.next_drain, None);
+        assert_eq!(state.next_fill, Some(0));
     }
 }

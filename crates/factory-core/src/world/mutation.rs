@@ -1868,7 +1868,7 @@ impl<'a> SegmentMutation<'a> {
 
                     // Collect items from storage before removal
                     if let Some(storage) = segment.storages().get(id.idx()) {
-                        let items: Vec<Stack> = storage.slots().iter().cloned().collect();
+                        let items: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
                         if !items.is_empty() {
                             result.item_loss.storage_items.push((id, items));
                         }

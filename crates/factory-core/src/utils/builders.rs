@@ -890,7 +890,7 @@ impl SegmentBuilder {
             .storages
             .iter()
             .map(|storage| {
-                let contents: Vec<Stack> = storage.slots().iter().cloned().collect();
+                let contents: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
                 mutation.add_storage(StorageSpec::with_contents(
                     storage.capacity(),
                     storage.default_stack_limit() as u32,
