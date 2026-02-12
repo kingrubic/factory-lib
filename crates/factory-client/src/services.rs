@@ -195,6 +195,27 @@ impl ClientServices {
         }
     }
 
+    // === Single Factory Sync ===
+
+    /// Syncs a single factory's cache entry from the segment state.
+    ///
+    /// Only syncs if the factory is observed. Used by power mutation wrappers
+    /// to immediately update the cache without waiting for the next tick.
+    pub fn sync_factory(
+        &mut self,
+        factory_id: FactoryId,
+        segment_id: SegmentId,
+        segment: &Segment,
+        tick: Ticks,
+    ) {
+        if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id)
+            && factory_cache.is_observed(factory_id)
+        {
+            let entry = factory_cache.get_or_create(factory_id);
+            entry.sync(factory_id, segment, tick);
+        }
+    }
+
     // === Cleanup ===
 
     /// Cleans up stale entries from the factory cache.

@@ -8,8 +8,8 @@ use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::logistics::buffer::ConnectionBufferId;
 use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
 use crate::power::{
-    ConnectionResult, DisconnectionResult, NetworkStats, PowerNetwork, PowerNodeError,
-    PowerNodeGraph,
+    NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
 };
 use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
 use factory_types::{
@@ -338,30 +338,45 @@ impl World {
 
     /// Connect two power nodes. If they were in different networks, the networks merge.
     /// Automatically updates all factory configs to reflect the merged network.
+    /// Returns affected factories for client cache sync.
     pub fn connect_power_nodes(
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
-    ) -> Result<ConnectionResult, PowerNodeError> {
+    ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let result = self.power_node_graph.connect_nodes(a, b)?;
 
-        // If networks merged, sync all factories from old network to new network
+        // Collect affected factories before remapping their network IDs
+        let mut affected_factories = Vec::new();
         if let Some(absorbed_network) = result.absorbed_network {
+            for segment in self.segments.values() {
+                let seg = segment.lock().unwrap();
+                let segment_id = seg.id();
+                for fid in seg.consumer_factories_on_networks(&[absorbed_network]) {
+                    affected_factories.push(FactoryRef::new(segment_id, fid));
+                }
+            }
             self.sync_network_merge(absorbed_network, result.resulting_network);
         }
 
-        Ok(result)
+        Ok(PowerConnectionMutationResult {
+            connection: result,
+            affected_factories,
+        })
     }
 
     /// Disconnect two power nodes. May cause network to split.
     /// Automatically updates factory configs if networks split.
     /// Also transfers power consumption to the new network.
+    /// Returns affected factories for client cache sync.
     pub fn disconnect_power_nodes(
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
-    ) -> Result<DisconnectionResult, PowerNodeError> {
+    ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         let result = self.power_node_graph.disconnect_nodes(a, b)?;
+
+        let mut affected_factories = Vec::new();
 
         // If networks split, sync factories that moved to the new network
         // and transfer their online consumption to the new network
@@ -382,6 +397,7 @@ impl World {
                             online_consumption_moving += energy;
                         }
                         self.sync_factory_network(factory_ref, Some(result.network_b));
+                        affected_factories.push(factory_ref);
                     }
                 }
             }
@@ -408,7 +424,10 @@ impl World {
             }
         }
 
-        Ok(result)
+        Ok(PowerDisconnectionMutationResult {
+            disconnection: result,
+            affected_factories,
+        })
     }
 
     /// Attach a powered entity (factory, fuel generator) to a power node.
@@ -424,7 +443,7 @@ impl World {
         &mut self,
         entity: PoweredEntityId,
         node: PowerNodeId,
-    ) -> Result<(), PowerNodeError> {
+    ) -> Result<PowerAttachResult, PowerNodeError> {
         // Validate: factories must participate in power network (consume or produce)
         // Only reject if we can find the factory AND it doesn't participate.
         // If factory/segment doesn't exist, allow attachment (for testing/internal use).
@@ -438,19 +457,22 @@ impl World {
 
         // Sync factory config to the node's network
         // Note: Consumer registration happens dynamically when factories start cycles
+        let network = self.power_node_graph.network_for_node(node).unwrap();
         if let PoweredEntityId::Factory(factory_ref) = entity {
-            let network_id = self.power_node_graph.network_for_node(node);
-            self.sync_factory_network(factory_ref, network_id);
+            self.sync_factory_network(factory_ref, Some(network));
         }
 
-        Ok(())
+        Ok(PowerAttachResult { entity, network })
     }
 
     /// Detach entity from power. Entity becomes unpowered.
     /// Automatically updates the factory config to remove network assignment.
-    pub fn detach_from_power(&mut self, entity: PoweredEntityId) -> Result<(), PowerNodeError> {
+    pub fn detach_from_power(
+        &mut self,
+        entity: PoweredEntityId,
+    ) -> Result<PowerDetachResult, PowerNodeError> {
         // Get current network BEFORE detaching (for reporting offline)
-        let current_network = self.power_node_graph.network_for_entity(entity);
+        let previous_network = self.power_node_graph.network_for_entity(entity);
 
         self.power_node_graph.detach_entity(entity)?;
 
@@ -458,7 +480,7 @@ impl World {
         if let PoweredEntityId::Factory(factory_ref) = entity {
             // Report offline if factory was mid-cycle
             if let (Some(network_id), Some(energy)) =
-                (current_network, self.get_factory_consumption(factory_ref))
+                (previous_network, self.get_factory_consumption(factory_ref))
                 && energy > 0
                 && self.is_factory_online(factory_ref)
                 && let Some(network_arc) = self.power_networks.get(&network_id)
@@ -469,7 +491,10 @@ impl World {
             self.sync_factory_network(factory_ref, None);
         }
 
-        Ok(())
+        Ok(PowerDetachResult {
+            entity,
+            previous_network,
+        })
     }
 
     /// Get which network a node currently belongs to.
@@ -722,6 +747,20 @@ impl World {
     pub fn factory_network_stats(&self, factory: FactoryRef) -> Option<NetworkStats> {
         let network_id = self.factory_power_network(factory)?;
         self.network_stats(network_id)
+    }
+
+    /// Collects current power satisfaction values from all networks.
+    ///
+    /// Returns a `Vec<u64>` indexed by `PowerNetworkId`, suitable for passing to
+    /// `Segment::set_network_satisfactions`. Networks that don't exist get
+    /// `POWER_SCALE` (100%) as a default.
+    pub fn collect_network_satisfactions(&self) -> Vec<u64> {
+        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        let mut satisfactions: Vec<u64> = vec![crate::power::POWER_SCALE; max_network_id + 1];
+        for (&id, network) in &self.power_networks {
+            satisfactions[id.0] = network.read().unwrap().satisfaction();
+        }
+        satisfactions
     }
 
     /// Pushes a stack into a factory's connection buffer.
@@ -1341,12 +1380,8 @@ impl World {
         let collected = self.collect_pending_from_segments();
 
         // Collect data needed for segment execution
-        // Build a Vec indexed by network ID (sparse IDs filled with defaults)
+        let satisfactions = self.collect_network_satisfactions();
         let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
-        let mut satisfactions: Vec<u64> = vec![crate::power::POWER_SCALE; max_network_id + 1];
-        for (&id, network) in &self.power_networks {
-            satisfactions[id.0] = network.read().unwrap().satisfaction();
-        }
 
         // Collect cumulative power delivered for exact power accounting
         let current_tick = self.current_tick;

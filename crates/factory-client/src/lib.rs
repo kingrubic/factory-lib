@@ -90,6 +90,10 @@ pub use services::ClientServices;
 // Re-export types from factory-core for convenience
 pub use factory_core::logistics::buffer::ConnectionBufferId;
 pub use factory_core::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
+pub use factory_core::power::{
+    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    PowerDisconnectionMutationResult, PowerNodeError,
+};
 pub use factory_core::production::FactoryBufferInfo;
 pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::segment::EntitiesToSync;
@@ -102,7 +106,8 @@ use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    FactoryId, FactoryRef, ItemType, PowerNetworkId, RouterRef, SegmentId, StorageRef, Ticks,
+    FactoryId, FactoryRef, ItemType, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef,
+    SegmentId, StorageRef, Ticks,
 };
 use tracing::info;
 
@@ -409,6 +414,97 @@ impl ClientSubsystem {
         count: u16,
     ) -> Option<Option<Stack>> {
         self.world.factory_buffer_pull(factory, buffer, count)
+    }
+
+    // === Power Mutation Methods ===
+
+    /// Attach a powered entity to a power node, syncing the factory cache immediately.
+    pub fn attach_to_power_node(
+        &mut self,
+        entity: PoweredEntityId,
+        node: PowerNodeId,
+    ) -> Result<PowerAttachResult, PowerNodeError> {
+        let result = self.world.attach_to_power_node(entity, node)?;
+        if let PoweredEntityId::Factory(factory_ref) = entity {
+            self.sync_factory_cache_for_ref(factory_ref);
+        }
+        Ok(result)
+    }
+
+    /// Detach entity from power, syncing the factory cache immediately.
+    pub fn detach_from_power(
+        &mut self,
+        entity: PoweredEntityId,
+    ) -> Result<PowerDetachResult, PowerNodeError> {
+        let result = self.world.detach_from_power(entity)?;
+        if let PoweredEntityId::Factory(factory_ref) = entity {
+            self.sync_factory_cache_for_ref(factory_ref);
+        }
+        Ok(result)
+    }
+
+    /// Connect two power nodes (may merge networks), syncing affected factory caches.
+    pub fn connect_power_nodes(
+        &mut self,
+        a: PowerNodeId,
+        b: PowerNodeId,
+    ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
+        let result = self.world.connect_power_nodes(a, b)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
+    }
+
+    /// Disconnect two power nodes (may split networks), syncing affected factory caches.
+    pub fn disconnect_power_nodes(
+        &mut self,
+        a: PowerNodeId,
+        b: PowerNodeId,
+    ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
+        let result = self.world.disconnect_power_nodes(a, b)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
+    }
+
+    /// Syncs a single factory's cache entry with up-to-date satisfaction values.
+    fn sync_factory_cache_for_ref(&mut self, factory_ref: FactoryRef) {
+        self.sync_factory_caches_batch(&[factory_ref]);
+    }
+
+    /// Syncs factory cache entries for a batch of factories.
+    ///
+    /// Collects network satisfactions once, groups factories by segment,
+    /// and locks each segment once to avoid redundant work.
+    fn sync_factory_caches_batch(&mut self, factories: &[FactoryRef]) {
+        if factories.is_empty() {
+            return;
+        }
+
+        // Collect satisfactions once for the entire batch
+        let satisfactions = self.world.collect_network_satisfactions();
+
+        // Group factory IDs by segment to minimize segment locks
+        let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();
+        for &factory_ref in factories {
+            by_segment
+                .entry(factory_ref.segment)
+                .or_default()
+                .push(factory_ref.local);
+        }
+
+        for (segment_id, factory_ids) in by_segment {
+            if let Some(segment_arc) = self.world.segment(segment_id) {
+                let mut segment = segment_arc.lock().unwrap();
+                segment.set_network_satisfactions(&satisfactions);
+                for &factory_id in &factory_ids {
+                    self.services.sync_factory(
+                        factory_id,
+                        segment_id,
+                        &segment,
+                        segment.current_tick(),
+                    );
+                }
+            }
+        }
     }
 
     // === Render Cache Access ===
@@ -785,5 +881,237 @@ mod tests {
             .unwrap();
 
         assert_eq!(client.world().segment_count(), 1);
+    }
+
+    // =========================================================================
+    // Power Mutation Cache Sync Tests
+    // =========================================================================
+
+    #[test]
+    fn detach_from_power_syncs_cache_immediately() {
+        use factory_core::utils::{factories_only_segment, powered_source_factory};
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Create power node with a generator
+        let power_node = client.world_mut().add_power_node();
+        let network_id = client.world_mut().network_for_node(power_node).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(network_id, 1000)
+            .unwrap();
+
+        // Create segment with a consumer factory on the network
+        let mut factory_arrays = FactoryArrays::new();
+        powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, network_id);
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+        let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+        // Attach factory to the power node
+        client
+            .attach_to_power_node(PoweredEntityId::Factory(factory_ref), power_node)
+            .unwrap();
+
+        // Observe the factory and run one tick to populate network satisfactions
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        client.tick();
+
+        // Verify factory has full power satisfaction in cache
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 1024);
+
+        // Detach from power — should immediately sync cache
+        client
+            .detach_from_power(PoweredEntityId::Factory(factory_ref))
+            .unwrap();
+
+        // Without calling tick(), the cache should reflect no power (satisfaction = 0)
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 0);
+    }
+
+    #[test]
+    fn attach_to_power_syncs_cache_immediately() {
+        use factory_core::production::factory::{FactoryConfig, Recipe};
+        use factory_core::utils::factories_only_segment;
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Create power node with a generator
+        let power_node = client.world_mut().add_power_node();
+        let network_id = client.world_mut().network_for_node(power_node).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(network_id, 1000)
+            .unwrap();
+
+        // Create segment with an unpowered consumer factory
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_from_config(
+            FactoryConfig {
+                recipe: Some(Recipe::new(vec![], vec![])),
+                power_role: factory_types::PowerRole::consumer(100),
+                power_node_id: None,
+                network_id: None,
+            },
+            1,
+        );
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+        let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+        // Observe the factory and run one tick to populate network satisfactions
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        client.tick();
+
+        // Verify factory has 0 satisfaction (consumer, no network)
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 0);
+
+        // Attach to power — should immediately sync cache
+        client
+            .attach_to_power_node(PoweredEntityId::Factory(factory_ref), power_node)
+            .unwrap();
+
+        // Without calling tick(), the cache should reflect the network's satisfaction
+        // (1024 = full power, since generator produces more than the single consumer needs)
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 1024);
+    }
+
+    #[test]
+    fn connect_power_nodes_syncs_cache_immediately() {
+        use factory_core::production::factory::{FactoryConfig, Recipe};
+        use factory_core::utils::factories_only_segment;
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Network A: has a generator (powered)
+        let node_a = client.world_mut().add_power_node();
+        let network_a = client.world_mut().network_for_node(node_a).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(network_a, 1000)
+            .unwrap();
+
+        // Network B: no generator (unpowered)
+        let node_b = client.world_mut().add_power_node();
+        let network_b = client.world_mut().network_for_node(node_b).unwrap();
+
+        // Create segment with a consumer factory on network B (no power)
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_from_config(
+            FactoryConfig {
+                recipe: Some(Recipe::new(vec![], vec![])),
+                power_role: factory_types::PowerRole::consumer(100),
+                power_node_id: Some(node_b),
+                network_id: Some(network_b),
+            },
+            1,
+        );
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+
+        // Observe and tick to populate cache with 0 satisfaction
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 0);
+
+        // Connect networks — factory merges into powered network
+        client.connect_power_nodes(node_a, node_b).unwrap();
+
+        // Without calling tick(), cache should reflect full satisfaction
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 1024);
+    }
+
+    #[test]
+    fn disconnect_power_nodes_syncs_cache_immediately() {
+        use factory_core::production::factory::{FactoryConfig, Recipe};
+        use factory_core::utils::factories_only_segment;
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Two connected nodes forming one network
+        let node_a = client.world_mut().add_power_node();
+        let node_b = client.world_mut().add_power_node();
+        client.connect_power_nodes(node_a, node_b).unwrap();
+
+        let network = client.world_mut().network_for_node(node_a).unwrap();
+
+        // Generator only on node A's side
+        client
+            .world_mut()
+            .add_constant_generator(network, 1000)
+            .unwrap();
+
+        // Factory as a consumer — no power_node_id yet (will attach to node B)
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_from_config(
+            FactoryConfig {
+                recipe: Some(Recipe::new(vec![], vec![])),
+                power_role: factory_types::PowerRole::consumer(100),
+                power_node_id: None,
+                network_id: None,
+            },
+            1,
+        );
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+        let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+        // Attach factory to node B (on the merged powered network)
+        client
+            .attach_to_power_node(PoweredEntityId::Factory(factory_ref), node_b)
+            .unwrap();
+
+        // Observe and tick to populate cache with full satisfaction
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 1024);
+
+        // Disconnect — splits network, factory on node_b side loses generator
+        client.disconnect_power_nodes(node_a, node_b).unwrap();
+
+        // Without calling tick(), cache should reflect 0 satisfaction
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 0);
     }
 }

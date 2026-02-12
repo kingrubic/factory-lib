@@ -20,7 +20,43 @@ pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 pub use node_graph::{ConnectionResult, DisconnectionResult, PowerNodeError, PowerNodeGraph};
 
-use factory_types::Power;
+use factory_types::{FactoryRef, Power, PowerNetworkId, PoweredEntityId};
+
+/// Result of attaching a powered entity to a power node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerAttachResult {
+    /// The entity that was attached.
+    pub entity: PoweredEntityId,
+    /// The network the entity joined.
+    pub network: PowerNetworkId,
+}
+
+/// Result of detaching a powered entity from power.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerDetachResult {
+    /// The entity that was detached.
+    pub entity: PoweredEntityId,
+    /// The network the entity was on before detaching, if any.
+    pub previous_network: Option<PowerNetworkId>,
+}
+
+/// Result of connecting two power nodes, including affected factories for cache sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerConnectionMutationResult {
+    /// The underlying connection result (network topology change).
+    pub connection: ConnectionResult,
+    /// Factories affected by the network merge (were on the absorbed network).
+    pub affected_factories: Vec<FactoryRef>,
+}
+
+/// Result of disconnecting two power nodes, including affected factories for cache sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerDisconnectionMutationResult {
+    /// The underlying disconnection result (network topology change).
+    pub disconnection: DisconnectionResult,
+    /// Factories affected by the network split (moved to the new network).
+    pub affected_factories: Vec<FactoryRef>,
+}
 
 /// Statistics for a power network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

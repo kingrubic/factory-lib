@@ -52,8 +52,8 @@ fn power_nodes_connect_merges_networks() {
     } else {
         net_b_before
     };
-    assert_eq!(result.resulting_network, expected_network);
-    assert!(result.absorbed_network.is_some());
+    assert_eq!(result.connection.resulting_network, expected_network);
+    assert!(result.connection.absorbed_network.is_some());
 
     // Both nodes should now be in same network
     assert_eq!(world.network_for_node(node_a), Some(expected_network));
@@ -71,8 +71,11 @@ fn power_nodes_disconnect_splits_network() {
 
     let result = world.disconnect_power_nodes(node_a, node_b).unwrap();
 
-    assert!(result.did_split());
-    assert_ne!(result.network_a, result.network_b);
+    assert!(result.disconnection.did_split());
+    assert_ne!(
+        result.disconnection.network_a,
+        result.disconnection.network_b
+    );
 
     // Nodes should now be in different networks
     let net_a_after = world.network_for_node(node_a).unwrap();
@@ -98,9 +101,12 @@ fn power_nodes_disconnect_without_split() {
     // Disconnect A-B (but A and B still connected via C)
     let result = world.disconnect_power_nodes(node_a, node_b).unwrap();
 
-    assert!(!result.did_split());
-    assert_eq!(result.network_a, result.network_b);
-    assert_eq!(result.network_a, network_before);
+    assert!(!result.disconnection.did_split());
+    assert_eq!(
+        result.disconnection.network_a,
+        result.disconnection.network_b
+    );
+    assert_eq!(result.disconnection.network_a, network_before);
 }
 
 #[test]
@@ -221,7 +227,7 @@ fn power_node_entity_follows_network_merge() {
     // Entity should now be on the merged network
     assert_eq!(
         world.network_for_entity(entity),
-        Some(result.resulting_network)
+        Some(result.connection.resulting_network)
     );
 }
 
@@ -270,7 +276,7 @@ fn network_merge_syncs_factory_configs() {
 
     // Connect the power nodes - networks merge
     let result = world.connect_power_nodes(node_a, node_b).unwrap();
-    let merged_network = result.resulting_network;
+    let merged_network = result.connection.resulting_network;
 
     // Verify both factories now have the merged network
     {
@@ -331,7 +337,7 @@ fn network_split_syncs_factory_configs() {
 
     // Disconnect A-B, splitting the network
     let result = world.disconnect_power_nodes(node_a, node_b).unwrap();
-    assert!(result.did_split());
+    assert!(result.disconnection.did_split());
 
     // Verify factories have been synced to their respective networks
     {
@@ -483,7 +489,7 @@ fn generator_follows_network_merge() {
             .factory_arrays()
             .config(FactoryId::new(0, 0))
             .unwrap();
-        assert_eq!(config.network_id, Some(result.resulting_network));
+        assert_eq!(config.network_id, Some(result.connection.resulting_network));
     }
 }
 
@@ -533,7 +539,7 @@ fn generator_follows_network_split() {
 
     // Split by disconnecting A-B
     let result = world.disconnect_power_nodes(node_a, node_b).unwrap();
-    assert!(result.did_split());
+    assert!(result.disconnection.did_split());
 
     // Verify generators are now on different networks
     {
@@ -552,10 +558,12 @@ fn generator_follows_network_split() {
         assert_ne!(config0.network_id, config1.network_id);
 
         // One should be on network_a, one on network_b
-        let expected_networks: std::collections::HashSet<_> =
-            [Some(result.network_a), Some(result.network_b)]
-                .into_iter()
-                .collect();
+        let expected_networks: std::collections::HashSet<_> = [
+            Some(result.disconnection.network_a),
+            Some(result.disconnection.network_b),
+        ]
+        .into_iter()
+        .collect();
         let actual_networks: std::collections::HashSet<_> =
             [config0.network_id, config1.network_id]
                 .into_iter()
