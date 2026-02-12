@@ -250,8 +250,19 @@ fn render_belts(
 | `add_power_network(network)` | Add power network, returns `PowerNetworkId` |
 | `tick()` | Run one simulation tick |
 | `current_tick()` | Get current simulation tick |
-| `world()` / `world_mut()` | Access underlying World for queries |
+| `world()` / `world_mut()` | Access underlying World for queries/mutations |
 | `services()` / `services_mut()` | Access ClientServices for rendering caches |
+| `attach_to_power_node(entity, node)` | Attach entity to power node (syncs cache immediately) |
+| `detach_from_power(entity)` | Detach entity from power (syncs cache immediately) |
+| `connect_power_nodes(a, b)` | Connect two power nodes (syncs affected caches) |
+| `disconnect_power_nodes(a, b)` | Disconnect two power nodes (syncs affected caches) |
+| `storage_info(StorageRef)` | Full storage state including slot contents |
+| `storage_set_slot(ref, idx, stack)` | Place stack at slot (merge or swap) |
+| `storage_take_slot(ref, idx)` | Remove and return stack at slot |
+| `storage_move_stack(ref, from, to)` | Move stack between slots |
+| `storage_split_stack(ref, from, n, to)` | Split n items from one slot to another |
+| `factory_buffer_push(ref, buf, stack)` | Push stack into factory buffer |
+| `factory_buffer_pull(ref, buf, count)` | Pull items from factory buffer |
 
 ### ClientServices Methods
 
@@ -278,6 +289,8 @@ fn render_belts(
 | `factory_satisfaction(FactoryRef)` | Factory power satisfaction |
 | `factory_buffer_info(FactoryRef)` | Per-buffer info (filter, contents, capacity) |
 | `set_buffer_filters(segment, ids, filters)` | Set item filters on buffers by ID |
+
+**Note:** Power mutations (`attach_to_power_node`, `detach_from_power`, `connect_power_nodes`, `disconnect_power_nodes`) and storage/buffer mutations (`storage_set_slot`, `factory_buffer_push`, etc.) should be called on `ClientSubsystem` directly, not on `world_mut()`. The client wrappers handle immediate cache invalidation.
 
 ## License
 
