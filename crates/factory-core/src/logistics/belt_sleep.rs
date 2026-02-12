@@ -427,9 +427,9 @@ mod tests {
         let belt = Belt::with_state(
             ITEM_SIZE * 5, // 5 slots
             ITEM_SIZE,
-            0,                                      // empty_space_front = 0 (item at front)
-            ITEM_SIZE * 4,                          // empty_space_back = 4 slots free
-            vec![(MultiStack::new(1, 1), None, 1)], // 1 item at front
+            0,                                   // empty_space_front = 0 (item at front)
+            ITEM_SIZE * 4,                       // empty_space_back = 4 slots free
+            vec![(MultiStack::new(1, 1), None)], // 1 item at front
         );
 
         let mut arrays = BeltSleepArrays::new();
@@ -469,7 +469,7 @@ mod tests {
             ITEM_SIZE,
             0, // item at front
             ITEM_SIZE * 4,
-            vec![(MultiStack::new(1, 1), None, 1)],
+            vec![(MultiStack::new(1, 1), None)],
         );
 
         let mut arrays = BeltSleepArrays::new();

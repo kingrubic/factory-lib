@@ -608,8 +608,8 @@ fn stalled_belt_interpolation_no_jitter() {
         0,             // empty_space_front = 0 (first item AT front)
         ITEM_SIZE * 3, // empty_space_back = 3 slots empty at back
         vec![
-            (MultiStack::new(1, 1), Some(0), 1), // Item type 1 at front, gap=0 to next
-            (MultiStack::new(1, 1), None, 1),    // Item type 1 right behind it (backed up)
+            (MultiStack::new(1, 1), Some(0)), // Item type 1 at front, gap=0 to next
+            (MultiStack::new(1, 1), None),    // Item type 1 right behind it (backed up)
         ],
     );
 

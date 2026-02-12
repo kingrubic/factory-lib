@@ -22,9 +22,9 @@ fn shrink_back_preserves_group_size_for_append() {
         0,
         ITEM_SIZE * 3,
         vec![
-            (MultiStack::new(1, 1), Some(0), 3), // A, gap=0 to B
-            (MultiStack::new(1, 1), Some(0), 3), // B, gap=0 to C
-            (MultiStack::new(1, 1), None, 3),    // C, last in group
+            (MultiStack::new(1, 1), Some(0)), // A, gap=0 to B
+            (MultiStack::new(1, 1), Some(0)), // B, gap=0 to C
+            (MultiStack::new(1, 1), None),    // C, last in group
         ],
     );
 
@@ -55,10 +55,10 @@ fn shrink_back_through_group_preserves_group_size() {
         0,
         ITEM_SIZE * 2,
         vec![
-            (MultiStack::new(1, 1), Some(0), 4),
-            (MultiStack::new(1, 1), Some(0), 4),
-            (MultiStack::new(1, 1), Some(0), 4),
-            (MultiStack::new(1, 1), None, 4),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::new(1, 1), None),
         ],
     );
 
@@ -91,9 +91,9 @@ fn shrink_back_multistack_group_preserves_group_size() {
         0,
         ITEM_SIZE * 2,
         vec![
-            (MultiStack::with_multiplicity(1, 1, 2), Some(0), 3),
-            (MultiStack::with_multiplicity(1, 1, 2), Some(0), 3),
-            (MultiStack::with_multiplicity(1, 1, 2), None, 3),
+            (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
+            (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
+            (MultiStack::with_multiplicity(1, 1, 2), None),
         ],
     );
 
@@ -125,8 +125,8 @@ fn shrink_back_partial_multistack_in_group_then_append() {
         0,
         ITEM_SIZE * 2,
         vec![
-            (MultiStack::new(1, 1), Some(0), 2),
-            (MultiStack::with_multiplicity(2, 1, 3), None, 2),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::with_multiplicity(2, 1, 3), None),
         ],
     );
 
@@ -163,10 +163,10 @@ fn shrink_front_through_group_preserves_group_size() {
         0,
         ITEM_SIZE * 2,
         vec![
-            (MultiStack::new(1, 1), Some(0), 4),
-            (MultiStack::new(1, 1), Some(0), 4),
-            (MultiStack::new(1, 1), Some(0), 4),
-            (MultiStack::new(1, 1), None, 4),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::new(1, 1), Some(0)),
+            (MultiStack::new(1, 1), None),
         ],
     );
 
@@ -197,9 +197,9 @@ fn shrink_front_multistack_group_preserves_group_size() {
         0,
         ITEM_SIZE * 2,
         vec![
-            (MultiStack::with_multiplicity(1, 1, 2), Some(0), 3),
-            (MultiStack::with_multiplicity(1, 1, 2), Some(0), 3),
-            (MultiStack::with_multiplicity(1, 1, 2), None, 3),
+            (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
+            (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
+            (MultiStack::with_multiplicity(1, 1, 2), None),
         ],
     );
 

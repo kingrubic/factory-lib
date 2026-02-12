@@ -1612,26 +1612,42 @@ impl Belt {
     }
 
     /// Creates a belt with pre-populated state. Used for deserialization.
-    /// Each item is a tuple of (stack, next_item_dist, group_size).
+    /// Each item is a tuple of (stack, next_item_dist). Group sizes are
+    /// auto-computed from the `next_item_dist` adjacency pattern.
     pub fn with_state(
         length: u32,
         speed: u32,
         empty_space_front: u32,
         empty_space_back: u32,
-        items: Vec<(MultiStack, Option<u32>, u32)>,
+        items: Vec<(MultiStack, Option<u32>)>,
     ) -> Self {
-        let belt_items: VecDeque<BeltItem> = items
+        let mut belt_items: VecDeque<BeltItem> = items
             .into_iter()
-            .map(|(stack, next_item_dist, group_size)| BeltItem {
+            .map(|(stack, next_item_dist)| BeltItem {
                 stack,
                 next_item_dist,
-                group_size,
+                group_size: 1,
             })
             .collect();
 
+        // Auto-compute group_size from next_item_dist adjacency.
+        let len = belt_items.len();
+        let mut idx = 0;
+        while idx < len {
+            let mut tail = idx;
+            while tail + 1 < len && belt_items[tail].next_item_dist == Some(0) {
+                tail += 1;
+            }
+            let group_size = (tail - idx + 1) as u32;
+            for item in &mut belt_items.make_contiguous()[idx..=tail] {
+                item.group_size = group_size;
+            }
+            idx = tail + 1;
+        }
+
         let total_items: u32 = belt_items.iter().map(|i| i.stack.multiplicity).sum();
 
-        Self {
+        let belt = Self {
             length,
             speed,
             items: belt_items,
@@ -1643,7 +1659,9 @@ impl Belt {
             run_gen: 0,
             last_run_front_consumed: 0,
             last_run_back_added: 0,
-        }
+        };
+        belt.sanity_check();
+        belt
     }
 
     // ========================================================================
@@ -3180,7 +3198,7 @@ mod tests {
             ITEM_SIZE,
             0,                // empty_space_front = 0 (item at front)
             slot_distance(3), // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 1)], // multiplicity = 2
+            vec![(MultiStack::with_multiplicity(1, 1, 2), None)], // multiplicity = 2
         );
 
         let positions: Vec<_> = belt.item_positions().collect();
@@ -3307,7 +3325,7 @@ mod tests {
             ITEM_SIZE,
             0,                // empty_space_front = 0 (item at front)
             slot_distance(2), // empty_space_back = 2 slots
-            vec![(MultiStack::with_multiplicity(0, 1, 3), None, 1)], // type 0, multiplicity = 3
+            vec![(MultiStack::with_multiplicity(0, 1, 3), None)], // type 0, multiplicity = 3
         );
 
         // First 3 slots should show '*', last 2 empty
@@ -3480,9 +3498,9 @@ mod tests {
         }
     }
 
-    /// Verify that sanity_check catches when multiplicity extends beyond belt length.
+    /// Verify that with_state catches when multiplicity extends beyond belt length.
     ///
-    /// This tests that the `cur_pos <= self.length` invariant is enforced.
+    /// This tests that the `cur_pos <= self.length` invariant is enforced at construction.
     #[test]
     #[cfg(feature = "sanity-check")]
     #[should_panic(expected = "Belt item extends beyond belt length")]
@@ -3490,17 +3508,14 @@ mod tests {
         // Create an INVALID belt state where multiplicity extends beyond belt length.
         // Belt: 5 slots (640 length), empty_space_front=256 (2 slots)
         // Item at distance 256 with multiplicity 4 would span [256, 768) - exceeds belt!
-        let belt = Belt::with_state(
+        // Panics inside with_state's sanity_check().
+        let _belt = Belt::with_state(
             slot_distance(5), // 5 slots = 640
             ITEM_SIZE,
             slot_distance(2), // empty_space_front = 256
             0,                // empty_space_back = 0 (invalid!)
-            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
         );
-
-        // This should panic because:
-        // cur_pos = 256 + 4*128 = 768 > 640 = belt.length
-        belt.sanity_check();
     }
 
     // =========================================================================
@@ -3568,8 +3583,8 @@ mod tests {
             0, // item at front
             0, // item at back
             vec![
-                (MultiStack::new(1, 1), Some(slot_distance(3)), 1), // at pos 0, gap of 3 slots
-                (MultiStack::new(2, 1), None, 1),                   // at pos 4*ITEM_SIZE
+                (MultiStack::new(1, 1), Some(slot_distance(3))), // at pos 0, gap of 3 slots
+                (MultiStack::new(2, 1), None),                   // at pos 4*ITEM_SIZE
             ],
         );
 
@@ -3585,9 +3600,9 @@ mod tests {
             ITEM_SIZE * 5,
             ITEM_SIZE,
             0,
-            slot_distance(3),
+            slot_distance(4),
             vec![
-                (MultiStack::new(1, 1), None, 1), // at pos 0
+                (MultiStack::new(1, 1), None), // at pos 0
             ],
         );
 
@@ -3607,8 +3622,8 @@ mod tests {
             slot_distance(3), // 3 empty slots at front
             0,
             vec![
-                (MultiStack::new(1, 1), Some(0), 2),
-                (MultiStack::new(1, 1), None, 2),
+                (MultiStack::new(1, 1), Some(0)),
+                (MultiStack::new(1, 1), None),
             ],
         );
 
@@ -3624,8 +3639,8 @@ mod tests {
             ITEM_SIZE * 5,
             ITEM_SIZE,
             0,
-            slot_distance(3), // 3 empty slots at back
-            vec![(MultiStack::new(1, 1), None, 1)],
+            slot_distance(4), // 4 empty slots at back
+            vec![(MultiStack::new(1, 1), None)],
         );
 
         // Place at last slot
@@ -3644,8 +3659,8 @@ mod tests {
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at pos 0, gap of 1 slot
-                (MultiStack::new(1, 1), None, 1),            // at pos 2*ITEM_SIZE
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at pos 0, gap of 1 slot
+                (MultiStack::new(1, 1), None),            // at pos 2*ITEM_SIZE
             ],
         );
 
@@ -4049,7 +4064,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             0,             // empty_space_front
             ITEM_SIZE * 3, // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
         let displaced = belt.shrink_from_back(ITEM_SIZE * 2);
@@ -4065,7 +4080,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE * 3, // empty_space_front
             0,             // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
         let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
@@ -4112,7 +4127,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE * 2, // empty_space_front
             0,             // empty_space_back
-            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
         );
 
         // Shrink by 64 (half an item slot) - should displace 1 item
@@ -4133,7 +4148,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE * 2,
             0,
-            vec![(MultiStack::with_multiplicity(1, 1, 2), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 2), None)],
         );
 
         let displaced = belt.shrink_from_back(ITEM_SIZE);
@@ -4152,8 +4167,8 @@ mod extend_shrink_tests {
             ITEM_SIZE, // 1 slot front
             0,         // 0 back
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // first item, gap of ITEM_SIZE
-                (MultiStack::new(2, 1), None, 1),            // second item at back
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // first item, gap of ITEM_SIZE
+                (MultiStack::new(2, 1), None),            // second item at back
             ],
         );
 
@@ -4175,8 +4190,8 @@ mod extend_shrink_tests {
             0, // 0 front
             0, // 0 back
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // front item, gap
-                (MultiStack::new(2, 1), None, 1),            // back item
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // front item, gap
+                (MultiStack::new(2, 1), None),            // back item
             ],
         );
 
@@ -4198,8 +4213,8 @@ mod extend_shrink_tests {
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2), 1),
-                (MultiStack::new(2, 1), None, 1),
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2)),
+                (MultiStack::new(2, 1), None),
             ],
         );
 
@@ -4220,7 +4235,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE, // 1 slot front
             0,         // 0 back
-            vec![(MultiStack::new(1, 1), None, 1)],
+            vec![(MultiStack::new(1, 1), None)],
         );
 
         // Shrink by ITEM_SIZE: removes the item entirely
@@ -4266,8 +4281,8 @@ mod extend_shrink_tests {
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1),
-                (MultiStack::new(2, 1), None, 1),
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)),
+                (MultiStack::new(2, 1), None),
             ],
         );
 
@@ -4299,8 +4314,8 @@ mod extend_shrink_tests {
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1),
-                (MultiStack::new(2, 1), None, 1),
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)),
+                (MultiStack::new(2, 1), None),
             ],
         );
 
@@ -4330,7 +4345,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             ITEM_SIZE,
             0,
-            vec![(MultiStack::new(1, 1), None, 1)],
+            vec![(MultiStack::new(1, 1), None)],
         );
 
         // Shrink by 1 unit: remaining=1, div_ceil(1,128)=1=multiplicity → full removal
@@ -4352,7 +4367,7 @@ mod extend_shrink_tests {
             ITEM_SIZE,
             0,
             ITEM_SIZE,
-            vec![(MultiStack::new(1, 1), None, 1)],
+            vec![(MultiStack::new(1, 1), None)],
         );
 
         // Shrink by 1 unit from front

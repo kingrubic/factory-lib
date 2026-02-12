@@ -237,11 +237,11 @@ fn partial_drain_updates_front_space() {
     // Create a belt with a multiplicity=2 stack at the front using with_state
     // Belt: 3 slots (384 length), item with mult=2 at front, 1 slot of back space
     let mut belt = Belt::with_state(
-        slot_distance(3),                                        // length = 3 slots
-        ITEM_SIZE,                                               // speed = 1 slot/tick
+        slot_distance(3),                                     // length = 3 slots
+        ITEM_SIZE,                                            // speed = 1 slot/tick
         0,         // empty_space_front = 0 (item at front)
         ITEM_SIZE, // empty_space_back = 1 slot
-        vec![(MultiStack::with_multiplicity(1, 1, 2), None, 1)], // mult=2 item at front
+        vec![(MultiStack::with_multiplicity(1, 1, 2), None)], // mult=2 item at front
     );
 
     // Verify initial state
@@ -408,7 +408,7 @@ fn slow_belt_output_respects_speed() {
         1,                // speed = 1
         0,                // empty_space_front = 0 (item at front)
         0,                // empty_space_back = 0 (belt full)
-        vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+        vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
     );
 
     let mut output = InputItemBuffer::new(10, None);
@@ -515,7 +515,7 @@ fn half_speed_belt_output() {
         64, // half speed
         0,
         0,
-        vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+        vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
     );
 
     let mut output = InputItemBuffer::new(10, None);
@@ -562,7 +562,7 @@ fn normal_speed_belt_unaffected() {
         ITEM_SIZE,
         0,
         0,
-        vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)],
+        vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
     );
     let mut output = InputItemBuffer::new(10, None);
 
@@ -975,7 +975,7 @@ fn simultaneous_io_drains_and_fills() {
         ITEM_SIZE,
         0,                // item at front
         slot_distance(1), // 1 empty slot at back
-        vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+        vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
     );
     assert_eq!(belt.item_count(), 3);
 
@@ -1024,7 +1024,7 @@ fn nearly_full_belt_accepts_exactly_one() {
         ITEM_SIZE,
         0,                // item at front
         slot_distance(1), // 1 empty slot at back
-        vec![(MultiStack::with_multiplicity(1, 1, 9), None, 1)],
+        vec![(MultiStack::with_multiplicity(1, 1, 9), None)],
     );
     assert_eq!(belt.item_count(), 9);
 
@@ -1063,7 +1063,7 @@ fn mixed_stacks_from_source_placed_correctly() {
         ITEM_SIZE,
         slot_distance(3), // item is 3 slots from front
         slot_distance(6), // 6 slots of back space (room for our 3 items)
-        vec![(MultiStack::new(99, 1), None, 1)],
+        vec![(MultiStack::new(99, 1), None)],
     );
     assert_eq!(belt.item_count(), 1);
 

@@ -649,7 +649,7 @@ mod tests {
             ITEM_SIZE,
             0,             // empty_space_front = 0 (item at front)
             ITEM_SIZE * 2, // empty_space_back = 2 slots
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)], // multiplicity = 3
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None)], // multiplicity = 3
         );
         let belt_id = BeltId::new(0, 0);
 
@@ -698,7 +698,7 @@ mod tests {
             ITEM_SIZE,
             0,             // empty_space_front = 0 (item at front)
             ITEM_SIZE * 2, // empty_space_back = 2 slots
-            vec![(MultiStack::with_multiplicity(0, 1, 3), None, 1)], // type 0, multiplicity = 3
+            vec![(MultiStack::with_multiplicity(0, 1, 3), None)], // type 0, multiplicity = 3
         );
         let belt_id = BeltId::new(0, 0);
 
@@ -725,8 +725,8 @@ mod tests {
             0,             // empty_space_front = 0 (item at front - stalled)
             ITEM_SIZE * 3, // empty_space_back = 3 slots empty
             vec![
-                (MultiStack::new(1, 1), Some(0), 1), // Item at front
-                (MultiStack::new(1, 1), None, 1),    // Item behind it
+                (MultiStack::new(1, 1), Some(0)), // Item at front
+                (MultiStack::new(1, 1), None),    // Item behind it
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -806,7 +806,7 @@ mod tests {
             0, // empty_space_front = 0 (item at front)
             0, // empty_space_back = 0 (completely full)
             vec![
-                (MultiStack::with_multiplicity(1, 1, 5), None, 5), // 5 items packed together
+                (MultiStack::with_multiplicity(1, 1, 5), None), // 5 items packed together
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -855,7 +855,7 @@ mod tests {
             ITEM_SIZE * 6, // empty_space_front = 6 slots gap
             0,             // empty_space_back = 0
             vec![
-                (MultiStack::with_multiplicity(1, 1, 2), None, 2), // 2 items packed at back
+                (MultiStack::with_multiplicity(1, 1, 2), None), // 2 items packed at back
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -908,10 +908,10 @@ mod tests {
             0,         // items at front (stalled)
             ITEM_SIZE, // 1 slot empty at back
             vec![
-                (MultiStack::new(1, 1), Some(0), 1), // at 0, gap 0 to next
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3), 1), // at IS, gap 3*IS
-                (MultiStack::new(1, 1), Some(0), 1), // at 5*IS, gap 0
-                (MultiStack::new(1, 1), None, 1),    // at 6*IS
+                (MultiStack::new(1, 1), Some(0)),             // at 0, gap 0 to next
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3)), // at IS, gap 3*IS
+                (MultiStack::new(1, 1), Some(0)),             // at 5*IS, gap 0
+                (MultiStack::new(1, 1), None),                // at 6*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -949,9 +949,9 @@ mod tests {
             0,
             ITEM_SIZE * 2, // 2 slots empty at back
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2), 1), // at 0, gap 2*IS
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3), 1), // at 3*IS, gap 3*IS
-                (MultiStack::new(1, 1), None, 1),                // at 7*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2)), // at 0, gap 2*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3)), // at 3*IS, gap 3*IS
+                (MultiStack::new(1, 1), None),                // at 7*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -984,10 +984,10 @@ mod tests {
             0,
             ITEM_SIZE * 3,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at 0, gap IS
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at 2*IS, gap IS
-                (MultiStack::new(1, 1), Some(ITEM_SIZE), 1), // at 4*IS, gap IS
-                (MultiStack::new(1, 1), None, 1),            // at 6*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at 0, gap IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at 2*IS, gap IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at 4*IS, gap IS
+                (MultiStack::new(1, 1), None),            // at 6*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -1015,8 +1015,8 @@ mod tests {
             0,
             ITEM_SIZE * 3,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3), 1), // at 0, gap 3*IS
-                (MultiStack::new(1, 1), None, 1),                // at 4*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3)), // at 0, gap 3*IS
+                (MultiStack::new(1, 1), None),                // at 4*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -1044,7 +1044,7 @@ mod tests {
             ITEM_SIZE,
             0,
             0,
-            vec![(MultiStack::with_multiplicity(1, 1, 5), None, 5)],
+            vec![(MultiStack::with_multiplicity(1, 1, 5), None)],
         );
         let belt_id = BeltId::new(0, 0);
 
@@ -1083,13 +1083,13 @@ mod tests {
         assert_eq!(d[0], base.saturating_sub(3 * ITEM_SIZE));
     }
 
-    /// Test that sync panics (via debug_assert) when given an invalid belt state
-    /// where multiplicity expansion would exceed belt length.
+    /// Test that an invalid belt state where multiplicity expansion would exceed
+    /// belt length is caught. When the `sanity-check` feature is enabled, the panic
+    /// occurs at construction (inside `with_state`); otherwise at `cache.sync`.
     ///
     /// In production, belt logic should never create such invalid states.
-    /// This debug_assert catches bugs during development.
     #[test]
-    #[should_panic(expected = "Belt item position")]
+    #[should_panic]
     #[cfg(debug_assertions)]
     fn sync_panics_on_invalid_multiplicity() {
         use factory_core::logistics::MultiStack;
@@ -1097,18 +1097,16 @@ mod tests {
         // Create an INVALID belt state where multiplicity would expand beyond belt length.
         // Belt: 5 slots (640 length), empty_space_front=256 (2 slots)
         // Item at distance 256 with multiplicity 4 would span [256, 768) - exceeds belt!
-        // This is an invalid state, but with_state doesn't validate.
         let belt = Belt::with_state(
             ITEM_SIZE * 5, // 5 slots = 640
             ITEM_SIZE,
             ITEM_SIZE * 2, // empty_space_front = 256 (item starts at slot 2)
             0,             // empty_space_back = 0 (invalid: should be -128!)
-            vec![(MultiStack::with_multiplicity(1, 1, 4), None, 1)], // multiplicity = 4
+            vec![(MultiStack::with_multiplicity(1, 1, 4), None)], // multiplicity = 4
         );
         let belt_id = BeltId::new(0, 0);
 
         let mut cache = LocalBeltCache::new();
-        // This should panic because position 640 == belt_length
         cache.sync(belt_id, &belt, 100);
     }
 
@@ -1219,7 +1217,7 @@ mod tests {
             ITEM_SIZE,
             0, // items at front
             ITEM_SIZE * 7,
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
@@ -1385,7 +1383,7 @@ mod tests {
             ITEM_SIZE,
             0,
             0,
-            vec![(MultiStack::with_multiplicity(1, 1, 10), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 10), None)],
         );
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
@@ -1426,7 +1424,7 @@ mod tests {
             ITEM_SIZE,
             0,
             ITEM_SIZE * 2,
-            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
