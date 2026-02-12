@@ -87,6 +87,15 @@ pub struct BeltCacheEntry {
     item_types: Vec<ItemType>,
     item_counts: Vec<u16>,
 
+    /// Logical start index into SoA arrays. Items before this index have been
+    /// consumed from the front and are logically removed without shifting.
+    start_idx: usize,
+
+    /// Last synced `run_gen` from Belt. Used for idempotent sync (skip if matching).
+    last_synced_run_gen: u64,
+    /// Last synced `direct_access_gen` from Belt. Mismatch forces full rescan.
+    last_synced_direct_access_gen: u64,
+
     // Cached computed distances (populated lazily)
     cached_render: RenderTick,
     cached_distances: Vec<u32>,
@@ -104,36 +113,69 @@ impl BeltCacheEntry {
             base_distances: Vec::new(),
             item_types: Vec::new(),
             item_counts: Vec::new(),
+            start_idx: 0,
+            last_synced_run_gen: u64::MAX,
+            last_synced_direct_access_gen: u64::MAX,
             cached_render: RenderTick::default(),
             cached_distances: Vec::new(),
         }
     }
 
-    /// Syncs from authoritative Belt state.
+    /// Syncs from authoritative Belt state using a four-path dispatch:
     ///
-    /// Call this when the belt has executed to update base positions.
+    /// 1. **Full rescan** – `direct_access_gen` mismatch (user interaction or first sync)
+    /// 2. **Skip** – `run_gen` matches (already synced this execution, idempotent)
+    /// 3. **Advance only** – no items entered or left; interpolation handles it, just
+    ///    recompute `is_stalled`
+    /// 4. **Incremental** – O(k) update for k items entering back / leaving front
+    ///
     /// Items with multiplicity > 1 are expanded into separate entries at adjacent
     /// positions (spaced by `ITEM_SIZE`).
-    ///
-    /// Automatically detects if the belt is stalled (items at front with no room
-    /// to move forward). The stall flag is exposed to renderers for visual
-    /// indicators but does not disable interpolation.
     pub fn sync(&mut self, belt: &Belt, tick: Ticks) {
+        // Path 1: Direct access detected → full O(n) rescan.
+        // Also handles first-ever sync via sentinel init (u64::MAX != 0).
+        if belt.direct_access_gen() != self.last_synced_direct_access_gen {
+            self.full_sync(belt, tick);
+            self.last_synced_run_gen = belt.run_gen();
+            self.last_synced_direct_access_gen = belt.direct_access_gen();
+            return;
+        }
+
+        // Path 2: Already synced for this execution → skip (idempotent guard).
+        if belt.run_gen() == self.last_synced_run_gen {
+            return;
+        }
+
+        // Paths 3 and 4 both recompute is_stalled (cheap: two field reads).
+        self.is_stalled = belt.empty_space_front() == 0 && !belt.is_empty();
+
+        let front_consumed = belt.last_run_front_consumed();
+        let back_added = belt.last_run_back_added();
+
+        // Path 3: Only advancement (no items entered or left) → skip rescan.
+        // Interpolation formula (base - elapsed * speed) already handles pure movement.
+        if front_consumed == 0 && back_added == 0 {
+            self.last_synced_run_gen = belt.run_gen();
+            return;
+        }
+
+        // Path 4: Incremental sync — O(k) for k items changed.
+        self.incremental_sync(belt, tick, front_consumed, back_added);
+        self.last_synced_run_gen = belt.run_gen();
+    }
+
+    /// Full O(n) rescan of belt state. Resets start_idx and rebuilds SoA arrays.
+    fn full_sync(&mut self, belt: &Belt, tick: Ticks) {
         self.sync_tick = tick;
         self.speed = belt.speed();
         self.length = belt.length();
-
-        // Detect stalled state: items at front with no room to move
-        // A belt is stalled when empty_space_front == 0 (item touching the front)
-        // and the belt is not empty. In this case, items can't move forward.
         self.is_stalled = belt.empty_space_front() == 0 && !belt.is_empty();
+        self.start_idx = 0;
 
-        // Clear SoA arrays
         self.base_distances.clear();
         self.item_types.clear();
         self.item_counts.clear();
 
-        // Populate from belt's current state, expanding multiplicity.
         for pos in belt.item_positions() {
             for m in 0..pos.multiplicity {
                 let distance = pos.distance_from_front + m * ITEM_SIZE;
@@ -152,8 +194,78 @@ impl BeltCacheEntry {
             }
         }
 
-        // Invalidate cached distances by setting to an impossible value
+        // Invalidate cached distances
         self.cached_render = RenderTick::new(tick.wrapping_sub(1), 0.5);
+    }
+
+    /// Incremental O(k) sync: advance start_idx for front removals, append adjusted
+    /// base distances for back additions.
+    fn incremental_sync(&mut self, belt: &Belt, tick: Ticks, front_consumed: u32, back_added: u32) {
+        // Check if adjusted base distances could overflow u32. The maximum
+        // adjusted_base is `actual_distance + elapsed_offset` where actual_distance
+        // < belt.length(). If the sum can't fit in u32, fall back to full sync.
+        let elapsed_ticks = tick.saturating_sub(self.sync_tick);
+        let elapsed_offset_u64 = elapsed_ticks * self.speed as u64;
+        if elapsed_offset_u64 + belt.length() as u64 > u32::MAX as u64 {
+            self.full_sync(belt, tick);
+            self.last_synced_direct_access_gen = belt.direct_access_gen();
+            return;
+        }
+        let elapsed_offset = elapsed_offset_u64 as u32;
+
+        // Front removal: advance start_idx by expanded items consumed.
+        self.start_idx += front_consumed as usize;
+        debug_assert!(
+            self.start_idx <= self.base_distances.len(),
+            "start_idx {} exceeded array len {} after consuming {} front items",
+            self.start_idx,
+            self.base_distances.len(),
+            front_consumed,
+        );
+
+        // Back addition: resize arrays once, fill from end backward using
+        // zero-alloc reverse visitor (back-to-front order matches fill direction).
+        if back_added > 0 {
+            let back_end = belt.length() - belt.empty_space_back();
+            let old_len = self.base_distances.len();
+            let new_len = old_len + back_added as usize;
+
+            self.base_distances.resize(new_len, 0);
+            self.item_types.resize(new_len, 0);
+            self.item_counts.resize(new_len, 0);
+
+            let base_distances = &mut self.base_distances;
+            let item_types = &mut self.item_types;
+            let item_counts = &mut self.item_counts;
+            let mut write_idx = new_len;
+
+            belt.visit_back_expanded_items_rev(back_added, |item_type, item_count| {
+                write_idx -= 1;
+                let items_from_back = (new_len - write_idx) as u32;
+                let actual_distance = back_end - items_from_back * ITEM_SIZE;
+                base_distances[write_idx] = actual_distance + elapsed_offset;
+                item_types[write_idx] = item_type;
+                item_counts[write_idx] = item_count;
+            });
+        }
+
+        // Invalidate cached distances
+        self.cached_render = RenderTick::new(tick.wrapping_sub(1), 0.5);
+
+        // Compact when dead prefix exceeds half the total array length.
+        if self.start_idx > self.base_distances.len() / 2 {
+            self.compact();
+        }
+    }
+
+    /// Drains the dead prefix (items before start_idx) from SoA arrays.
+    fn compact(&mut self) {
+        if self.start_idx > 0 {
+            self.base_distances.drain(..self.start_idx);
+            self.item_types.drain(..self.start_idx);
+            self.item_counts.drain(..self.start_idx);
+            self.start_idx = 0;
+        }
     }
 
     /// Returns the belt ID.
@@ -186,12 +298,12 @@ impl BeltCacheEntry {
 
     /// Returns whether the cache is empty (no items).
     pub fn is_empty(&self) -> bool {
-        self.base_distances.is_empty()
+        self.start_idx >= self.base_distances.len()
     }
 
     /// Returns the number of stacks on this belt.
     pub fn num_stacks(&self) -> usize {
-        self.base_distances.len()
+        self.base_distances.len() - self.start_idx
     }
 
     /// Returns computed distances at the given render tick.
@@ -206,19 +318,19 @@ impl BeltCacheEntry {
         &self.cached_distances
     }
 
-    /// Returns the item types slice.
+    /// Returns the item types slice (offset by start_idx).
     pub fn item_types(&self) -> &[ItemType] {
-        &self.item_types
+        &self.item_types[self.start_idx..]
     }
 
-    /// Returns the item counts slice.
+    /// Returns the item counts slice (offset by start_idx).
     pub fn item_counts(&self) -> &[u16] {
-        &self.item_counts
+        &self.item_counts[self.start_idx..]
     }
 
-    /// Returns the base distances slice (distances at sync_tick).
+    /// Returns the base distances slice (offset by start_idx).
     pub fn base_distances(&self) -> &[u32] {
-        &self.base_distances
+        &self.base_distances[self.start_idx..]
     }
 
     /// Recomputes cached distances for the given render tick.
@@ -229,13 +341,14 @@ impl BeltCacheEntry {
     /// stalled belts, while behaving identically to simple subtraction on
     /// freely-flowing belts where the constraints are non-binding.
     fn recompute_distances(&mut self, render: RenderTick) {
+        let active = &self.base_distances[self.start_idx..];
         self.cached_distances.clear();
-        self.cached_distances.reserve(self.base_distances.len());
+        self.cached_distances.reserve(active.len());
 
         let elapsed = render.elapsed_from(self.sync_tick);
         let offset = (elapsed * self.speed as f32) as u32;
 
-        for (i, &base) in self.base_distances.iter().enumerate() {
+        for (i, &base) in active.iter().enumerate() {
             let moved = base.saturating_sub(offset);
             let clamped = if i == 0 {
                 moved
@@ -275,11 +388,12 @@ impl fmt::Display for BeltCacheEntry {
         let num_slots = (self.length / ITEM_SIZE) as usize;
         let mut slots: Vec<char> = vec!['_'; num_slots];
 
-        // Fill in items at their cached positions
+        // Fill in items at their cached positions (use offset-aware accessor)
+        let types = self.item_types();
         for (i, &distance) in self.cached_distances.iter().enumerate() {
             let slot_idx = (distance / ITEM_SIZE) as usize;
             if slot_idx < num_slots {
-                let char_for_item = Belt::item_type_char(self.item_types[i]);
+                let char_for_item = Belt::item_type_char(types[i]);
                 slots[slot_idx] = char_for_item;
             }
         }
@@ -304,6 +418,9 @@ impl Default for BeltCacheEntry {
             base_distances: Vec::new(),
             item_types: Vec::new(),
             item_counts: Vec::new(),
+            start_idx: 0,
+            last_synced_run_gen: u64::MAX,
+            last_synced_direct_access_gen: u64::MAX,
             cached_render: RenderTick::default(),
             cached_distances: Vec::new(),
         }
@@ -993,5 +1110,343 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         // This should panic because position 640 == belt_length
         cache.sync(belt_id, &belt, 100);
+    }
+
+    // =========================================================================
+    // Four-Path Sync Tests
+    // =========================================================================
+
+    /// First sync always takes the full rescan path (sentinel gen values).
+    #[test]
+    fn first_sync_always_full() {
+        let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+        // Belt has direct_access_gen=1, run_gen=0
+        // Cache has sentinel gens (u64::MAX) → path 1 triggers
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+
+        assert_eq!(entry.num_stacks(), 1);
+        assert_eq!(entry.sync_tick(), 100);
+    }
+
+    /// Calling sync twice with the same belt state (same run_gen) is a no-op (path 2).
+    #[test]
+    fn sync_idempotent() {
+        use factory_core::logistics::BeltEndpoints;
+
+        let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+
+        // First sync: full rescan (path 1 via sentinel)
+        entry.sync(&belt, 100);
+        let stacks_after_first = entry.num_stacks();
+
+        // Run the belt once to get a new run_gen
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        entry.sync(&belt, 101);
+        let base_after_exec = entry.base_distances().to_vec();
+
+        // Second sync with same belt state (no new execution) → path 2 skip
+        entry.sync(&belt, 102);
+        assert_eq!(entry.num_stacks(), stacks_after_first);
+        // base_distances should not change (no resync happened)
+        assert_eq!(entry.base_distances(), base_after_exec.as_slice());
+    }
+
+    /// When deltas are (0, empty), sync skips rescan but recomputes is_stalled (path 3).
+    #[test]
+    fn sync_skips_on_advance_only() {
+        use factory_core::logistics::BeltEndpoints;
+
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+
+        // Initial full sync
+        entry.sync(&belt, 100);
+        let base_before = entry.base_distances().to_vec();
+        let sync_tick_before = entry.sync_tick();
+
+        // Run with disconnected endpoints (advance only, no IO)
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        assert_eq!(belt.last_run_front_consumed(), 0);
+        assert_eq!(belt.last_run_back_added(), 0);
+
+        // Sync again → path 3 (advance only), base_distances unchanged
+        entry.sync(&belt, 101);
+        assert_eq!(entry.base_distances(), base_before.as_slice());
+        // sync_tick should NOT be updated (path 3 skips rescan)
+        assert_eq!(entry.sync_tick(), sync_tick_before);
+    }
+
+    /// is_stalled is recomputed even on the skip path (path 3).
+    #[test]
+    fn stalled_flag_updates_on_skip_path() {
+        use factory_core::logistics::BeltEndpoints;
+
+        // Belt with a single item NOT at front (not stalled)
+        let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+        // Item is at the back, empty_space_front > 0
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+        assert!(!entry.is_stalled());
+
+        // Advance belt until item reaches front (4 ticks at speed=ITEM_SIZE on a 5-slot belt)
+        for tick in 1..=5 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+            entry.sync(&belt, 100 + tick);
+        }
+        // Item should now be at front → stalled
+        assert!(entry.is_stalled());
+    }
+
+    /// Incremental sync correctly removes front items via start_idx (path 4).
+    #[test]
+    fn incremental_sync_removes_front() {
+        use factory_core::logistics::buffer::BeltSink;
+        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
+
+        // Belt with 3 items at front, connected to an output
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 10,
+            ITEM_SIZE,
+            0, // items at front
+            ITEM_SIZE * 7,
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+        );
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+        assert_eq!(entry.num_stacks(), 3);
+
+        // Run with an output sink to drain items from front
+        let mut output = InputItemBuffer::new(10, None);
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+
+        let consumed = belt.last_run_front_consumed();
+        assert!(consumed > 0, "should have consumed items from front");
+
+        entry.sync(&belt, 101);
+        // num_stacks should decrease by items consumed
+        assert_eq!(entry.num_stacks(), 3 - consumed as usize);
+    }
+
+    /// Incremental sync correctly adds back items with adjusted base distances (path 4).
+    #[test]
+    fn incremental_sync_adds_back() {
+        use factory_core::logistics::buffer::BeltSource;
+        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer};
+
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        // First sync: empty belt
+        entry.sync(&belt, 100);
+        assert_eq!(entry.num_stacks(), 0);
+
+        // Run with disconnected to establish run_gen in cache
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        entry.sync(&belt, 101);
+
+        // Now feed items via an input source
+        let mut input = OutputItemBuffer::new(10, 1, None);
+        assert!(input.accept_multistack(&MultiStack::new(42, 3)));
+
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+
+        assert!(belt.last_run_back_added() > 0);
+
+        entry.sync(&belt, 102);
+        // Should now have items from the back stacks
+        assert!(entry.num_stacks() > 0);
+        assert_eq!(entry.item_types()[0], 42);
+    }
+
+    /// Incremental sync produces correct interpolated positions across multiple syncs.
+    #[test]
+    fn incremental_sync_interpolation_correct() {
+        use factory_core::logistics::buffer::BeltSource;
+        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer};
+
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+
+        // First full sync at tick 100
+        entry.sync(&belt, 100);
+
+        // Run once to seed run_gen
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        entry.sync(&belt, 101);
+
+        // Feed items and run
+        let mut input = OutputItemBuffer::new(10, 1, None);
+        assert!(input.accept_multistack(&MultiStack::new(1, 3)));
+
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+        entry.sync(&belt, 102);
+
+        let n = entry.num_stacks();
+        assert!(n > 0);
+
+        // Get interpolated distances at the current tick
+        // At the sync_tick, distances should match base_distances
+        let base = entry.base_distances().to_vec();
+        let distances = entry
+            .distances(RenderTick::at_tick(entry.sync_tick()))
+            .to_vec();
+        assert_eq!(distances, base, "at sync tick, distances should match base");
+
+        // Verify positions are plausible: all within belt length, monotonically increasing
+        for i in 1..n {
+            assert!(base[i] > base[i - 1], "base distances should increase");
+        }
+    }
+
+    /// Full sync triggers when direct_access_gen changes (path 1).
+    #[test]
+    fn full_sync_on_direct_access() {
+        use factory_core::logistics::BeltEndpoints;
+
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+
+        // Run belt once (establishes run_gen in cache)
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        entry.sync(&belt, 101);
+
+        let stacks_before = entry.num_stacks();
+
+        // Direct access: place another item (bumps direct_access_gen)
+        belt.place_item_at_position(factory_core::logistics::Stack::new(2, 1), ITEM_SIZE * 5);
+
+        // Run belt to get a new run_gen
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        entry.sync(&belt, 102);
+
+        // Full rescan should see the new item
+        assert!(
+            entry.num_stacks() > stacks_before,
+            "full sync should capture directly-added item"
+        );
+    }
+
+    /// Full sync triggers on direct access even without an intervening execution.
+    #[test]
+    fn full_sync_on_direct_access_without_execution() {
+        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        belt.add_item(factory_core::logistics::Stack::new(1, 1));
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+        assert_eq!(entry.num_stacks(), 1);
+
+        // Direct access without running the belt
+        belt.place_item_at_position(factory_core::logistics::Stack::new(2, 1), ITEM_SIZE * 5);
+
+        // Sync again (no execution between) — path 1 triggers because
+        // direct_access_gen changed even though run_gen is the same
+        entry.sync(&belt, 101);
+        assert_eq!(
+            entry.num_stacks(),
+            2,
+            "should detect direct access and do full rescan"
+        );
+    }
+
+    /// Compact resets start_idx after enough front removals.
+    #[test]
+    fn compact_resets_start_idx() {
+        use factory_core::logistics::buffer::BeltSink;
+        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
+
+        // Belt with many items at front
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 10,
+            ITEM_SIZE,
+            0,
+            0,
+            vec![(MultiStack::with_multiplicity(1, 1, 10), None, 1)],
+        );
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+        assert_eq!(entry.num_stacks(), 10);
+
+        // Drain items in batches — each run removes some from front
+        let mut tick = 101;
+        let mut output = InputItemBuffer::new(100, None);
+        while entry.num_stacks() > 2 {
+            belt.run_with_endpoints(
+                1,
+                BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+            );
+            entry.sync(&belt, tick);
+            tick += 1;
+        }
+
+        // After many front removals and compactions, cache should still
+        // report correct remaining items
+        let remaining = entry.num_stacks();
+        assert!(remaining <= 2);
+        // item_types, item_counts, base_distances should all be consistent
+        assert_eq!(entry.item_types().len(), remaining);
+        assert_eq!(entry.item_counts().len(), remaining);
+        assert_eq!(entry.base_distances().len(), remaining);
+    }
+
+    /// Display impl works correctly with start_idx offset.
+    #[test]
+    fn display_correct_with_start_idx() {
+        use factory_core::logistics::buffer::BeltSink;
+        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
+
+        // Belt with items at front
+        let mut belt = Belt::with_state(
+            ITEM_SIZE * 5,
+            ITEM_SIZE,
+            0,
+            ITEM_SIZE * 2,
+            vec![(MultiStack::with_multiplicity(1, 1, 3), None, 1)],
+        );
+
+        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        entry.sync(&belt, 100);
+
+        // Drain 1 item from front
+        let mut output = InputItemBuffer::new(10, None);
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+        entry.sync(&belt, 101);
+
+        // Compute distances for display
+        entry.distances(RenderTick::at_tick(101));
+        // Display should not panic and should reflect remaining items
+        let display = entry.to_string();
+        assert!(
+            display.starts_with("F<["),
+            "display should have correct format"
+        );
     }
 }

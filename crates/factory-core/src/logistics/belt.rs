@@ -349,6 +349,22 @@ pub struct Belt {
     /// Cached sum of all `stack.multiplicity` values across items. Maintained
     /// incrementally to make `item_count()` and `is_full()` O(1).
     total_items: u32,
+
+    // === Sync tracking for incremental cache updates ===
+    /// Incremented on successful direct access (`add_item`, `remove_item`,
+    /// `place_item_at_position`, resize methods). Cache uses this to detect when
+    /// a full rescan is necessary vs. incremental update.
+    direct_access_gen: u64,
+    /// Incremented at the start of each execution method. Cache uses this for
+    /// idempotent sync — if `run_gen` matches, deltas were already applied.
+    run_gen: u64,
+    /// Expanded items removed from front during last `run_with_endpoints`.
+    /// Reset at start of each execution method.
+    last_run_front_consumed: u32,
+    /// Stacks added to back during last `run_with_endpoints`.
+    /// Each entry: `(item_type, item_count, multiplicity)`.
+    /// Reset at start of each execution method.
+    last_run_back_added: u32,
 }
 
 impl Belt {
@@ -373,6 +389,10 @@ impl Belt {
             empty_space_back: length,
             output_blocked: false,
             total_items: 0,
+            direct_access_gen: 0,
+            run_gen: 0,
+            last_run_front_consumed: 0,
+            last_run_back_added: 0,
         }
     }
 
@@ -384,6 +404,58 @@ impl Belt {
     /// Returns the belt's speed.
     pub fn speed(&self) -> u32 {
         self.speed
+    }
+
+    /// Returns the direct access generation counter.
+    ///
+    /// Incremented on successful direct mutations (`add_item`, `remove_item`,
+    /// `place_item_at_position`, resize methods). Used by caches to detect when
+    /// a full rescan is needed vs. incremental update.
+    pub fn direct_access_gen(&self) -> u64 {
+        self.direct_access_gen
+    }
+
+    /// Returns the execution generation counter.
+    ///
+    /// Incremented at the start of each execution method. Used by caches for
+    /// idempotent sync — if `run_gen` matches, deltas were already applied.
+    pub fn run_gen(&self) -> u64 {
+        self.run_gen
+    }
+
+    /// Returns the number of expanded items removed from the front during
+    /// the last execution.
+    pub fn last_run_front_consumed(&self) -> u32 {
+        self.last_run_front_consumed
+    }
+
+    /// Returns the stacks added to the back during the last execution.
+    /// Number of expanded items added to the back during the last execution.
+    pub fn last_run_back_added(&self) -> u32 {
+        self.last_run_back_added
+    }
+
+    /// Visits the last `count` expanded items at the back of the belt in
+    /// back-to-front order (closest to back first). Zero-allocation.
+    ///
+    /// Used by cache sync to read item data for recently-added back items
+    /// without the belt having to store it during execution.
+    pub fn visit_back_expanded_items_rev(
+        &self,
+        count: u32,
+        mut visitor: impl FnMut(ItemType, u16),
+    ) {
+        let mut remaining = count;
+        for belt_item in self.items.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(belt_item.stack.multiplicity);
+            for _ in 0..take {
+                visitor(belt_item.stack.item_type, belt_item.stack.item_count);
+            }
+            remaining -= take;
+        }
     }
 
     /// Adds an item to the back of the belt without advancing the belt.
@@ -406,6 +478,7 @@ impl Belt {
                     item.stack.multiplicity += 1;
                     self.empty_space_back = 0;
                     self.total_items += 1;
+                    self.direct_access_gen += 1;
                     return true;
                 }
                 item.next_item_dist = Some(spacing);
@@ -442,6 +515,7 @@ impl Belt {
             self.items[tail_index].group_size = group_size;
         }
 
+        self.direct_access_gen += 1;
         true
     }
 
@@ -478,6 +552,7 @@ impl Belt {
                 group_size: 1,
             });
             self.total_items += 1;
+            self.direct_access_gen += 1;
             self.sanity_check();
             return true;
         }
@@ -521,6 +596,7 @@ impl Belt {
             }
             self.empty_space_front = distance_from_front;
             self.total_items += 1;
+            self.direct_access_gen += 1;
             self.sanity_check();
             return true;
         }
@@ -611,6 +687,7 @@ impl Belt {
                     }
 
                     self.total_items += 1;
+                    self.direct_access_gen += 1;
                     self.sanity_check();
                     return true;
                 }
@@ -654,6 +731,7 @@ impl Belt {
             }
             self.empty_space_back = self.length - new_item_end;
             self.total_items += 1;
+            self.direct_access_gen += 1;
             self.sanity_check();
             return true;
         }
@@ -680,6 +758,7 @@ impl Belt {
                  so front entry exists",
             );
         }
+        self.direct_access_gen += 1;
         Some(stack)
     }
 
@@ -792,6 +871,10 @@ impl Belt {
     ///    phases 1–2. For empty belts, one immediate placement is allowed plus
     ///    `total_distance / ITEM_SIZE` earned slots (see module docs).
     pub fn run_with_endpoints(&mut self, ticks: Ticks, endpoints: BeltEndpoints<'_>) -> bool {
+        self.run_gen += 1;
+        self.last_run_front_consumed = 0;
+        self.last_run_back_added = 0;
+
         let total_distance = (ticks as u32) * self.speed;
 
         let mut distance_remaining = total_distance;
@@ -942,6 +1025,7 @@ impl Belt {
                 break;
             }
             self.total_items -= removable;
+            self.last_run_front_consumed += removable;
 
             let moved = removable * ITEM_SIZE;
             // When the full entry is popped (below), pop_front_entry updates
@@ -1183,6 +1267,7 @@ impl Belt {
     }
 
     fn append_stack_from_connection(&mut self, stack: MultiStack) {
+        self.last_run_back_added += stack.multiplicity;
         self.total_items += stack.multiplicity;
 
         if self.items.is_empty() {
@@ -1394,6 +1479,10 @@ impl Belt {
     ///
     /// Returns an absolute wake_at_tick (current_tick + relative ticks).
     pub fn advance_internal(&mut self, ticks: Ticks, current_tick: Ticks) -> BeltAdvanceResult {
+        self.run_gen += 1;
+        self.last_run_front_consumed = 0;
+        self.last_run_back_added = 0;
+
         let snapshot = BeltStateSnapshot::capture(self);
         let distance = (ticks as u32) * self.speed;
         self.advance_without_connections(distance);
@@ -1418,6 +1507,10 @@ impl Belt {
         ticks: Ticks,
         current_tick: Ticks,
     ) -> BeltAdvanceResult {
+        self.run_gen += 1;
+        self.last_run_front_consumed = 0;
+        self.last_run_back_added = 0;
+
         let snapshot = BeltStateSnapshot::capture(self);
         let distance = (ticks as u32) * self.speed;
 
@@ -1546,6 +1639,10 @@ impl Belt {
             empty_space_back,
             output_blocked: false,
             total_items,
+            direct_access_gen: 0,
+            run_gen: 0,
+            last_run_front_consumed: 0,
+            last_run_back_added: 0,
         }
     }
 
@@ -1563,6 +1660,7 @@ impl Belt {
         } else {
             self.empty_space_back += amount;
         }
+        self.direct_access_gen += 1;
     }
 
     /// Extends the belt from the front (sink end), adding empty space.
@@ -1574,6 +1672,7 @@ impl Belt {
         } else {
             self.empty_space_front += amount;
         }
+        self.direct_access_gen += 1;
     }
 
     /// Shrinks the belt from the back (source end), displacing items that no longer fit.
@@ -1595,6 +1694,7 @@ impl Belt {
 
         if amount <= self.empty_space_back {
             self.empty_space_back -= amount;
+            self.direct_access_gen += 1;
             return vec![];
         }
 
@@ -1711,6 +1811,7 @@ impl Belt {
         let lost: u32 = displaced.iter().map(|d| d.multiplicity).sum();
         self.total_items -= lost;
 
+        self.direct_access_gen += 1;
         displaced
     }
 
@@ -1733,6 +1834,7 @@ impl Belt {
 
         if amount <= self.empty_space_front {
             self.empty_space_front -= amount;
+            self.direct_access_gen += 1;
             return vec![];
         }
 
@@ -1831,6 +1933,7 @@ impl Belt {
         let lost: u32 = displaced.iter().map(|d| d.multiplicity).sum();
         self.total_items -= lost;
 
+        self.direct_access_gen += 1;
         displaced
     }
 
@@ -4260,5 +4363,218 @@ mod extend_shrink_tests {
         assert_eq!(belt.empty_space_front(), belt.length());
         assert_eq!(belt.empty_space_back(), belt.length());
         belt.sanity_check();
+    }
+}
+
+// =============================================================================
+// Delta Tracking Tests
+// =============================================================================
+
+#[cfg(test)]
+mod delta_tracking_tests {
+    use super::*;
+    use crate::logistics::buffer::BeltSink;
+    use crate::logistics::{InputItemBuffer, OutputItemBuffer};
+
+    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
+        Belt::new(slots * ITEM_SIZE, speed)
+    }
+
+    // =========================================================================
+    // direct_access_gen tests
+    // =========================================================================
+
+    #[test]
+    fn direct_access_gen_increments_on_successful_mutation() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        assert_eq!(belt.direct_access_gen(), 0);
+
+        // add_item success → bumps gen
+        assert!(belt.add_item(Stack::new(1, 1)));
+        assert_eq!(belt.direct_access_gen(), 1);
+
+        // add_item failure (back occupied, no space) → no bump
+        assert!(!belt.add_item(Stack::new(2, 1)));
+        assert_eq!(belt.direct_access_gen(), 1);
+
+        // Move item to front for remove_item
+        for _ in 0..20 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+        assert_eq!(belt.direct_access_gen(), 1); // execution doesn't bump
+
+        // remove_item success → bumps gen
+        let removed = belt.remove_item();
+        assert!(removed.is_some());
+        assert_eq!(belt.direct_access_gen(), 2);
+
+        // remove_item failure (empty belt) → no bump
+        let removed_empty = belt.remove_item();
+        assert!(removed_empty.is_none());
+        assert_eq!(belt.direct_access_gen(), 2); // unchanged on failure
+    }
+
+    #[test]
+    fn direct_access_gen_stable_on_normal_execution() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        belt.add_item(Stack::new(1, 1)); // gen=1
+
+        let gen_before = belt.direct_access_gen();
+
+        // run_with_endpoints should NOT bump direct_access_gen
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        assert_eq!(belt.direct_access_gen(), gen_before);
+
+        // advance_internal should NOT bump direct_access_gen
+        belt.advance_internal(1, 10);
+        assert_eq!(belt.direct_access_gen(), gen_before);
+
+        // advance_freely_flowing should NOT bump direct_access_gen
+        belt.advance_freely_flowing(1, 20);
+        assert_eq!(belt.direct_access_gen(), gen_before);
+    }
+
+    #[test]
+    fn place_item_at_position_bumps_gen_only_on_success() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        assert_eq!(belt.direct_access_gen(), 0);
+
+        // Successful placement
+        assert!(belt.place_item_at_position(Stack::new(1, 1), ITEM_SIZE * 2));
+        assert_eq!(belt.direct_access_gen(), 1);
+
+        // Failed placement (overlapping position)
+        assert!(!belt.place_item_at_position(Stack::new(2, 1), ITEM_SIZE * 2));
+        assert_eq!(belt.direct_access_gen(), 1); // unchanged
+    }
+
+    #[test]
+    fn extend_shrink_bumps_gen() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        belt.add_item(Stack::new(1, 1)); // gen=1
+
+        belt.extend_back(ITEM_SIZE);
+        assert_eq!(belt.direct_access_gen(), 2);
+
+        belt.extend_front(ITEM_SIZE);
+        assert_eq!(belt.direct_access_gen(), 3);
+
+        belt.shrink_from_back(ITEM_SIZE);
+        assert_eq!(belt.direct_access_gen(), 4);
+
+        belt.shrink_from_front(ITEM_SIZE);
+        assert_eq!(belt.direct_access_gen(), 5);
+    }
+
+    // =========================================================================
+    // run_gen tests
+    // =========================================================================
+
+    #[test]
+    fn run_gen_increments_each_execution() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        belt.add_item(Stack::new(1, 1));
+        assert_eq!(belt.run_gen(), 0);
+
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        assert_eq!(belt.run_gen(), 1);
+
+        belt.advance_internal(1, 10);
+        assert_eq!(belt.run_gen(), 2);
+
+        belt.advance_freely_flowing(1, 20);
+        assert_eq!(belt.run_gen(), 3);
+
+        // Multiple calls keep incrementing
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        assert_eq!(belt.run_gen(), 4);
+    }
+
+    // =========================================================================
+    // front_consumed / back_stacks delta tests
+    // =========================================================================
+
+    #[test]
+    fn front_consumed_tracks_drain() {
+        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        // Add 3 items and advance them to the front
+        belt.add_item(Stack::new(1, 1));
+        belt.add_item(Stack::new(1, 1));
+        belt.add_item(Stack::new(1, 1));
+
+        // Run enough to move items to front
+        for _ in 0..10 {
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        }
+        assert_eq!(belt.empty_space_front(), 0);
+
+        // Now connect an output and drain
+        let mut output = InputItemBuffer::new(10, None);
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+        );
+
+        // Items should have been drained from the front
+        assert!(
+            belt.last_run_front_consumed() > 0,
+            "should have consumed items from front"
+        );
+    }
+
+    #[test]
+    fn back_stacks_tracks_input() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+
+        // Set up an output buffer with items to feed into the belt
+        let mut input = OutputItemBuffer::new(10, 1, None);
+        assert!(input.accept_multistack(&MultiStack::new(42, 3)));
+
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+
+        assert!(
+            belt.last_run_back_added() > 0,
+            "should have recorded back additions"
+        );
+    }
+
+    #[test]
+    fn deltas_reset_each_execution() {
+        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut input = OutputItemBuffer::new(10, 1, None);
+        assert!(input.accept_multistack(&MultiStack::new(1, 3)));
+
+        // First run: items enter the belt
+        belt.run_with_endpoints(
+            1,
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+        );
+        assert!(belt.last_run_back_added() > 0);
+
+        // Second run: no input, deltas should be fresh (reset)
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        assert_eq!(
+            belt.last_run_back_added(),
+            0,
+            "back_added should be reset on each execution"
+        );
+        assert_eq!(
+            belt.last_run_front_consumed(),
+            0,
+            "front_consumed should be reset on each execution"
+        );
+
+        // advance_internal also resets
+        belt.advance_internal(1, 100);
+        assert_eq!(belt.last_run_back_added(), 0);
+        assert_eq!(belt.last_run_front_consumed(), 0);
+
+        // advance_freely_flowing also resets
+        belt.advance_freely_flowing(1, 200);
+        assert_eq!(belt.last_run_back_added(), 0);
+        assert_eq!(belt.last_run_front_consumed(), 0);
     }
 }
