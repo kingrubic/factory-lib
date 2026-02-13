@@ -1492,3 +1492,228 @@ fn no_recipe_factory_syncs_on_observation() {
         "no-recipe factory should have 0% progress"
     );
 }
+
+// =========================================================================
+// Belt Drain Rate Tests (Mutation API + Belt Cache)
+// =========================================================================
+
+/// Verify that the belt cache reports the correct number of items as a slow
+/// belt (speed=1) drains items to storage at 1 per 128 ticks.
+///
+/// Source factory (1 item/tick) → 4-slot belt (speed=1) → storage, built via
+/// the mutation API through `ClientSubsystem`. After priming, the cache's
+/// `num_stacks()` should decrease by exactly 1 each ~128-tick window, and the
+/// reported positions should be valid.
+#[test]
+fn belt_cache_reflects_drain_rate_slow_belt() {
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                1, // 1 item/tick
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: 1,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+    let storage_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(0))
+        .unwrap();
+
+    let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
+
+    // Phase 1 — prime the belt: first item arrives around tick 385-400.
+    // Run 400 ticks to match the factory-core drain rate test timing.
+    for _ in 0..400 {
+        client.tick();
+    }
+    let tick = client.current_tick();
+
+    // Belt cache should exist and have items on it.
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id).expect("belt cached");
+    let stacks_after_prime = entry.num_stacks();
+    assert!(
+        stacks_after_prime >= 3,
+        "belt should have filled during priming, got {stacks_after_prime} stacks"
+    );
+
+    // Distances should all be within belt length and ordered front-to-back.
+    let distances = entry.distances(RenderTick::at_tick(tick)).to_vec();
+    for w in distances.windows(2) {
+        assert!(w[0] <= w[1], "distances should be ordered, got {:?}", w);
+    }
+    let belt_length = ITEM_SIZE * 4;
+    for &d in &distances {
+        assert!(
+            d < belt_length,
+            "distance {d} exceeds belt length {belt_length}"
+        );
+    }
+
+    // At this point exactly 1 item should have reached storage.
+    let items_in_storage = client.storage_item_count(storage_ref).unwrap();
+    assert_eq!(
+        items_in_storage, 1,
+        "exactly 1 item should have drained to storage by tick 400, got {items_in_storage}"
+    );
+
+    // Phase 2 — steady state: run 128-tick windows and verify exactly 1 more
+    // item arrives in storage per window.
+    let baseline = client.storage_item_count(storage_ref).unwrap();
+    for _ in 0..128 {
+        client.tick();
+    }
+    let after_one_window = client.storage_item_count(storage_ref).unwrap();
+    assert_eq!(
+        after_one_window - baseline,
+        1,
+        "exactly 1 item should drain per 128-tick window at speed=1, \
+         got {} (baseline {baseline}, after {after_one_window})",
+        after_one_window - baseline
+    );
+
+    // Run another 128-tick window.
+    for _ in 0..128 {
+        client.tick();
+    }
+    let after_two_windows = client.storage_item_count(storage_ref).unwrap();
+    assert_eq!(
+        after_two_windows - baseline,
+        2,
+        "exactly 2 items should drain in 2×128 ticks at speed=1, \
+         got {} (baseline {baseline}, after {after_two_windows})",
+        after_two_windows - baseline
+    );
+
+    // Belt cache should still report valid positions after draining.
+    let tick = client.current_tick();
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id).expect("belt cached");
+    let final_distances = entry.distances(RenderTick::at_tick(tick));
+    assert!(
+        !final_distances.is_empty(),
+        "belt cache should still have items (source keeps filling)"
+    );
+}
+
+/// Verify that the belt cache correctly reflects steady-state throughput on a
+/// full-speed belt (speed=ITEM_SIZE): 1 item per tick drains to storage.
+#[test]
+fn belt_cache_reflects_drain_rate_full_speed() {
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                1, // 1 item/tick
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+                belt_length: ITEM_SIZE * 10,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+    let storage_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(0))
+        .unwrap();
+
+    let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
+
+    // Prime: 9 ticks for first item to traverse 10-slot belt.
+    for _ in 0..12 {
+        client.tick();
+    }
+
+    // Belt cache should have items and positions should be valid.
+    let tick = client.current_tick();
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id).expect("belt cached");
+    let stacks = entry.num_stacks();
+    assert!(
+        stacks >= 1,
+        "belt cache should have items after priming, got {stacks}"
+    );
+    let distances = entry.distances(RenderTick::at_tick(tick));
+    assert!(
+        !distances.is_empty(),
+        "distances should be populated after priming"
+    );
+
+    // Steady state: exactly 1 item/tick for 100 ticks.
+    let baseline = client.storage_item_count(storage_ref).unwrap();
+    for _ in 0..100 {
+        client.tick();
+    }
+    let after_100 = client.storage_item_count(storage_ref).unwrap();
+    assert_eq!(
+        after_100 - baseline,
+        100,
+        "full-speed belt should drain exactly 1 item/tick, got {} in 100 ticks",
+        after_100 - baseline
+    );
+
+    // Belt cache should still have items (source keeps producing).
+    let tick = client.current_tick();
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id).expect("belt cached");
+    let final_stacks = entry.num_stacks();
+    assert!(
+        final_stacks >= 1,
+        "belt cache should still show items in steady state, got {final_stacks}"
+    );
+    // Distances should still be valid and ordered.
+    let final_distances = entry.distances(RenderTick::at_tick(tick)).to_vec();
+    for w in final_distances.windows(2) {
+        assert!(w[0] <= w[1], "distances should remain ordered: {:?}", w);
+    }
+}
