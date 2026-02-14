@@ -2173,7 +2173,7 @@ impl FactoryArrays {
                 current_tick >= last_computed,
                 "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}"
             );
-            let needs_fast_forward = current_tick - last_computed > 1;
+            let needs_fast_forward = current_tick - last_computed > 0;
             let is_mid_cycle = self.remaining_ticks_in_cycle[idx] > 0;
 
             if needs_fast_forward

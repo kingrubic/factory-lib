@@ -12,6 +12,7 @@ use crate::power::{
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
 };
 use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
+use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
     Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
@@ -357,6 +358,24 @@ impl World {
                 }
             }
             self.sync_network_merge(absorbed_network, result.resulting_network);
+
+            // Wake only the factories that moved from the absorbed network.
+            // They may have been stalled at 0% and need to re-evaluate now
+            // that they're on a powered network.  Skip the wake entirely when
+            // the surviving network has no power — waking would be a no-op.
+            let surviving_has_power = self
+                .power_networks
+                .get(&result.resulting_network)
+                .is_some_and(|n| n.read().unwrap().satisfaction() > 0);
+            if surviving_has_power {
+                for factory_ref in &affected_factories {
+                    if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
+                        let mut seg = segment_arc.lock().unwrap();
+                        let next_tick = seg.current_tick() + 1;
+                        seg.factory_arrays_mut().wake(factory_ref.local, next_tick);
+                    }
+                }
+            }
         }
 
         Ok(PowerConnectionMutationResult {
@@ -1457,14 +1476,22 @@ impl World {
             if self.is_parallel() && wave.len() > 1 {
                 self.run_wave_with_pool(&wave, satisfactions, power_delivered, results);
             } else {
-                // Lock all networks for read access during segment execution
+                // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
+                // Factories use network_id.0 as an index into the networks slice,
+                // so arbitrary HashMap iteration order would map to wrong networks.
+                let dummy = PowerNetwork::new();
                 let network_guards: Vec<_> = self
                     .power_networks
-                    .values()
-                    .map(|n| n.read().unwrap())
+                    .iter()
+                    .map(|(&id, n)| (id.0, n.read().unwrap()))
                     .collect();
-                let network_refs: Vec<&PowerNetwork> =
-                    network_guards.iter().map(|g| &**g).collect();
+                let max_idx = satisfactions.len();
+                let mut network_refs: Vec<&PowerNetwork> = vec![&dummy; max_idx];
+                for (id, guard) in &network_guards {
+                    if *id < max_idx {
+                        network_refs[*id] = &**guard;
+                    }
+                }
 
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id) {
@@ -1511,8 +1538,14 @@ impl World {
         // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
         let satisfactions: Arc<[u64]> = satisfactions.into();
         let power_delivered: Arc<[u64]> = power_delivered.into();
-        // Collect network Arcs for parallel access
-        let networks: Vec<_> = self.power_networks.values().cloned().collect();
+        let max_idx = satisfactions.len();
+        // Collect network (id, Arc) pairs for index-correct parallel access.
+        // Factories use network_id.0 as an index, so HashMap iteration order is wrong.
+        let networks: Vec<_> = self
+            .power_networks
+            .iter()
+            .map(|(&id, arc)| (id.0, arc.clone()))
+            .collect();
 
         let jobs: Vec<_> = wave
             .iter()
@@ -1523,11 +1556,18 @@ impl World {
                 let networks = networks.clone();
                 let results = Arc::clone(results);
                 move || {
-                    // Each job takes read locks on all networks
-                    let network_guards: Vec<_> =
-                        networks.iter().map(|n| n.read().unwrap()).collect();
-                    let network_refs: Vec<&PowerNetwork> =
-                        network_guards.iter().map(|g| &**g).collect();
+                    // Lock all networks indexed by PowerNetworkId for correct lookup
+                    let dummy = PowerNetwork::new();
+                    let network_guards: Vec<_> = networks
+                        .iter()
+                        .map(|(id, arc)| (*id, arc.read().unwrap()))
+                        .collect();
+                    let mut network_refs: Vec<&PowerNetwork> = vec![&dummy; max_idx];
+                    for (id, guard) in &network_guards {
+                        if *id < max_idx {
+                            network_refs[*id] = &**guard;
+                        }
+                    }
 
                     let mut segment = segment_arc.lock().unwrap();
                     let entities_to_sync = Self::prepare_and_run_segment(

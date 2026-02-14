@@ -1114,4 +1114,244 @@ mod tests {
         let entry = cache.get(factory_id).unwrap();
         assert_eq!(entry.power_satisfaction(), 0);
     }
+
+    // =========================================================================
+    // Power Topology + Execution Cache Sync Tests
+    // =========================================================================
+    // These tests verify that the factory cache reports correct power satisfaction
+    // after topology mutations with actively running (mid-cycle) factories.
+
+    #[test]
+    fn split_cache_reports_correct_satisfaction_after_execution() {
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Two connected nodes, generator only on A
+        let node_a = client.world_mut().add_power_node();
+        let node_b = client.world_mut().add_power_node();
+        client.connect_power_nodes(node_a, node_b).unwrap();
+
+        let network = client.world().network_for_node(node_a).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(network, 200)
+            .unwrap();
+
+        // Consumer factory on node_b
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_b, 100))
+            .storage(1000)
+            .connect_factory_to_storage(0, 0)
+            .build();
+
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+
+        // Observe and run several ticks so factory is mid-cycle
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        for _ in 0..5 {
+            client.tick();
+        }
+
+        // Verify factory is running with full power
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(entry.power_satisfaction(), 1024);
+
+        // Split — factory on node_b loses generator
+        client.disconnect_power_nodes(node_a, node_b).unwrap();
+
+        // Without calling tick(): cache should immediately show 0
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            0,
+            "Cache should immediately reflect 0 satisfaction after split"
+        );
+
+        // After one more tick: still 0
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            0,
+            "Cache should still show 0 after tick post-split"
+        );
+    }
+
+    /// Merging a well-powered network into an underpowered one should
+    /// immediately update the factory cache to reflect improved satisfaction.
+    ///
+    /// Note: `sync_network_merge` does not transfer constant generators from
+    /// the absorbed network. The lower-ID network survives. We create the
+    /// generator-rich node first so its network survives with its generators.
+    #[test]
+    fn merge_cache_reports_improved_satisfaction_after_execution() {
+        use factory_core::power::POWER_SCALE;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Create node_b FIRST so it gets the lower PowerNetworkId.
+        // Its network will survive the merge, preserving its 100W generator.
+        let node_b = client.world_mut().add_power_node();
+        let net_b = client.world().network_for_node(node_b).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(net_b, 100)
+            .unwrap();
+
+        // Node A: weak generator (50W), consumer needs 100W → 50%
+        let node_a = client.world_mut().add_power_node();
+        let net_a = client.world().network_for_node(node_a).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(net_a, 50)
+            .unwrap();
+
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
+            .storage(1000)
+            .connect_factory_to_storage(0, 0)
+            .build();
+
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+
+        // Observe and run — factory at 50% satisfaction
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        for _ in 0..5 {
+            client.tick();
+        }
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            POWER_SCALE / 2,
+            "Should be at 50% before merge"
+        );
+
+        // Merge: net_b (lower ID, 100W gen) absorbs net_a (higher ID, 50W gen lost).
+        // Surviving network has 100W gen, 100W consumption → 100%.
+        client.connect_power_nodes(node_a, node_b).unwrap();
+
+        // Without calling tick(): cache should immediately reflect 100%
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            POWER_SCALE,
+            "Cache should immediately reflect 100% after merge"
+        );
+
+        // After tick: still 100%
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            POWER_SCALE,
+            "Cache should still show 100% after tick post-merge"
+        );
+    }
+
+    /// After a split, factory cache should report correct satisfaction for
+    /// both sides: 100% for the side with the generator, 0% for the side
+    /// without.
+    ///
+    /// Constant generators live on the PowerNetwork object. After a split,
+    /// the original network (node_a's side) keeps its generators while the
+    /// new network (node_b's side) starts with none.
+    #[test]
+    fn split_cache_reports_correct_satisfaction_both_sides() {
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+        let mut client = ClientSubsystem::new_offline();
+
+        // Two nodes, connected into one network
+        let node_a = client.world_mut().add_power_node();
+        let node_b = client.world_mut().add_power_node();
+        client.connect_power_nodes(node_a, node_b).unwrap();
+
+        // Generator on the merged network (stays on node_a's side after split)
+        let network = client.world().network_for_node(node_a).unwrap();
+        client
+            .world_mut()
+            .add_constant_generator(network, 200)
+            .unwrap();
+
+        // Two consumers, one on each node
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
+            .factory(FactoryBuilder::source(2, 1, 10).with_power_consumer(node_b, 100))
+            .storage(1000)
+            .storage(1000)
+            .connect_factory_to_storage(0, 0)
+            .connect_factory_to_storage(1, 1)
+            .build();
+
+        let segment_id = SegmentId::new(0, 0);
+        client.add_segment(segment_id, segment).unwrap();
+
+        let factory_a = FactoryId::new(0, 0);
+        let factory_b = FactoryId::new(1, 0);
+
+        // Observe both and run
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_a, factory_b]);
+        for _ in 0..5 {
+            client.tick();
+        }
+
+        // Both at 100% (200W gen / 200W cons)
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(cache.get(factory_a).unwrap().power_satisfaction(), 1024);
+        assert_eq!(cache.get(factory_b).unwrap().power_satisfaction(), 1024);
+
+        // Split — node_a keeps generator, node_b gets nothing
+        client.disconnect_power_nodes(node_a, node_b).unwrap();
+
+        // Cache should immediately reflect the correct satisfaction for each side
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(
+            cache.get(factory_a).unwrap().power_satisfaction(),
+            1024,
+            "Factory A should have 100% after split (has generator)"
+        );
+        assert_eq!(
+            cache.get(factory_b).unwrap().power_satisfaction(),
+            0,
+            "Factory B should have 0% after split (lost generator)"
+        );
+
+        // After tick: same values
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(
+            cache.get(factory_a).unwrap().power_satisfaction(),
+            1024,
+            "Factory A still 100% after tick"
+        );
+        assert_eq!(
+            cache.get(factory_b).unwrap().power_satisfaction(),
+            0,
+            "Factory B still 0% after tick"
+        );
+    }
 }

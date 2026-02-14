@@ -163,6 +163,9 @@ pub struct Segment {
     /// Cumulative power delivered per network at current tick.
     /// Indexed by PowerNetworkId. Updated by World before each run() call.
     pub(super) network_power_delivered: Vec<u64>,
+    /// True when `set_network_power_delivered` was called (World path).
+    /// When false, `run_batched` rebuilds from the networks slice each tick.
+    network_power_delivered_set_by_world: bool,
 
     // === Unified Graph Representation ===
     /// Unified graph edges including router connections.
@@ -318,6 +321,7 @@ impl Segment {
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
+            network_power_delivered_set_by_world: false,
             // Unified graph representation
             graph_edges,
             belt_to_graph_edge,
@@ -1328,6 +1332,7 @@ impl Segment {
         self.network_power_delivered.clear();
         self.network_power_delivered
             .extend_from_slice(power_delivered);
+        self.network_power_delivered_set_by_world = true;
     }
 
     /// Returns the cumulative power delivered for a factory's power network.

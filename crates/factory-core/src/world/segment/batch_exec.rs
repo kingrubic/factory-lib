@@ -69,11 +69,14 @@ impl Segment {
         build_due_sets_span.exit();
 
         // Cache network power delivered once per tick (reused across all factory batches).
-        // World normally calls set_network_power_delivered before run(), but direct
-        // segment.run() callers may skip it, so we always refresh from networks here.
-        self.network_power_delivered.clear();
-        self.network_power_delivered
-            .extend(networks.iter().map(|n| n.power_delivered(current_tick)));
+        // World path: set_network_power_delivered() pre-fills indexed by PowerNetworkId.
+        // Direct segment.run() callers skip that, so rebuild from the networks slice.
+        if !self.network_power_delivered_set_by_world {
+            self.network_power_delivered.clear();
+            self.network_power_delivered
+                .extend(networks.iter().map(|n| n.power_delivered(current_tick)));
+        }
+        self.network_power_delivered_set_by_world = false;
 
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
