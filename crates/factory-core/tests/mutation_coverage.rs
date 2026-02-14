@@ -1412,3 +1412,553 @@ fn shrink_from_front_displaces_items() {
         segment.run(&[]);
     }
 }
+
+// =============================================================================
+// Mutation + Continued Execution Tests
+// =============================================================================
+
+/// After removing one of two source factories (cascade), the remaining factory
+/// continues producing and the segment runs without panicking.
+#[test]
+fn remove_factory_cascade_then_continue_execution() {
+    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use factory_core::world::World;
+    use factory_types::{FactoryId, StorageId, StorageRef};
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 1000).unwrap();
+
+    // Two sources feeding the same storage
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
+        .factory(FactoryBuilder::source(2, 1, 5).with_power_consumer(power_node, 100))
+        .storage(10_000)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+
+    // Run to establish steady state
+    for _ in 0..50 {
+        world.run();
+    }
+    let items_before = world.storage_item_count(storage_ref).unwrap();
+    assert!(items_before > 0, "both factories should be producing");
+
+    // Remove factory 0 (cascade removes its belt too)
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Continue running — should not panic, factory 1 keeps producing
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_after = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        items_after > items_before,
+        "remaining factory should keep producing: before={items_before}, after={items_after}"
+    );
+}
+
+/// After removing one of two storages (cascade), the remaining storage continues
+/// receiving items and the segment runs without panicking.
+#[test]
+fn remove_storage_cascade_then_continue_execution() {
+    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+    use factory_core::world::World;
+    use factory_types::StorageRef;
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 1000).unwrap();
+
+    // Two sources, each feeding a separate storage
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
+        .factory(FactoryBuilder::source(2, 1, 5).with_power_consumer(power_node, 100))
+        .storage(10_000)
+        .storage(10_000)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
+
+    // Run to establish flow
+    for _ in 0..50 {
+        world.run();
+    }
+    let items_b_before = world.storage_item_count(storage_b).unwrap();
+    assert!(items_b_before > 0, "storage B should have items");
+
+    // Remove storage A (cascade removes its belt)
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_storage(StorageId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Continue running — should not panic
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_b_after = world.storage_item_count(storage_b).unwrap();
+    assert!(
+        items_b_after > items_b_before,
+        "remaining storage should keep receiving: before={items_b_before}, after={items_b_after}"
+    );
+}
+
+/// After removing a router (cascade), the source factory stalls because its
+/// outputs are gone, and the segment runs without panicking.
+#[test]
+fn remove_router_cascade_then_continue_execution() {
+    use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+    use factory_core::world::World;
+    use factory_types::{RouterId, StorageRef};
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 1000).unwrap();
+
+    // Source → Router (splitter) → [Storage A, Storage B]
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
+        .storage(10_000)
+        .storage(10_000)
+        .splitter(
+            Endpoint::factory(0),
+            0,
+            [Endpoint::storage(0), Endpoint::storage(1)],
+        )
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_a = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
+
+    // Run to establish flow
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_a = world.storage_item_count(storage_a).unwrap();
+    let items_b = world.storage_item_count(storage_b).unwrap();
+    assert!(
+        items_a > 0 && items_b > 0,
+        "both storages should have items"
+    );
+
+    // Remove router (cascade removes all connected belts)
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_router(RouterId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Continue running — no panic
+    for _ in 0..100 {
+        world.run();
+    }
+
+    // Storages should not gain new items (all routes gone)
+    let items_a_after = world.storage_item_count(storage_a).unwrap();
+    let items_b_after = world.storage_item_count(storage_b).unwrap();
+    assert_eq!(
+        items_a_after, items_a,
+        "storage A should not gain items after router removal"
+    );
+    assert_eq!(
+        items_b_after, items_b,
+        "storage B should not gain items after router removal"
+    );
+}
+
+/// Adding a factory to a running segment mid-simulation: the new factory wakes
+/// and produces items alongside the original.
+#[test]
+fn add_factory_to_running_segment_integrates_into_execution() {
+    use factory_core::world::World;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+    };
+    use factory_types::{ItemBatch, StorageRef};
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 2000).unwrap();
+
+    // Start with an empty segment, add one source → storage via mutation
+    let segment = empty_segment();
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let storage_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(0))
+        .unwrap();
+    let storage_ref = StorageRef::new(segment_id, storage_id);
+
+    // Run 100 ticks (steady state with one source)
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_at_100 = world.storage_item_count(storage_ref).unwrap();
+    assert!(items_at_100 > 0, "first source should produce");
+
+    // Add a second source feeding the same storage
+    world
+        .mutate_segment(segment_id, |mutation| {
+            let source2 = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source2, 0),
+                to: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id, 0)),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 100 more ticks
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_at_200 = world.storage_item_count(storage_ref).unwrap();
+    let growth_after_mutation = items_at_200 - items_at_100;
+
+    // With two sources, growth in the second 100 ticks should be significantly
+    // more than the first 100 ticks (allowing for ramp-up time of the new source).
+    assert!(
+        growth_after_mutation > items_at_100,
+        "two sources should produce more than one: first_100={items_at_100}, second_100={growth_after_mutation}"
+    );
+}
+
+/// reconnect_edge redirects a belt from one storage to another; items flow to
+/// the new destination after the reconnection.
+#[test]
+fn reconnect_edge_redirects_belt_to_new_storage() {
+    use factory_core::world::World;
+    use factory_core::world::mutation::{
+        BeltEnd, BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+    };
+    use factory_types::{ItemBatch, StorageRef};
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 1000).unwrap();
+
+    let segment = empty_segment();
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Source → Belt → Storage A; Storage B exists unconnected
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            let storage_a = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage_a),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+    let storage_a_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(0))
+        .unwrap();
+    let storage_b_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(1))
+        .unwrap();
+    let storage_a = StorageRef::new(segment_id, storage_a_id);
+    let storage_b = StorageRef::new(segment_id, storage_b_id);
+
+    // Run 50 ticks — items flow to storage A
+    for _ in 0..50 {
+        world.run();
+    }
+    let items_a_before = world.storage_item_count(storage_a).unwrap();
+    assert!(items_a_before > 0, "items should flow to storage A");
+    assert_eq!(
+        world.storage_item_count(storage_b).unwrap(),
+        0,
+        "storage B should be empty"
+    );
+
+    // Disconnect front (storage A end), then connect to storage B
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
+        })
+        .unwrap()
+        .unwrap();
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.connect_dangling_end(
+                belt_id,
+                BeltEnd::Front,
+                ConnectionTarget::storage(storage_b_id, 0),
+            );
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 200 ticks — items should now flow to storage B
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_a_after = world.storage_item_count(storage_a).unwrap();
+    let items_b_after = world.storage_item_count(storage_b).unwrap();
+
+    // Storage A should not grow (may gain a few items that were in transit)
+    assert!(
+        items_a_after <= items_a_before + 5,
+        "storage A should stop growing: before={items_a_before}, after={items_a_after}"
+    );
+    assert!(
+        items_b_after > 0,
+        "storage B should receive items after reconnection"
+    );
+}
+
+/// After removing one output branch of a router splitter, items still flow
+/// through the remaining branch.
+#[test]
+fn remove_one_router_output_branch_other_continues() {
+    use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+    use factory_core::world::World;
+    use factory_types::{BeltId, StorageRef};
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 1000).unwrap();
+
+    // Source → Router (splitter) → [Storage A (belt 1), Storage B (belt 2)]
+    // Belt 0: source → router, Belt 1: router → storage 0, Belt 2: router → storage 1
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
+        .storage(10_000)
+        .storage(10_000)
+        .splitter(
+            Endpoint::factory(0),
+            0,
+            [Endpoint::storage(0), Endpoint::storage(1)],
+        )
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage_a = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
+
+    // Run to establish flow
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_a = world.storage_item_count(storage_a).unwrap();
+    let items_b = world.storage_item_count(storage_b).unwrap();
+    assert!(
+        items_a > 0 && items_b > 0,
+        "both storages should have items"
+    );
+
+    // Remove belt to storage A (belt index 1 in the segment)
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_belt(BeltId::new(1, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 200 more ticks
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_a_after = world.storage_item_count(storage_a).unwrap();
+    let items_b_after = world.storage_item_count(storage_b).unwrap();
+
+    // Storage A should not gain items (belt removed)
+    assert_eq!(
+        items_a_after, items_a,
+        "storage A should be frozen after belt removal"
+    );
+    // Storage B should keep receiving items
+    assert!(
+        items_b_after > items_b,
+        "storage B should keep growing: before={items_b}, after={items_b_after}"
+    );
+}
+
+/// Full lifecycle: add → run → remove → run → add → run.
+/// Verifies the segment remains functional through multiple mutation cycles.
+#[test]
+fn lifecycle_add_run_remove_run() {
+    use factory_core::world::World;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+    };
+    use factory_types::{ItemBatch, StorageRef};
+
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_constant_generator(network, 2000).unwrap();
+
+    let segment = empty_segment();
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Phase 1: Add source → storage
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let storage_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(0))
+        .unwrap();
+    let storage_ref = StorageRef::new(segment_id, storage_id);
+
+    // Run 100 ticks
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_phase1 = world.storage_item_count(storage_ref).unwrap();
+    assert!(items_phase1 > 0, "source should produce items");
+
+    // Phase 2: Remove factory (cascade)
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(factory_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 100 more ticks — no panic, no new items
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_phase2 = world.storage_item_count(storage_ref).unwrap();
+    assert_eq!(
+        items_phase2, items_phase1,
+        "no new items after factory removal"
+    );
+
+    // Phase 3: Add a new source → same storage
+    world
+        .mutate_segment(segment_id, |mutation| {
+            let source2 = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source2, 0),
+                to: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id, 0)),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 100 more ticks
+    for _ in 0..100 {
+        world.run();
+    }
+    let items_phase3 = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        items_phase3 > items_phase2,
+        "new source should resume production: phase2={items_phase2}, phase3={items_phase3}"
+    );
+}

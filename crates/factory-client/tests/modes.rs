@@ -1921,3 +1921,514 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
         "belt should be extended by one ITEM_SIZE"
     );
 }
+
+// =========================================================================
+// Cache Consistency After Structural Mutation
+// =========================================================================
+
+/// After removing a belt via mutation, accessing the belt cache does not panic.
+///
+/// Note: the belt cache does NOT automatically clean up entries for removed belts.
+/// The stale entry persists with its last-synced data until the game engine stops
+/// querying it. This is by design — the cache is a rendering aid, and the game
+/// engine is responsible for knowing which belts are alive (via `alive_belts()`).
+#[test]
+fn belt_cache_after_belt_removal() {
+    use factory_core::world::mutation::{
+        BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Source → Belt → Storage
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                1,
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Run 20 ticks to fill belt cache
+    for _ in 0..20 {
+        client.tick();
+    }
+
+    // Belt cache should have items
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id);
+    assert!(
+        entry.is_some(),
+        "belt should have a cache entry before removal"
+    );
+
+    // Remove the belt
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_belt(belt_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Tick after removal — should not panic
+    client.tick();
+
+    // Belt cache entry is stale but accessible — no panic.
+    // The cache does NOT auto-clean removed belts; the game engine should stop
+    // querying removed belt IDs (use segment.alive_belts() to discover valid IDs).
+    let tick = client.current_tick();
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id);
+    // Entry may still exist with stale data — the key invariant is no panic
+    if let Some(entry) = entry {
+        let _distances = entry.distances(RenderTick::at_tick(tick));
+        // Stale distances are expected; the belt is tombstoned but cache wasn't purged
+    }
+}
+
+/// After removing an observed factory via mutation, the factory cache should
+/// handle the removal gracefully (no panic, valid state).
+#[test]
+fn factory_cache_after_factory_removal() {
+    use factory_core::world::mutation::{
+        BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Source → Belt → Storage
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+
+    // Observe the factory and run a few ticks
+    client.set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..10 {
+        client.tick();
+    }
+
+    // Factory cache should have an entry
+    assert!(
+        client
+            .services()
+            .factory_cache(segment_id)
+            .unwrap()
+            .get(factory_id)
+            .is_some(),
+        "factory should have cache entry before removal"
+    );
+
+    // Remove the factory (cascade)
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(factory_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Tick after removal — should not panic
+    client.tick();
+
+    // Factory cache access should not panic (entry may be stale or gone)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    if let Some(entry) = cache.get(factory_id) {
+        // If entry still exists, progress query should not panic
+        let _progress = entry.progress(RenderTick::at_tick(client.current_tick()));
+    }
+}
+
+/// After reconnecting a belt from storage A to storage B, items flow to
+/// the new destination and the belt cache remains valid.
+#[test]
+fn belt_cache_after_reconnect_edge() {
+    use factory_core::world::mutation::{
+        BeltEnd, BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Source → Belt → Storage A; Storage B unconnected
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+            ));
+            let storage_a = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage_a),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+    let storage_a_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(0))
+        .unwrap();
+    let storage_b_id = commit
+        .storage(factory_core::world::mutation::PendingStorageId(1))
+        .unwrap();
+    let storage_a_ref = factory_types::StorageRef::new(segment_id, storage_a_id);
+    let storage_b_ref = factory_types::StorageRef::new(segment_id, storage_b_id);
+
+    // Run 50 ticks — items flow to storage A
+    for _ in 0..50 {
+        client.tick();
+    }
+    let items_a = client.storage_item_count(storage_a_ref).unwrap();
+    assert!(items_a > 0, "items should flow to storage A");
+
+    // Disconnect front, then connect to storage B
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
+        })
+        .unwrap()
+        .unwrap();
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.connect_dangling_end(
+                belt_id,
+                BeltEnd::Front,
+                ConnectionTarget::storage(storage_b_id, 0),
+            );
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 100 ticks — items should now flow to storage B
+    for _ in 0..100 {
+        client.tick();
+    }
+
+    let items_b = client.storage_item_count(storage_b_ref).unwrap();
+    assert!(
+        items_b > 0,
+        "items should flow to storage B after reconnection"
+    );
+
+    // Belt cache should still be valid
+    let tick = client.current_tick();
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    let entry = cache.get_mut(belt_id).expect("belt entry exists");
+    let distances = entry.distances(RenderTick::at_tick(tick));
+    // Distances should be within belt length
+    let belt_length = ITEM_SIZE * 4;
+    for &d in distances {
+        assert!(
+            d < belt_length,
+            "distance {d} exceeds belt length {belt_length} after reconnection"
+        );
+    }
+}
+
+/// Setting a recipe on a no-recipe factory updates the factory cache to reflect
+/// the new production state (InCycle) with correct ticks_per_cycle.
+#[test]
+fn factory_cache_after_set_recipe_with_buffers() {
+    use factory_core::production::FactoryStatus;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{ItemBatch, PowerRole};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Create a no-recipe factory
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+
+    // Observe and verify NoRecipe status
+    client.set_observed_factories(segment_id, &[factory_id]);
+    let status = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_eq!(status, FactoryStatus::NoRecipe);
+
+    // Set recipe: source producing item type 1
+    let recipe = factory_core::production::Recipe {
+        input_requirements: vec![],
+        output_products: vec![ItemBatch {
+            item_type: 1,
+            quantity: 1,
+        }],
+    };
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run 20 ticks
+    for _ in 0..20 {
+        client.tick();
+    }
+
+    // Factory cache should now show InCycle
+    let entry = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .expect("factory cache entry should exist");
+
+    assert_eq!(
+        entry.status(),
+        FactoryStatus::InCycle,
+        "factory should be producing after recipe set"
+    );
+
+    let tick = client.current_tick();
+    let progress = entry.progress(RenderTick::at_tick(tick));
+    // Progress should be a valid value (factory is cycling)
+    assert!(
+        (0.0..=1.0).contains(&progress),
+        "progress should be in [0.0, 1.0], got {progress}"
+    );
+}
+
+/// Adding a factory via mutation and then observing it produces a valid
+/// cache entry after ticking.
+#[test]
+fn add_factory_then_observe_cache_syncs() {
+    use factory_core::production::FactoryStatus;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Run 10 ticks with empty segment
+    for _ in 0..10 {
+        client.tick();
+    }
+
+    // Add a source factory via mutation
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                0, // no outputs needed for this test
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+
+    // Observe the new factory
+    client.set_observed_factories(segment_id, &[factory_id]);
+
+    // Run 10 ticks — factory should integrate into execution
+    for _ in 0..10 {
+        client.tick();
+    }
+
+    // Factory cache should have a valid entry
+    let entry = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .expect("factory cache should have entry for new factory");
+
+    // Source factory with no output connections will stall on OutputsFull,
+    // but it should still have a valid status (not NoRecipe)
+    assert_ne!(
+        entry.status(),
+        FactoryStatus::NoRecipe,
+        "new factory should not be NoRecipe"
+    );
+}
+
+/// After shrinking a belt, the cache distances are all within the new belt length.
+#[test]
+fn belt_cache_after_shrink_belt() {
+    use factory_core::world::mutation::{
+        BeltEnd, BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Source → long belt (10 slots) → Storage
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                1, // fast: 1 item per tick
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_factory(source, 0),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: ITEM_SIZE * 10,
+                belt_speed: ITEM_SIZE,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Run 50 ticks to fill the belt
+    for _ in 0..50 {
+        client.tick();
+    }
+
+    // Disconnect front end so we can shrink
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Shrink by 3 slots
+    let shrink_result = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 3);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Displaced items should be reported
+    if !shrink_result.belt_modifications.is_empty() {
+        let total_displaced: u32 = shrink_result.belt_modifications[0]
+            .displaced_items
+            .iter()
+            .map(|ms| ms.multiplicity)
+            .sum();
+        // We expect some items to be displaced from the front
+        assert!(
+            total_displaced > 0,
+            "shrinking a full belt should displace items"
+        );
+    }
+
+    // Tick to sync cache
+    client.tick();
+
+    // Belt cache distances should all be within the new (shorter) belt length
+    let new_length = ITEM_SIZE * 7; // 10 - 3 = 7 slots
+    let tick = client.current_tick();
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    if let Some(entry) = cache.get_mut(belt_id) {
+        let distances = entry.distances(RenderTick::at_tick(tick));
+        for &d in distances {
+            assert!(
+                d < new_length,
+                "distance {d} exceeds new belt length {new_length} after shrink"
+            );
+        }
+    }
+}
