@@ -154,7 +154,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
-| Add power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_constant_generator()` |
+| Add power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()` |
 | Query via world (read-only) | `client.world()` | `power_satisfaction()`, `network_for_node()` |
 | Run simulation (direct) | `World` | `run()` |
 | Add entities at runtime | `ClientSubsystem` | `mutate_segment()` → `SegmentMutation` |
@@ -248,7 +248,7 @@ let mut world = World::new_sequential();
 // Power setup
 let power_node = world.add_power_node();
 let network_id = world.network_for_node(power_node).unwrap();
-world.add_constant_generator(network_id, 1000)?;
+world.add_passive_generator(network_id, 1000)?;
 
 // Add segment
 let segment_id = world.add_segment(segment)?;
@@ -349,7 +349,7 @@ fn production_chain() {
     // Power
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    world.add_constant_generator(network, 1000).unwrap();
+    world.add_passive_generator(network, 1000).unwrap();
 
     // Build segment with builder pattern
     let segment = SegmentBuilder::new()
@@ -462,7 +462,7 @@ Sleep conditions:
 ### World and Segment Structure
 
 - **`World`**: Contains segments, power networks, and drone networks. Orchestrates three-phase execution.
-  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_constant_generator()`, `power_satisfaction()`, `storage_item_count()`, `mutate_segment()`
+  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `power_satisfaction()`, `storage_item_count()`, `mutate_segment()`
   - **Segment access**: `world.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
@@ -626,8 +626,8 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Remove segment | factory-client | `client.remove_segment(id)` |
 | Add power node | factory-client | `client.add_power_node()` |
 | Remove power node | factory-client | `client.remove_power_node(id)` |
-| Add generator | factory-client | `client.add_constant_generator(network, watts)` |
-| Remove generator | factory-client | `client.remove_constant_generator(network, watts)` |
+| Add generator | factory-client | `client.add_passive_generator(network, watts)` |
+| Remove generator | factory-client | `client.remove_passive_generator(network, watts)` |
 | Mutate segment | factory-client | `client.mutate_segment(id, \|m\| { ... })` |
 | Attach to power | factory-client | `client.attach_to_power_node(entity, node)` |
 | Connect power nodes | factory-client | `client.connect_power_nodes(a, b)` |

@@ -644,29 +644,28 @@ impl ClientSubsystem {
         self.world.remove_power_node(node_id)
     }
 
-    /// Adds a constant generator to a power network.
+    /// Adds a passive generator to a power network.
     ///
     /// Returns `None` if the network doesn't exist.
-    pub fn add_constant_generator(
+    pub fn add_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
     ) -> Option<()> {
         self.world
-            .add_constant_generator(network_id, output_per_tick)
+            .add_passive_generator(network_id, output_per_tick)
     }
 
-    /// Removes a constant generator from a power network.
+    /// Removes a passive generator from a power network.
     ///
-    /// Returns `None` if the network doesn't exist, or `Some(false)`
-    /// if no generator exists at this capacity tier.
-    pub fn remove_constant_generator(
+    /// Returns `None` if the network doesn't exist.
+    pub fn remove_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
-    ) -> Option<bool> {
+    ) -> Option<()> {
         self.world
-            .remove_constant_generator(network_id, output_per_tick)
+            .remove_passive_generator(network_id, output_per_tick)
     }
 
     /// Syncs a single factory's cache entry with up-to-date satisfaction values.
@@ -1172,7 +1171,7 @@ mod tests {
         // Create power node with a generator
         let power_node = client.add_power_node();
         let network_id = client.world().network_for_node(power_node).unwrap();
-        client.add_constant_generator(network_id, 1000).unwrap();
+        client.add_passive_generator(network_id, 1000).unwrap();
 
         // Create segment with a consumer factory on the network
         let mut factory_arrays = FactoryArrays::new();
@@ -1222,7 +1221,7 @@ mod tests {
         // Create power node with a generator
         let power_node = client.add_power_node();
         let network_id = client.world().network_for_node(power_node).unwrap();
-        client.add_constant_generator(network_id, 1000).unwrap();
+        client.add_passive_generator(network_id, 1000).unwrap();
 
         // Create segment with an unpowered consumer factory
         let mut factory_arrays = FactoryArrays::new();
@@ -1276,7 +1275,7 @@ mod tests {
         // Network A: has a generator (powered)
         let node_a = client.add_power_node();
         let network_a = client.world().network_for_node(node_a).unwrap();
-        client.add_constant_generator(network_a, 1000).unwrap();
+        client.add_passive_generator(network_a, 1000).unwrap();
 
         // Network B: no generator (unpowered)
         let node_b = client.add_power_node();
@@ -1334,7 +1333,7 @@ mod tests {
         let network = client.world().network_for_node(node_a).unwrap();
 
         // Generator only on node A's side
-        client.add_constant_generator(network, 1000).unwrap();
+        client.add_passive_generator(network, 1000).unwrap();
 
         // Factory as a consumer — no power_node_id yet (will attach to node B)
         let mut factory_arrays = FactoryArrays::new();
@@ -1397,7 +1396,7 @@ mod tests {
         client.connect_power_nodes(node_a, node_b).unwrap();
 
         let network = client.world().network_for_node(node_a).unwrap();
-        client.add_constant_generator(network, 200).unwrap();
+        client.add_passive_generator(network, 200).unwrap();
 
         // Consumer factory on node_b
         let segment = SegmentBuilder::new()
@@ -1451,7 +1450,7 @@ mod tests {
     /// Merging a well-powered network into an underpowered one should
     /// immediately update the factory cache to reflect improved satisfaction.
     ///
-    /// Note: `sync_network_merge` does not transfer constant generators from
+    /// Note: `sync_network_merge` does not transfer passive generators from
     /// the absorbed network. The lower-ID network survives. We create the
     /// generator-rich node first so its network survives with its generators.
     #[test]
@@ -1465,12 +1464,12 @@ mod tests {
         // Its network will survive the merge, preserving its 100W generator.
         let node_b = client.add_power_node();
         let net_b = client.world().network_for_node(node_b).unwrap();
-        client.add_constant_generator(net_b, 100).unwrap();
+        client.add_passive_generator(net_b, 100).unwrap();
 
         // Node A: weak generator (50W), consumer needs 100W → 50%
         let node_a = client.add_power_node();
         let net_a = client.world().network_for_node(node_a).unwrap();
-        client.add_constant_generator(net_a, 50).unwrap();
+        client.add_passive_generator(net_a, 50).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
@@ -1528,7 +1527,7 @@ mod tests {
     /// both sides: 100% for the side with the generator, 0% for the side
     /// without.
     ///
-    /// Constant generators live on the PowerNetwork object. After a split,
+    /// Passive generators live on the PowerNetwork object. After a split,
     /// the original network (node_a's side) keeps its generators while the
     /// new network (node_b's side) starts with none.
     #[test]
@@ -1544,7 +1543,7 @@ mod tests {
 
         // Generator on the merged network (stays on node_a's side after split)
         let network = client.world().network_for_node(node_a).unwrap();
-        client.add_constant_generator(network, 200).unwrap();
+        client.add_passive_generator(network, 200).unwrap();
 
         // Two consumers, one on each node
         let segment = SegmentBuilder::new()

@@ -5,7 +5,7 @@
 //! - Two processor factories (C1 and C2) combine A and B to produce C
 //! - A storage container collects all produced C items
 //!
-//! All factories are powered by a constant generator.
+//! All factories are powered by a passive generator.
 
 use super::super::common::{
     ITEM_A, ITEM_B, ITEM_C, add_power_network, build_dual_source_dual_processor_segment,

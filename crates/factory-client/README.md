@@ -254,8 +254,8 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `add_power_network(network)` | Add power network, returns `PowerNetworkId` |
 | `add_power_node()` | Add power node, returns `PowerNodeId` |
 | `remove_power_node(id)` | Remove power node |
-| `add_constant_generator(network, watts)` | Add constant generator to network |
-| `remove_constant_generator(network, watts)` | Remove constant generator |
+| `add_passive_generator(network, watts)` | Add passive generator to network |
+| `remove_passive_generator(network, watts)` | Remove passive generator |
 | `tick()` | Run one simulation tick |
 | `current_tick()` | Get current simulation tick |
 | `world()` | Access underlying World for read-only queries |

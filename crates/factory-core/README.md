@@ -18,7 +18,7 @@ let mut world = World::new_sequential();
 // Power setup
 let power_node = world.add_power_node();
 let network = world.network_for_node(power_node).unwrap();
-world.add_constant_generator(network, 1000).unwrap();
+world.add_passive_generator(network, 1000).unwrap();
 
 // Add segment
 let segment = SegmentBuilder::new()

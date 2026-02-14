@@ -37,7 +37,7 @@ const CONSUMER_CYCLE_TICKS: u64 = 5;
 fn fuel_generator_enables_powered_factories() {
     let mut world = World::new();
 
-    // Create power node and network with NO constant generators
+    // Create power node and network with NO passive generators
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
@@ -129,7 +129,7 @@ fn fuel_generator_enables_powered_factories() {
 fn no_power_without_fuel() {
     let mut world = World::new();
 
-    // Create power node and network with NO constant generators
+    // Create power node and network with NO passive generators
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)

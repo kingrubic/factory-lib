@@ -6,15 +6,15 @@
 //!
 //! # Generator Types
 //!
-//! **Constant generators** produce power continuously when linked to the network.
-//! They're tracked by capacity tier (e.g., "3 generators at 100W, 2 at 500W").
+//! **Passive generators** produce power continuously when linked to the network.
+//! They require no per-tick execution — their supply is added on registration
+//! and subtracted on removal.
 //!
 //! **Fuel generators** are factories with `power_output_per_tick` that report
 //! online/offline when starting/ending cycles. The network tracks their theoretical
-//! max capacity by tier, while actual production comes from online capacity.
+//! max supply separately from the actual online capacity.
 
 use factory_types::{Power, Ticks};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
@@ -35,22 +35,16 @@ pub struct PowerNetwork {
     /// Current simulation tick (for lazy evaluation).
     current_tick: Ticks,
 
-    // === Constant Generator Tracking ===
-    /// Count of constant generators by capacity tier.
-    /// Key: power output per tick, Value: count of generators at that tier.
-    constant_generators: HashMap<Power, u32>,
+    // === Passive Generator Tracking ===
+    /// Total power supply from passive generators (added on registration, subtracted on removal).
+    passive_supply: Power,
 
     // === Fuel Generator Tracking (theoretical capacity) ===
-    /// Count of fuel generators by capacity tier (for theoretical max calculation).
-    /// Key: power output per tick, Value: count of generators at that tier.
-    /// This tracks ALL fuel generators, regardless of online/offline status.
-    fuel_generators: HashMap<Power, u32>,
+    /// Total theoretical fuel supply (sum of all registered fuel generator capacities).
+    /// Tracks ALL fuel generators regardless of online/offline status.
+    theoretical_fuel_supply: Power,
 
     // === Satisfaction tracking ===
-    /// Total power production capacity per tick (sum of all constant generators).
-    /// Updated incrementally when generators are added/removed.
-    total_constant_production: Power,
-
     /// Total power consumption per tick (sum of all registered consumers).
     total_consumption: Power,
 
@@ -92,9 +86,8 @@ impl PowerNetwork {
     pub fn new() -> Self {
         Self {
             current_tick: 0,
-            constant_generators: HashMap::new(),
-            fuel_generators: HashMap::new(),
-            total_constant_production: 0,
+            passive_supply: 0,
+            theoretical_fuel_supply: 0,
             total_consumption: 0,
             current_satisfaction: 0, // 0% when empty (no production, no consumption)
             previous_satisfaction: 0, // Start at 0 so first generation triggers wake broadcast
@@ -106,34 +99,21 @@ impl PowerNetwork {
         }
     }
 
-    // === Constant Generator Management ===
+    // === Passive Generator Management ===
 
-    /// Adds a constant generator to the network.
+    /// Adds a passive generator to the network.
     ///
-    /// Constant generators produce power continuously while linked.
-    /// Tracks generators by capacity tier for statistics.
-    pub fn add_constant_generator(&mut self, output_per_tick: Power) {
-        *self.constant_generators.entry(output_per_tick).or_insert(0) += 1;
-        self.total_constant_production += output_per_tick;
+    /// Passive generators produce power continuously while linked.
+    /// Their supply is added immediately and requires no per-tick execution.
+    pub fn add_passive_generator(&mut self, output_per_tick: Power) {
+        self.passive_supply += output_per_tick;
         self.dirty.store(true, Ordering::Release);
     }
 
-    /// Removes a constant generator from the network.
-    ///
-    /// Returns false if no generator exists at this capacity tier.
-    pub fn remove_constant_generator(&mut self, output_per_tick: Power) -> bool {
-        if let Some(count) = self.constant_generators.get_mut(&output_per_tick)
-            && *count > 0
-        {
-            *count -= 1;
-            if *count == 0 {
-                self.constant_generators.remove(&output_per_tick);
-            }
-            self.total_constant_production -= output_per_tick;
-            self.dirty.store(true, Ordering::Release);
-            return true;
-        }
-        false
+    /// Removes a passive generator from the network.
+    pub fn remove_passive_generator(&mut self, output_per_tick: Power) {
+        self.passive_supply = self.passive_supply.saturating_sub(output_per_tick);
+        self.dirty.store(true, Ordering::Release);
     }
 
     // === Fuel Generator Management (theoretical capacity tracking) ===
@@ -144,24 +124,14 @@ impl PowerNetwork {
     /// This tracks the theoretical maximum output, not current production.
     /// Use `report_capacity_online/offline` for actual production tracking.
     pub fn register_fuel_generator(&mut self, output_per_tick: Power) {
-        *self.fuel_generators.entry(output_per_tick).or_insert(0) += 1;
+        self.theoretical_fuel_supply += output_per_tick;
     }
 
     /// Unregisters a fuel generator's theoretical capacity.
     ///
     /// Call this when a power-generating factory is removed from a segment.
-    /// Returns false if no generator exists at this capacity tier.
-    pub fn unregister_fuel_generator(&mut self, output_per_tick: Power) -> bool {
-        if let Some(count) = self.fuel_generators.get_mut(&output_per_tick)
-            && *count > 0
-        {
-            *count -= 1;
-            if *count == 0 {
-                self.fuel_generators.remove(&output_per_tick);
-            }
-            return true;
-        }
-        false
+    pub fn unregister_fuel_generator(&mut self, output_per_tick: Power) {
+        self.theoretical_fuel_supply = self.theoretical_fuel_supply.saturating_sub(output_per_tick);
     }
 
     /// Updates the power network for the current tick.
@@ -253,14 +223,14 @@ impl PowerNetwork {
         self.power_delivered + self.current_satisfaction * elapsed
     }
 
-    /// Returns the total constant production capacity per tick.
-    pub fn total_constant_production(&self) -> Power {
-        self.total_constant_production
+    /// Returns the total passive supply per tick.
+    pub fn passive_supply(&self) -> Power {
+        self.passive_supply
     }
 
-    /// Returns the total production capacity per tick (constant + online fuel).
+    /// Returns the total production capacity per tick (passive + online fuel).
     pub fn total_production(&self) -> Power {
-        self.total_constant_production + self.online_fuel_capacity.load(Ordering::Acquire)
+        self.passive_supply + self.online_fuel_capacity.load(Ordering::Acquire)
     }
 
     /// Returns the theoretical total consumption capacity per tick.
@@ -323,12 +293,9 @@ impl PowerNetwork {
         self.online_consumption.load(Ordering::Acquire)
     }
 
-    /// Returns the theoretical maximum fuel capacity (all registered fuel generators).
-    pub fn theoretical_fuel_capacity(&self) -> Power {
-        self.fuel_generators
-            .iter()
-            .map(|(cap, count)| cap * (*count as u64))
-            .sum()
+    /// Returns the theoretical maximum fuel supply (all registered fuel generators).
+    pub fn theoretical_fuel_supply(&self) -> Power {
+        self.theoretical_fuel_supply
     }
 
     // === Internal ===
@@ -338,7 +305,7 @@ impl PowerNetwork {
     /// Before changing satisfaction, flushes pending power at the old rate.
     /// This ensures exact power accounting for lazy factory evaluation.
     ///
-    /// Total production includes both constant generators and online fuel capacity.
+    /// Total production includes both passive generators and online fuel capacity.
     /// Consumption uses only online_consumption (mid-cycle factories), not total_consumption.
     fn recalculate_satisfaction(&mut self) {
         // Flush pending power at OLD rate before changing satisfaction
@@ -350,9 +317,9 @@ impl PowerNetwork {
 
         self.previous_satisfaction = self.current_satisfaction;
 
-        // Total production = constant generators + online fuel generators
+        // Total production = passive generators + online fuel generators
         let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
-        let total_prod = self.total_constant_production + online_fuel;
+        let total_prod = self.passive_supply + online_fuel;
 
         // Only count consumption from mid-cycle factories (idle factories don't consume)
         let active_consumption = self.online_consumption.load(Ordering::Acquire);
@@ -368,28 +335,6 @@ impl PowerNetwork {
             self.current_satisfaction =
                 ((total_prod << POWER_SHIFT) / active_consumption).min(POWER_SCALE);
         }
-    }
-
-    // === Statistics ===
-
-    /// Returns the number of constant generators in the network.
-    pub fn constant_generator_count(&self) -> usize {
-        self.constant_generators.values().map(|c| *c as usize).sum()
-    }
-
-    /// Returns the number of fuel generators in the network (theoretical).
-    pub fn fuel_generator_count(&self) -> usize {
-        self.fuel_generators.values().map(|c| *c as usize).sum()
-    }
-
-    /// Returns the number of capacity tiers for constant generators.
-    pub fn constant_generator_tiers(&self) -> usize {
-        self.constant_generators.len()
-    }
-
-    /// Returns the number of capacity tiers for fuel generators.
-    pub fn fuel_generator_tiers(&self) -> usize {
-        self.fuel_generators.len()
     }
 }
 
@@ -415,7 +360,7 @@ mod tests {
     #[test]
     fn production_only_network_has_full_satisfaction() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.update(1);
         assert_eq!(network.total_production(), 100);
         // Has production but no consumers = 100% satisfaction
@@ -423,9 +368,9 @@ mod tests {
     }
 
     #[test]
-    fn constant_generator_adds_to_production() {
+    fn passive_generator_adds_to_production() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.update(1);
         assert_eq!(network.total_production(), 100);
         // Has production, no consumers = 100% satisfaction
@@ -435,7 +380,7 @@ mod tests {
     #[test]
     fn satisfaction_ratio_calculation() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.update(1);
 
         // Report a consumer coming online (mid-cycle) with 100 power/tick consumption
@@ -454,7 +399,7 @@ mod tests {
     #[test]
     fn satisfaction_clamped_to_100_percent() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(1000);
+        network.add_passive_generator(1000);
         network.report_consumer_online(100);
         network.update(1);
         // production = 1000, consumption = 100 -> should clamp to 100%
@@ -480,7 +425,7 @@ mod tests {
         assert!(!network.satisfaction_increased());
 
         // Add a generator
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.update(2);
         // Now has production -> satisfaction > 0
         assert_eq!(network.satisfaction(), POWER_SCALE);
@@ -494,7 +439,7 @@ mod tests {
     #[test]
     fn consumer_offline_increases_satisfaction() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.report_consumer_online(100);
         network.report_consumer_online(100);
         network.update(1);
@@ -509,7 +454,7 @@ mod tests {
     #[test]
     fn power_delivered_accumulates_correctly() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.report_consumer_online(100);
 
         // Initialize satisfaction at tick 0 (network starts at 0% until first update)
@@ -529,7 +474,7 @@ mod tests {
     #[test]
     fn power_delivered_flushes_on_satisfaction_change() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
         network.report_consumer_online(100);
 
         // Initialize satisfaction at tick 0 (network starts at 0% until first update)
@@ -543,8 +488,8 @@ mod tests {
         // Power at tick 5: 5 × 1024 = 5120
         assert_eq!(network.power_delivered(5), 5 * POWER_SCALE);
 
-        // Another consumer comes online → 50% satisfaction
-        // The flush at the OLD rate happens in update(6) for the tick 5→6 period
+        // Another consumer comes online -> 50% satisfaction
+        // The flush at the OLD rate happens in update(6) for the tick 5->6 period
         network.report_consumer_online(100);
         network.update(6);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
@@ -555,9 +500,9 @@ mod tests {
         }
 
         // Power accounting with dirty-bit approach:
-        // - Ticks 1-5: 5 × 1024 = 5120 (flushed by power_delivered(5))
-        // - Tick 5→6: 1 × 1024 = 1024 (flushed at OLD rate in update(6) before recalc)
-        // - Ticks 6→10: 4 × 512 = 2048 (flushed at new rate)
+        // - Ticks 1-5: 5 x 1024 = 5120 (flushed by power_delivered(5))
+        // - Tick 5->6: 1 x 1024 = 1024 (flushed at OLD rate in update(6) before recalc)
+        // - Ticks 6->10: 4 x 512 = 2048 (flushed at new rate)
         // Total: 5120 + 1024 + 2048 = 8192
         let power = network.power_delivered(10);
         assert_eq!(power, 6 * POWER_SCALE + 4 * (POWER_SCALE / 2));
@@ -587,7 +532,7 @@ mod tests {
     #[test]
     fn idle_consumers_dont_affect_satisfaction() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
 
         // Register theoretical consumption (idle factory)
         network.register_consumer(100);
@@ -612,11 +557,11 @@ mod tests {
     fn no_spurious_wake_when_satisfaction_stays_at_100_percent() {
         let mut network = PowerNetwork::new();
         // Start with excess production: 200 prod, 100 cons = 100% (clamped)
-        network.add_constant_generator(200);
+        network.add_passive_generator(200);
         network.report_consumer_online(100);
         network.update(1);
         assert_eq!(network.satisfaction(), POWER_SCALE);
-        // First update DOES trigger wake (0→100% is a real transition)
+        // First update DOES trigger wake (0->100% is a real transition)
         assert!(network.satisfaction_increased()); // 0 -> 1024
 
         // Second tick establishes baseline at 100%
@@ -631,7 +576,7 @@ mod tests {
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // Should NOT trigger wake - satisfaction stayed at 100%
         assert!(!network.satisfaction_increased());
-        assert!(!network.satisfaction_changed()); // Both 1024 → 1024
+        assert!(!network.satisfaction_changed()); // Both 1024 -> 1024
 
         // Remove a consumer: 200 prod, 100 cons = 100% (excess again)
         network.report_consumer_offline(100);
@@ -639,70 +584,48 @@ mod tests {
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // Should NOT trigger wake - satisfaction stayed at 100%
         assert!(!network.satisfaction_increased());
-        assert!(!network.satisfaction_changed()); // Both 1024 → 1024
+        assert!(!network.satisfaction_changed()); // Both 1024 -> 1024
     }
 
     #[test]
-    fn remove_constant_generator_reduces_production() {
+    fn remove_passive_generator_reduces_production() {
         let mut network = PowerNetwork::new();
-        network.add_constant_generator(100);
-        network.add_constant_generator(100);
+        network.add_passive_generator(100);
+        network.add_passive_generator(100);
         network.update(1);
-        assert_eq!(network.total_constant_production(), 200);
-        assert_eq!(network.constant_generator_count(), 2);
+        assert_eq!(network.passive_supply(), 200);
 
         // Remove one generator
-        assert!(network.remove_constant_generator(100));
+        network.remove_passive_generator(100);
         network.update(2);
-        assert_eq!(network.total_constant_production(), 100);
-        assert_eq!(network.constant_generator_count(), 1);
+        assert_eq!(network.passive_supply(), 100);
 
         // Remove the other
-        assert!(network.remove_constant_generator(100));
+        network.remove_passive_generator(100);
         network.update(3);
-        assert_eq!(network.total_constant_production(), 0);
-        assert_eq!(network.constant_generator_count(), 0);
+        assert_eq!(network.passive_supply(), 0);
 
-        // Try to remove non-existent
-        assert!(!network.remove_constant_generator(100));
+        // Removing from zero saturates to zero
+        network.remove_passive_generator(100);
+        assert_eq!(network.passive_supply(), 0);
     }
 
     #[test]
-    fn fuel_generator_registration_tracks_theoretical_capacity() {
+    fn fuel_generator_registration_tracks_theoretical_supply() {
         let mut network = PowerNetwork::new();
 
-        // Register fuel generators at different tiers
+        // Register fuel generators
         network.register_fuel_generator(100);
         network.register_fuel_generator(100);
         network.register_fuel_generator(500);
-        assert_eq!(network.fuel_generator_count(), 3);
-        assert_eq!(network.theoretical_fuel_capacity(), 700); // 2*100 + 500
+        assert_eq!(network.theoretical_fuel_supply(), 700);
 
         // Unregister one
-        assert!(network.unregister_fuel_generator(100));
-        assert_eq!(network.fuel_generator_count(), 2);
-        assert_eq!(network.theoretical_fuel_capacity(), 600); // 100 + 500
+        network.unregister_fuel_generator(100);
+        assert_eq!(network.theoretical_fuel_supply(), 600);
 
-        // Try to unregister non-existent tier
-        assert!(!network.unregister_fuel_generator(200));
-    }
-
-    #[test]
-    fn generator_tier_counting() {
-        let mut network = PowerNetwork::new();
-
-        // Add constant generators at different tiers
-        network.add_constant_generator(100);
-        network.add_constant_generator(100);
-        network.add_constant_generator(500);
-        assert_eq!(network.constant_generator_count(), 3);
-        assert_eq!(network.constant_generator_tiers(), 2); // 100 and 500
-
-        // Add fuel generators at different tiers
-        network.register_fuel_generator(200);
-        network.register_fuel_generator(200);
-        network.register_fuel_generator(1000);
-        assert_eq!(network.fuel_generator_count(), 3);
-        assert_eq!(network.fuel_generator_tiers(), 2); // 200 and 1000
+        // Unregister another
+        network.unregister_fuel_generator(500);
+        assert_eq!(network.theoretical_fuel_supply(), 100);
     }
 }

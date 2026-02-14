@@ -353,7 +353,6 @@ pub enum NodeId {
 define_simple_id!(PowerNetworkId, usize);
 define_simple_id!(PowerNodeId, usize);
 define_simple_id!(PowerConsumerId, usize);
-define_simple_id!(ConstantGeneratorId, usize);
 
 // =============================================================================
 // Power Role

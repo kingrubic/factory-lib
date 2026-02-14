@@ -636,7 +636,7 @@ impl World {
             .unwrap_or(0)
     }
 
-    /// Returns the current power production for a network (constant + online fuel).
+    /// Returns the current power production for a network (passive + online fuel).
     pub fn production(&self, network_id: PowerNetworkId) -> Option<Power> {
         self.power_networks
             .get(&network_id)
@@ -650,11 +650,11 @@ impl World {
             .map(|n| n.read().unwrap().total_consumption())
     }
 
-    /// Returns the theoretical maximum capacity for a network (constant + theoretical fuel).
+    /// Returns the theoretical maximum capacity for a network (passive + theoretical fuel).
     pub fn capacity(&self, network_id: PowerNetworkId) -> Option<Power> {
         self.power_networks.get(&network_id).map(|n| {
             let network = n.read().unwrap();
-            network.total_constant_production() + network.theoretical_fuel_capacity()
+            network.passive_supply() + network.theoretical_fuel_supply()
         })
     }
 
@@ -669,7 +669,7 @@ impl World {
             satisfaction: network.satisfaction(),
             production: network.total_production(),
             consumption: network.total_consumption(),
-            capacity: network.total_constant_production() + network.theoretical_fuel_capacity(),
+            capacity: network.passive_supply() + network.theoretical_fuel_supply(),
         })
     }
 
@@ -866,33 +866,30 @@ impl World {
     // Power Management
     // =========================================================================
 
-    /// Adds a constant generator to a power network.
+    /// Adds a passive generator to a power network.
     ///
     /// Returns `None` if the network doesn't exist.
-    pub fn add_constant_generator(
+    pub fn add_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
     ) -> Option<()> {
         self.power_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().add_constant_generator(output_per_tick))
+            .map(|n| n.write().unwrap().add_passive_generator(output_per_tick))
     }
 
-    /// Removes a constant generator from a power network.
+    /// Removes a passive generator from a power network.
     ///
-    /// Returns `None` if the network doesn't exist, or `Some(false)` if no
-    /// generator exists at this capacity tier.
-    pub fn remove_constant_generator(
+    /// Returns `None` if the network doesn't exist.
+    pub fn remove_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
-    ) -> Option<bool> {
-        self.power_networks.get(&network_id).map(|n| {
-            n.write()
-                .unwrap()
-                .remove_constant_generator(output_per_tick)
-        })
+    ) -> Option<()> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().remove_passive_generator(output_per_tick))
     }
 
     /// Returns the total item count in a storage.

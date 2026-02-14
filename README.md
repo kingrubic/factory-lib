@@ -12,7 +12,7 @@ use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
 let mut world = World::new_sequential();
 let power_node = world.add_power_node();
 let network = world.network_for_node(power_node).unwrap();
-world.add_constant_generator(network, 1000).unwrap();
+world.add_passive_generator(network, 1000).unwrap();
 
 let segment = SegmentBuilder::new()
     .factory(FactoryBuilder::source(1, 1, 60)

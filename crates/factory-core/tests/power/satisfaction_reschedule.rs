@@ -32,7 +32,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 
     // Start with 50% power (generator provides 50, consumer needs 100)
     world
-        .add_constant_generator(network_id, 50)
+        .add_passive_generator(network_id, 50)
         .expect("network should exist");
 
     // Build segment with a consumer factory that has a 100-tick cycle
@@ -60,7 +60,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 
     // Add more power -> satisfaction jumps to 100%
     world
-        .add_constant_generator(network_id, 50)
+        .add_passive_generator(network_id, 50)
         .expect("network should exist");
 
     // Run one tick to trigger the satisfaction increase detection
@@ -121,7 +121,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
 
     // Start with 25% power
     world
-        .add_constant_generator(network_id, 25)
+        .add_passive_generator(network_id, 25)
         .expect("network should exist");
 
     // Factory with 40-tick cycle at full power
@@ -143,7 +143,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
 
     // Jump to 50%
     world
-        .add_constant_generator(network_id, 25)
+        .add_passive_generator(network_id, 25)
         .expect("network should exist");
     world.run();
     assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 2);
@@ -155,7 +155,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
 
     // Jump to 100%
     world
-        .add_constant_generator(network_id, 50)
+        .add_passive_generator(network_id, 50)
         .expect("network should exist");
     world.run();
     assert_eq!(world.power_satisfaction(network_id), POWER_SCALE);

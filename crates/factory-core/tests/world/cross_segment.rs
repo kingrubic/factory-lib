@@ -866,7 +866,7 @@ fn cross_segment_powered_factory() {
 
     // Create power network with enough power
     let mut network = PowerNetwork::new();
-    network.add_constant_generator(200); // 200 J per tick
+    network.add_passive_generator(200); // 200 J per tick
     let power_network_id = world.add_power_network(network);
 
     // Segment 0: Powered source factory

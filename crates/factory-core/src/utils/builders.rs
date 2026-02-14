@@ -1307,7 +1307,7 @@ pub fn create_power_network(watts_per_factory: Power, num_factories: usize) -> P
     let mut network = PowerNetwork::new();
     let required = watts_per_factory * num_factories as u64;
     let with_headroom = required + required / 4; // 25% headroom
-    network.add_constant_generator(with_headroom);
+    network.add_passive_generator(with_headroom);
     network
 }
 

@@ -468,7 +468,7 @@ fn stress_test_dense_world() {
     let seg1_power_requirement = (seg1_factories as u64) * ENERGY_PER_TICK;
     let seg1_power_with_headroom = (seg1_power_requirement as f64 * 1.2) as u64;
     world
-        .add_constant_generator(network_id_1, seg1_power_with_headroom)
+        .add_passive_generator(network_id_1, seg1_power_with_headroom)
         .expect("network should exist");
 
     // Power node for segment 2
@@ -479,7 +479,7 @@ fn stress_test_dense_world() {
     let seg2_power_requirement = (seg2_factories as u64) * ENERGY_PER_TICK;
     let seg2_power_with_headroom = (seg2_power_requirement as f64 * 1.2) as u64;
     world
-        .add_constant_generator(network_id_2, seg2_power_with_headroom)
+        .add_passive_generator(network_id_2, seg2_power_with_headroom)
         .expect("network should exist");
 
     // Power node for segment 3 (uses 2x power per factory for multi-input processors)
@@ -490,7 +490,7 @@ fn stress_test_dense_world() {
     let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
     let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
     world
-        .add_constant_generator(network_id_3, seg3_power_with_headroom)
+        .add_passive_generator(network_id_3, seg3_power_with_headroom)
         .expect("network should exist");
 
     // Build segments
@@ -684,7 +684,7 @@ fn stress_test_large_factory_count() {
     // Plenty of power for all factories
     let total_energy = (TOTAL_FACTORIES as u64) * ENERGY_PER_TICK * 2;
     world
-        .add_constant_generator(network_id, total_energy)
+        .add_passive_generator(network_id, total_energy)
         .expect("network should exist");
 
     // Build single segment with parallel linear pipelines

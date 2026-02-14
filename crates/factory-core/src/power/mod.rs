@@ -5,12 +5,12 @@
 //!
 //! # Generator Types
 //!
-//! **Constant generators** produce power continuously. They're tracked by capacity
-//! tier (e.g., "3 generators at 100W, 2 at 500W") for efficient bookkeeping.
+//! **Passive generators** produce power continuously. Their supply is added on
+//! registration and subtracted on removal — no per-tick execution required.
 //!
 //! **Fuel generators** are factories with `power_output_per_tick`. They report
 //! online/offline status atomically when starting/ending cycles. The network
-//! tracks their theoretical max capacity separately from current online capacity.
+//! tracks their theoretical supply separately from current online capacity.
 
 pub mod buffers;
 pub mod network;
@@ -63,11 +63,11 @@ pub struct PowerDisconnectionMutationResult {
 pub struct NetworkStats {
     /// Satisfaction ratio (0-1024, where 1024 = 100%).
     pub satisfaction: u64,
-    /// Current production (constant + online fuel generators).
+    /// Current production (passive + online fuel generators).
     pub production: Power,
     /// Total consumption from all registered consumers.
     pub consumption: Power,
-    /// Theoretical max capacity (constant + all fuel generator capacity).
+    /// Theoretical max capacity (passive + all fuel generator supply).
     pub capacity: Power,
 }
 

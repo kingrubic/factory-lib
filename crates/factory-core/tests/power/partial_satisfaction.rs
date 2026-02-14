@@ -17,7 +17,7 @@ const ITEM_A: ItemType = 1;
 /// Tests that factories make progress at partial power satisfaction.
 ///
 /// Setup:
-/// - Constant generator provides 50 power
+/// - Passive generator provides 50 power
 /// - Consumer factory needs 100 power per tick
 ///
 /// Expected behavior:
@@ -29,13 +29,13 @@ const ITEM_A: ItemType = 1;
 fn factory_produces_at_partial_satisfaction() {
     let mut world = World::new();
 
-    // Create power node and network with weak constant generator
+    // Create power node and network with weak passive generator
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
     world
-        .add_constant_generator(network_id, 50)
+        .add_passive_generator(network_id, 50)
         .expect("network should exist"); // Only 50% of what consumer needs
 
     // Build segment with a consumer that needs 100 power
@@ -93,7 +93,7 @@ fn factory_produces_at_partial_satisfaction() {
 /// Tests that a coal producer at partial power eventually bootstraps full power.
 ///
 /// Setup:
-/// - Constant generator provides 50 power (50% of consumer need)
+/// - Passive generator provides 50 power (50% of consumer need)
 /// - Coal producer needs 100 power, produces coal
 /// - Fuel generator consumes coal, produces 200 power
 ///
@@ -106,13 +106,13 @@ fn factory_produces_at_partial_satisfaction() {
 fn partial_power_bootstraps_to_full_power() {
     let mut world = World::new();
 
-    // Create power node and network with weak constant generator
+    // Create power node and network with weak passive generator
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
     world
-        .add_constant_generator(network_id, 50)
+        .add_passive_generator(network_id, 50)
         .expect("network should exist"); // Only 50% of what coal producer needs
 
     // Build segment:
@@ -176,10 +176,10 @@ fn partial_power_bootstraps_to_full_power() {
 /// Tests that a fuel generator adds capacity when it comes online.
 ///
 /// Setup:
-/// - Constant generator providing 100% power for initial demand
+/// - Passive generator providing 100% power for initial demand
 /// - Coal source storage (pre-populated)
 /// - Fuel generator that consumes coal
-/// - Consumer factory that needs more power than constant generator alone provides
+/// - Consumer factory that needs more power than passive generator alone provides
 ///
 /// Expected behavior:
 /// 1. Initially: satisfaction = 100% (constant gen covers initial demand, no consumer yet)
@@ -190,13 +190,13 @@ fn partial_power_bootstraps_to_full_power() {
 fn fuel_generator_adds_capacity() {
     let mut world = World::new();
 
-    // Create power node and network with constant generator
+    // Create power node and network with passive generator
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
     world
-        .add_constant_generator(network_id, 100)
+        .add_passive_generator(network_id, 100)
         .expect("network should exist"); // Constant 100
 
     // Build segment:
@@ -267,19 +267,19 @@ fn fuel_generator_adds_capacity() {
 ///
 /// Setup:
 /// - Two consumers need 200 total power
-/// - Constant generator provides only 200 (exactly enough)
+/// - Passive generator provides only 200 (exactly enough)
 /// - Adding a fuel generator increases capacity headroom
 #[test]
 fn fuel_generator_increases_capacity_headroom() {
     let mut world = World::new();
 
-    // Create power node and network with constant generator providing exactly enough
+    // Create power node and network with passive generator providing exactly enough
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
     world
-        .add_constant_generator(network_id, 200)
+        .add_passive_generator(network_id, 200)
         .expect("network should exist"); // Covers 2 consumers exactly
 
     // Build segment with consumers and a fuel generator

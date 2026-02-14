@@ -62,8 +62,8 @@ impl World {
     pub fn capacity(&self, network_id: PowerNetworkId) -> Option<Power>;
 
     // Network mutation
-    pub fn add_constant_generator(&mut self, network_id: PowerNetworkId, output: Power) -> Option<()>;
-    pub fn remove_constant_generator(&mut self, network_id: PowerNetworkId, output: Power) -> Option<bool>;
+    pub fn add_passive_generator(&mut self, network_id: PowerNetworkId, output: Power) -> Option<()>;
+    pub fn remove_passive_generator(&mut self, network_id: PowerNetworkId, output: Power) -> Option<()>;
 }
 ```
 

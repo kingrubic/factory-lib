@@ -2,7 +2,7 @@
 //!
 //! Demonstrates a factory network with power requirements:
 //! - Source → Splitter Router → 4 Powered Transformers → Merger Router → Sink
-//! - Constant power generator providing energy to the transformers
+//! - Passive power generator providing energy to the transformers
 //! - 60 Hz engine tick rate
 //! - Configurable client refresh rate using RenderTick interpolation
 //!
@@ -52,7 +52,7 @@ const FACTORY_COUNT: u32 = 6;
 ///
 ///              Power Network
 ///                    │
-///             Constant Generator (200 J/tick)
+///             Passive Generator (200 J/tick)
 /// ```
 fn main() {
     // Create the client — all setup goes through ClientSubsystem
@@ -64,9 +64,9 @@ fn main() {
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
-    // Add a constant generator to the network (200 J/tick = 4 transformers)
+    // Add a passive generator to the network (200 J/tick = 4 transformers)
     client
-        .add_constant_generator(power_network_id, GENERATOR_OUTPUT)
+        .add_passive_generator(power_network_id, GENERATOR_OUTPUT)
         .expect("network should exist");
 
     // Build the segment with powered factories attached to the power node
@@ -119,7 +119,7 @@ fn main() {
     );
     println!("Sink: 1 item B per second");
     println!(
-        "Power: Constant generator producing {} J/tick",
+        "Power: Passive generator producing {} J/tick",
         GENERATOR_OUTPUT
     );
     println!();

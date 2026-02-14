@@ -116,10 +116,10 @@ fn segment_determinism_with_power_and_routers() {
 
     // Configure the power network with sufficient generation capacity.
     // The segment has multiple consumers each needing FACTORY_ENERGY_PER_TICK (50) power.
-    // We add a constant generator providing GENERATOR_POWER_OUTPUT (1000) power.
+    // We add a passive generator providing GENERATOR_POWER_OUTPUT (1000) power.
     world
-        .add_constant_generator(network_id, GENERATOR_POWER_OUTPUT)
-        .expect("should add constant generator");
+        .add_passive_generator(network_id, GENERATOR_POWER_OUTPUT)
+        .expect("should add passive generator");
 
     // Build two identical segments
     let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, &world);
@@ -189,10 +189,10 @@ fn segment_determinism_simple_fuel_bootstrap() {
 
     // Configure the power network with sufficient generation capacity.
     // The consumer needs FACTORY_ENERGY_PER_TICK (50) power per tick.
-    // We add a constant generator providing 1000 power (more than enough).
+    // We add a passive generator providing 1000 power (more than enough).
     world
-        .add_constant_generator(network_id, GENERATOR_POWER_OUTPUT)
-        .expect("should add constant generator");
+        .add_passive_generator(network_id, GENERATOR_POWER_OUTPUT)
+        .expect("should add passive generator");
 
     // Build a simpler segment: fuel storage -> generator -> powered factory -> output storage
     let build_segment = |segment_id: SegmentId| {
@@ -264,8 +264,8 @@ fn segment_determinism_router_distribution() {
 
     // Configure the power network with sufficient generation capacity.
     world
-        .add_constant_generator(network_id, GENERATOR_POWER_OUTPUT)
-        .expect("should add constant generator");
+        .add_passive_generator(network_id, GENERATOR_POWER_OUTPUT)
+        .expect("should add passive generator");
 
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()

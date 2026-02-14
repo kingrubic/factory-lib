@@ -35,7 +35,7 @@ pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 // Power Network Setup Helpers
 // =============================================================================
 
-/// Creates a World with a single power node and constant generator.
+/// Creates a World with a single power node and passive generator.
 ///
 /// Returns the world, power node ID, and network ID for use in tests.
 ///
@@ -53,12 +53,12 @@ pub fn setup_powered_world(watts: Power) -> (World, PowerNodeId, PowerNetworkId)
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_constant_generator(network, watts)
+        .add_passive_generator(network, watts)
         .expect("network should exist");
     (world, power_node, network)
 }
 
-/// Creates a World with a single power node and constant generator (sequential mode).
+/// Creates a World with a single power node and passive generator (sequential mode).
 ///
 /// Same as [`setup_powered_world`] but uses `World::new_sequential()`.
 pub fn setup_powered_world_sequential(watts: Power) -> (World, PowerNodeId, PowerNetworkId) {
@@ -68,7 +68,7 @@ pub fn setup_powered_world_sequential(watts: Power) -> (World, PowerNodeId, Powe
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_constant_generator(network, watts)
+        .add_passive_generator(network, watts)
         .expect("network should exist");
     (world, power_node, network)
 }
@@ -82,7 +82,7 @@ pub fn add_power_network(world: &mut World, watts: Power) -> (PowerNodeId, Power
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_constant_generator(network, watts)
+        .add_passive_generator(network, watts)
         .expect("network should exist");
     (power_node, network)
 }

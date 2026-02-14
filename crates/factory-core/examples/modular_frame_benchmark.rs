@@ -557,7 +557,7 @@ fn main() {
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
     world
-        .add_constant_generator(network_id, with_headroom)
+        .add_passive_generator(network_id, with_headroom)
         .expect("network should exist");
 
     // Build and add segments
