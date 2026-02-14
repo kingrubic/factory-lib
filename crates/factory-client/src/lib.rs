@@ -96,6 +96,7 @@ pub use factory_core::power::{
 };
 pub use factory_core::production::FactoryBufferInfo;
 pub use factory_core::world::AddSegmentError;
+pub use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
 pub use factory_core::world::segment::EntitiesToSync;
 
 use std::collections::HashMap;
@@ -225,6 +226,9 @@ impl ClientSubsystem {
     }
 
     /// Returns a mutable reference to the world.
+    ///
+    /// For segment mutations, prefer [`mutate_segment()`](Self::mutate_segment)
+    /// which automatically prunes caches for removed entities.
     pub fn world_mut(&mut self) -> &mut World {
         &mut self.world
     }
@@ -290,6 +294,45 @@ impl ClientSubsystem {
         self.world
             .insert_power_network(id, network)
             .expect("duplicate power network ID");
+    }
+
+    /// Mutates a segment and automatically prunes caches for removed entities.
+    ///
+    /// This is the preferred way to mutate segments from game code. It wraps
+    /// [`World::mutate_segment()`] and handles:
+    /// - Removing belt cache entries for removed belts (including cascade)
+    /// - Unobserving removed factories from the factory cache
+    ///
+    /// Returns `None` if the segment doesn't exist.
+    pub fn mutate_segment<F>(
+        &mut self,
+        segment_id: SegmentId,
+        f: F,
+    ) -> Option<Result<CommitResult, MutationError>>
+    where
+        F: FnOnce(&mut SegmentMutation<'_>),
+    {
+        let result = self.world.mutate_segment(segment_id, f);
+
+        if let Some(Ok(ref commit)) = result {
+            if !commit.removed_belts.is_empty()
+                && let Some(cache) = self.services.belt_cache_mut(segment_id)
+            {
+                for &belt_id in &commit.removed_belts {
+                    cache.remove(belt_id);
+                }
+            }
+            if !commit.removed_factories.is_empty()
+                && let Some(cache) = self.services.factory_cache_mut(segment_id)
+            {
+                for &factory_id in &commit.removed_factories {
+                    cache.unobserve(factory_id);
+                }
+                cache.cleanup_stale();
+            }
+        }
+
+        result
     }
 
     /// Returns an Arc to a local segment for locking.

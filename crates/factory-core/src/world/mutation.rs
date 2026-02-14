@@ -633,6 +633,15 @@ pub struct CommitResult {
     pub recipe_changes: Vec<RecipeChangeInfo>,
     /// Belt modifications applied during this mutation.
     pub belt_modifications: Vec<BeltModificationInfo>,
+    /// Factories removed during this mutation (including cascade removals).
+    pub removed_factories: Vec<FactoryId>,
+    /// Storages removed during this mutation (including cascade removals).
+    pub removed_storages: Vec<StorageId>,
+    /// Routers removed during this mutation (including cascade removals).
+    pub removed_routers: Vec<RouterId>,
+    /// Belts removed during this mutation (including cascade removals from
+    /// factory/storage/router removal).
+    pub removed_belts: Vec<BeltId>,
 }
 
 impl CommitResult {
@@ -1773,6 +1782,7 @@ impl<'a> SegmentMutation<'a> {
                                 }
                             }
                             segment.belt_sleep_arrays_mut().remove(belt_id);
+                            result.removed_belts.push(belt_id);
                         }
                     } else {
                         // Non-cascade: disconnect endpoints pointing to the removed node
@@ -1814,6 +1824,7 @@ impl<'a> SegmentMutation<'a> {
                     }
 
                     segment.factory_arrays_mut().remove(id);
+                    result.removed_factories.push(id);
                 }
                 RemovalOp::Storage(id, cascade) => {
                     if id.idx() >= segment.storages().len() {
@@ -1842,6 +1853,7 @@ impl<'a> SegmentMutation<'a> {
                                 }
                             }
                             segment.belt_sleep_arrays_mut().remove(belt_id);
+                            result.removed_belts.push(belt_id);
                         }
                     } else {
                         // Non-cascade: disconnect endpoints pointing to the removed node.
@@ -1878,6 +1890,7 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
+                    result.removed_storages.push(id);
                     // TODO: Add storage tombstone tracking (currently storages aren't tombstoned)
                 }
                 RemovalOp::Router(id, cascade) => {
@@ -1907,6 +1920,7 @@ impl<'a> SegmentMutation<'a> {
                                 }
                             }
                             segment.belt_sleep_arrays_mut().remove(belt_id);
+                            result.removed_belts.push(belt_id);
                         }
                     } else {
                         // Non-cascade: disconnect endpoints pointing to the removed node.
@@ -1936,6 +1950,7 @@ impl<'a> SegmentMutation<'a> {
                     }
 
                     segment.router_arrays_mut().remove(id);
+                    result.removed_routers.push(id);
                 }
                 RemovalOp::Belt(id) => {
                     if !segment.belt_sleep_arrays().is_valid(id) {
@@ -1952,6 +1967,7 @@ impl<'a> SegmentMutation<'a> {
                     }
 
                     segment.belt_sleep_arrays_mut().remove(id);
+                    result.removed_belts.push(id);
                 }
             }
         }

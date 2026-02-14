@@ -1516,7 +1516,6 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     client.add_segment(segment_id, empty_segment()).unwrap();
 
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -1637,7 +1636,6 @@ fn belt_cache_reflects_drain_rate_full_speed() {
     client.add_segment(segment_id, empty_segment()).unwrap();
 
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -1742,7 +1740,6 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
 
     // Create a source factory with a recipe
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -1790,7 +1787,6 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
 
     // Clear the recipe via mutation
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.clear_factory_recipe(factory_id);
         })
@@ -1832,7 +1828,6 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 
     // Build: source factory → belt → storage
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -1879,7 +1874,6 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     // Instead, let's verify the wake by checking EntitiesToSync directly.
     // Disconnect the back end first, then extend.
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
         })
@@ -1891,7 +1885,6 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 
     // Now extend the dangling back end
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
         })
@@ -1926,12 +1919,9 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 // Cache Consistency After Structural Mutation
 // =========================================================================
 
-/// After removing a belt via mutation, accessing the belt cache does not panic.
-///
-/// Note: the belt cache does NOT automatically clean up entries for removed belts.
-/// The stale entry persists with its last-synced data until the game engine stops
-/// querying it. This is by design — the cache is a rendering aid, and the game
-/// engine is responsible for knowing which belts are alive (via `alive_belts()`).
+/// After removing a belt via `client.mutate_segment()`, the belt cache entry
+/// is automatically pruned. The wrapper reads `CommitResult::removed_belts`
+/// and calls `cache.remove()` for each.
 #[test]
 fn belt_cache_after_belt_removal() {
     use factory_core::world::mutation::{
@@ -1945,7 +1935,6 @@ fn belt_cache_after_belt_removal() {
 
     // Source → Belt → Storage
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -1987,31 +1976,25 @@ fn belt_cache_after_belt_removal() {
 
     // Remove the belt
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.remove_belt(belt_id);
         })
         .unwrap()
         .unwrap();
 
+    // Belt cache entry should be pruned immediately by mutate_segment()
+    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
+    assert!(
+        cache.get_mut(belt_id).is_none(),
+        "belt cache entry should be removed after mutation"
+    );
+
     // Tick after removal — should not panic
     client.tick();
-
-    // Belt cache entry is stale but accessible — no panic.
-    // The cache does NOT auto-clean removed belts; the game engine should stop
-    // querying removed belt IDs (use segment.alive_belts() to discover valid IDs).
-    let tick = client.current_tick();
-    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
-    let entry = cache.get_mut(belt_id);
-    // Entry may still exist with stale data — the key invariant is no panic
-    if let Some(entry) = entry {
-        let _distances = entry.distances(RenderTick::at_tick(tick));
-        // Stale distances are expected; the belt is tombstoned but cache wasn't purged
-    }
 }
 
-/// After removing an observed factory via mutation, the factory cache should
-/// handle the removal gracefully (no panic, valid state).
+/// After removing an observed factory via `client.mutate_segment()`, the factory
+/// is automatically unobserved and its cache entry is cleaned up.
 #[test]
 fn factory_cache_after_factory_removal() {
     use factory_core::world::mutation::{
@@ -2025,7 +2008,6 @@ fn factory_cache_after_factory_removal() {
 
     // Source → Belt → Storage
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -2071,22 +2053,25 @@ fn factory_cache_after_factory_removal() {
 
     // Remove the factory (cascade)
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.remove_factory(factory_id);
         })
         .unwrap()
         .unwrap();
 
+    // Factory should be unobserved and cache entry cleaned up by mutate_segment()
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert!(
+        !cache.is_observed(factory_id),
+        "removed factory should be unobserved"
+    );
+    assert!(
+        cache.get(factory_id).is_none(),
+        "removed factory cache entry should be cleaned up"
+    );
+
     // Tick after removal — should not panic
     client.tick();
-
-    // Factory cache access should not panic (entry may be stale or gone)
-    let cache = client.services().factory_cache(segment_id).unwrap();
-    if let Some(entry) = cache.get(factory_id) {
-        // If entry still exists, progress query should not panic
-        let _progress = entry.progress(RenderTick::at_tick(client.current_tick()));
-    }
 }
 
 /// After reconnecting a belt from storage A to storage B, items flow to
@@ -2104,7 +2089,6 @@ fn belt_cache_after_reconnect_edge() {
 
     // Source → Belt → Storage A; Storage B unconnected
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -2149,14 +2133,12 @@ fn belt_cache_after_reconnect_edge() {
 
     // Disconnect front, then connect to storage B
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
         })
         .unwrap()
         .unwrap();
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.connect_dangling_end(
                 belt_id,
@@ -2207,7 +2189,6 @@ fn factory_cache_after_set_recipe_with_buffers() {
 
     // Create a no-recipe factory
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
         })
@@ -2238,7 +2219,6 @@ fn factory_cache_after_set_recipe_with_buffers() {
         }],
     };
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10);
         })
@@ -2292,7 +2272,6 @@ fn add_factory_then_observe_cache_syncs() {
 
     // Add a source factory via mutation
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -2351,7 +2330,6 @@ fn belt_cache_after_shrink_belt() {
 
     // Source → long belt (10 slots) → Storage
     let commit = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
                 vec![],
@@ -2385,7 +2363,6 @@ fn belt_cache_after_shrink_belt() {
 
     // Disconnect front end so we can shrink
     client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
         })
@@ -2394,7 +2371,6 @@ fn belt_cache_after_shrink_belt() {
 
     // Shrink by 3 slots
     let shrink_result = client
-        .world_mut()
         .mutate_segment(segment_id, |mutation| {
             mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 3);
         })
