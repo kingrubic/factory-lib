@@ -2498,6 +2498,100 @@ impl FactoryArrays {
     pub fn last_computed_tick_slice(&self) -> &[Ticks] {
         &self.last_computed_tick
     }
+
+    /// Verifies the internal invariants of the factory arrays, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        let len = self.wake_at_tick.len();
+
+        // 1. Parallel array lengths all match
+        debug_assert_eq!(self.remaining_ticks_in_cycle.len(), len);
+        debug_assert_eq!(self.last_computed_tick.len(), len);
+        debug_assert_eq!(self.ticks_per_cycle_stored.len(), len);
+        debug_assert_eq!(self.input_buffer_ids.len(), len);
+        debug_assert_eq!(self.output_buffer_ids.len(), len);
+        debug_assert_eq!(self.configs.len(), len);
+        debug_assert_eq!(self.last_observed_power.len(), len);
+        debug_assert_eq!(self.is_online.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+
+        // 2. is_alive bitmap has sufficient capacity
+        debug_assert!(
+            self.is_alive.len() >= len,
+            "is_alive bitmap too small: len()={}, arrays.len()={}",
+            self.is_alive.len(),
+            len
+        );
+
+        // 3. Free list validity
+        for &idx in &self.free_list {
+            let idx_usize = idx as usize;
+            debug_assert!(
+                idx_usize < len,
+                "free_list contains out-of-bounds index {}",
+                idx
+            );
+            debug_assert!(
+                !self.is_alive.get(idx_usize),
+                "free_list index {} is marked alive",
+                idx
+            );
+        }
+
+        // 4. Alive count consistency
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(
+            actual_alive, expected_alive,
+            "alive bitmap count={} != len - dead_count={}",
+            actual_alive, expected_alive
+        );
+
+        // 5. Per-alive-factory invariants
+        for idx in self.is_alive.iter_set_bits() {
+            // 5a. remaining_ticks_in_cycle <= ticks_per_cycle
+            debug_assert!(
+                self.remaining_ticks_in_cycle[idx] <= self.ticks_per_cycle_stored[idx],
+                "factory[{}]: remaining_ticks={} > ticks_per_cycle={}",
+                idx,
+                self.remaining_ticks_in_cycle[idx],
+                self.ticks_per_cycle_stored[idx]
+            );
+
+            // 5b. ticks_per_cycle must be >= 1
+            debug_assert!(
+                self.ticks_per_cycle_stored[idx] >= 1,
+                "factory[{}]: ticks_per_cycle must be >= 1, got {}",
+                idx,
+                self.ticks_per_cycle_stored[idx]
+            );
+
+            // 5c. Buffer count >= recipe requirement count
+            if let Some(recipe) = &self.configs[idx].recipe {
+                debug_assert!(
+                    self.input_buffer_ids[idx].len() >= recipe.input_requirements.len(),
+                    "factory[{}]: input_buffer_ids.len()={} < recipe inputs.len()={}",
+                    idx,
+                    self.input_buffer_ids[idx].len(),
+                    recipe.input_requirements.len()
+                );
+                debug_assert!(
+                    self.output_buffer_ids[idx].len() >= recipe.output_products.len(),
+                    "factory[{}]: output_buffer_ids.len()={} < recipe outputs.len()={}",
+                    idx,
+                    self.output_buffer_ids[idx].len(),
+                    recipe.output_products.len()
+                );
+            }
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 // =============================================================================

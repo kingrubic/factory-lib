@@ -6,6 +6,6 @@ mod common;
 mod execution {
     mod batch_scheduling;
     mod compiled_mode;
-    mod dense_connections;
     mod determinism;
+    mod stress_test;
 }

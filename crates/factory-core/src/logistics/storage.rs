@@ -673,6 +673,93 @@ impl Storage {
 }
 
 // =========================================================================
+// Sanity Checks
+// =========================================================================
+
+impl Storage {
+    /// Verifies the internal invariants of this storage, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        // 1. Slot count matches capacity
+        debug_assert_eq!(
+            self.slots.len(),
+            self.capacity as usize,
+            "slots.len()={} != capacity={}",
+            self.slots.len(),
+            self.capacity
+        );
+
+        // 2. Occupied count matches actual occupied slots
+        let actual_occupied = self.slots.iter().filter(|s| s.is_some()).count() as u32;
+        debug_assert_eq!(
+            self.occupied_count, actual_occupied,
+            "occupied_count={} != actual={}",
+            self.occupied_count, actual_occupied
+        );
+
+        // 3. Per-slot invariants
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(stack) = slot {
+                // Non-zero item count
+                debug_assert!(
+                    stack.item_count > 0,
+                    "slot[{}] has item_type={} but item_count=0",
+                    i,
+                    stack.item_type
+                );
+                // Stack limit respected
+                let limit = self.stack_limit_for(stack.item_type);
+                debug_assert!(
+                    stack.item_count <= limit,
+                    "slot[{}] item_count={} exceeds stack_limit={} for item_type={}",
+                    i,
+                    stack.item_count,
+                    limit,
+                    stack.item_type
+                );
+            }
+        }
+
+        // 4. Cursor bounds (when capacity > 0)
+        if self.capacity > 0 {
+            debug_assert!(
+                self.fill_cursor < self.capacity,
+                "fill_cursor={} >= capacity={}",
+                self.fill_cursor,
+                self.capacity
+            );
+            debug_assert!(
+                self.drain_cursor < self.capacity,
+                "drain_cursor={} >= capacity={}",
+                self.drain_cursor,
+                self.capacity
+            );
+        }
+
+        // 5. When empty, cursors should be 0
+        if self.occupied_count == 0 {
+            debug_assert_eq!(
+                self.fill_cursor, 0,
+                "empty storage should have fill_cursor=0, got {}",
+                self.fill_cursor
+            );
+            debug_assert_eq!(
+                self.drain_cursor, 0,
+                "empty storage should have drain_cursor=0, got {}",
+                self.drain_cursor
+            );
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
+}
+
+// =========================================================================
 // Belt Integration
 // =========================================================================
 

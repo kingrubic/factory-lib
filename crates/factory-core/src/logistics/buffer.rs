@@ -446,6 +446,48 @@ impl ItemBufferState {
             }
         }
     }
+
+    #[cfg(feature = "sanity-check")]
+    fn sanity_check(&self) {
+        // 1. Capacity invariant
+        debug_assert!(
+            self.buffered_item_count() <= self.item_limit,
+            "buffered_item_count()={} exceeds item_limit={}",
+            self.buffered_item_count(),
+            self.item_limit
+        );
+
+        // 2. Empty consistency
+        if self.buffer.is_none() {
+            debug_assert_eq!(
+                self.buffered_item_count(),
+                0,
+                "buffer is None but buffered_item_count()={}",
+                self.buffered_item_count()
+            );
+        }
+
+        // 3. Non-empty buffer has positive item_count
+        if let Some(buffer) = &self.buffer {
+            debug_assert!(
+                buffer.item_count > 0,
+                "buffer has item_type={} but item_count=0",
+                buffer.item_type
+            );
+        }
+
+        // 4. Filter enforcement
+        if let Some(buffer) = &self.buffer
+            && let Some(filter) = &self.item_filter
+        {
+            debug_assert!(
+                filter.contains(&buffer.item_type),
+                "buffer item_type={} not in filter {:?}",
+                buffer.item_type,
+                filter
+            );
+        }
+    }
 }
 
 /// A batching input buffer for factory/station inputs.
@@ -561,6 +603,19 @@ impl InputItemBuffer {
         );
         self.state.item_limit = new_limit;
     }
+
+    /// Verifies the internal invariants of this buffer, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        self.state.sanity_check();
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 impl Buffer for InputItemBuffer {
@@ -863,6 +918,23 @@ impl OutputItemBuffer {
         self.state.item_limit = new_limit;
         self.output_stack_size = new_stack_size;
     }
+
+    /// Verifies the internal invariants of this buffer, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        self.state.sanity_check();
+        debug_assert!(
+            self.output_stack_size > 0,
+            "output_stack_size must be positive"
+        );
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 impl Buffer for OutputItemBuffer {
@@ -1409,6 +1481,82 @@ impl ConnectionBufferArrays {
         }
         updated
     }
+
+    /// Verifies the internal invariants of the buffer pool, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        // 1. Parallel array lengths match
+        debug_assert_eq!(
+            self.buffers.len(),
+            self.generations.len(),
+            "buffers.len()={} != generations.len()={}",
+            self.buffers.len(),
+            self.generations.len()
+        );
+
+        // 2. is_alive bitmap has sufficient capacity
+        debug_assert!(
+            self.is_alive.len() >= self.buffers.len(),
+            "is_alive bitmap too small: len()={}, buffers.len()={}",
+            self.is_alive.len(),
+            self.buffers.len()
+        );
+
+        // 3. Free list: all indices are in-bounds and dead, no duplicates
+        for (i, &idx) in self.free_list.iter().enumerate() {
+            let idx_usize = idx as usize;
+            debug_assert!(
+                idx_usize < self.buffers.len(),
+                "free_list contains out-of-bounds index {}",
+                idx
+            );
+            debug_assert!(
+                !self.is_alive.get(idx_usize),
+                "free_list index {} is marked alive",
+                idx
+            );
+            // O(n^2) duplicate check avoids HashSet allocation in hot path
+            for &other in &self.free_list[..i] {
+                debug_assert!(idx != other, "duplicate index {} in free_list", idx);
+            }
+        }
+
+        // 4. dead_count matches free_list length
+        debug_assert_eq!(
+            self.dead_count,
+            self.free_list.len(),
+            "dead_count={} != free_list.len()={}",
+            self.dead_count,
+            self.free_list.len()
+        );
+
+        // 5. Alive count consistency
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = self.buffers.len() - self.dead_count;
+        debug_assert_eq!(
+            actual_alive, expected_alive,
+            "alive bitmap count={} != buffers.len() - dead_count={}",
+            actual_alive, expected_alive
+        );
+
+        // 6. Per-alive-buffer invariants
+        for idx in self.is_alive.iter_set_bits() {
+            match &self.buffers[idx] {
+                ConnectionBuffer::InputItem(b) => b.sanity_check(),
+                ConnectionBuffer::OutputItem(b) => b.sanity_check(),
+                ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => {
+                    // Stack buffers are trivially correct (Option<Stack>)
+                }
+            }
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 // =============================================================================

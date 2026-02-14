@@ -2201,6 +2201,8 @@ impl<'a> SegmentMutation<'a> {
         // topology-derived state (e.g. belt_has_input) immediately after commit.
         segment.recompute_execution_order();
 
+        segment.sanity_check();
+
         Ok(result)
     }
 }

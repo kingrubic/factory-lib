@@ -1119,6 +1119,134 @@ impl RouterArrays {
         }
         false
     }
+
+    /// Verifies the internal invariants of the router arrays, panicking when something is inconsistent.
+    ///
+    /// This is only compiled when the `sanity-check` feature is enabled.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self, connection_buffers: &ConnectionBufferArrays) {
+        let len = self.wake_at_tick.len();
+
+        // 1. Parallel array lengths
+        debug_assert_eq!(self.input_rr_indices.len(), len);
+        debug_assert_eq!(self.output_rr_indices.len(), len);
+        debug_assert_eq!(self.priority_input_connections.len(), len);
+        debug_assert_eq!(self.rr_input_connections.len(), len);
+        debug_assert_eq!(self.priority_output_connections.len(), len);
+        debug_assert_eq!(self.rr_output_connections.len(), len);
+        debug_assert_eq!(self.preallocated_priority_inputs.len(), len);
+        debug_assert_eq!(self.preallocated_rr_inputs.len(), len);
+        debug_assert_eq!(self.preallocated_priority_outputs.len(), len);
+        debug_assert_eq!(self.preallocated_rr_outputs.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+
+        // 2. is_alive bitmap capacity
+        debug_assert!(
+            self.is_alive.len() >= len,
+            "is_alive bitmap too small: len()={}, arrays.len()={}",
+            self.is_alive.len(),
+            len
+        );
+
+        // 3. Free list validity
+        for &idx in &self.free_list {
+            let idx_usize = idx as usize;
+            debug_assert!(
+                idx_usize < len,
+                "free_list contains out-of-bounds index {}",
+                idx
+            );
+            debug_assert!(
+                !self.is_alive.get(idx_usize),
+                "free_list index {} is marked alive",
+                idx
+            );
+        }
+
+        // 4. Alive count consistency
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(
+            actual_alive, expected_alive,
+            "alive bitmap count={} != len - dead_count={}",
+            actual_alive, expected_alive
+        );
+
+        // 5. Per-alive-router invariants
+        for idx in self.is_alive.iter_set_bits() {
+            let rr_input_count = self.rr_input_connections[idx].len();
+            let rr_output_count = self.rr_output_connections[idx].len();
+
+            // 5a. RR index bounds (when ports are non-empty)
+            if rr_input_count > 0 {
+                debug_assert!(
+                    self.input_rr_indices[idx] < rr_input_count,
+                    "router[{}]: input_rr_index={} >= rr_input_count={}",
+                    idx,
+                    self.input_rr_indices[idx],
+                    rr_input_count
+                );
+            }
+            if rr_output_count > 0 {
+                debug_assert!(
+                    self.output_rr_indices[idx] < rr_output_count,
+                    "router[{}]: output_rr_index={} >= rr_output_count={}",
+                    idx,
+                    self.output_rr_indices[idx],
+                    rr_output_count
+                );
+            }
+
+            // 5b. All buffer IDs in port lists are valid
+            let port_lists: [&[ConnectionBufferId]; 4] = [
+                &self.priority_input_connections[idx],
+                &self.rr_input_connections[idx],
+                &self.priority_output_connections[idx],
+                &self.rr_output_connections[idx],
+            ];
+            for list in &port_lists {
+                for &buf_id in *list {
+                    debug_assert!(
+                        connection_buffers.is_valid(buf_id),
+                        "router[{}]: buffer ID {:?} is invalid in connection pool",
+                        idx,
+                        buf_id
+                    );
+                }
+            }
+
+            // 5c. No duplicate buffer IDs across port lists (O(n^2), no allocation)
+            for (li, list_i) in port_lists.iter().enumerate() {
+                for (ei, &buf_id) in list_i.iter().enumerate() {
+                    // Check against earlier entries in same list
+                    for &other in &list_i[..ei] {
+                        debug_assert!(
+                            buf_id != other,
+                            "router[{}]: duplicate buffer ID {:?}",
+                            idx,
+                            buf_id
+                        );
+                    }
+                    // Check against all entries in earlier lists
+                    for earlier_list in &port_lists[..li] {
+                        for &other in *earlier_list {
+                            debug_assert!(
+                                buf_id != other,
+                                "router[{}]: duplicate buffer ID {:?}",
+                                idx,
+                                buf_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self, _connection_buffers: &ConnectionBufferArrays) {}
 }
 
 // =============================================================================
