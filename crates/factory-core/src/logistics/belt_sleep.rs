@@ -135,16 +135,13 @@ impl BeltSleepArrays {
     /// # Arguments
     /// * `belt_ids` - Belt IDs to classify
     /// * `belts` - Belt data for state inspection
-    /// * `current_tick` - Current simulation tick (for timed wake check)
     /// * `has_input_fn` - Returns true if belt has an input source (edge or router)
     /// * `has_output_fn` - Returns true if belt has an output sink (edge or router)
     /// * `is_batchable_fn` - Returns true if belt can be batched (not in SCC, no conflicts)
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn classify_batch(
         &self,
         belt_ids: &[BeltId],
         belts: &[Belt],
-        _current_tick: Ticks,
         has_input_fn: impl Fn(BeltId) -> bool,
         has_output_fn: impl Fn(BeltId) -> bool,
         is_batchable_fn: impl Fn(BeltId) -> bool,
@@ -310,7 +307,6 @@ mod tests {
         arrays.classify_batch(
             &belt_ids,
             &belts,
-            1,                    // current_tick = 1, belts scheduled at tick 1 are due
             |bid| bid.idx() == 1, // Belt 1 has input
             |_| false,            // No outputs
             |_| true,             // All batchable
@@ -341,7 +337,6 @@ mod tests {
         arrays.classify_batch(
             &belt_ids,
             &belts,
-            0,
             |_| false,
             |_| false,
             |_| true,
@@ -440,7 +435,6 @@ mod tests {
         arrays.classify_batch(
             &belt_ids,
             &[belt],
-            1,
             |_| true,  // has input
             |_| false, // no output (dangling)
             |_| true,
@@ -480,7 +474,6 @@ mod tests {
         arrays.classify_batch(
             &belt_ids,
             &[belt],
-            1,
             |_| false, // no input
             |_| false, // no output
             |_| true,

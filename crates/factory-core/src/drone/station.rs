@@ -867,43 +867,6 @@ impl StationArrays {
         }
     }
 
-    /// Creates a station with unconfigured slots and returns the GlobalSlotIds.
-    ///
-    /// All slots start unconfigured (no item type filter, disabled mode).
-    /// Use `configure_slot` to configure each slot for supply or demand.
-    ///
-    /// This method creates regular drones only (for backwards compatibility).
-    /// Use `add` with a full `StationConfig` for warp drones.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_with_unconfigured_slots(
-        &mut self,
-        slot_count: usize,
-        coordinates: Coordinates,
-        network_id: DroneNetworkId,
-        total_drones: u16,
-        energy_per_distance: Energy,
-        drone_speed: f32,
-        energy_buffer_capacity: Energy,
-    ) -> Vec<factory_types::GlobalSlotId> {
-        // Create unconfigured slot configs
-        let slots: Vec<StationSlotConfig> = (0..slot_count)
-            .map(|_| StationSlotConfig::unconfigured(100)) // default capacity 100
-            .collect();
-
-        let config = StationConfig::new(slots)
-            .with_drones(total_drones)
-            .with_energy_per_distance(energy_per_distance)
-            .with_drone_speed(drone_speed)
-            .with_energy_buffer_capacity(energy_buffer_capacity);
-
-        let station_id = self.add(config, coordinates, network_id);
-
-        // Return GlobalSlotIds for all slots
-        (0..slot_count)
-            .map(|i| factory_types::GlobalSlotId::new(station_id, i as u32))
-            .collect()
-    }
-
     /// Configures a station slot.
     ///
     /// Effects:

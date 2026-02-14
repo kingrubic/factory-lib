@@ -7,6 +7,25 @@ use factory_types::{
 };
 
 // =============================================================================
+// Flight Request
+// =============================================================================
+
+/// Parameters for initiating a drone flight.
+pub struct FlightRequest {
+    pub owner_station: StationRef,
+    pub from_station: StationRef,
+    pub to_station: StationRef,
+    pub item_type: ItemType,
+    pub quantity: u32,
+    pub source_slot: StationSlotId,
+    pub dest_slot: StationSlotId,
+    pub arrival_tick: Ticks,
+    pub travel_ticks: Ticks,
+    pub network_id: DroneNetworkId,
+    pub transport_mode: TransportMode,
+}
+
+// =============================================================================
 // Flight State
 // =============================================================================
 
@@ -144,88 +163,41 @@ impl FlightArrays {
     }
 
     /// Starts a new flight and returns its ID.
-    ///
-    /// Uses Regular transport mode by default. For mode-aware flights, use
-    /// `start_flight_with_mode` instead.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_flight(
-        &mut self,
-        owner_station: StationRef,
-        from_station: StationRef,
-        to_station: StationRef,
-        item_type: ItemType,
-        quantity: u32,
-        source_slot: StationSlotId,
-        dest_slot: StationSlotId,
-        arrival_tick: Ticks,
-        travel_ticks: Ticks,
-        network_id: DroneNetworkId,
-    ) -> FlightId {
-        self.start_flight_with_mode(
-            owner_station,
-            from_station,
-            to_station,
-            item_type,
-            quantity,
-            source_slot,
-            dest_slot,
-            arrival_tick,
-            travel_ticks,
-            network_id,
-            TransportMode::Regular,
-        )
-    }
-
-    /// Starts a new flight with a specific transport mode and returns its ID.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start_flight_with_mode(
-        &mut self,
-        owner_station: StationRef,
-        from_station: StationRef,
-        to_station: StationRef,
-        item_type: ItemType,
-        quantity: u32,
-        source_slot: StationSlotId,
-        dest_slot: StationSlotId,
-        arrival_tick: Ticks,
-        travel_ticks: Ticks,
-        network_id: DroneNetworkId,
-        transport_mode: TransportMode,
-    ) -> FlightId {
+    pub fn start_flight(&mut self, req: FlightRequest) -> FlightId {
         // Reuse a free slot if available
         if let Some(id) = self.free_slots.pop() {
             let idx = id.0;
-            self.arrival_ticks[idx] = arrival_tick;
+            self.arrival_ticks[idx] = req.arrival_tick;
             self.is_active[idx] = true;
             self.states[idx] = DroneFlightState::Outbound;
-            self.travel_ticks[idx] = travel_ticks;
-            self.owner_stations[idx] = owner_station;
-            self.from_stations[idx] = from_station;
-            self.to_stations[idx] = to_station;
-            self.item_types[idx] = item_type;
-            self.quantities[idx] = quantity;
-            self.source_slots[idx] = source_slot;
-            self.dest_slots[idx] = dest_slot;
-            self.network_ids[idx] = network_id;
-            self.transport_modes[idx] = transport_mode;
+            self.travel_ticks[idx] = req.travel_ticks;
+            self.owner_stations[idx] = req.owner_station;
+            self.from_stations[idx] = req.from_station;
+            self.to_stations[idx] = req.to_station;
+            self.item_types[idx] = req.item_type;
+            self.quantities[idx] = req.quantity;
+            self.source_slots[idx] = req.source_slot;
+            self.dest_slots[idx] = req.dest_slot;
+            self.network_ids[idx] = req.network_id;
+            self.transport_modes[idx] = req.transport_mode;
             return id;
         }
 
         // Allocate a new slot
         let id = FlightId(self.is_active.len());
-        self.arrival_ticks.push(arrival_tick);
+        self.arrival_ticks.push(req.arrival_tick);
         self.is_active.push(true);
         self.states.push(DroneFlightState::Outbound);
-        self.travel_ticks.push(travel_ticks);
-        self.owner_stations.push(owner_station);
-        self.from_stations.push(from_station);
-        self.to_stations.push(to_station);
-        self.item_types.push(item_type);
-        self.quantities.push(quantity);
-        self.source_slots.push(source_slot);
-        self.dest_slots.push(dest_slot);
-        self.network_ids.push(network_id);
-        self.transport_modes.push(transport_mode);
+        self.travel_ticks.push(req.travel_ticks);
+        self.owner_stations.push(req.owner_station);
+        self.from_stations.push(req.from_station);
+        self.to_stations.push(req.to_station);
+        self.item_types.push(req.item_type);
+        self.quantities.push(req.quantity);
+        self.source_slots.push(req.source_slot);
+        self.dest_slots.push(req.dest_slot);
+        self.network_ids.push(req.network_id);
+        self.transport_modes.push(req.transport_mode);
         id
     }
 
@@ -508,18 +480,19 @@ mod tests {
     fn start_and_complete_flight() {
         let mut flights = FlightArrays::new();
 
-        let id = flights.start_flight(
-            station(0, 0),     // owner
-            station(0, 1),     // from
-            station(0, 0),     // to
-            1,                 // item_type
-            100,               // quantity
-            StationSlotId(0),  // source_slot
-            StationSlotId(1),  // dest_slot
-            10,                // arrival_tick
-            1,                 // travel_ticks
-            DroneNetworkId(0), // network
-        );
+        let id = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 100,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 10,
+            travel_ticks: 1,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
         assert!(flights.is_active(id));
         assert_eq!(flights.state(id), Some(DroneFlightState::Outbound));
@@ -535,34 +508,36 @@ mod tests {
     fn slot_reuse() {
         let mut flights = FlightArrays::new();
 
-        let id1 = flights.start_flight(
-            station(0, 0),
-            station(0, 1),
-            station(0, 0),
-            1,
-            100,
-            StationSlotId(0),
-            StationSlotId(1),
-            10,
-            1,
-            DroneNetworkId(0),
-        );
+        let id1 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 100,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 10,
+            travel_ticks: 1,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
         flights.complete_flight(id1);
 
         // Next flight should reuse the same slot
-        let id2 = flights.start_flight(
-            station(0, 2),
-            station(0, 3),
-            station(0, 2),
-            2,
-            200,
-            StationSlotId(0),
-            StationSlotId(1),
-            20,
-            1,
-            DroneNetworkId(0),
-        );
+        let id2 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 2),
+            from_station: station(0, 3),
+            to_station: station(0, 2),
+            item_type: 2,
+            quantity: 200,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 20,
+            travel_ticks: 1,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
         assert_eq!(id1.0, id2.0); // Same slot reused
         assert_eq!(flights.capacity(), 1); // No new allocation
@@ -573,44 +548,47 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         // Create three flights with different arrival times
-        let _id1 = flights.start_flight(
-            station(0, 0),
-            station(0, 1),
-            station(0, 0),
-            1,
-            100,
-            StationSlotId(0),
-            StationSlotId(1),
-            5,
-            1,
-            DroneNetworkId(0),
-        );
+        let _id1 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 100,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 5,
+            travel_ticks: 1,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
-        let _id2 = flights.start_flight(
-            station(0, 0),
-            station(0, 2),
-            station(0, 0),
-            2,
-            200,
-            StationSlotId(0),
-            StationSlotId(1),
-            10,
-            1,
-            DroneNetworkId(0),
-        );
+        let _id2 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 2),
+            to_station: station(0, 0),
+            item_type: 2,
+            quantity: 200,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 10,
+            travel_ticks: 1,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
-        let _id3 = flights.start_flight(
-            station(0, 0),
-            station(0, 3),
-            station(0, 0),
-            3,
-            300,
-            StationSlotId(0),
-            StationSlotId(1),
-            15,
-            1,
-            DroneNetworkId(0),
-        );
+        let _id3 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 3),
+            to_station: station(0, 0),
+            item_type: 3,
+            quantity: 300,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 15,
+            travel_ticks: 1,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
         // At tick 7, only id1 should have arrived
         let arrived = flights.process_outbound_arrivals(7);
@@ -626,18 +604,19 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         // Create flight with specific travel_ticks
-        let id = flights.start_flight(
-            station(0, 0),
-            station(0, 1),
-            station(0, 0),
-            1,
-            100,
-            StationSlotId(0),
-            StationSlotId(1),
-            10,
-            5, // travel_ticks = 5
-            DroneNetworkId(0),
-        );
+        let id = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 100,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 10,
+            travel_ticks: 5,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Regular,
+        });
 
         // Verify travel_ticks is stored correctly
         assert_eq!(flights.travel_ticks(id), Some(5));

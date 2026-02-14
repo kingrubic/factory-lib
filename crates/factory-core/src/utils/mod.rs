@@ -26,7 +26,6 @@ pub use builders::{
     // Factory creation shortcuts
     chain_segment,
     create_power_network,
-    dual_input_processor_factory,
     edge_factory_to_factory,
     edge_factory_to_storage,
     edge_storage_to_factory,
@@ -35,8 +34,6 @@ pub use builders::{
     fast_belt,
     fuel_generator,
     long_belt,
-    powered_dual_input_processor_factory,
-    powered_processor_factory,
     powered_sink_factory,
     powered_source_factory,
     processor_factory,

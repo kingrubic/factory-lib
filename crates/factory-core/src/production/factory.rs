@@ -737,7 +737,6 @@ impl FactoryArrays {
     ///
     /// # Panics
     /// Panics if `ticks_per_cycle` is 0.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_with_state(
         &mut self,
         config: FactoryConfig,
@@ -1132,7 +1131,6 @@ impl FactoryArrays {
     ///
     /// Note: This function handles internal factory state only. The caller (Segment)
     /// is responsible for waking downstream components when output is produced.
-    #[allow(clippy::too_many_arguments)]
     pub fn run_lazy(
         &mut self,
         id: FactoryId,

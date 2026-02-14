@@ -827,19 +827,19 @@ impl Segment {
             .unwrap_or(0);
 
         // Create compiled state
-        let compiled_state = super::compiled_state::CompiledSegmentState::new(
-            eligibility.power_network_id,
-            eligibility.source_factories,
-            eligibility.exit_factories,
-            eligibility.executed_factories,
-            eligibility.intermediate_factories,
-            self.current_tick,
+        let compiled_state = super::compiled_state::CompiledSegmentState {
+            power_network_id: eligibility.power_network_id,
+            source_factories: eligibility.source_factories,
+            exit_factories: eligibility.exit_factories,
+            executed_factories: eligibility.executed_factories,
+            intermediate_factories: eligibility.intermediate_factories,
+            compilation_tick: self.current_tick,
             factory_phases,
             router_state,
             power_delivered_at_compile,
-            eligibility.external_outputs,
-            eligibility.external_inputs,
-        );
+            external_outputs: eligibility.external_outputs,
+            external_inputs: eligibility.external_inputs,
+        };
 
         self.compiled_state = Some(compiled_state);
         Ok(())

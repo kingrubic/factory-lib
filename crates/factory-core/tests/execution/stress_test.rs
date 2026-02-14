@@ -151,12 +151,9 @@ fn build_dense_segment() -> Segment {
     );
 
     // Set factory buffer IDs (for pool-based execution path)
-    #[allow(clippy::needless_range_loop)]
-    // producer_idx is used for both indexing and FactoryId creation
-    for producer_idx in 0..NUM_PRODUCERS {
+    for (producer_idx, &output_buf) in producer_output_buffers.iter().enumerate() {
         let producer_id = FactoryId::new(producer_idx as u32, 0);
-        factory_arrays
-            .set_output_buffer_ids(producer_id, vec![producer_output_buffers[producer_idx]]);
+        factory_arrays.set_output_buffer_ids(producer_id, vec![output_buf]);
     }
     factory_arrays.set_input_buffer_ids(processor_id, processor_input_buffers.clone());
     factory_arrays.set_output_buffer_ids(processor_id, vec![processor_output_buffer]);
@@ -294,12 +291,9 @@ fn build_dense_segment_with_speeds() -> Segment {
     );
 
     // Set factory buffer IDs (for pool-based execution path)
-    #[allow(clippy::needless_range_loop)]
-    // producer_idx is used for both indexing and FactoryId creation
-    for producer_idx in 0..NUM_PRODUCERS {
+    for (producer_idx, &output_buf) in producer_output_buffers.iter().enumerate() {
         let producer_id = FactoryId::new(producer_idx as u32, 0);
-        factory_arrays
-            .set_output_buffer_ids(producer_id, vec![producer_output_buffers[producer_idx]]);
+        factory_arrays.set_output_buffer_ids(producer_id, vec![output_buf]);
     }
     factory_arrays.set_input_buffer_ids(processor_id, processor_input_buffers.clone());
     factory_arrays.set_output_buffer_ids(processor_id, vec![processor_output_buffer]);

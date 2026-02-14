@@ -93,36 +93,6 @@ pub struct CompiledSegmentState {
 }
 
 impl CompiledSegmentState {
-    /// Creates a new compiled segment state.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        power_network_id: Option<PowerNetworkId>,
-        source_factories: Vec<FactoryId>,
-        exit_factories: Vec<FactoryId>,
-        executed_factories: Vec<FactoryId>,
-        intermediate_factories: Vec<FactoryId>,
-        compilation_tick: Ticks,
-        factory_phases: HashMap<FactoryId, Ticks>,
-        router_state: HashMap<RouterId, RouterStateSnapshot>,
-        power_delivered_at_compile: u64,
-        external_outputs: HashMap<FactoryId, Vec<ExternalOutput>>,
-        external_inputs: HashMap<FactoryId, Vec<ExternalInput>>,
-    ) -> Self {
-        Self {
-            power_network_id,
-            source_factories,
-            exit_factories,
-            executed_factories,
-            intermediate_factories,
-            compilation_tick,
-            factory_phases,
-            router_state,
-            power_delivered_at_compile,
-            external_outputs,
-            external_inputs,
-        }
-    }
-
     /// Returns true if the given factory is executed during compiled mode.
     pub fn is_executed(&self, factory: FactoryId) -> bool {
         self.executed_factories.contains(&factory)
@@ -224,19 +194,19 @@ mod tests {
 
     #[test]
     fn test_compiled_state_factory_classification() {
-        let state = CompiledSegmentState::new(
-            Some(PowerNetworkId(0)),
-            vec![FactoryId::new(0, 0)],
-            vec![FactoryId::new(2, 0)],
-            vec![FactoryId::new(0, 0), FactoryId::new(2, 0)],
-            vec![FactoryId::new(1, 0)],
-            100,
-            HashMap::new(),
-            HashMap::new(),
-            0,
-            HashMap::new(),
-            HashMap::new(),
-        );
+        let state = CompiledSegmentState {
+            power_network_id: Some(PowerNetworkId(0)),
+            source_factories: vec![FactoryId::new(0, 0)],
+            exit_factories: vec![FactoryId::new(2, 0)],
+            executed_factories: vec![FactoryId::new(0, 0), FactoryId::new(2, 0)],
+            intermediate_factories: vec![FactoryId::new(1, 0)],
+            compilation_tick: 100,
+            factory_phases: HashMap::new(),
+            router_state: HashMap::new(),
+            power_delivered_at_compile: 0,
+            external_outputs: HashMap::new(),
+            external_inputs: HashMap::new(),
+        };
 
         assert!(state.is_source(FactoryId::new(0, 0)));
         assert!(!state.is_source(FactoryId::new(1, 0)));

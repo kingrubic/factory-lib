@@ -388,9 +388,7 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
     // Connect reduction layer to final factory
     let final_factory_idx = reduction_start_idx + 5;
     let final_factory_id = FactoryId::new(final_factory_idx as u32, 0);
-    #[allow(clippy::needless_range_loop)] // i is used as both index and input_idx parameter
-    for i in 0..5 {
-        let reduction_idx = reduction_start_idx + i;
+    for (i, reduction_idx) in (reduction_start_idx..reduction_start_idx + 5).enumerate() {
         let reduction_id = FactoryId::new(reduction_idx as u32, 0);
 
         let src_output_buf = factory_output_buffers[reduction_idx];

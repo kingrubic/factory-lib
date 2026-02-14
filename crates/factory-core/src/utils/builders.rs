@@ -1147,44 +1147,6 @@ pub fn processor_factory(
     )
 }
 
-/// Creates a dual-input processing factory (2 input types -> 1 output type).
-#[allow(clippy::too_many_arguments)]
-pub fn dual_input_processor_factory(
-    arrays: &mut FactoryArrays,
-    input1_type: ItemType,
-    input1_qty: u32,
-    input2_type: ItemType,
-    input2_qty: u32,
-    output_type: ItemType,
-    output_qty: u32,
-    cycle_ticks: Ticks,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![
-                    ItemBatch {
-                        item_type: input1_type,
-                        quantity: input1_qty,
-                    },
-                    ItemBatch {
-                        item_type: input2_type,
-                        quantity: input2_qty,
-                    },
-                ],
-                vec![ItemBatch {
-                    item_type: output_type,
-                    quantity: output_qty,
-                }],
-            )),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-        },
-        cycle_ticks,
-    )
-}
-
 /// Creates a powered source factory.
 pub fn powered_source_factory(
     arrays: &mut FactoryArrays,
@@ -1201,38 +1163,6 @@ pub fn powered_source_factory(
                 vec![ItemBatch {
                     item_type: output_type,
                     quantity,
-                }],
-            )),
-            power_role: PowerRole::consumer(watts),
-            power_node_id: None,
-            network_id: Some(network_id),
-        },
-        cycle_ticks,
-    )
-}
-
-/// Creates a powered processing factory.
-#[allow(clippy::too_many_arguments)]
-pub fn powered_processor_factory(
-    arrays: &mut FactoryArrays,
-    input_type: ItemType,
-    input_qty: u32,
-    output_type: ItemType,
-    output_qty: u32,
-    cycle_ticks: Ticks,
-    watts: Power,
-    network_id: PowerNetworkId,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![ItemBatch {
-                    item_type: input_type,
-                    quantity: input_qty,
-                }],
-                vec![ItemBatch {
-                    item_type: output_type,
-                    quantity: output_qty,
                 }],
             )),
             power_role: PowerRole::consumer(watts),
@@ -1260,46 +1190,6 @@ pub fn powered_sink_factory(
                     quantity,
                 }],
                 vec![],
-            )),
-            power_role: PowerRole::consumer(watts),
-            power_node_id: None,
-            network_id: Some(network_id),
-        },
-        cycle_ticks,
-    )
-}
-
-/// Creates a powered dual-input processing factory (2 input types -> 1 output type).
-#[allow(clippy::too_many_arguments)]
-pub fn powered_dual_input_processor_factory(
-    arrays: &mut FactoryArrays,
-    input1_type: ItemType,
-    input1_qty: u32,
-    input2_type: ItemType,
-    input2_qty: u32,
-    output_type: ItemType,
-    output_qty: u32,
-    cycle_ticks: Ticks,
-    watts: Power,
-    network_id: PowerNetworkId,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![
-                    ItemBatch {
-                        item_type: input1_type,
-                        quantity: input1_qty,
-                    },
-                    ItemBatch {
-                        item_type: input2_type,
-                        quantity: input2_qty,
-                    },
-                ],
-                vec![ItemBatch {
-                    item_type: output_type,
-                    quantity: output_qty,
-                }],
             )),
             power_role: PowerRole::consumer(watts),
             power_node_id: None,

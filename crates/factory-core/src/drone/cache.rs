@@ -822,34 +822,23 @@ mod tests {
     // Tests for find_push_suppliers_any_dimension
     // =========================================================================
 
-    #[allow(clippy::too_many_arguments)]
-    fn make_push_capacity_update_with_warp(
-        station: StationRef,
-        slot: StationSlotId,
-        item_type: ItemType,
-        available: u32,
-        coords: Coordinates,
-        available_drones: u16,
-        available_warp_drones: u16,
-        available_energy: Energy,
-        warp_energy_cost: Energy,
-    ) -> CapacityUpdate {
+    fn base_push_capacity_update() -> CapacityUpdate {
         CapacityUpdate {
-            supplier: station,
-            slot_id: slot,
-            item_type,
-            available,
-            coordinates: coords,
+            supplier: make_station(0, 0),
+            slot_id: StationSlotId(0),
+            item_type: 0,
+            available: 0,
+            coordinates: Coordinates::new(0.0, 0.0),
             network_id: DroneNetworkId(0),
             tick: 0,
-            push_enabled: true, // Push-enabled
-            available_drones,
-            available_warp_drones,
-            available_energy,
+            push_enabled: true,
+            available_drones: 0,
+            available_warp_drones: 0,
+            available_energy: 0,
             drone_speed: 10.0,
             warp_drone_speed: 5.0,
             energy_per_distance: 1,
-            warp_energy_cost,
+            warp_energy_cost: 100,
             warp_travel_ticks: 10,
         }
     }
@@ -859,17 +848,14 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         // Push-enabled supplier in same dimension with regular drones
-        let updates = vec![make_push_capacity_update_with_warp(
-            make_station(0, 0),
-            StationSlotId(0),
-            42,
-            100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            2,                                         // regular drones
-            0,                                         // no warp drones
-            1000,                                      // enough energy
-            100,                                       // warp cost (not used for same-dim)
-        )];
+        let updates = vec![CapacityUpdate {
+            item_type: 42,
+            available: 100,
+            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            available_drones: 2,                                    // regular drones
+            available_energy: 1000,                                 // enough energy
+            ..base_push_capacity_update()
+        }];
 
         cache.apply_updates(&updates, 0);
 
@@ -893,17 +879,14 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         // Push-enabled supplier in dimension 0 with WARP drones
-        let updates = vec![make_push_capacity_update_with_warp(
-            make_station(0, 0),
-            StationSlotId(0),
-            42,
-            100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            0,                                         // no regular drones
-            2,                                         // warp drones available
-            500, // enough energy for warp round-trip (100 * 2 = 200)
-            100, // warp cost
-        )];
+        let updates = vec![CapacityUpdate {
+            item_type: 42,
+            available: 100,
+            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            available_warp_drones: 2,                               // warp drones available
+            available_energy: 500, // enough energy for warp round-trip (100 * 2 = 200)
+            ..base_push_capacity_update()
+        }];
 
         cache.apply_updates(&updates, 0);
 
@@ -931,17 +914,14 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         // Push-enabled supplier in dimension 0 with NO warp drones
-        let updates = vec![make_push_capacity_update_with_warp(
-            make_station(0, 0),
-            StationSlotId(0),
-            42,
-            100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            2,                                         // regular drones only
-            0,                                         // NO warp drones
-            500,                                       // energy
-            100,                                       // warp cost
-        )];
+        let updates = vec![CapacityUpdate {
+            item_type: 42,
+            available: 100,
+            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            available_drones: 2,                                    // regular drones only
+            available_energy: 500,                                  // energy
+            ..base_push_capacity_update()
+        }];
 
         cache.apply_updates(&updates, 0);
 
@@ -967,17 +947,14 @@ mod tests {
         let mut cache = SupplierCache::new();
 
         // Push-enabled supplier with warp drones but insufficient energy
-        let updates = vec![make_push_capacity_update_with_warp(
-            make_station(0, 0),
-            StationSlotId(0),
-            42,
-            100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            0,                                         // no regular drones
-            2,                                         // warp drones
-            150, // NOT enough for warp round-trip (100 * 2 = 200)
-            100, // warp cost
-        )];
+        let updates = vec![CapacityUpdate {
+            item_type: 42,
+            available: 100,
+            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            available_warp_drones: 2,                               // warp drones
+            available_energy: 150, // NOT enough for warp round-trip (100 * 2 = 200)
+            ..base_push_capacity_update()
+        }];
 
         cache.apply_updates(&updates, 0);
 
@@ -1005,28 +982,23 @@ mod tests {
         // Same-dimension supplier (should be preferred/first)
         // Cross-dimension supplier with warp (should be included but after same-dim)
         let updates = vec![
-            make_push_capacity_update_with_warp(
-                make_station(0, 0),
-                StationSlotId(0),
-                42,
-                100,
-                Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0, far
-                2,                                         // regular drones
-                0,                                         // no warp
-                1000,                                      // energy
-                100,                                       // warp cost
-            ),
-            make_push_capacity_update_with_warp(
-                make_station(1, 0),
-                StationSlotId(0),
-                42,
-                100,
-                Coordinates::with_dimension(10.0, 0.0, 1), // dimension 1
-                0,                                         // no regular drones
-                2,                                         // warp drones
-                1000,                                      // energy
-                100,                                       // warp cost
-            ),
+            CapacityUpdate {
+                item_type: 42,
+                available: 100,
+                coordinates: Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0, far
+                available_drones: 2,                                    // regular drones
+                available_energy: 1000,                                 // energy
+                ..base_push_capacity_update()
+            },
+            CapacityUpdate {
+                supplier: make_station(1, 0),
+                item_type: 42,
+                available: 100,
+                coordinates: Coordinates::with_dimension(10.0, 0.0, 1), // dimension 1
+                available_warp_drones: 2,                               // warp drones
+                available_energy: 1000,                                 // energy
+                ..base_push_capacity_update()
+            },
         ];
 
         cache.apply_updates(&updates, 0);

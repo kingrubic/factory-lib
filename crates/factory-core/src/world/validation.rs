@@ -633,78 +633,66 @@ impl FlowGraph {
 /// Returns a list of SCCs, where each SCC is a list of vertex indices.
 fn tarjan_scc(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let n = graph.len();
-    let mut index_counter = 0;
-    let mut stack = Vec::new();
-    let mut on_stack = vec![false; n];
-    let mut index = vec![usize::MAX; n];
-    let mut lowlink = vec![usize::MAX; n];
-    let mut sccs = Vec::new();
+    let mut state = TarjanState {
+        graph,
+        index_counter: 0,
+        stack: Vec::new(),
+        on_stack: vec![false; n],
+        index: vec![usize::MAX; n],
+        lowlink: vec![usize::MAX; n],
+        sccs: Vec::new(),
+    };
 
-    #[allow(clippy::too_many_arguments)]
-    fn strongconnect(
-        v: usize,
-        graph: &[Vec<usize>],
-        index_counter: &mut usize,
-        stack: &mut Vec<usize>,
-        on_stack: &mut [bool],
-        index: &mut [usize],
-        lowlink: &mut [usize],
-        sccs: &mut Vec<Vec<usize>>,
-    ) {
-        index[v] = *index_counter;
-        lowlink[v] = *index_counter;
-        *index_counter += 1;
-        stack.push(v);
-        on_stack[v] = true;
+    for v in 0..n {
+        if state.index[v] == usize::MAX {
+            state.strongconnect(v);
+        }
+    }
 
-        for &w in &graph[v] {
-            if index[w] == usize::MAX {
-                strongconnect(
-                    w,
-                    graph,
-                    index_counter,
-                    stack,
-                    on_stack,
-                    index,
-                    lowlink,
-                    sccs,
-                );
-                lowlink[v] = lowlink[v].min(lowlink[w]);
-            } else if on_stack[w] {
-                lowlink[v] = lowlink[v].min(index[w]);
+    state.sccs
+}
+
+struct TarjanState<'a> {
+    graph: &'a [Vec<usize>],
+    index_counter: usize,
+    stack: Vec<usize>,
+    on_stack: Vec<bool>,
+    index: Vec<usize>,
+    lowlink: Vec<usize>,
+    sccs: Vec<Vec<usize>>,
+}
+
+impl TarjanState<'_> {
+    fn strongconnect(&mut self, v: usize) {
+        self.index[v] = self.index_counter;
+        self.lowlink[v] = self.index_counter;
+        self.index_counter += 1;
+        self.stack.push(v);
+        self.on_stack[v] = true;
+
+        for i in 0..self.graph[v].len() {
+            let w = self.graph[v][i];
+            if self.index[w] == usize::MAX {
+                self.strongconnect(w);
+                self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+            } else if self.on_stack[w] {
+                self.lowlink[v] = self.lowlink[v].min(self.index[w]);
             }
         }
 
-        if lowlink[v] == index[v] {
+        if self.lowlink[v] == self.index[v] {
             let mut scc = Vec::new();
             loop {
-                let w = stack.pop().unwrap();
-                on_stack[w] = false;
+                let w = self.stack.pop().unwrap();
+                self.on_stack[w] = false;
                 scc.push(w);
                 if w == v {
                     break;
                 }
             }
-            sccs.push(scc);
+            self.sccs.push(scc);
         }
     }
-
-    for v in 0..n {
-        if index[v] == usize::MAX {
-            strongconnect(
-                v,
-                graph,
-                &mut index_counter,
-                &mut stack,
-                &mut on_stack,
-                &mut index,
-                &mut lowlink,
-                &mut sccs,
-            );
-        }
-    }
-
-    sccs
 }
 
 // =============================================================================
@@ -1037,7 +1025,6 @@ impl CompilationEligibility {
     }
 
     /// Creates a new eligibility result indicating success.
-    #[allow(clippy::too_many_arguments)]
     pub fn eligible(
         source_factories: Vec<FactoryId>,
         exit_factories: Vec<FactoryId>,

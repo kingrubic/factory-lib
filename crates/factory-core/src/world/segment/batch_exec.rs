@@ -14,6 +14,16 @@ use fixedbitset::FixedBitSet;
 use super::Segment;
 use super::endpoints_for_buffer_refs;
 
+/// Immutable context for executing batch steps within a single tick.
+pub(super) struct BatchExecutionContext<'a> {
+    pub current_tick: Ticks,
+    pub scc_blocks: &'a [SccBlock],
+    pub networks: &'a [&'a PowerNetwork],
+    pub due_factory_set: &'a FixedBitSet,
+    pub due_belt_set: &'a FixedBitSet,
+    pub due_router_set: &'a FixedBitSet,
+}
+
 /// Result of processing completed factories through the streaming pipeline.
 #[derive(Debug, Default)]
 struct CompletedFactoriesResult {
@@ -85,19 +95,19 @@ impl Segment {
         // This avoids cloning BatchLayer (3 Vecs + Vec<BatchStep>) per layer per tick.
         let schedule = std::mem::take(&mut self.batch_schedule);
 
+        let ctx = BatchExecutionContext {
+            current_tick,
+            scc_blocks: &schedule.scc_blocks,
+            networks,
+            due_factory_set: &due_factory_set,
+            due_belt_set: &due_belt_set,
+            due_router_set: &due_router_set,
+        };
+
         for (layer_idx, layer) in schedule.layers.iter().enumerate() {
             let _layer_span = tracing::trace_span!("execute_layer", layer_idx).entered();
             for step in &layer.steps {
-                self.execute_batch_step(
-                    step,
-                    current_tick,
-                    layer,
-                    &schedule.scc_blocks,
-                    networks,
-                    &due_factory_set,
-                    &due_belt_set,
-                    &due_router_set,
-                );
+                self.execute_batch_step(step, layer, &ctx);
             }
         }
 
@@ -106,53 +116,52 @@ impl Segment {
     }
 
     /// Execute a single batch step.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_batch_step(
         &mut self,
         step: &BatchStep,
-        current_tick: Ticks,
         layer: &BatchLayer,
-        scc_blocks: &[SccBlock],
-        networks: &[&PowerNetwork],
-        due_factory_set: &FixedBitSet,
-        due_belt_set: &FixedBitSet,
-        due_router_set: &FixedBitSet,
+        ctx: &BatchExecutionContext<'_>,
     ) {
         let _span = tracing::trace_span!("execute_batch_step").entered();
         match *step {
             BatchStep::BeltBatch(idx) => {
                 if let Some(batch) = layer.belt_batches.get(idx) {
-                    self.execute_belt_batch(batch, current_tick, due_belt_set);
+                    self.execute_belt_batch(batch, ctx.current_tick, ctx.due_belt_set);
                 }
             }
             BatchStep::FactoryBatch(idx) => {
                 if let Some(batch) = layer.factory_batches.get(idx) {
-                    self.execute_factory_batch(batch, current_tick, networks, due_factory_set);
+                    self.execute_factory_batch(
+                        batch,
+                        ctx.current_tick,
+                        ctx.networks,
+                        ctx.due_factory_set,
+                    );
                 }
             }
             BatchStep::RouterBatch(idx) => {
                 if let Some(batch) = layer.router_batches.get(idx) {
-                    self.execute_router_batch(batch, current_tick, due_router_set);
+                    self.execute_router_batch(batch, ctx.current_tick, ctx.due_router_set);
                 }
             }
-            BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
+            BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
             BatchStep::Scalar(step) => self.run_step_scalar(
                 step,
-                current_tick,
-                networks,
-                due_factory_set,
-                due_belt_set,
-                due_router_set,
+                ctx.current_tick,
+                ctx.networks,
+                ctx.due_factory_set,
+                ctx.due_belt_set,
+                ctx.due_router_set,
             ),
             BatchStep::SccBlock(idx) => {
-                if let Some(block) = scc_blocks.get(idx) {
+                if let Some(block) = ctx.scc_blocks.get(idx) {
                     self.execute_scc_block(
                         block,
-                        current_tick,
-                        networks,
-                        due_factory_set,
-                        due_belt_set,
-                        due_router_set,
+                        ctx.current_tick,
+                        ctx.networks,
+                        ctx.due_factory_set,
+                        ctx.due_belt_set,
+                        ctx.due_router_set,
                     );
                 }
             }
@@ -235,7 +244,6 @@ impl Segment {
         self.belt_sleep_arrays.classify_batch(
             &due_belts,
             &self.belts,
-            current_tick,
             |bid| input_cache.get(bid.idx()),
             |bid| output_cache.get(bid.idx()),
             |_bid| true, // For now, all are batchable (conflict detection done at schedule build)

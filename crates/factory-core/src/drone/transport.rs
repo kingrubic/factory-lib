@@ -70,7 +70,6 @@ pub struct TripParams {
 
 impl TripParams {
     /// Creates new trip parameters.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         from: Coordinates,
         to: Coordinates,
