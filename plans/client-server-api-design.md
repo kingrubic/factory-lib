@@ -66,10 +66,6 @@ impl SegmentMutation<'_> {
     pub fn add_router(&mut self, spec: RouterSpec) -> PendingRouterId;
     pub fn remove_router(&mut self, id: RouterId) -> &mut Self;
 
-    // Fuel Generators (after Step 1)
-    pub fn add_fuel_generator(&mut self, spec: FuelGeneratorSpec) -> PendingFuelGeneratorId;
-    pub fn remove_fuel_generator(&mut self, id: FuelGeneratorId) -> &mut Self;
-
     // Commit
     pub fn commit(self) -> Result<CommitResult, MutationError>;
 }

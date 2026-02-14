@@ -354,7 +354,6 @@ define_simple_id!(PowerNetworkId, usize);
 define_simple_id!(PowerNodeId, usize);
 define_simple_id!(PowerConsumerId, usize);
 define_simple_id!(ConstantGeneratorId, usize);
-define_simple_id!(FuelGeneratorId, usize);
 
 // =============================================================================
 // Power Role
@@ -470,7 +469,6 @@ impl PowerRole {
 )]
 pub enum PoweredEntityId {
     Factory(FactoryRef),
-    FuelGenerator(FuelGeneratorId),
 }
 
 // =============================================================================

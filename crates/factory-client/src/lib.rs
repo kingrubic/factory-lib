@@ -592,9 +592,8 @@ impl ClientSubsystem {
         node: PowerNodeId,
     ) -> Result<PowerAttachResult, PowerNodeError> {
         let result = self.world.attach_to_power_node(entity, node)?;
-        if let PoweredEntityId::Factory(factory_ref) = entity {
-            self.sync_factory_cache_for_ref(factory_ref);
-        }
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        self.sync_factory_cache_for_ref(factory_ref);
         Ok(result)
     }
 
@@ -604,9 +603,8 @@ impl ClientSubsystem {
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
         let result = self.world.detach_from_power(entity)?;
-        if let PoweredEntityId::Factory(factory_ref) = entity {
-            self.sync_factory_cache_for_ref(factory_ref);
-        }
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        self.sync_factory_cache_for_ref(factory_ref);
         Ok(result)
     }
 

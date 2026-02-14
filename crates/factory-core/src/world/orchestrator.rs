@@ -407,17 +407,16 @@ impl World {
             for node_id in nodes_in_new_network {
                 let entities = self.power_node_graph.entities_on_node(node_id);
                 for entity in entities {
-                    if let PoweredEntityId::Factory(factory_ref) = entity {
-                        // Track online consumption for mid-cycle factories moving to new network
-                        if let Some(energy) = self.get_factory_consumption(factory_ref)
-                            && energy > 0
-                            && self.is_factory_online(factory_ref)
-                        {
-                            online_consumption_moving += energy;
-                        }
-                        self.sync_factory_network(factory_ref, Some(result.network_b));
-                        affected_factories.push(factory_ref);
+                    let PoweredEntityId::Factory(factory_ref) = entity;
+                    // Track online consumption for mid-cycle factories moving to new network
+                    if let Some(energy) = self.get_factory_consumption(factory_ref)
+                        && energy > 0
+                        && self.is_factory_online(factory_ref)
+                    {
+                        online_consumption_moving += energy;
                     }
+                    self.sync_factory_network(factory_ref, Some(result.network_b));
+                    affected_factories.push(factory_ref);
                 }
             }
 
@@ -449,7 +448,7 @@ impl World {
         })
     }
 
-    /// Attach a powered entity (factory, fuel generator) to a power node.
+    /// Attach a powered entity to a power node.
     /// Entity joins whatever network the node belongs to.
     /// Automatically updates the factory config to reflect the new network.
     ///
@@ -466,9 +465,8 @@ impl World {
         // Validate: factories must participate in power network (consume or produce)
         // Only reject if we can find the factory AND it doesn't participate.
         // If factory/segment doesn't exist, allow attachment (for testing/internal use).
-        if let PoweredEntityId::Factory(factory_ref) = entity
-            && self.factory_participates_in_power(factory_ref) == Some(false)
-        {
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        if self.factory_participates_in_power(factory_ref) == Some(false) {
             return Err(PowerNodeError::PowerNotRequired);
         }
 
@@ -477,9 +475,7 @@ impl World {
         // Sync factory config to the node's network
         // Note: Consumer registration happens dynamically when factories start cycles
         let network = self.power_node_graph.network_for_node(node).unwrap();
-        if let PoweredEntityId::Factory(factory_ref) = entity {
-            self.sync_factory_network(factory_ref, Some(network));
-        }
+        self.sync_factory_network(factory_ref, Some(network));
 
         Ok(PowerAttachResult { entity, network })
     }
@@ -496,19 +492,18 @@ impl World {
         self.power_node_graph.detach_entity(entity)?;
 
         // Sync factory config to unpowered and report offline if mid-cycle
-        if let PoweredEntityId::Factory(factory_ref) = entity {
-            // Report offline if factory was mid-cycle
-            if let (Some(network_id), Some(energy)) =
-                (previous_network, self.get_factory_consumption(factory_ref))
-                && energy > 0
-                && self.is_factory_online(factory_ref)
-                && let Some(network_arc) = self.power_networks.get(&network_id)
-            {
-                network_arc.read().unwrap().report_consumer_offline(energy);
-            }
-
-            self.sync_factory_network(factory_ref, None);
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        // Report offline if factory was mid-cycle
+        if let (Some(network_id), Some(energy)) =
+            (previous_network, self.get_factory_consumption(factory_ref))
+            && energy > 0
+            && self.is_factory_online(factory_ref)
+            && let Some(network_arc) = self.power_networks.get(&network_id)
+        {
+            network_arc.read().unwrap().report_consumer_offline(energy);
         }
+
+        self.sync_factory_network(factory_ref, None);
 
         Ok(PowerDetachResult {
             entity,

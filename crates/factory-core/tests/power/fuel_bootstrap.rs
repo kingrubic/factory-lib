@@ -44,7 +44,7 @@ fn fuel_generator_enables_powered_factories() {
         .expect("power node should have network");
 
     // Build segment:
-    // Storage0(fuel) → FuelGenerator → Network ← Consumer → Storage1
+    // Storage0(fuel) → PowerProducer → Network ← Consumer → Storage1
     let segment = SegmentBuilder::new()
         // Storage 0: fuel source (100 fuel items - enough for the full test)
         .storage_with_items(FUEL, 100)
@@ -60,7 +60,7 @@ fn fuel_generator_enables_powered_factories() {
         )
         // Storage 1: output collection
         .storage(1000)
-        // Connect: Storage0 → FuelGenerator (input 0)
+        // Connect: Storage0 → PowerProducer (input 0)
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
@@ -151,7 +151,7 @@ fn no_power_without_fuel() {
         )
         // Storage 1: output collection
         .storage(1000)
-        // Connect: Storage0 → FuelGenerator (input 0)
+        // Connect: Storage0 → PowerProducer (input 0)
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)

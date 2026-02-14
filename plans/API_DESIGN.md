@@ -82,7 +82,6 @@ FactoryBuilder::processor(inputs, outputs, cycle)
 ```rust
 pub enum PoweredEntityId {
     Factory(FactoryRef),  // Cross-segment reference
-    FuelGenerator(FuelGeneratorId),
 }
 ```
 

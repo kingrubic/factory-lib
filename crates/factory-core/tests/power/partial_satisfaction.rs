@@ -116,13 +116,13 @@ fn partial_power_bootstraps_to_full_power() {
         .expect("network should exist"); // Only 50% of what coal producer needs
 
     // Build segment:
-    // CoalProducer(needs 100) → FuelGenerator(produces 200)
+    // CoalProducer(needs 100) → PowerProducer(produces 200)
     let segment = SegmentBuilder::new()
         // Factory 0: coal producer - needs 100 power, produces coal
         .factory(FactoryBuilder::source(COAL, 1, 5).with_power_consumer(power_node_id, 100))
         // Factory 1: fuel generator - consumes coal, produces 200 power
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
-        // Connect: CoalProducer output 0 → FuelGenerator input 0
+        // Connect: CoalProducer output 0 → PowerProducer input 0
         .connect_factories(0, 0, 1, 0)
         .build();
 
@@ -200,7 +200,7 @@ fn fuel_generator_adds_capacity() {
         .expect("network should exist"); // Constant 100
 
     // Build segment:
-    // Storage(coal) → FuelGenerator(produces 200 power) + Consumer(needs 100)
+    // Storage(coal) → PowerProducer(produces 200 power) + Consumer(needs 100)
     let segment = SegmentBuilder::new()
         // Storage 0: coal source (100 items)
         .storage_with_items(COAL, 100)
@@ -210,7 +210,7 @@ fn fuel_generator_adds_capacity() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output for consumer
         .storage(1000)
-        // Connect: Storage0 → FuelGenerator
+        // Connect: Storage0 → PowerProducer
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
@@ -294,7 +294,7 @@ fn fuel_generator_increases_capacity_headroom() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output
         .storage(1000)
-        // Connect: Storage0 → FuelGenerator
+        // Connect: Storage0 → PowerProducer
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer1 → Storage1
         .connect_factory_to_storage(1, 1)

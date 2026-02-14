@@ -1355,7 +1355,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output collection
         .storage(100)
-        // Connect: Storage0 → FuelGenerator
+        // Connect: Storage0 → PowerProducer
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
