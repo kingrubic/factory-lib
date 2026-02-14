@@ -10,10 +10,11 @@
 
 use std::time::{Duration, Instant};
 
-use factory_client::{ClientSubsystem, RenderTick};
-use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
-use factory_core::world::segment::Segment;
-use factory_types::SegmentId;
+// Game clients only depend on factory-client. Access factory-core and factory-types
+// through its re-exports.
+use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId};
+use factory_client::{ClientSubsystem, FactoryStatus, RenderTick};
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u64 = 60;
@@ -21,6 +22,9 @@ const TICK_RATE: u64 = 60;
 /// Item types.
 const ITEM_A: u16 = 1; // Raw material
 const ITEM_B: u16 = 2; // Processed output
+
+/// Number of factories in the pipeline (source + 4 transformers + sink).
+const FACTORY_COUNT: u32 = 6;
 
 // Note: Using default belt lengths (ITEM_SIZE) via splitter/merger patterns.
 // For custom belt speeds, use EdgeSpec::to_router/from_router with .with_belt().
@@ -42,8 +46,8 @@ const ITEM_B: u16 = 2; // Processed output
 ///                         │
 ///                    Sink (1 B/sec)
 /// ```
-fn build_segment() -> Segment {
-    SegmentBuilder::new()
+fn main() {
+    let segment = SegmentBuilder::new()
         // Factory 0: Source (produces 1 item A every 60 ticks = 1/sec)
         .factory(FactoryBuilder::source(ITEM_A, 1, TICK_RATE))
         // Factories 1-4: Transformers (A→B, 240 ticks each = 0.25/sec throughput)
@@ -73,15 +77,10 @@ fn build_segment() -> Segment {
         .splitter(Endpoint::factory(0), 0, (1..=4).map(Endpoint::factory))
         // Router 1: Merger (4 transformers → Sink)
         .merger((1..=4).map(Endpoint::factory), 1, Endpoint::factory(5))
-        .build()
-}
-
-fn main() {
-    let segment = build_segment();
-    let segment_id = SegmentId::new(0, 0);
+        .build();
 
     let mut client = ClientSubsystem::new_offline();
-    client.insert_segment(segment_id, segment).unwrap();
+    let segment_id = client.add_segment(segment).unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);
@@ -116,7 +115,7 @@ fn main() {
         let _render_tick = RenderTick::new(tick_count, fraction);
 
         // In a real game engine, you would query belt/factory caches here:
-        // if let Some(cache) = game.services_mut().belt_cache_mut(segment_id) {
+        // if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
         //     for belt_id in belt_ids {
         //         if let Some(entry) = cache.get_mut(belt_id) {
         //             let distances = entry.distances(render_tick);
@@ -145,95 +144,30 @@ fn main() {
     }
 }
 
-/// Prints statistics about the current state of the pipeline.
+/// Prints statistics about the current state of the pipeline using ClientSubsystem APIs.
 fn print_stats(client: &ClientSubsystem, segment_id: SegmentId, tick: u64) {
-    let segment_arc = client.world().segment(segment_id).unwrap();
-    let segment = segment_arc.lock().unwrap();
+    let factory_count = client.factory_count(segment_id).unwrap_or(0);
+    let belt_count = client.belt_count(segment_id).unwrap_or(0);
 
-    // Count items on belts and show per-belt details
-    let belt_items: u32 = segment.belts().iter().map(|b| b.item_count() as u32).sum();
-    let _belt_count = segment.belts().len();
-
-    // Only show belt details every 5 seconds
-    if tick % (TICK_RATE * 5) < TICK_RATE {
-        let belt_details: Vec<String> = segment
-            .belts()
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                format!(
-                    "b{}:{}items,len={},spd={}",
-                    i,
-                    b.item_count(),
-                    b.length(),
-                    b.speed()
-                )
-            })
-            .collect();
-        println!("              Belt details: {}", belt_details.join(" | "));
-    }
-
-    // Get factory arrays for checking processing state
-    let factory_arrays = segment.factory_arrays();
-
-    // Count items in connection buffers
-    let buffers = segment.connection_buffers();
-    let mut input_buffer_items = 0u32;
-    let mut output_buffer_items = 0u32;
-    let mut router_buffer_items = 0u32;
-
-    for buf_id in buffers.iter_ids() {
-        if let Some(buf) = buffers.get(buf_id) {
-            match buf {
-                factory_core::logistics::ConnectionBuffer::InputItem(b) => {
-                    input_buffer_items += b.buffered_item_count() as u32;
-                }
-                factory_core::logistics::ConnectionBuffer::OutputItem(b) => {
-                    output_buffer_items += b.buffered_item_count() as u32;
-                }
-                factory_core::logistics::ConnectionBuffer::InputStack(b) => {
-                    router_buffer_items += b.item_count() as u32;
-                }
-                factory_core::logistics::ConnectionBuffer::OutputStack(b) => {
-                    router_buffer_items += b.item_count() as u32;
-                }
+    // Check factory states via client API
+    let mut in_cycle = 0u32;
+    let mut waiting = 0u32;
+    for i in 0..FACTORY_COUNT {
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i, 0));
+        if let Some(status) = client.factory_status(factory_ref) {
+            match status {
+                FactoryStatus::InCycle => in_cycle += 1,
+                FactoryStatus::WaitingForInputs | FactoryStatus::OutputsFull => waiting += 1,
+                _ => {}
             }
         }
     }
 
-    // Count items being processed inside factories (mid-cycle)
-    let mut processing_items = 0u32;
-    for i in 0..6 {
-        let fid = factory_types::FactoryId::new(i, 0);
-        let remaining = factory_arrays.remaining_ticks_in_cycle(fid);
-        let cycle = factory_arrays.ticks_per_cycle(fid);
-        // If remaining < cycle, factory is mid-cycle (processing an item)
-        if remaining < cycle && remaining > 0 {
-            processing_items += 1;
-        }
-    }
-
-    // Estimate production based on tick count
-    // Source produces 1 item per 60 ticks
+    let elapsed_secs = tick as f64 / TICK_RATE as f64;
     let source_produced = tick / TICK_RATE;
 
-    let elapsed_secs = tick as f64 / TICK_RATE as f64;
-
-    // Count total items in system (belts + all buffers + processing)
-    let total_items = belt_items
-        + input_buffer_items
-        + output_buffer_items
-        + router_buffer_items
-        + processing_items;
-
     println!(
-        "t={:.1}s (tick {}): total={} (belts={}, buf={}, proc={}) | ~{} produced",
-        elapsed_secs,
-        tick,
-        total_items,
-        belt_items,
-        input_buffer_items + output_buffer_items + router_buffer_items,
-        processing_items,
-        source_produced
+        "t={:.1}s (tick {}): factories={}, belts={} | in_cycle={}, waiting={} | ~{} produced",
+        elapsed_secs, tick, factory_count, belt_count, in_cycle, waiting, source_produced
     );
 }

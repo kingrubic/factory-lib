@@ -6,16 +6,17 @@
 //! - 60 Hz engine tick rate
 //! - Configurable client refresh rate using RenderTick interpolation
 //!
-//! This example shows how to use the power node API through World/Client.
+//! This example shows how to use the power node API through ClientSubsystem.
 //!
 //! Run with: `cargo run --example simple_powered_pipeline`
 
 use std::time::{Duration, Instant};
 
-use factory_client::ClientSubsystem;
-use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
-use factory_core::world::segment::Segment;
-use factory_types::{PowerNetworkId, PowerNodeId, SegmentId};
+// Game clients only depend on factory-client. Access factory-core and factory-types
+// through its re-exports.
+use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkId, SegmentId};
+use factory_client::{ClientSubsystem, FactoryStatus};
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u64 = 60;
@@ -28,6 +29,9 @@ const ITEM_B: u16 = 2; // Processed output
 const POWER_PER_TRANSFORMER: u64 = 50; // Joules per tick per transformer
 const TOTAL_POWER_NEEDED: u64 = POWER_PER_TRANSFORMER * 4; // 200 J/tick total
 const GENERATOR_OUTPUT: u64 = TOTAL_POWER_NEEDED; // Exactly match consumption
+
+/// Number of factories in the pipeline (source + 4 transformers + sink).
+const FACTORY_COUNT: u32 = 6;
 
 /// Builds the simple powered pipeline segment.
 ///
@@ -50,12 +54,26 @@ const GENERATOR_OUTPUT: u64 = TOTAL_POWER_NEEDED; // Exactly match consumption
 ///                    │
 ///             Constant Generator (200 J/tick)
 /// ```
-fn build_segment(power_node_id: PowerNodeId) -> Segment {
-    SegmentBuilder::new()
+fn main() {
+    // Create the client — all setup goes through ClientSubsystem
+    let mut client = ClientSubsystem::new_offline();
+
+    // Create a power node and get its network
+    let power_node_id = client.add_power_node();
+    let power_network_id = client
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Add a constant generator to the network (200 J/tick = 4 transformers)
+    client
+        .add_constant_generator(power_network_id, GENERATOR_OUTPUT)
+        .expect("network should exist");
+
+    // Build the segment with powered factories attached to the power node
+    let segment = SegmentBuilder::new()
         // Factory 0: Source (produces 1 item A every 60 ticks = 1/sec)
         .factory(FactoryBuilder::source(ITEM_A, 1, TICK_RATE))
         // Factories 1-4: Powered Transformers (A→B, 240 ticks each = 0.25/sec throughput)
-        // Each requires 50 J/tick from the power network
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
                 .with_power_consumer(power_node_id, POWER_PER_TRANSFORMER),
@@ -78,32 +96,9 @@ fn build_segment(power_node_id: PowerNodeId) -> Segment {
         .splitter(Endpoint::factory(0), 0, (1..=4).map(Endpoint::factory))
         // Router 1: Merger (4 transformers → Sink)
         .merger((1..=4).map(Endpoint::factory), 1, Endpoint::factory(5))
-        .build()
-}
+        .build();
 
-fn main() {
-    // Create the client
-    let mut client = ClientSubsystem::new_offline();
-
-    // Create a power node and get its network
-    // The power node creates its own network automatically
-    let power_node_id = client.add_power_node();
-    let power_network_id = client
-        .world()
-        .network_for_node(power_node_id)
-        .expect("power node should have network");
-
-    // Add a constant generator to the network
-    // This generator produces 200 J/tick, matching the total consumption of 4 transformers
-    client
-        .add_constant_generator(power_network_id, GENERATOR_OUTPUT)
-        .expect("network should exist");
-
-    // Build the segment with powered factories attached to the power node
-    let segment = build_segment(power_node_id);
-    let segment_id = SegmentId::new(0, 0);
-
-    client.insert_segment(segment_id, segment).unwrap();
+    let segment_id = client.add_segment(segment).unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);
@@ -159,76 +154,38 @@ fn main() {
     }
 }
 
-/// Prints statistics about the current state of the pipeline.
+/// Prints statistics about the current state of the pipeline using ClientSubsystem APIs.
 fn print_stats(
     client: &ClientSubsystem,
     segment_id: SegmentId,
     power_network_id: PowerNetworkId,
     tick: u64,
 ) {
-    let segment_arc = client.world().segment(segment_id).unwrap();
-    let segment = segment_arc.lock().unwrap();
+    // Power satisfaction via client API (0-1024, where 1024 = 100%)
+    let satisfaction = client.power_satisfaction(power_network_id);
+    let satisfaction_pct = (satisfaction * 100) / factory_client::factory_core::power::POWER_SCALE;
 
-    // Power statistics
-    let satisfaction = client.world().power_satisfaction(power_network_id);
-    let satisfaction_pct = (satisfaction * 100) / factory_core::power::POWER_SCALE;
+    let factory_count = client.factory_count(segment_id).unwrap_or(0);
+    let belt_count = client.belt_count(segment_id).unwrap_or(0);
 
-    // Count items on belts
-    let belt_items: u32 = segment.belts().iter().map(|b| b.item_count() as u32).sum();
-
-    // Count items in connection buffers
-    let buffers = segment.connection_buffers();
-    let mut input_buffer_items = 0u32;
-    let mut output_buffer_items = 0u32;
-    let mut router_buffer_items = 0u32;
-
-    for buf_id in buffers.iter_ids() {
-        if let Some(buf) = buffers.get(buf_id) {
-            match buf {
-                factory_core::logistics::ConnectionBuffer::InputItem(b) => {
-                    input_buffer_items += b.buffered_item_count() as u32;
-                }
-                factory_core::logistics::ConnectionBuffer::OutputItem(b) => {
-                    output_buffer_items += b.buffered_item_count() as u32;
-                }
-                factory_core::logistics::ConnectionBuffer::InputStack(b) => {
-                    router_buffer_items += b.item_count() as u32;
-                }
-                factory_core::logistics::ConnectionBuffer::OutputStack(b) => {
-                    router_buffer_items += b.item_count() as u32;
-                }
+    // Check factory states and power via client API
+    let mut in_cycle = 0u32;
+    let mut waiting = 0u32;
+    for i in 0..FACTORY_COUNT {
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i, 0));
+        if let Some(status) = client.factory_status(factory_ref) {
+            match status {
+                FactoryStatus::InCycle => in_cycle += 1,
+                FactoryStatus::WaitingForInputs | FactoryStatus::OutputsFull => waiting += 1,
+                _ => {}
             }
         }
     }
 
-    // Count items being processed inside factories (mid-cycle)
-    let factory_arrays = segment.factory_arrays();
-    let mut processing_items = 0u32;
-    for i in 0..6 {
-        let fid = factory_types::FactoryId::new(i, 0);
-        let remaining = factory_arrays.remaining_ticks_in_cycle(fid);
-        let cycle = factory_arrays.ticks_per_cycle(fid);
-        // If remaining < cycle, factory is mid-cycle (processing an item)
-        if remaining < cycle && remaining > 0 {
-            processing_items += 1;
-        }
-    }
-
     let elapsed_secs = tick as f64 / TICK_RATE as f64;
-    let total_items = belt_items
-        + input_buffer_items
-        + output_buffer_items
-        + router_buffer_items
-        + processing_items;
 
     println!(
-        "t={:.1}s (tick {}): items={} (belts={}, buf={}, proc={}) | power={}%",
-        elapsed_secs,
-        tick,
-        total_items,
-        belt_items,
-        input_buffer_items + output_buffer_items + router_buffer_items,
-        processing_items,
-        satisfaction_pct
+        "t={:.1}s (tick {}): factories={}, belts={} | in_cycle={}, waiting={} | power={}%",
+        elapsed_secs, tick, factory_count, belt_count, in_cycle, waiting, satisfaction_pct
     );
 }
