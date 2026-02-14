@@ -1717,3 +1717,207 @@ fn belt_cache_reflects_drain_rate_full_speed() {
         assert!(w[0] <= w[1], "distances should remain ordered: {:?}", w);
     }
 }
+
+// =========================================================================
+// Cache Staleness Regression Tests
+// =========================================================================
+
+/// Verifies that clearing a recipe on an observed factory updates the cache
+/// to NoRecipe on the next tick, without any manual sync.
+///
+/// Regression test: clear_recipe sets wake_at_tick = TICK_NEVER, so the
+/// factory never executes. Without the state_changed_factories drain, the
+/// cache entry would remain stale indefinitely.
+#[test]
+fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
+    use factory_core::production::FactoryStatus;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Create a source factory with a recipe
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                10,
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(1000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+
+    // Observe the factory and run a few ticks so it's producing
+    client.set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    let status_before = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_ne!(
+        status_before,
+        FactoryStatus::NoRecipe,
+        "factory should be producing before recipe clear"
+    );
+
+    // Clear the recipe via mutation
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.clear_factory_recipe(factory_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run one tick — cache should update to NoRecipe without manual sync
+    client.tick();
+
+    let status_after = client
+        .services()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .status();
+    assert_eq!(
+        status_after,
+        FactoryStatus::NoRecipe,
+        "factory cache should reflect NoRecipe after clear_recipe + tick"
+    );
+}
+
+/// Verifies that extending a belt wakes it so the belt cache syncs on the
+/// next tick.
+///
+/// Regression test: belt extend/shrink mutations did not wake the modified
+/// belt, so the belt cache could remain stale after client interactions.
+#[test]
+fn belt_extend_mutation_wakes_belt_for_cache_sync() {
+    use factory_core::world::mutation::{
+        BeltEnd, BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.add_segment(segment_id, empty_segment()).unwrap();
+
+    // Build: source factory → belt → storage
+    let commit = client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            let source = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                1,
+                0,
+                1,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+                belt_length: ITEM_SIZE * 4,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let belt_id = commit
+        .belt(factory_core::world::mutation::PendingBeltId(0))
+        .unwrap();
+
+    // Prime the belt with some items
+    for _ in 0..20 {
+        client.tick();
+    }
+
+    // Record belt length before extension
+    let length_before = {
+        let seg = client.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.belts()[belt_id.idx()].length()
+    };
+
+    // Extend the belt from the back (dangling end created by disconnecting first)
+    // Actually, we need a dangling end. Let's use a different approach:
+    // Create a belt with a dangling back end, then extend it.
+    // For this test, verify that the belt appears in EntitiesToSync after extend.
+
+    // Instead, let's verify the wake by checking EntitiesToSync directly.
+    // Disconnect the back end first, then extend.
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Tick to process the disconnect
+    client.tick();
+
+    // Now extend the dangling back end
+    client
+        .world_mut()
+        .mutate_segment(segment_id, |mutation| {
+            mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
+        })
+        .unwrap()
+        .unwrap();
+
+    // The belt should appear in executed entities after one tick (because wake was set)
+    let outputs = client.tick();
+    let entities = extract_entities(outputs);
+    let synced_belts = &entities[&segment_id].belts;
+
+    assert!(
+        synced_belts.contains(&belt_id),
+        "extended belt should be in EntitiesToSync.belts after tick, got {:?}",
+        synced_belts
+    );
+
+    // Verify the belt is actually longer
+    let length_after = {
+        let seg = client.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.belts()[belt_id.idx()].length()
+    };
+    assert_eq!(
+        length_after,
+        length_before + ITEM_SIZE,
+        "belt should be extended by one ITEM_SIZE"
+    );
+}

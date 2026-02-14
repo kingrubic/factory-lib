@@ -11,6 +11,7 @@
 //! - **No allocation**: All values stored in the entry, no per-query allocation
 
 use factory_core::production::FactoryStatus;
+use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, Ticks};
 
@@ -56,6 +57,12 @@ impl FactoryCacheEntry {
     /// Call this when the factory has executed to update cached values.
     /// The `factory_id` parameter should match the ID this entry was created for.
     pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
+        // Guard against invalid/stale factory IDs (e.g. from observation sets
+        // that outlive the factory). Without this, direct SoA indexing panics.
+        if !segment.factory_arrays().is_valid(factory_id) {
+            return;
+        }
+
         // Update factory_id in case entry was created via Default
         self.factory_id = factory_id;
         self.sync_tick = tick;

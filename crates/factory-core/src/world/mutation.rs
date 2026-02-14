@@ -1736,6 +1736,10 @@ impl<'a> SegmentMutation<'a> {
                     displaced_items: displaced,
                 });
             }
+
+            // Wake the modified belt so it executes next tick and cache syncs
+            let next_tick = segment.current_tick + 1;
+            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
         }
 
         // Phase 2: Apply removals

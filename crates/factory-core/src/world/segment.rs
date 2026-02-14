@@ -1524,7 +1524,13 @@ impl Segment {
     /// - `InvalidFactory` if the factory ID is invalid
     /// - `NoRecipeToChange` if the factory has no recipe
     pub fn clear_factory_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError> {
-        self.factory_arrays.clear_recipe(id)
+        self.factory_arrays.clear_recipe(id)?;
+        // clear_recipe sets wake_at_tick = TICK_NEVER. Wake the factory once
+        // so it appears in EntitiesToSync on the next tick and caches sync.
+        // The execution loop skips NoRecipe factories (batch_exec.rs:605),
+        // so this is a no-op beyond the cache sync.
+        self.factory_arrays.wake(id, self.current_tick + 1);
+        Ok(())
     }
 
     /// Sets item filters on multiple buffers at once.
