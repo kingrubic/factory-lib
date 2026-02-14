@@ -243,26 +243,57 @@ fn render_belts(
 
 ### ClientSubsystem Methods
 
+All mutations should go through `ClientSubsystem` which keeps render caches in sync. Use `client.world()` for read-only queries only.
+
 | Method | Description |
 |--------|-------------|
 | `new_offline()` | Create client for single-player (no networking) |
-| `add_segment(segment)` | Add a segment, returns `SegmentId` |
+| `add_segment(segment)` | Add a segment with auto-generated ID |
+| `insert_segment(id, segment)` | Insert a segment with a specific ID |
+| `remove_segment(id)` | Remove segment and clear its caches |
 | `add_power_network(network)` | Add power network, returns `PowerNetworkId` |
+| `add_power_node()` | Add power node, returns `PowerNodeId` |
+| `remove_power_node(id)` | Remove power node |
+| `add_constant_generator(network, watts)` | Add constant generator to network |
+| `remove_constant_generator(network, watts)` | Remove constant generator |
 | `tick()` | Run one simulation tick |
 | `current_tick()` | Get current simulation tick |
-| `world()` / `world_mut()` | Access underlying World for queries/mutations |
+| `world()` | Access underlying World for read-only queries |
 | `services()` / `services_mut()` | Access ClientServices for rendering caches |
-| `attach_to_power_node(entity, node)` | Attach entity to power node (syncs cache immediately) |
-| `detach_from_power(entity)` | Detach entity from power (syncs cache immediately) |
-| `connect_power_nodes(a, b)` | Connect two power nodes (syncs affected caches) |
-| `disconnect_power_nodes(a, b)` | Disconnect two power nodes (syncs affected caches) |
+| `mutate_segment(id, closure)` | Mutate segment (auto-prunes caches) |
+| `attach_to_power_node(entity, node)` | Attach entity to power node (syncs cache) |
+| `detach_from_power(entity)` | Detach entity from power (syncs cache) |
+| `connect_power_nodes(a, b)` | Connect two power nodes (syncs caches) |
+| `disconnect_power_nodes(a, b)` | Disconnect two power nodes (syncs caches) |
+| `factory_status(FactoryRef)` | Factory status (producing, stalled, idle, etc.) |
+| `factory_satisfaction(FactoryRef)` | Power satisfaction ratio (0-1024) |
+| `factory_power_network(FactoryRef)` | Which power network a factory is on |
+| `factory_network_stats(FactoryRef)` | Full network stats for factory's network |
+| `factory_power_delivered(FactoryRef)` | Actual joules delivered per tick |
+| `factory_count(SegmentId)` | Number of factories in segment |
+| `belt_count(SegmentId)` | Number of alive belts in segment |
+| `storage_count(SegmentId)` | Number of storages in segment |
+| `router_count(SegmentId)` | Number of alive routers in segment |
+| `power_satisfaction(PowerNetworkId)` | Power satisfaction ratio (0-1024) |
+| `network_stats(PowerNetworkId)` | Full network stats (production, consumption, etc.) |
+| `power_node_stats(PowerNodeId)` | Network stats for a node's network |
+| `network_for_node(PowerNodeId)` | Find which network contains a node |
+| `network_for_entity(PoweredEntityId)` | Find which network an entity is on |
+| `nodes_in_network(PowerNetworkId)` | List all nodes in a network |
+| `entities_on_node(PowerNodeId)` | List all entities on a node |
+| `power_network_count()` | Number of power networks |
 | `storage_info(StorageRef)` | Full storage state including slot contents |
 | `storage_set_slot(ref, idx, stack)` | Place stack at slot (merge or swap) |
 | `storage_take_slot(ref, idx)` | Remove and return stack at slot |
 | `storage_move_stack(ref, from, to)` | Move stack between slots |
 | `storage_split_stack(ref, from, n, to)` | Split n items from one slot to another |
+| `set_storage_mode(ref, mode)` | Set extraction mode (FIFO/LIFO) |
+| `set_buffer_filters(segment, ids, filters)` | Set item filters on buffers by ID |
 | `factory_buffer_push(ref, buf, stack)` | Push stack into factory buffer |
 | `factory_buffer_pull(ref, buf, count)` | Pull items from factory buffer |
+| `add_drone_network()` | Add drone network |
+| `connect_segments(...)` | Connect segments via cross-segment edge |
+| `disconnect_segments(edge_id)` | Disconnect cross-segment edge |
 
 ### ClientServices Methods
 
@@ -279,18 +310,15 @@ fn render_belts(
 | `new(tick, fraction)` | Create with tick + frame fraction (0.0-1.0) |
 | `at_tick(tick)` | Create at exact tick (fraction = 0) |
 
-### World Query Methods
+### World Query Methods (via `client.world()`)
+
+Read-only queries not yet wrapped on `ClientSubsystem`:
 
 | Method | Description |
 |--------|-------------|
-| `storage_item_count(StorageRef)` | Total items in storage |
-| `storage_item_count_by_type(StorageRef, type)` | Items of specific type |
-| `power_satisfaction(network)` | Power satisfaction (0-1024) |
-| `factory_satisfaction(FactoryRef)` | Factory power satisfaction |
-| `factory_buffer_info(FactoryRef)` | Per-buffer info (filter, contents, capacity) |
-| `set_buffer_filters(segment, ids, filters)` | Set item filters on buffers by ID |
-
-**Note:** Power mutations (`attach_to_power_node`, `detach_from_power`, `connect_power_nodes`, `disconnect_power_nodes`) and storage/buffer mutations (`storage_set_slot`, `factory_buffer_push`, etc.) should be called on `ClientSubsystem` directly, not on `world_mut()`. The client wrappers handle immediate cache invalidation.
+| `segment_count()` | Number of segments in world |
+| `has_segment(SegmentId)` | Check if a segment exists |
+| `segment_ids()` | Iterate over all segment IDs |
 
 ## License
 

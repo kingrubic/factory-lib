@@ -87,7 +87,7 @@ fn main() {
 
     // Create a power node and get its network
     // The power node creates its own network automatically
-    let power_node_id = client.world_mut().add_power_node();
+    let power_node_id = client.add_power_node();
     let power_network_id = client
         .world()
         .network_for_node(power_node_id)
@@ -96,7 +96,6 @@ fn main() {
     // Add a constant generator to the network
     // This generator produces 200 J/tick, matching the total consumption of 4 transformers
     client
-        .world_mut()
         .add_constant_generator(power_network_id, GENERATOR_OUTPUT)
         .expect("network should exist");
 
@@ -104,7 +103,7 @@ fn main() {
     let segment = build_segment(power_node_id);
     let segment_id = SegmentId::new(0, 0);
 
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);

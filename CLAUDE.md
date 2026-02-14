@@ -147,16 +147,17 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 ### Layer Selection Guide
 
+**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. All mutations should go through `ClientSubsystem`, which keeps render caches in sync. Use `client.world()` for read-only queries only.
+
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
 | Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
-| Run simulation | `World` | `run()` |
-| Query power state | `World` | `power_satisfaction()`, `factory_network_stats()` |
-| Query storage contents | `World` | `storage_item_count()`, `storage_item_count_by_type()` |
-| Add/remove segments | `World` | `add_segment()`, `remove_segment()` |
-| Add power infrastructure | `World` | `add_power_node()`, `add_constant_generator()` |
-| Query router topology | `World` | `router_info(RouterRef)` |
-| Add entities at runtime | `Segment` | `begin_mutation()` → `SegmentMutation` |
+| All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
+| Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
+| Add power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_constant_generator()` |
+| Query via world (read-only) | `client.world()` | `power_satisfaction()`, `network_for_node()` |
+| Run simulation (direct) | `World` | `run()` |
+| Add entities at runtime | `ClientSubsystem` | `mutate_segment()` → `SegmentMutation` |
 | Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
 | Query entity counts | `Segment` | `factory_count()`, `belt_count()` |
 
@@ -264,9 +265,11 @@ let satisfaction = world.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100
 
 ### Segment Mutation (Runtime Changes)
 
+**Game clients must use `ClientSubsystem::mutate_segment()`** which automatically prunes render caches for removed entities. Using `World::mutate_segment()` directly bypasses cache invalidation.
+
 ```rust
-// Get segment and begin mutation
-world.mutate_segment(segment_id, |mutation| {
+// Preferred: through ClientSubsystem (keeps caches in sync)
+client.mutate_segment(segment_id, |mutation| {
     // Add factory
     let factory = mutation.add_factory(FactorySpec {
         ticks_per_cycle: 60,
@@ -610,34 +613,55 @@ Use for refactoring tasks that need to understand code structure across multiple
 
 ## Quick Reference: Common Operations
 
+Game clients should use `ClientSubsystem` for all mutations. Use `client.world()` for read-only queries.
+
 | Operation | Crate | API |
 |-----------|-------|-----|
 | Create offline game | factory-client | `ClientSubsystem::new_offline()` |
 | Run one tick | factory-client | `client.tick()` |
 | Run one tick (direct) | factory-core | `world.run()` |
 | Get current tick | both | `client.current_tick()` / `world.current_tick()` |
-| Add segment | both | `client.add_segment(seg)` / `world.add_segment(seg)` |
-| Add power node | factory-core | `world.add_power_node()` |
-| Add generator | factory-core | `world.add_constant_generator(network, watts)` |
-| Query power satisfaction | factory-core | `world.power_satisfaction(network_id)` |
-| Query factory power | factory-core | `world.factory_satisfaction(FactoryRef)` |
-| Query storage count | factory-core | `world.storage_item_count(StorageRef)` |
-| Query storage info | both | `world.storage_info(StorageRef)` / `client.storage_info(StorageRef)` |
-| Set storage slot | both | `world.storage_set_slot(StorageRef, index, Stack)` |
-| Take storage slot | both | `world.storage_take_slot(StorageRef, index)` |
-| Push stacks to storage | both | `world.storage_push_stacks(StorageRef, &[Stack])` |
-| Pull from storage | both | `world.storage_pull(StorageRef, max_stacks, stack_size)` |
-| Query factory buffers | both | `world.factory_buffer_info(FactoryRef)` |
-| Push to factory buffer | both | `world.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
-| Pull from factory buffer | both | `world.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
-| Set buffer filters | factory-core | `world.set_buffer_filters(segment, ids, filters)` |
-| Add factory at runtime | factory-core | `segment.begin_mutation()` → `add_factory()` |
-| Add router at runtime | factory-core | `segment.begin_mutation()` → `add_router(RouterSpec)` |
-| Connect belt to router | factory-core | `mutation.connect_belt_to_router(belt, end, router, kind)` |
-| Disconnect belt end | factory-core | `mutation.disconnect_belt_end(belt, end)` |
-| Query router topology | both | `world.router_info(RouterRef)` / `segment.router_info(RouterId)` |
-| Render belt items | factory-client | `services.belt_cache_mut(seg)` |
-| Render factories | factory-client | `services.factory_cache_mut(seg)` |
+| Add segment (auto-ID) | factory-client | `client.add_segment(seg)` |
+| Insert segment (fixed ID) | factory-client | `client.insert_segment(id, seg)` |
+| Remove segment | factory-client | `client.remove_segment(id)` |
+| Add power node | factory-client | `client.add_power_node()` |
+| Remove power node | factory-client | `client.remove_power_node(id)` |
+| Add generator | factory-client | `client.add_constant_generator(network, watts)` |
+| Remove generator | factory-client | `client.remove_constant_generator(network, watts)` |
+| Mutate segment | factory-client | `client.mutate_segment(id, \|m\| { ... })` |
+| Attach to power | factory-client | `client.attach_to_power_node(entity, node)` |
+| Connect power nodes | factory-client | `client.connect_power_nodes(a, b)` |
+| Query power satisfaction | factory-client | `client.power_satisfaction(network_id)` |
+| Query network stats | factory-client | `client.network_stats(network_id)` |
+| Query node stats | factory-client | `client.power_node_stats(node_id)` |
+| Find network for node | factory-client | `client.network_for_node(node_id)` |
+| Find network for entity | factory-client | `client.network_for_entity(entity)` |
+| List nodes in network | factory-client | `client.nodes_in_network(network_id)` |
+| List entities on node | factory-client | `client.entities_on_node(node_id)` |
+| Query factory status | factory-client | `client.factory_status(FactoryRef)` |
+| Query factory power | factory-client | `client.factory_satisfaction(FactoryRef)` |
+| Query factory network stats | factory-client | `client.factory_network_stats(FactoryRef)` |
+| Query factory power delivered | factory-client | `client.factory_power_delivered(FactoryRef)` |
+| Query factory count | factory-client | `client.factory_count(SegmentId)` |
+| Query belt count | factory-client | `client.belt_count(SegmentId)` |
+| Query storage count (entities) | factory-client | `client.storage_count(SegmentId)` |
+| Query router count | factory-client | `client.router_count(SegmentId)` |
+| Query storage items | factory-client | `client.storage_item_count(StorageRef)` |
+| Query storage info | factory-client | `client.storage_info(StorageRef)` |
+| Set storage slot | factory-client | `client.storage_set_slot(StorageRef, index, Stack)` |
+| Take storage slot | factory-client | `client.storage_take_slot(StorageRef, index)` |
+| Push stacks to storage | factory-client | `client.storage_push_stacks(StorageRef, &[Stack])` |
+| Pull from storage | factory-client | `client.storage_pull(StorageRef, max_stacks, stack_size)` |
+| Query factory buffers | factory-client | `client.factory_buffer_info(FactoryRef)` |
+| Push to factory buffer | factory-client | `client.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
+| Pull from factory buffer | factory-client | `client.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
+| Set buffer filters | factory-client | `client.set_buffer_filters(segment, ids, filters)` |
+| Set storage mode | factory-client | `client.set_storage_mode(StorageRef, mode)` |
+| Add drone network | factory-client | `client.add_drone_network()` |
+| Connect segments | factory-client | `client.connect_segments(...)` |
+| Query router topology | factory-client | `client.router_info(RouterRef)` |
+| Render belt items | factory-client | `client.belt_cache_mut(seg)` |
+| Render factories | factory-client | `client.factory_cache_mut(seg)` |
 | Build test segment | factory-core | `SegmentBuilder::new()...build()` |
 
 ## Future Work Notes

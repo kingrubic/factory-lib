@@ -40,7 +40,7 @@ fn offline_client_runs_ticks() {
 
     // Add a segment
     client
-        .add_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
 
     // Run 100 ticks without any networking
@@ -65,13 +65,13 @@ fn offline_client_multiple_segments() {
 
     // Add multiple segments
     client
-        .add_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
     client
-        .add_segment(SegmentId::new(1, 0), empty_segment())
+        .insert_segment(SegmentId::new(1, 0), empty_segment())
         .unwrap();
     client
-        .add_segment(SegmentId::new(2, 0), empty_segment())
+        .insert_segment(SegmentId::new(2, 0), empty_segment())
         .unwrap();
 
     assert_eq!(client.world().segment_count(), 3);
@@ -90,7 +90,7 @@ fn offline_client_services_integration() {
 
     // Add a segment
     let segment_id = SegmentId::new(42, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Initially no caches
     assert_eq!(client.services().belt_cache_count(), 0);
@@ -116,7 +116,7 @@ fn offline_client_world_access() {
 
     // Add segment via client
     client
-        .add_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
 
     // Access world directly
@@ -124,7 +124,6 @@ fn offline_client_world_access() {
 
     // Mutate world directly
     client
-        .world_mut()
         .insert_segment(SegmentId::new(1, 0), empty_segment())
         .unwrap();
 
@@ -179,7 +178,7 @@ fn belt_observation_sees_items_moving() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 
@@ -325,7 +324,7 @@ fn belt_observation_shows_backup_when_full() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 
@@ -470,7 +469,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let belt_id = BeltId::new(0, 0);
 
@@ -854,7 +853,7 @@ fn slow_belt_backup_maintains_invariants() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     // Run for many ticks to let the belt fill up and back up.
     // The bug manifested after ~2000 ticks when belt compression accumulated errors.
@@ -897,7 +896,7 @@ fn factory_status_source_in_cycle() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let factory_id = FactoryId::new(0, 0);
 
@@ -952,7 +951,7 @@ fn factory_status_waiting_for_inputs() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let factory_id = FactoryId::new(0, 0);
 
@@ -994,7 +993,7 @@ fn factory_status_outputs_full() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let factory_id = FactoryId::new(0, 0);
 
@@ -1044,7 +1043,7 @@ fn factory_status_transitions_to_outputs_full() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let factory_id = FactoryId::new(0, 0);
 
@@ -1111,7 +1110,7 @@ fn factory_status_sink_waiting_for_inputs() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let factory_id = FactoryId::new(0, 0);
 
@@ -1160,7 +1159,7 @@ fn factory_status_processor_transitions() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let processor_id = FactoryId::new(1, 0);
 
@@ -1233,7 +1232,7 @@ fn factory_status_no_power_when_network_empty() {
     let mut client = ClientSubsystem::new_offline();
 
     // Create power node with NO generators
-    let power_node_id = client.world_mut().add_power_node();
+    let power_node_id = client.add_power_node();
 
     // Build segment with consumer factory attached to the powerless network
     let segment = SegmentBuilder::new()
@@ -1242,7 +1241,7 @@ fn factory_status_no_power_when_network_empty() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let segment_id = client.world_mut().add_segment(segment).unwrap();
+    let segment_id = client.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0, 0);
 
     client
@@ -1278,7 +1277,7 @@ fn factory_status_producer_has_full_satisfaction() {
     const FUEL: u16 = 50;
 
     let mut client = ClientSubsystem::new_offline();
-    let power_node_id = client.world_mut().add_power_node();
+    let power_node_id = client.add_power_node();
 
     // Producer factory (fuel generator) with fuel input
     let segment = SegmentBuilder::new()
@@ -1288,7 +1287,7 @@ fn factory_status_producer_has_full_satisfaction() {
         .connect_storage_to_factory(0, 0, 0)
         .build();
 
-    let segment_id = client.world_mut().add_segment(segment).unwrap();
+    let segment_id = client.add_segment(segment).unwrap();
     let producer_id = FactoryId::new(0, 0);
 
     client
@@ -1345,7 +1344,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
     const ITEM_A: u16 = 1;
 
     let mut client = ClientSubsystem::new_offline();
-    let power_node_id = client.world_mut().add_power_node();
+    let power_node_id = client.add_power_node();
 
     let segment = SegmentBuilder::new()
         // Storage 0: fuel source (starts with fuel)
@@ -1362,7 +1361,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
         .connect_factory_to_storage(1, 1)
         .build();
 
-    let segment_id = client.world_mut().add_segment(segment).unwrap();
+    let segment_id = client.add_segment(segment).unwrap();
     let consumer_id = FactoryId::new(1, 0);
 
     client
@@ -1422,7 +1421,7 @@ fn factory_status_unpowered_has_full_satisfaction() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     let factory_id = FactoryId::new(0, 0);
     client
@@ -1469,7 +1468,7 @@ fn no_recipe_factory_syncs_on_observation() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, segment).unwrap();
+    client.insert_segment(segment_id, segment).unwrap();
 
     // Observe the factory WITHOUT ticking — this should eagerly sync the entry
     client.set_observed_factories(segment_id, &[factory_id]);
@@ -1513,7 +1512,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -1633,7 +1632,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -1736,7 +1735,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Create a source factory with a recipe
     let commit = client
@@ -1824,7 +1823,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Build: source factory → belt → storage
     let commit = client
@@ -1931,7 +1930,7 @@ fn belt_cache_after_belt_removal() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Source → Belt → Storage
     let commit = client
@@ -2004,7 +2003,7 @@ fn factory_cache_after_factory_removal() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Source → Belt → Storage
     let commit = client
@@ -2085,7 +2084,7 @@ fn belt_cache_after_reconnect_edge() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Source → Belt → Storage A; Storage B unconnected
     let commit = client
@@ -2185,7 +2184,7 @@ fn factory_cache_after_set_recipe_with_buffers() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Create a no-recipe factory
     let commit = client
@@ -2263,7 +2262,7 @@ fn add_factory_then_observe_cache_syncs() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Run 10 ticks with empty segment
     for _ in 0..10 {
@@ -2326,7 +2325,7 @@ fn belt_cache_after_shrink_belt() {
 
     let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
-    client.add_segment(segment_id, empty_segment()).unwrap();
+    client.insert_segment(segment_id, empty_segment()).unwrap();
 
     // Source → long belt (10 slots) → Storage
     let commit = client

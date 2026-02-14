@@ -45,7 +45,7 @@
 //! let mut client = ClientSubsystem::new_offline();
 //!
 //! // Add segments and power networks directly
-//! client.add_segment(segment_id, segment);
+//! client.insert_segment(segment_id, segment);
 //! client.add_power_network(network_id, network);
 //!
 //! // Game loop
@@ -87,14 +87,18 @@ pub use factory_cache::FactoryCacheEntry;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
-// Re-export types from factory-core for convenience
+// Full crate re-exports — game clients should depend only on factory-client
+pub use factory_core;
+pub use factory_types;
+
+// Re-export commonly used types for convenience
 pub use factory_core::logistics::buffer::ConnectionBufferId;
 pub use factory_core::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
 pub use factory_core::power::{
-    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNodeError,
 };
-pub use factory_core::production::FactoryBufferInfo;
+pub use factory_core::production::{FactoryBufferInfo, FactoryStatus};
 pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
 pub use factory_core::world::segment::EntitiesToSync;
@@ -102,13 +106,17 @@ pub use factory_core::world::segment::EntitiesToSync;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use factory_core::execution::BufferedNodeId;
+use factory_core::logistics::StorageMode;
 use factory_core::power::PowerNetwork;
+use factory_core::world::CrossSegmentError;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    FactoryId, FactoryRef, ItemType, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef,
-    SegmentId, StorageRef, Ticks,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
+    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, StationRef,
+    StorageRef, Ticks, TimeCostFn,
 };
 use tracing::info;
 
@@ -225,14 +233,6 @@ impl ClientSubsystem {
         &self.world
     }
 
-    /// Returns a mutable reference to the world.
-    ///
-    /// For segment mutations, prefer [`mutate_segment()`](Self::mutate_segment)
-    /// which automatically prunes caches for removed entities.
-    pub fn world_mut(&mut self) -> &mut World {
-        &mut self.world
-    }
-
     /// Returns a reference to the client services.
     pub fn services(&self) -> &ClientServices {
         &self.services
@@ -279,11 +279,22 @@ impl ClientSubsystem {
 
     // === Direct Segment/Network Management (Offline Mode) ===
 
-    /// Directly adds a segment to the client's world.
+    /// Adds a segment with an auto-generated ID.
     ///
     /// Use this in offline mode for setup. In networked mode, use the
     /// `ReceiveWelcome` + `LoadSegment` protocol instead.
-    pub fn add_segment(&mut self, id: SegmentId, segment: Segment) -> Result<(), AddSegmentError> {
+    pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
+        self.world.add_segment(segment)
+    }
+
+    /// Inserts a segment with a specific ID (for client sync with server-assigned IDs).
+    ///
+    /// Prefer [`add_segment()`](Self::add_segment) for offline/single-player mode.
+    pub fn insert_segment(
+        &mut self,
+        id: SegmentId,
+        segment: Segment,
+    ) -> Result<(), AddSegmentError> {
         self.world.insert_segment(id, segment)
     }
 
@@ -343,11 +354,99 @@ impl ClientSubsystem {
     // === Entity Query Methods ===
 
     /// Returns connection topology info for a router.
-    ///
-    /// Delegates to `World::router_info`. No caching needed — router topology
-    /// changes infrequently and the query is cheap.
     pub fn router_info(&self, router: RouterRef) -> Option<RouterInfo> {
         self.world.router_info(router)
+    }
+
+    /// Returns the current status of a factory (producing, stalled, idle, etc.).
+    pub fn factory_status(&self, factory: FactoryRef) -> Option<FactoryStatus> {
+        self.world.factory_status(factory)
+    }
+
+    /// Returns the power satisfaction ratio for a factory (0-1024, where 1024 = 100%).
+    pub fn factory_satisfaction(&self, factory: FactoryRef) -> Option<u64> {
+        self.world.factory_satisfaction(factory)
+    }
+
+    /// Returns which power network a factory is connected to.
+    pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkId> {
+        self.world.factory_power_network(factory)
+    }
+
+    /// Returns full network stats for a factory's power network.
+    pub fn factory_network_stats(&self, factory: FactoryRef) -> Option<NetworkStats> {
+        self.world.factory_network_stats(factory)
+    }
+
+    /// Returns the actual joules delivered per tick to a factory.
+    ///
+    /// This is the absolute energy amount, unlike satisfaction which is a ratio.
+    pub fn factory_power_delivered(&self, factory: FactoryRef) -> Option<u64> {
+        self.world.factory_power_delivered(factory)
+    }
+
+    // === Segment Queries ===
+
+    /// Returns the number of factories in a segment.
+    pub fn factory_count(&self, segment: SegmentId) -> Option<usize> {
+        self.world.factory_count(segment)
+    }
+
+    /// Returns the number of alive belts in a segment.
+    pub fn belt_count(&self, segment: SegmentId) -> Option<usize> {
+        self.world.belt_count(segment)
+    }
+
+    /// Returns the number of storages in a segment.
+    pub fn storage_count(&self, segment: SegmentId) -> Option<usize> {
+        self.world.storage_count(segment)
+    }
+
+    /// Returns the number of alive routers in a segment.
+    pub fn router_count(&self, segment: SegmentId) -> Option<usize> {
+        self.world.router_count(segment)
+    }
+
+    // === Power Network Queries ===
+
+    /// Returns the power satisfaction ratio for a network (0-1024, where 1024 = 100%).
+    pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
+        self.world.power_satisfaction(network_id)
+    }
+
+    /// Returns full stats for a power network (production, consumption, satisfaction, capacity).
+    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
+        self.world.network_stats(network_id)
+    }
+
+    /// Returns network stats for the network containing a specific power node.
+    pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
+        self.world.power_node_stats(node_id)
+    }
+
+    /// Returns the network ID that contains a specific power node.
+    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
+        self.world.network_for_node(node)
+    }
+
+    /// Returns the network ID that a powered entity is attached to.
+    pub fn network_for_entity(&self, entity: PoweredEntityId) -> Option<PowerNetworkId> {
+        self.world.network_for_entity(entity)
+    }
+
+    /// Returns all power nodes in a network.
+    pub fn nodes_in_network(&self, network: PowerNetworkId) -> Vec<PowerNodeId> {
+        self.world.nodes_in_network(network)
+    }
+
+    /// Returns all powered entities attached to a specific power node.
+    pub fn entities_on_node(&self, node: PowerNodeId) -> Vec<PoweredEntityId> {
+        self.world.entities_on_node(node)
+    }
+
+    /// Returns the number of power networks.
+    pub fn power_network_count(&self) -> usize {
+        self.world.power_network_count()
     }
 
     // === Storage Access ===
@@ -430,6 +529,31 @@ impl ClientSubsystem {
         self.world.storage_pull(storage, max_stacks, stack_size)
     }
 
+    /// Sets the extraction mode (FIFO or LIFO) for a storage.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn set_storage_mode(&mut self, storage: StorageRef, mode: StorageMode) -> Option<()> {
+        self.world.set_storage_mode(storage, mode)
+    }
+
+    /// Sets item filters on multiple connection buffers in a segment.
+    ///
+    /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs
+    /// are silently skipped. Returns the number of buffers updated,
+    /// or `None` if the segment doesn't exist.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ids` and `filters` have different lengths.
+    pub fn set_buffer_filters(
+        &mut self,
+        segment: SegmentId,
+        ids: &[ConnectionBufferId],
+        filters: &[Option<Vec<ItemType>>],
+    ) -> Option<usize> {
+        self.world.set_buffer_filters(segment, ids, filters)
+    }
+
     // === Factory Buffer Access ===
 
     /// Returns per-buffer information for a factory's input and output connections.
@@ -506,6 +630,45 @@ impl ClientSubsystem {
         let result = self.world.disconnect_power_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
+    }
+
+    /// Adds a new power node. Returns the node ID.
+    ///
+    /// The node is created in its own singleton network.
+    pub fn add_power_node(&mut self) -> PowerNodeId {
+        self.world.add_power_node()
+    }
+
+    /// Removes a power node and all its connections.
+    ///
+    /// Attached entities become unpowered. May cause network splits.
+    pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
+        self.world.remove_power_node(node_id)
+    }
+
+    /// Adds a constant generator to a power network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn add_constant_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        output_per_tick: Power,
+    ) -> Option<()> {
+        self.world
+            .add_constant_generator(network_id, output_per_tick)
+    }
+
+    /// Removes a constant generator from a power network.
+    ///
+    /// Returns `None` if the network doesn't exist, or `Some(false)`
+    /// if no generator exists at this capacity tier.
+    pub fn remove_constant_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        output_per_tick: Power,
+    ) -> Option<bool> {
+        self.world
+            .remove_constant_generator(network_id, output_per_tick)
     }
 
     /// Syncs a single factory's cache entry with up-to-date satisfaction values.
@@ -609,6 +772,79 @@ impl ClientSubsystem {
     /// Cleans up stale entries from the factory cache.
     pub fn cleanup_factory_cache(&mut self, segment: SegmentId) {
         self.services.cleanup_factory_cache(segment);
+    }
+
+    // === Segment Management ===
+
+    /// Removes a segment from the world.
+    ///
+    /// Clears all render caches for the segment, removes cross-segment edges,
+    /// and unregisters factory power consumers from power networks.
+    ///
+    /// Returns any items that were in transit on removed cross-segment edges,
+    /// or `None` if the segment doesn't exist.
+    pub fn remove_segment(&mut self, segment_id: SegmentId) -> Option<Vec<Stack>> {
+        let result = self.world.remove_segment(segment_id)?;
+        self.services.remove_segment(segment_id);
+        Some(result)
+    }
+
+    // === Drone Network Management ===
+
+    /// Adds a drone network and returns its ID.
+    pub fn add_drone_network(&mut self) -> DroneNetworkId {
+        self.world.add_drone_network()
+    }
+
+    /// Sets the energy cost function for a drone network.
+    pub fn set_energy_cost_fn(&mut self, network: DroneNetworkId, cost_fn: EnergyCostFn) {
+        self.world.set_energy_cost_fn(network, cost_fn);
+    }
+
+    /// Sets the time cost function for a drone network.
+    pub fn set_time_cost_fn(&mut self, network: DroneNetworkId, time_fn: TimeCostFn) {
+        self.world.set_time_cost_fn(network, time_fn);
+    }
+
+    /// Sets coordinates for a drone station.
+    pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
+        self.world.set_station_coords(station, coords);
+    }
+
+    // === Cross-Segment Edges ===
+
+    /// Connects a node output in one segment to a node input in another segment.
+    ///
+    /// Returns the edge ID, or an error if the output/input is already connected.
+    pub fn connect_segments(
+        &mut self,
+        from_segment: SegmentId,
+        from_node: BufferedNodeId,
+        from_output_idx: usize,
+        to_segment: SegmentId,
+        to_node: BufferedNodeId,
+        to_input_idx: usize,
+    ) -> Result<CrossSegmentEdgeId, CrossSegmentError> {
+        self.world.connect_segments(
+            from_segment,
+            from_node,
+            from_output_idx,
+            to_segment,
+            to_node,
+            to_input_idx,
+        )
+    }
+
+    /// Disconnects a cross-segment edge.
+    pub fn disconnect_segments(&mut self, edge_id: CrossSegmentEdgeId) {
+        self.world.disconnect_segments(edge_id);
+    }
+
+    // === Execution ===
+
+    /// Returns the number of execution waves (for parallel scheduling).
+    pub fn wave_count(&mut self) -> usize {
+        self.world.wave_count()
     }
 
     // === Private Implementation ===
@@ -836,7 +1072,7 @@ mod tests {
     fn receive_tick_produces_ack_and_completed() {
         let mut client = ClientSubsystem::new_offline();
         client
-            .add_segment(SegmentId::new(0, 0), empty_segment())
+            .insert_segment(SegmentId::new(0, 0), empty_segment())
             .unwrap();
 
         // Switch to networked-style tick handling
@@ -871,7 +1107,7 @@ mod tests {
     fn offline_tick_only_produces_completed() {
         let mut client = ClientSubsystem::new_offline();
         client
-            .add_segment(SegmentId::new(0, 0), empty_segment())
+            .insert_segment(SegmentId::new(0, 0), empty_segment())
             .unwrap();
 
         let outputs = client.tick();
@@ -915,11 +1151,10 @@ mod tests {
     }
 
     #[test]
-    fn world_mutable_access() {
+    fn insert_segment_adds_to_world() {
         let mut client = ClientSubsystem::new_offline();
 
         client
-            .world_mut()
             .insert_segment(SegmentId::new(0, 0), empty_segment())
             .unwrap();
 
@@ -937,12 +1172,9 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         // Create power node with a generator
-        let power_node = client.world_mut().add_power_node();
-        let network_id = client.world_mut().network_for_node(power_node).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(network_id, 1000)
-            .unwrap();
+        let power_node = client.add_power_node();
+        let network_id = client.world().network_for_node(power_node).unwrap();
+        client.add_constant_generator(network_id, 1000).unwrap();
 
         // Create segment with a consumer factory on the network
         let mut factory_arrays = FactoryArrays::new();
@@ -950,7 +1182,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -990,12 +1222,9 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         // Create power node with a generator
-        let power_node = client.world_mut().add_power_node();
-        let network_id = client.world_mut().network_for_node(power_node).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(network_id, 1000)
-            .unwrap();
+        let power_node = client.add_power_node();
+        let network_id = client.world().network_for_node(power_node).unwrap();
+        client.add_constant_generator(network_id, 1000).unwrap();
 
         // Create segment with an unpowered consumer factory
         let mut factory_arrays = FactoryArrays::new();
@@ -1011,7 +1240,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -1047,16 +1276,13 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         // Network A: has a generator (powered)
-        let node_a = client.world_mut().add_power_node();
-        let network_a = client.world_mut().network_for_node(node_a).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(network_a, 1000)
-            .unwrap();
+        let node_a = client.add_power_node();
+        let network_a = client.world().network_for_node(node_a).unwrap();
+        client.add_constant_generator(network_a, 1000).unwrap();
 
         // Network B: no generator (unpowered)
-        let node_b = client.world_mut().add_power_node();
-        let network_b = client.world_mut().network_for_node(node_b).unwrap();
+        let node_b = client.add_power_node();
+        let network_b = client.world().network_for_node(node_b).unwrap();
 
         // Create segment with a consumer factory on network B (no power)
         let mut factory_arrays = FactoryArrays::new();
@@ -1072,7 +1298,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
 
@@ -1103,17 +1329,14 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         // Two connected nodes forming one network
-        let node_a = client.world_mut().add_power_node();
-        let node_b = client.world_mut().add_power_node();
+        let node_a = client.add_power_node();
+        let node_b = client.add_power_node();
         client.connect_power_nodes(node_a, node_b).unwrap();
 
-        let network = client.world_mut().network_for_node(node_a).unwrap();
+        let network = client.world().network_for_node(node_a).unwrap();
 
         // Generator only on node A's side
-        client
-            .world_mut()
-            .add_constant_generator(network, 1000)
-            .unwrap();
+        client.add_constant_generator(network, 1000).unwrap();
 
         // Factory as a consumer — no power_node_id yet (will attach to node B)
         let mut factory_arrays = FactoryArrays::new();
@@ -1129,7 +1352,7 @@ mod tests {
 
         let segment = factories_only_segment(factory_arrays);
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -1171,15 +1394,12 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         // Two connected nodes, generator only on A
-        let node_a = client.world_mut().add_power_node();
-        let node_b = client.world_mut().add_power_node();
+        let node_a = client.add_power_node();
+        let node_b = client.add_power_node();
         client.connect_power_nodes(node_a, node_b).unwrap();
 
         let network = client.world().network_for_node(node_a).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(network, 200)
-            .unwrap();
+        client.add_constant_generator(network, 200).unwrap();
 
         // Consumer factory on node_b
         let segment = SegmentBuilder::new()
@@ -1189,7 +1409,7 @@ mod tests {
             .build();
 
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
 
@@ -1245,20 +1465,14 @@ mod tests {
 
         // Create node_b FIRST so it gets the lower PowerNetworkId.
         // Its network will survive the merge, preserving its 100W generator.
-        let node_b = client.world_mut().add_power_node();
+        let node_b = client.add_power_node();
         let net_b = client.world().network_for_node(node_b).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(net_b, 100)
-            .unwrap();
+        client.add_constant_generator(net_b, 100).unwrap();
 
         // Node A: weak generator (50W), consumer needs 100W → 50%
-        let node_a = client.world_mut().add_power_node();
+        let node_a = client.add_power_node();
         let net_a = client.world().network_for_node(node_a).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(net_a, 50)
-            .unwrap();
+        client.add_constant_generator(net_a, 50).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
@@ -1267,7 +1481,7 @@ mod tests {
             .build();
 
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
 
@@ -1326,16 +1540,13 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         // Two nodes, connected into one network
-        let node_a = client.world_mut().add_power_node();
-        let node_b = client.world_mut().add_power_node();
+        let node_a = client.add_power_node();
+        let node_b = client.add_power_node();
         client.connect_power_nodes(node_a, node_b).unwrap();
 
         // Generator on the merged network (stays on node_a's side after split)
         let network = client.world().network_for_node(node_a).unwrap();
-        client
-            .world_mut()
-            .add_constant_generator(network, 200)
-            .unwrap();
+        client.add_constant_generator(network, 200).unwrap();
 
         // Two consumers, one on each node
         let segment = SegmentBuilder::new()
@@ -1348,7 +1559,7 @@ mod tests {
             .build();
 
         let segment_id = SegmentId::new(0, 0);
-        client.add_segment(segment_id, segment).unwrap();
+        client.insert_segment(segment_id, segment).unwrap();
 
         let factory_a = FactoryId::new(0, 0);
         let factory_b = FactoryId::new(1, 0);

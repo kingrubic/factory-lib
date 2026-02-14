@@ -768,6 +768,40 @@ impl World {
         self.network_stats(network_id)
     }
 
+    /// Returns the actual joules delivered per tick to a factory.
+    ///
+    /// This differs from satisfaction: satisfaction is a ratio (0-1024),
+    /// while power delivered is the absolute energy amount.
+    /// Returns 0 for unpowered factories or if the segment doesn't exist.
+    pub fn factory_power_delivered(&self, factory: FactoryRef) -> Option<u64> {
+        Some(
+            self.segment(factory.segment)?
+                .lock()
+                .ok()?
+                .factory_power_delivered(factory.local),
+        )
+    }
+
+    /// Returns the number of factories in a segment.
+    pub fn factory_count(&self, segment: SegmentId) -> Option<usize> {
+        Some(self.segment(segment)?.lock().ok()?.factory_count())
+    }
+
+    /// Returns the number of alive belts in a segment.
+    pub fn belt_count(&self, segment: SegmentId) -> Option<usize> {
+        Some(self.segment(segment)?.lock().ok()?.belt_count())
+    }
+
+    /// Returns the number of storages in a segment.
+    pub fn storage_count(&self, segment: SegmentId) -> Option<usize> {
+        Some(self.segment(segment)?.lock().ok()?.storage_count())
+    }
+
+    /// Returns the number of alive routers in a segment.
+    pub fn router_count(&self, segment: SegmentId) -> Option<usize> {
+        Some(self.segment(segment)?.lock().ok()?.router_count())
+    }
+
     /// Collects current power satisfaction values from all networks.
     ///
     /// Returns a `Vec<u64>` indexed by `PowerNetworkId`, suitable for passing to
