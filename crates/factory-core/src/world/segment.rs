@@ -15,8 +15,8 @@ use crate::logistics::{
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryConfig,
-    FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
+    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryBufferPort,
+    FactoryConfig, FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{TombstonedArrays, WakeableArrays};
@@ -569,22 +569,22 @@ impl Segment {
 
     /// Pushes a stack into a factory's connection buffer.
     ///
+    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index),
+    /// which matches recipe slot ordering.
+    ///
     /// Respects the buffer's item filter — returns the full item count as leftover
     /// if the filter rejects the item type. Wakes the factory on the next tick so it
     /// can re-evaluate whether to start a cycle.
     ///
     /// Returns the number of items that could **not** fit (0 = fully accepted).
-    /// Returns `None` if the factory or buffer doesn't exist, the buffer doesn't
-    /// belong to the factory, or the buffer is a stack (router) variant.
+    /// Returns `None` if the factory doesn't exist or the port index is out of range.
     pub fn factory_buffer_push(
         &mut self,
         factory_id: FactoryId,
-        buffer_id: ConnectionBufferId,
+        port: FactoryBufferPort,
         stack: Stack,
     ) -> Option<u16> {
-        if !self.factory_owns_buffer(factory_id, buffer_id) {
-            return None;
-        }
+        let buffer_id = self.factory_arrays.resolve_buffer_port(factory_id, port)?;
         let buf = self.connection_buffers.get_mut(buffer_id)?;
         let leftover = match buf {
             ConnectionBuffer::InputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
@@ -597,20 +597,20 @@ impl Segment {
 
     /// Pulls items from a factory's connection buffer.
     ///
+    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index),
+    /// which matches recipe slot ordering.
+    ///
     /// Returns the pulled `Stack`, or `None` (inner) if the buffer is empty.
-    /// Returns `None` (outer) if the factory or buffer doesn't exist, the buffer
-    /// doesn't belong to the factory, or the buffer is a stack (router) variant.
+    /// Returns `None` (outer) if the factory doesn't exist or the port index is out of range.
     ///
     /// Wakes the factory on the next tick so it can re-evaluate its state.
     pub fn factory_buffer_pull(
         &mut self,
         factory_id: FactoryId,
-        buffer_id: ConnectionBufferId,
+        port: FactoryBufferPort,
         count: u16,
     ) -> Option<Option<Stack>> {
-        if !self.factory_owns_buffer(factory_id, buffer_id) {
-            return None;
-        }
+        let buffer_id = self.factory_arrays.resolve_buffer_port(factory_id, port)?;
         let buf = self.connection_buffers.get_mut(buffer_id)?;
         let item_type = match buf {
             ConnectionBuffer::InputItem(b) => b.current_item_type(),
@@ -631,15 +631,6 @@ impl Segment {
         }
         self.factory_arrays.wake(factory_id, self.current_tick + 1);
         Some(Some(Stack::new(item_type, pulled)))
-    }
-
-    /// Returns `true` if the given buffer belongs to the factory (input or output).
-    fn factory_owns_buffer(&self, factory_id: FactoryId, buffer_id: ConnectionBufferId) -> bool {
-        self.factory_arrays
-            .input_buffer_ids(factory_id)
-            .iter()
-            .chain(self.factory_arrays.output_buffer_ids(factory_id).iter())
-            .any(|id| *id == buffer_id)
     }
 
     /// Marks the execution order as dirty, requiring recomputation.
@@ -1645,6 +1636,49 @@ impl Segment {
             self.wake_belts_feeding_buffers(ids);
         }
         updated
+    }
+
+    /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.
+    ///
+    /// Takes parallel slices of ports and filters. Returns the number of buffers
+    /// successfully updated, or `None` if the factory doesn't exist.
+    ///
+    /// # Panics
+    /// Panics if `ports` and `filters` have different lengths.
+    pub fn set_factory_buffer_filters(
+        &mut self,
+        factory_id: FactoryId,
+        ports: &[FactoryBufferPort],
+        filters: &[Option<Vec<ItemType>>],
+    ) -> Option<usize> {
+        assert_eq!(
+            ports.len(),
+            filters.len(),
+            "ports and filters must have the same length"
+        );
+        if !self.factory_arrays.is_valid(factory_id) {
+            return None;
+        }
+        let ids: Vec<ConnectionBufferId> = ports
+            .iter()
+            .filter_map(|&port| self.factory_arrays.resolve_buffer_port(factory_id, port))
+            .collect();
+        // Build a filtered list of filters matching only resolved ports
+        let resolved_filters: Vec<Option<Vec<ItemType>>> = ports
+            .iter()
+            .zip(filters.iter())
+            .filter_map(|(&port, filter)| {
+                self.factory_arrays.resolve_buffer_port(factory_id, port)?;
+                Some(filter.clone())
+            })
+            .collect();
+        let updated = self
+            .connection_buffers
+            .set_buffer_filters(&ids, &resolved_filters);
+        if updated > 0 {
+            self.wake_belts_feeding_buffers(&ids);
+        }
+        Some(updated)
     }
 
     /// Wakes belts whose output endpoint feeds into any of the given buffers.

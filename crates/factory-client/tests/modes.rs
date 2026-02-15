@@ -2407,3 +2407,524 @@ fn belt_cache_after_shrink_belt() {
         }
     }
 }
+
+// =========================================================================
+// Factory Buffer Port API Tests
+// =========================================================================
+
+/// Push and pull items through the client buffer API using FactoryBufferPort.
+#[test]
+fn factory_buffer_push_pull_via_port() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{FactoryRef, ItemBatch};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    // Processor: item 1 → item 2
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Push items into input port 0
+    let leftover = client
+        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 4))
+        .unwrap();
+    assert_eq!(leftover, 0, "all 4 items should fit");
+
+    // Verify via buffer info
+    let info = client.factory_buffer_info(factory_ref).unwrap();
+    assert_eq!(info.inputs[0].item_count, 4);
+    assert_eq!(info.inputs[0].current_item_type, Some(1));
+
+    // Pull 2 items back out
+    let pulled = client
+        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pulled.item_type, 1);
+    assert_eq!(pulled.item_count, 2);
+
+    // Verify remaining
+    let info = client.factory_buffer_info(factory_ref).unwrap();
+    assert_eq!(info.inputs[0].item_count, 2);
+
+    // Run ticks — factory should consume inputs and produce output
+    for _ in 0..10 {
+        client.tick();
+    }
+    let info = client.factory_buffer_info(factory_ref).unwrap();
+    assert!(
+        info.outputs[0].item_count > 0,
+        "factory should have produced output"
+    );
+
+    // Pull from output port 0
+    let output = client
+        .factory_buffer_pull(factory_ref, FactoryBufferPort::Output(0), 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.item_type, 2);
+}
+
+/// Out-of-range port index returns None.
+#[test]
+fn factory_buffer_push_out_of_range_port() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{FactoryRef, ItemBatch};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Port index 5 doesn't exist (only 1 input)
+    let result =
+        client.factory_buffer_push(factory_ref, FactoryBufferPort::Input(5), Stack::new(1, 1));
+    assert!(result.is_none());
+}
+
+/// set_factory_buffer_filters works through the client API.
+#[test]
+fn set_factory_buffer_filters_via_client() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{FactoryRef, ItemBatch};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Change input filter to accept item type 99 instead
+    let updated = client
+        .set_factory_buffer_filters(
+            factory_ref,
+            &[FactoryBufferPort::Input(0)],
+            &[Some(vec![99])],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    // Old item type should be rejected
+    let leftover = client
+        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 5))
+        .unwrap();
+    assert_eq!(leftover, 5, "item type 1 should be rejected by new filter");
+
+    // New item type should be accepted
+    let leftover = client
+        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(99, 3))
+        .unwrap();
+    assert_eq!(leftover, 0, "item type 99 should be accepted");
+}
+
+// =========================================================================
+// Buffer Cache Observation Tests
+// =========================================================================
+
+/// Observing a factory allows factory_buffer_port_count to work.
+#[test]
+fn observe_factory_enables_buffer_port_count() {
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::ItemBatch;
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_ref = factory_types::FactoryRef::new(segment_id, factory_id);
+
+    // Observe → cache populated
+    client.observe_factory(segment_id, factory_id);
+
+    // factory_buffer_port_count should work (uses cache internally)
+    let (inputs, outputs) = client.factory_buffer_port_count(factory_ref).unwrap();
+    assert_eq!(inputs, 1);
+    assert_eq!(outputs, 1);
+}
+
+// =========================================================================
+// Buffer Cache Invalidation on Mutation
+// =========================================================================
+
+/// After deleting a factory and creating a new one that reuses the slot,
+/// the buffer API operates on the new factory's buffers correctly.
+#[test]
+fn factory_slot_reuse_buffer_correctness() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{FactoryRef, ItemBatch};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    // Create factory A: 1 input (item 1), 1 output (item 2)
+    let commit_a = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_a = commit_a
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_a_ref = FactoryRef::new(segment_id, factory_a);
+
+    // Observe A, push items to verify it works
+    client.observe_factory(segment_id, factory_a);
+    let leftover = client
+        .factory_buffer_push(factory_a_ref, FactoryBufferPort::Input(0), Stack::new(1, 3))
+        .unwrap();
+    assert_eq!(leftover, 0);
+
+    // Delete factory A
+    client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(factory_a);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Factory A should be unobserved
+    assert!(
+        !client
+            .services()
+            .factory_cache(segment_id)
+            .unwrap()
+            .is_observed(factory_a),
+    );
+
+    // Create factory B — may reuse the same slot index with a new generation
+    let commit_b = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 10,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 20,
+                    quantity: 1,
+                }],
+                3,
+                1,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_b = commit_b
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_b_ref = FactoryRef::new(segment_id, factory_b);
+
+    // Observe B
+    client.observe_factory(segment_id, factory_b);
+
+    // Verify B's buffer info reflects the NEW recipe (item 10/20, not 1/2)
+    let info = client.factory_buffer_info(factory_b_ref).unwrap();
+    assert_eq!(info.inputs[0].item_filter, Some(vec![10]));
+    assert_eq!(info.outputs[0].item_filter, Some(vec![20]));
+
+    // Push new item type to B should succeed
+    let leftover = client
+        .factory_buffer_push(
+            factory_b_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(10, 2),
+        )
+        .unwrap();
+    assert_eq!(leftover, 0);
+
+    // Old item type (from factory A) should be rejected by B's filter
+    let leftover = client
+        .factory_buffer_push(factory_b_ref, FactoryBufferPort::Input(0), Stack::new(1, 2))
+        .unwrap();
+    assert_eq!(
+        leftover, 2,
+        "old item type should be rejected by new factory"
+    );
+
+    // Operations on the stale factory A ref should fail (generation mismatch)
+    if factory_a.idx() == factory_b.idx() {
+        let result = client.factory_buffer_push(
+            factory_a_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(1, 1),
+        );
+        assert!(
+            result.is_none(),
+            "push to stale factory ref should return None due to generation mismatch"
+        );
+    }
+}
+
+// =========================================================================
+// Buffer Cache Invalidation on Recipe Change
+// =========================================================================
+
+/// Changing a recipe via mutation resizes buffers. After re-observation,
+/// the new buffer topology is correct and the factory produces with the new recipe.
+#[test]
+fn recipe_change_buffer_correctness() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::production::Recipe;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{FactoryRef, ItemBatch, PowerRole};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    // Start with a no-recipe factory (2 input buffers, 1 output buffer)
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 2, 1));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Observe and verify initial port counts
+    client.observe_factory(segment_id, factory_id);
+    let (inputs, outputs) = client.factory_buffer_port_count(factory_ref).unwrap();
+    assert_eq!(inputs, 2, "should start with 2 input buffers");
+    assert_eq!(outputs, 1, "should start with 1 output buffer");
+
+    // Set recipe: 1 input → 1 output (resizes buffers from 2→1 inputs)
+    let recipe = Recipe {
+        input_requirements: vec![ItemBatch {
+            item_type: 5,
+            quantity: 1,
+        }],
+        output_products: vec![ItemBatch {
+            item_type: 6,
+            quantity: 1,
+        }],
+    };
+    client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Re-observe to pick up new buffer topology
+    client.observe_factory(segment_id, factory_id);
+
+    // New port counts should reflect the recipe change
+    let (inputs, outputs) = client.factory_buffer_port_count(factory_ref).unwrap();
+    assert_eq!(inputs, 1, "should have 1 input buffer after recipe set");
+    assert_eq!(outputs, 1, "should have 1 output buffer after recipe set");
+
+    // Verify the new buffers work with the new item types
+    let leftover = client
+        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(5, 3))
+        .unwrap();
+    assert_eq!(leftover, 0, "new item type should be accepted");
+
+    // Old input port 1 should no longer exist
+    assert!(
+        client
+            .factory_buffer_push(factory_ref, FactoryBufferPort::Input(1), Stack::new(5, 1))
+            .is_none(),
+        "old port 1 should not exist after resize"
+    );
+
+    // Run ticks to produce
+    for _ in 0..15 {
+        client.tick();
+    }
+
+    let info = client.factory_buffer_info(factory_ref).unwrap();
+    assert!(
+        info.outputs[0].item_count > 0,
+        "factory should have produced with new recipe"
+    );
+}
+
+/// factory_buffer_slot_info returns correct per-port info.
+#[test]
+fn factory_buffer_slot_info_returns_correct_port() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::{FactoryRef, ItemBatch};
+
+    let mut client = ClientSubsystem::new_offline();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    // Factory with 2 inputs (items 1, 2) and 1 output (item 3)
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            mutation.add_factory(FactorySpec::simple(
+                vec![
+                    ItemBatch {
+                        item_type: 1,
+                        quantity: 1,
+                    },
+                    ItemBatch {
+                        item_type: 2,
+                        quantity: 1,
+                    },
+                ],
+                vec![ItemBatch {
+                    item_type: 3,
+                    quantity: 1,
+                }],
+                5,
+                2,
+                1,
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Push items to input 0 only
+    client
+        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 5))
+        .unwrap();
+
+    // Query individual slots
+    let slot0 = client
+        .factory_buffer_slot_info(factory_ref, FactoryBufferPort::Input(0))
+        .unwrap();
+    assert_eq!(slot0.item_count, 5);
+    assert_eq!(slot0.current_item_type, Some(1));
+    assert_eq!(slot0.item_filter, Some(vec![1]));
+
+    let slot1 = client
+        .factory_buffer_slot_info(factory_ref, FactoryBufferPort::Input(1))
+        .unwrap();
+    assert_eq!(slot1.item_count, 0);
+    assert_eq!(slot1.item_filter, Some(vec![2]));
+
+    // Out of range returns None
+    assert!(
+        client
+            .factory_buffer_slot_info(factory_ref, FactoryBufferPort::Input(5))
+            .is_none()
+    );
+}

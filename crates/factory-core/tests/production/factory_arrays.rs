@@ -531,7 +531,6 @@ fn buffer_info_returns_filter_and_contents() {
 
     // Check input slot
     assert_eq!(info.inputs.len(), 1);
-    assert_eq!(info.inputs[0].buffer_id, input_buf);
     assert_eq!(info.inputs[0].item_filter, Some(vec![INPUT_TYPE]));
     assert_eq!(info.inputs[0].current_item_type, Some(INPUT_TYPE));
     assert_eq!(info.inputs[0].item_count, 7);
@@ -539,7 +538,6 @@ fn buffer_info_returns_filter_and_contents() {
 
     // Check output slot
     assert_eq!(info.outputs.len(), 1);
-    assert_eq!(info.outputs[0].buffer_id, output_buf);
     assert_eq!(info.outputs[0].item_filter, Some(vec![OUTPUT_TYPE]));
     assert_eq!(info.outputs[0].current_item_type, None);
     assert_eq!(info.outputs[0].item_count, 0);
@@ -549,18 +547,16 @@ fn buffer_info_returns_filter_and_contents() {
 #[test]
 fn buffer_info_unfiltered_buffers() {
     let mut fixture = TestFixture::new();
-    let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 10);
+    let (fid, _input_buf, _output_buf) = sample_factory(&mut fixture, 10);
 
     let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
 
     // sample_factory allocates with None filter
     assert_eq!(info.inputs.len(), 1);
-    assert_eq!(info.inputs[0].buffer_id, input_buf);
     assert_eq!(info.inputs[0].item_filter, None);
     assert_eq!(info.inputs[0].item_count, 0);
 
     assert_eq!(info.outputs.len(), 1);
-    assert_eq!(info.outputs[0].buffer_id, output_buf);
     assert_eq!(info.outputs[0].item_filter, None);
     assert_eq!(info.outputs[0].item_count, 0);
 }

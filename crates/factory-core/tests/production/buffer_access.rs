@@ -6,7 +6,7 @@
 
 use super::super::common::run_checked;
 use factory_core::logistics::Stack;
-use factory_core::logistics::buffer::ConnectionBufferId;
+use factory_core::production::FactoryBufferPort;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::{FactoryId, FactoryRef, ItemType};
@@ -38,11 +38,13 @@ fn setup_processor() -> (World, factory_types::SegmentId, FactoryRef) {
 #[test]
 fn push_to_input_buffer_accepted() {
     let (world, _, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
 
     let leftover = world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_A, 2))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 2),
+        )
         .unwrap();
     assert_eq!(leftover, 0, "all items should be accepted");
 
@@ -55,12 +57,14 @@ fn push_to_input_buffer_accepted() {
 #[test]
 fn push_wrong_type_rejected_by_filter() {
     let (world, _, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
 
     // Push ITEM_B into a buffer filtered for ITEM_A
     let leftover = world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_B, 5))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_B, 5),
+        )
         .unwrap();
     assert_eq!(leftover, 5, "all items should be rejected by filter");
 
@@ -73,12 +77,15 @@ fn push_wrong_type_rejected_by_filter() {
 fn push_respects_capacity() {
     let (world, _, factory_ref) = setup_processor();
     let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
     let capacity = info.inputs[0].capacity;
 
     // Push more than capacity
     let leftover = world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_A, capacity + 5))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, capacity + 5),
+        )
         .unwrap();
     assert_eq!(leftover, 5, "5 items should overflow");
 
@@ -89,11 +96,13 @@ fn push_respects_capacity() {
 #[test]
 fn push_to_output_buffer_accepted() {
     let (world, _, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let output_buf = info.outputs[0].buffer_id;
 
     let leftover = world
-        .factory_buffer_push(factory_ref, output_buf, Stack::new(ITEM_B, 3))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Output(0),
+            Stack::new(ITEM_B, 3),
+        )
         .unwrap();
     assert_eq!(leftover, 0);
 
@@ -108,11 +117,9 @@ fn push_to_output_buffer_accepted() {
 #[test]
 fn pull_from_empty_buffer_returns_none() {
     let (world, _, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
 
     let result = world
-        .factory_buffer_pull(factory_ref, input_buf, 5)
+        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 5)
         .unwrap();
     assert_eq!(result, None, "pulling from empty buffer should return None");
 }
@@ -120,17 +127,19 @@ fn pull_from_empty_buffer_returns_none() {
 #[test]
 fn pull_from_buffer_with_items() {
     let (world, _, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
 
     // Push items first
     world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_A, 8))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 8),
+        )
         .unwrap();
 
     // Pull some
     let result = world
-        .factory_buffer_pull(factory_ref, input_buf, 3)
+        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 3)
         .unwrap()
         .unwrap();
     assert_eq!(result.item_type, ITEM_A);
@@ -144,16 +153,18 @@ fn pull_from_buffer_with_items() {
 #[test]
 fn pull_more_than_available() {
     let (world, _, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
 
     world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_A, 3))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 3),
+        )
         .unwrap();
 
     // Pull more than available
     let result = world
-        .factory_buffer_pull(factory_ref, input_buf, 10)
+        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 10)
         .unwrap()
         .unwrap();
     assert_eq!(result.item_type, ITEM_A);
@@ -171,12 +182,14 @@ fn pull_more_than_available() {
 #[test]
 fn push_wakes_factory_to_start_cycle() {
     let (mut world, segment_id, factory_ref) = setup_processor();
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
 
     // Push enough items to satisfy the recipe (needs 2 of ITEM_A)
     world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_A, 2))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 2),
+        )
         .unwrap();
 
     // Run enough ticks for the factory to complete a cycle
@@ -194,15 +207,13 @@ fn push_wakes_factory_to_start_cycle() {
 fn pull_from_output_wakes_factory_to_resume() {
     let (mut world, segment_id, factory_ref) = setup_processor();
     let info = world.factory_buffer_info(factory_ref).unwrap();
-    let input_buf = info.inputs[0].buffer_id;
-    let output_buf = info.outputs[0].buffer_id;
     let output_capacity = info.outputs[0].capacity;
 
     // Fill input buffer with many items
     world
         .factory_buffer_push(
             factory_ref,
-            input_buf,
+            FactoryBufferPort::Input(0),
             Stack::new(ITEM_A, output_capacity * 2),
         )
         .unwrap();
@@ -221,12 +232,20 @@ fn pull_from_output_wakes_factory_to_resume() {
 
     // Pull all items from output
     world
-        .factory_buffer_pull(factory_ref, output_buf, output_count_before)
+        .factory_buffer_pull(
+            factory_ref,
+            FactoryBufferPort::Output(0),
+            output_count_before,
+        )
         .unwrap();
 
     // Replenish input so the factory can produce again
     world
-        .factory_buffer_push(factory_ref, input_buf, Stack::new(ITEM_A, 2))
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 2),
+        )
         .unwrap();
 
     // Run more ticks — factory should resume producing
@@ -250,7 +269,7 @@ fn push_with_wrong_factory_ref_returns_none() {
 
     let result = world.factory_buffer_push(
         bogus_factory,
-        ConnectionBufferId::new(0, 0),
+        FactoryBufferPort::Input(0),
         Stack::new(ITEM_A, 1),
     );
     assert!(result.is_none());
@@ -261,39 +280,22 @@ fn pull_with_wrong_factory_ref_returns_none() {
     let (world, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99, 0));
 
-    let result = world.factory_buffer_pull(bogus_factory, ConnectionBufferId::new(0, 0), 1);
+    let result = world.factory_buffer_pull(bogus_factory, FactoryBufferPort::Input(0), 1);
     assert!(result.is_none());
 }
 
 #[test]
-fn push_buffer_not_owned_by_factory_returns_none() {
-    let mut world = World::new();
-    // Two separate factories
-    let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::processor(
-            vec![(ITEM_A, 1)],
-            vec![(ITEM_B, 1)],
-            CYCLE_TICKS,
-        ))
-        .factory(FactoryBuilder::processor(
-            vec![(ITEM_A, 1)],
-            vec![(ITEM_B, 1)],
-            CYCLE_TICKS,
-        ))
-        .build();
-    let segment_id = world.add_segment(segment).unwrap();
+fn push_out_of_range_port_returns_none() {
+    let (world, _, factory_ref) = setup_processor();
 
-    let factory_0 = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    let factory_1 = FactoryRef::new(segment_id, FactoryId::new(1, 0));
-
-    // Get factory 1's buffer ID
-    let info_1 = world.factory_buffer_info(factory_1).unwrap();
-    let buf_1_input = info_1.inputs[0].buffer_id;
-
-    // Try to push using factory 0's ref but factory 1's buffer — should fail
-    let result = world.factory_buffer_push(factory_0, buf_1_input, Stack::new(ITEM_A, 1));
+    // Factory has 1 input buffer (index 0), so index 5 is out of range
+    let result = world.factory_buffer_push(
+        factory_ref,
+        FactoryBufferPort::Input(5),
+        Stack::new(ITEM_A, 1),
+    );
     assert!(
         result.is_none(),
-        "should reject buffer not owned by factory"
+        "should return None for out-of-range port index"
     );
 }

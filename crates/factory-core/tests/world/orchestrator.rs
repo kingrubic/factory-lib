@@ -1102,11 +1102,13 @@ fn set_buffer_filters_via_world() {
     let info = world.factory_buffer_info(factory_ref).unwrap();
     assert!(!info.outputs.is_empty());
 
-    let output_buf_id = info.outputs[0].buffer_id;
-
-    // Set filter on the output buffer to accept item type 2 instead
+    // Set filter on the output buffer to accept item type 2 instead (via port)
     let updated = world
-        .set_buffer_filters(segment_id, &[output_buf_id], &[Some(vec![2])])
+        .set_factory_buffer_filters(
+            factory_ref,
+            &[factory_core::production::FactoryBufferPort::Output(0)],
+            &[Some(vec![2])],
+        )
         .unwrap();
     assert_eq!(updated, 1);
 

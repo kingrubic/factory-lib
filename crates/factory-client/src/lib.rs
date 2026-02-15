@@ -76,6 +76,7 @@
 //! Caches use lazy computation - values are synced on wake events and interpolated on query.
 
 mod belt_cache;
+mod buffer_cache;
 mod entity_cache;
 mod factory_cache;
 mod render_tick;
@@ -92,13 +93,14 @@ pub use factory_core;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
-pub use factory_core::logistics::buffer::ConnectionBufferId;
 pub use factory_core::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
 pub use factory_core::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNodeError,
 };
-pub use factory_core::production::{FactoryBufferInfo, FactoryStatus};
+pub use factory_core::production::{
+    BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
+};
 pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
 pub use factory_core::world::segment::EntitiesToSync;
@@ -313,6 +315,7 @@ impl ClientSubsystem {
     /// [`World::mutate_segment()`] and handles:
     /// - Removing belt cache entries for removed belts (including cascade)
     /// - Unobserving removed factories from the factory cache
+    /// - Invalidating factory buffer ID caches (since buffer IDs may change)
     ///
     /// Returns `None` if the segment doesn't exist.
     pub fn mutate_segment<F>(
@@ -341,6 +344,8 @@ impl ClientSubsystem {
                 }
                 cache.cleanup_stale();
             }
+            // Invalidate buffer caches — buffer IDs may change after mutation
+            self.services.invalidate_buffer_cache(segment_id);
         }
 
         result
@@ -536,22 +541,22 @@ impl ClientSubsystem {
         self.world.set_storage_mode(storage, mode)
     }
 
-    /// Sets item filters on multiple connection buffers in a segment.
+    /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.
     ///
-    /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs
-    /// are silently skipped. Returns the number of buffers updated,
-    /// or `None` if the segment doesn't exist.
+    /// Returns the number of buffers successfully updated, or `None` if the
+    /// segment or factory doesn't exist.
     ///
     /// # Panics
     ///
-    /// Panics if `ids` and `filters` have different lengths.
-    pub fn set_buffer_filters(
+    /// Panics if `ports` and `filters` have different lengths.
+    pub fn set_factory_buffer_filters(
         &mut self,
-        segment: SegmentId,
-        ids: &[ConnectionBufferId],
+        factory: FactoryRef,
+        ports: &[FactoryBufferPort],
         filters: &[Option<Vec<ItemType>>],
     ) -> Option<usize> {
-        self.world.set_buffer_filters(segment, ids, filters)
+        self.world
+            .set_factory_buffer_filters(factory, ports, filters)
     }
 
     // === Factory Buffer Access ===
@@ -561,26 +566,71 @@ impl ClientSubsystem {
         self.world.factory_buffer_info(factory)
     }
 
+    /// Returns the number of input and output buffer ports for a factory.
+    ///
+    /// Uses the cached buffer ID mapping when available (populated via
+    /// [`observe_factory`](Self::observe_factory) or
+    /// [`set_observed_factories`](Self::set_observed_factories)),
+    /// falling back to a segment lock if not cached.
+    ///
+    /// Returns `(input_count, output_count)`, or `None` if the factory doesn't exist.
+    pub fn factory_buffer_port_count(&self, factory: FactoryRef) -> Option<(usize, usize)> {
+        // Try cache first (no segment lock needed)
+        if let Some(cache) = self.services.buffer_cache(factory.segment)
+            && let Some(cached) = cache.get(factory.local)
+        {
+            return Some((cached.inputs.len(), cached.outputs.len()));
+        }
+        // Cache miss — fall back to segment lock
+        let info = self.world.factory_buffer_info(factory)?;
+        Some((info.inputs.len(), info.outputs.len()))
+    }
+
+    /// Resolves a [`FactoryBufferPort`] to raw buffer info for a single port.
+    ///
+    /// Uses the cached buffer ID mapping when available (populated via
+    /// [`observe_factory`](Self::observe_factory)). Returns `None` if the
+    /// factory doesn't exist or the port index is out of range.
+    pub fn factory_buffer_slot_info(
+        &self,
+        factory: FactoryRef,
+        port: FactoryBufferPort,
+    ) -> Option<BufferSlotInfo> {
+        let info = self.world.factory_buffer_info(factory)?;
+        match port {
+            FactoryBufferPort::Input(idx) => info.inputs.into_iter().nth(idx),
+            FactoryBufferPort::Output(idx) => info.outputs.into_iter().nth(idx),
+        }
+    }
+
     /// Pushes a stack into a factory's connection buffer. Respects the buffer's item filter.
+    ///
+    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index),
+    /// which matches recipe slot ordering.
+    ///
     /// Returns the number of items that could not fit (0 = fully accepted).
     pub fn factory_buffer_push(
         &mut self,
         factory: FactoryRef,
-        buffer: ConnectionBufferId,
+        port: FactoryBufferPort,
         stack: Stack,
     ) -> Option<u16> {
-        self.world.factory_buffer_push(factory, buffer, stack)
+        self.world.factory_buffer_push(factory, port, stack)
     }
 
     /// Pulls items from a factory's connection buffer.
+    ///
+    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index),
+    /// which matches recipe slot ordering.
+    ///
     /// Returns the pulled Stack, or inner None if the buffer is empty.
     pub fn factory_buffer_pull(
         &mut self,
         factory: FactoryRef,
-        buffer: ConnectionBufferId,
+        port: FactoryBufferPort,
         count: u16,
     ) -> Option<Option<Stack>> {
-        self.world.factory_buffer_pull(factory, buffer, count)
+        self.world.factory_buffer_pull(factory, port, count)
     }
 
     // === Power Mutation Methods ===
@@ -757,8 +807,11 @@ impl ClientSubsystem {
     }
 
     /// Removes a factory from the observation set.
+    ///
+    /// Also clears the factory's buffer ID cache entry.
     pub fn unobserve_factory(&mut self, segment: SegmentId, id: FactoryId) {
         self.services.unobserve_factory(segment, id);
+        self.services.invalidate_factory_buffer_cache(segment, id);
     }
 
     /// Returns observed factory IDs for a segment.
@@ -858,12 +911,24 @@ impl ClientSubsystem {
         let segment = segment_arc.lock().unwrap();
         let tick = segment.current_tick();
 
+        // Collect observed IDs first, then sync both caches
+        let observed: Vec<FactoryId> = self
+            .services
+            .factory_cache(segment_id)
+            .map(|c| c.observed().to_vec())
+            .unwrap_or_default();
+
         if let Some(cache) = self.services.factory_cache_mut(segment_id) {
-            let observed: Vec<FactoryId> = cache.observed().to_vec();
-            for id in observed {
+            for &id in &observed {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, &segment, tick);
             }
+        }
+
+        // Populate buffer caches for observed factories
+        for &id in &observed {
+            self.services
+                .populate_buffer_cache(segment_id, id, &segment);
         }
     }
 

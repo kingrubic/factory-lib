@@ -11,7 +11,7 @@ use crate::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
 };
-use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
+use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
@@ -688,7 +688,7 @@ impl World {
 
     /// Returns per-buffer information for a factory's input and output connections.
     ///
-    /// Each slot includes the buffer ID, item filter, current contents, and capacity.
+    /// Each slot includes the item filter, current contents, and capacity.
     /// Convenience method that handles segment locking internally.
     /// Returns `None` if the segment or factory doesn't exist.
     pub fn factory_buffer_info(&self, factory: FactoryRef) -> Option<FactoryBufferInfo> {
@@ -698,11 +698,14 @@ impl World {
             .factory_buffer_info(factory.local)
     }
 
-    /// Sets item filters on multiple buffers in a segment.
+    /// Sets item filters on multiple buffers in a segment by raw [`ConnectionBufferId`].
     ///
     /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs are
     /// silently skipped. Returns the number of buffers successfully updated,
     /// or `None` if the segment doesn't exist.
+    ///
+    /// Prefer [`set_factory_buffer_filters`](Self::set_factory_buffer_filters) for
+    /// setting filters on factory buffers by port index.
     ///
     /// # Panics
     /// Panics if `ids` and `filters` have different lengths.
@@ -718,6 +721,25 @@ impl World {
                 .unwrap()
                 .set_buffer_filters(ids, filters),
         )
+    }
+
+    /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.
+    ///
+    /// Returns the number of buffers successfully updated, or `None` if the
+    /// segment or factory doesn't exist.
+    ///
+    /// # Panics
+    /// Panics if `ports` and `filters` have different lengths.
+    pub fn set_factory_buffer_filters(
+        &self,
+        factory: FactoryRef,
+        ports: &[FactoryBufferPort],
+        filters: &[Option<Vec<ItemType>>],
+    ) -> Option<usize> {
+        self.segment(factory.segment)?
+            .lock()
+            .unwrap()
+            .set_factory_buffer_filters(factory.local, ports, filters)
     }
 
     /// Returns the power network ID for a factory.
@@ -813,39 +835,41 @@ impl World {
 
     /// Pushes a stack into a factory's connection buffer.
     ///
+    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index).
     /// Respects the buffer's item filter. Returns the number of items that could
     /// **not** fit (0 = fully accepted). The caller should treat the leftover as
     /// items returned to the player's hand.
     ///
-    /// Returns `None` if the factory, segment, or buffer doesn't exist, or the
-    /// buffer doesn't belong to the factory.
+    /// Returns `None` if the factory or segment doesn't exist, or the port index
+    /// is out of range.
     pub fn factory_buffer_push(
         &self,
         factory: FactoryRef,
-        buffer: ConnectionBufferId,
+        port: FactoryBufferPort,
         stack: Stack,
     ) -> Option<u16> {
         self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_buffer_push(factory.local, buffer, stack)
+            .factory_buffer_push(factory.local, port, stack)
     }
 
     /// Pulls items from a factory's connection buffer.
     ///
+    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index).
     /// Returns the pulled `Stack`, or inner `None` if the buffer is empty.
-    /// Returns outer `None` if the factory, segment, or buffer doesn't exist,
-    /// or the buffer doesn't belong to the factory.
+    /// Returns outer `None` if the factory or segment doesn't exist, or the port
+    /// index is out of range.
     pub fn factory_buffer_pull(
         &self,
         factory: FactoryRef,
-        buffer: ConnectionBufferId,
+        port: FactoryBufferPort,
         count: u16,
     ) -> Option<Option<Stack>> {
         self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_buffer_pull(factory.local, buffer, count)
+            .factory_buffer_pull(factory.local, port, count)
     }
 
     // =========================================================================

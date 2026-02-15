@@ -542,14 +542,24 @@ pub struct ObservedFactoryState {
     pub power_satisfaction: u64,
 }
 
+/// Identifies a factory buffer by direction and port index.
+///
+/// Port indices match recipe slot ordering: port 0 = first recipe input/output.
+/// Use this instead of [`ConnectionBufferId`] to address factory buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactoryBufferPort {
+    /// Input buffer at the given index (matches recipe input slot ordering).
+    Input(usize),
+    /// Output buffer at the given index (matches recipe output slot ordering).
+    Output(usize),
+}
+
 /// Per-buffer information for a single factory connection buffer.
 ///
 /// Returned as part of [`FactoryBufferInfo`] to describe the state and
 /// configuration of each input/output buffer slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferSlotInfo {
-    /// The connection buffer ID for this slot.
-    pub buffer_id: ConnectionBufferId,
     /// Item types this buffer accepts. `None` means unfiltered.
     pub item_filter: Option<Vec<ItemType>>,
     /// The item type currently stored in this buffer, if any.
@@ -562,12 +572,12 @@ pub struct BufferSlotInfo {
 
 /// Per-buffer view of a factory's input and output connections.
 ///
-/// Provides detailed per-slot information including buffer IDs, filters,
-/// current contents, and capacity. Useful for determining which buffer to
-/// connect a belt to.
+/// Provides detailed per-slot information including filters,
+/// current contents, and capacity for each buffer slot.
 ///
 /// Buffer ordering matches recipe slot ordering: `inputs[0]` corresponds to
-/// recipe input requirement 0, etc.
+/// recipe input requirement 0, etc. Use [`FactoryBufferPort::Input(0)`] or
+/// [`FactoryBufferPort::Output(0)`] to address specific slots.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FactoryBufferInfo {
     /// Per-slot info for each input buffer (ordered by recipe slot index).
@@ -1072,7 +1082,6 @@ impl FactoryArrays {
             .filter_map(|&buf_id| {
                 let buf = buffers.get(buf_id)?.as_input_item()?;
                 Some(BufferSlotInfo {
-                    buffer_id: buf_id,
                     item_filter: buf.item_filter().map(|f| f.to_vec()),
                     current_item_type: buf.current_item_type(),
                     item_count: buf.buffered_item_count(),
@@ -1087,7 +1096,6 @@ impl FactoryArrays {
             .filter_map(|&buf_id| {
                 let buf = buffers.get(buf_id)?.as_output_item()?;
                 Some(BufferSlotInfo {
-                    buffer_id: buf_id,
                     item_filter: buf.item_filter().map(|f| f.to_vec()),
                     current_item_type: buf.current_item_type(),
                     item_count: buf.buffered_item_count(),
@@ -1097,6 +1105,23 @@ impl FactoryArrays {
             .collect();
 
         Some(FactoryBufferInfo { inputs, outputs })
+    }
+
+    /// Resolves a [`FactoryBufferPort`] to the underlying [`ConnectionBufferId`].
+    ///
+    /// Returns `None` if the factory ID is invalid or the port index is out of range.
+    pub fn resolve_buffer_port(
+        &self,
+        id: FactoryId,
+        port: FactoryBufferPort,
+    ) -> Option<ConnectionBufferId> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        match port {
+            FactoryBufferPort::Input(idx) => self.input_buffer_ids(id).get(idx).copied(),
+            FactoryBufferPort::Output(idx) => self.output_buffer_ids(id).get(idx).copied(),
+        }
     }
 
     /// Sets the input buffer IDs for a factory.

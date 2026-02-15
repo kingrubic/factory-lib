@@ -15,6 +15,7 @@ use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, SegmentId, Ticks};
 
 use crate::belt_cache::LocalBeltCache;
+use crate::buffer_cache::SegmentBufferCache;
 use crate::entity_cache::EntityCache;
 use crate::factory_cache::FactoryCacheEntry;
 
@@ -32,6 +33,12 @@ pub struct ClientServices {
     factory_caches: HashMap<SegmentId, EntityCache<FactoryId, FactoryCacheEntry>>,
     /// Per-segment_id belt position caches.
     belt_caches: HashMap<SegmentId, LocalBeltCache>,
+    /// Per-segment cached factory buffer ID mappings.
+    ///
+    /// Caches the [`ConnectionBufferId`] lists for observed factories, enabling
+    /// efficient buffer access without looking up the mapping from `FactoryArrays`
+    /// each time. Invalidated on segment mutation.
+    buffer_caches: HashMap<SegmentId, SegmentBufferCache>,
 }
 
 impl ClientServices {
@@ -117,6 +124,49 @@ impl ClientServices {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, segment, tick);
             }
+        }
+    }
+
+    // === Buffer Cache Operations ===
+
+    /// Returns the buffer cache for a segment, or `None` if no cache exists.
+    pub(crate) fn buffer_cache(&self, segment_id: SegmentId) -> Option<&SegmentBufferCache> {
+        self.buffer_caches.get(&segment_id)
+    }
+
+    /// Populates the buffer cache for a factory from segment data.
+    ///
+    /// Call this when observing a factory to cache its buffer ID mappings
+    /// for efficient subsequent access.
+    pub(crate) fn populate_buffer_cache(
+        &mut self,
+        segment_id: SegmentId,
+        factory_id: FactoryId,
+        segment: &Segment,
+    ) {
+        self.buffer_caches
+            .entry(segment_id)
+            .or_default()
+            .populate(factory_id, segment);
+    }
+
+    /// Invalidates buffer cache entries for all factories in a segment.
+    ///
+    /// Call this after a segment mutation to ensure stale mappings are cleared.
+    pub(crate) fn invalidate_buffer_cache(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.buffer_caches.get_mut(&segment_id) {
+            cache.invalidate_all();
+        }
+    }
+
+    /// Invalidates a single factory's buffer cache entry.
+    pub(crate) fn invalidate_factory_buffer_cache(
+        &mut self,
+        segment_id: SegmentId,
+        factory_id: FactoryId,
+    ) {
+        if let Some(cache) = self.buffer_caches.get_mut(&segment_id) {
+            cache.invalidate(factory_id);
         }
     }
 
@@ -231,6 +281,7 @@ impl ClientServices {
     pub fn remove_segment(&mut self, segment_id: SegmentId) {
         self.factory_caches.remove(&segment_id);
         self.belt_caches.remove(&segment_id);
+        self.buffer_caches.remove(&segment_id);
     }
 
     /// Returns the number of segments with factory caches.

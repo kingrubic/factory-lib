@@ -2,9 +2,9 @@ pub mod factory;
 
 pub use factory::{
     BufferParams, BufferResizeResult, BufferSlotInfo, DisplacedStack, FactoryArrays,
-    FactoryBatchClassification, FactoryBufferInfo, FactoryClassificationResult, FactoryConfig,
-    FactoryState, FactoryStatus, FastForwardResult, MidCycleBatchResult, ObservedFactoryState,
-    Recipe, RecipeChangeError, SetRecipeResult,
+    FactoryBatchClassification, FactoryBufferInfo, FactoryBufferPort, FactoryClassificationResult,
+    FactoryConfig, FactoryState, FactoryStatus, FastForwardResult, MidCycleBatchResult,
+    ObservedFactoryState, Recipe, RecipeChangeError, SetRecipeResult,
 };
 
 // Re-export TICK_NEVER from factory-types for backwards compatibility
