@@ -4,6 +4,7 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
+use super::super::common::run_segment_checked;
 use factory_core::logistics::Stack;
 use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
@@ -357,9 +358,7 @@ fn items_flow_through_router_to_multiple_storages() {
     assert_eq!(info.num_rr_outputs, 2);
 
     // Run simulation
-    for _ in 0..1000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 1000);
 
     let count1 = segment.storages()[1].total_item_count();
     let count2 = segment.storages()[2].total_item_count();
@@ -663,9 +662,7 @@ fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
 
     // Wake the router and run until all items have been routed and it sleeps
     segment.router_arrays_mut().wake(router_id, 1);
-    for _ in 0..2000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 2000);
 
     // Verify router has gone to sleep
     let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
@@ -736,9 +733,7 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
     );
 
     // Run simulation and verify items flow through the router to new destinations
-    for _ in 0..2000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 2000);
 
     // The new destination storages should have received items
     // Storage indices: 0=original source, 1=original dest, 2=new source, 3=new dest
@@ -844,9 +839,7 @@ fn mutation_created_router_processes_items_without_manual_wake() {
 
     // Do NOT manually wake the router — the mutation should have handled it
     // Run simulation
-    for _ in 0..2000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 2000);
 
     // Items should have flowed through: source → belt → router → belt → dest
     let dest_count = segment.storages()[1].total_item_count();

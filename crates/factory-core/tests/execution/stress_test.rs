@@ -5,6 +5,7 @@
 //! heavy contention on connection buffers and exercises belt scheduling under
 //! extreme convergence ratios (50:1). Factories run without power requirements.
 
+use super::super::common::run_checked;
 use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
@@ -31,9 +32,7 @@ fn dense_connection_50_inputs() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
-    for _ in 0..SIMULATION_TICKS {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, SIMULATION_TICKS);
 
     // Check that we didn't crash and produced something
     let storage_items = world
@@ -64,9 +63,7 @@ fn dense_connection_various_belt_speeds() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run for many ticks
-    for _ in 0..SIMULATION_TICKS {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, SIMULATION_TICKS);
 
     // Check that we didn't crash and produced something
     let storage_items = world

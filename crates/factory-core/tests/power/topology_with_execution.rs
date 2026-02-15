@@ -6,6 +6,7 @@
 //! online consumption transfer, factory wake/stall behavior, and multi-segment
 //! scenarios.
 
+use super::super::common::{BeltOrderChecker, run_checked, run_checked_multi};
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -46,9 +47,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until both factories are producing (5-tick cycle + belt transit ≈ 8 ticks)
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -69,7 +68,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     assert_ne!(net_a, net_b);
 
     // Run one tick so satisfaction recalculates
-    world.run();
+    run_checked(&mut world, segment_id, 1);
 
     let sat_a = world.power_satisfaction(net_a);
     let sat_b = world.power_satisfaction(net_b);
@@ -80,9 +79,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     assert_eq!(sat_b, 0, "Node B side should have 0% (no generator)");
 
     // Run more ticks — factory A should keep producing, factory B should stall
-    for _ in 0..50 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 50);
 
     let items_a_after = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -128,9 +125,7 @@ fn split_transfers_online_consumption_correctly() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until both factories are online (mid-cycle)
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 10);
 
     // Verify both factories are online
     {
@@ -165,7 +160,7 @@ fn split_transfers_online_consumption_correctly() {
     );
 
     // Run one tick for satisfaction recalc
-    world.run();
+    run_checked(&mut world, segment_id, 1);
 
     // Network A: 300W gen, 100W consumption → 100%
     let net_a = world.network_for_node(node_a).unwrap();
@@ -207,9 +202,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until factory starts its cycle
-    for _ in 0..5 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 5);
 
     // Verify factory is mid-cycle
     {
@@ -225,9 +218,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
     world.disconnect_power_nodes(node_a, node_b).unwrap();
 
     // Run 200 more ticks — factory should never complete
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     let items = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -262,9 +253,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until factory is producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -280,9 +269,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     assert_eq!(sat, POWER_SCALE, "Satisfaction should remain 100%");
 
     // Run more ticks — factory should keep producing at the same rate
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_after = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -329,8 +316,10 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run 10 ticks — factory starts at 50% satisfaction
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..10 {
         world.run();
+        checker.verify_world(&world);
     }
 
     let sat_before = world.power_satisfaction(net_a);
@@ -342,6 +331,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
 
     // Run one tick for satisfaction recalc
     world.run();
+    checker.verify_world(&world);
 
     let merged_net = world.network_for_node(node_a).unwrap();
     let sat_after = world.power_satisfaction(merged_net);
@@ -351,6 +341,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     let mut ticks_run = 11;
     for _ in 0..150 {
         world.run();
+        checker.verify_world(&world);
         ticks_run += 1;
 
         let items = world
@@ -404,9 +395,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run — factory A produces, factory B is stalled
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -422,9 +411,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     // Run more ticks
-    for _ in 0..50 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 50);
 
     let merged_net = world.network_for_node(node_a).unwrap();
     let sat = world.power_satisfaction(merged_net);
@@ -481,9 +468,7 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until both are producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -499,16 +484,14 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     // Run one tick
-    world.run();
+    run_checked(&mut world, segment_id, 1);
 
     let merged_net = world.network_for_node(node_a).unwrap();
     let sat = world.power_satisfaction(merged_net);
     assert_eq!(sat, POWER_SCALE, "Merged network should remain at 100%");
 
     // Run more ticks — both should keep producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_a_after = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -553,9 +536,7 @@ fn remove_node_detaches_mid_cycle_factory() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until factory is producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -568,9 +549,7 @@ fn remove_node_detaches_mid_cycle_factory() {
     // Run more ticks — the factory has stale network config pointing to the
     // old network, which still exists as a PowerNetwork object with cached
     // satisfaction. The world doesn't panic.
-    for _ in 0..50 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 50);
 
     let items_after = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -620,9 +599,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until both are producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -640,9 +617,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     assert!(result.disconnection.did_split());
 
     // Run more ticks
-    for _ in 0..50 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 50);
 
     let net_a_after = world.network_for_node(node_a).unwrap();
     let net_c_after = world.network_for_node(node_c).unwrap();
@@ -706,9 +681,7 @@ fn remove_node_with_generator_factory_retains_stale_satisfaction() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until factory is producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let items_before = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
@@ -723,9 +696,7 @@ fn remove_node_with_generator_factory_retains_stale_satisfaction() {
     assert_ne!(net_b, network, "Node B should be on a new network");
 
     // Run more ticks
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     // The new network for node_b has no generators → 0% satisfaction
     let sat_b = world.power_satisfaction(net_b);
@@ -777,9 +748,7 @@ fn split_affects_factories_across_segments() {
     let seg2_id = world.add_segment(segment2).unwrap();
 
     // Run until both are producing
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[seg1_id, seg2_id], 30);
 
     let items_s1_before = world
         .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0, 0)))
@@ -794,9 +763,7 @@ fn split_affects_factories_across_segments() {
     world.disconnect_power_nodes(node_a, node_b).unwrap();
 
     // Run more ticks
-    for _ in 0..50 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[seg1_id, seg2_id], 50);
 
     let items_s1_after = world
         .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0, 0)))

@@ -6,6 +6,7 @@
 //! - Splitter priority handling with blocked outputs
 //! - Router input priority with starvation fallback
 
+use super::super::common::run_segment_checked;
 use factory_core::logistics::Storage;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
@@ -48,9 +49,7 @@ fn test_factory_to_factory_belt_backup() {
     // Run for enough ticks to fill the belt and input buffer
     // With fast producer (5 tick cycle) and slow consumer (10 tick cycle),
     // the producer will eventually get blocked
-    for _ in 0..200 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 200);
 
     // Verify that the belt has items (backed up)
     let belt = &segment.belts()[0];
@@ -64,9 +63,7 @@ fn test_factory_to_factory_belt_backup() {
 
     // Run more ticks - the system should be in steady state now
     let tick_before = segment.current_tick();
-    for _ in 0..100 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 100);
     let tick_after = segment.current_tick();
 
     // Verify the system continues to run (not deadlocked)
@@ -105,9 +102,7 @@ fn test_merger_output_backup_propagates_upstream() {
         .build();
 
     // Run until output storage fills
-    for _ in 0..100 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 100);
 
     let output_count =
         count_items(&segment.storages()[2], ITEM_A) + count_items(&segment.storages()[2], ITEM_B);
@@ -135,9 +130,7 @@ fn test_merger_output_backup_propagates_upstream() {
     // (In buffer model, check connection buffers or belt state)
     // System should be backed up but not deadlocked
     let tick_before = segment.current_tick();
-    for _ in 0..10 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 10);
     assert!(
         segment.current_tick() > tick_before,
         "Segment should continue running"
@@ -188,9 +181,7 @@ fn test_splitter_priority_with_blocked_outputs() {
         .build();
 
     // Run to process items
-    for _ in 0..500 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 500);
 
     let priority_count = count_items(&segment.storages()[1], ITEM_A);
     let rr1_count = count_items(&segment.storages()[2], ITEM_A);
@@ -258,9 +249,7 @@ fn test_router_input_priority_with_starvation() {
         .build();
 
     // Run until priority input is exhausted and RR inputs are processed
-    for _ in 0..800 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 800);
 
     let output_a = count_items(&segment.storages()[3], ITEM_A);
     let output_b = count_items(&segment.storages()[3], ITEM_B);
@@ -310,9 +299,7 @@ fn test_full_belt_blocks_factory_output() {
         .build();
 
     // Run until belt fills up
-    for _ in 0..200 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 200);
 
     let belt_items_before = segment.belts()[0].item_count();
 
@@ -320,9 +307,7 @@ fn test_full_belt_blocks_factory_output() {
     assert!(belt_items_before > 0, "Belt should have accumulated items");
 
     // Run more ticks
-    for _ in 0..100 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 100);
 
     let belt_items_after = segment.belts()[0].item_count();
 

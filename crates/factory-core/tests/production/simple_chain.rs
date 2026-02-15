@@ -9,6 +9,7 @@
 
 use super::super::common::{
     ITEM_A, ITEM_B, ITEM_C, add_power_network, build_dual_source_dual_processor_segment,
+    run_checked,
 };
 use factory_core::power::POWER_SCALE;
 use factory_core::world::World;
@@ -37,9 +38,7 @@ fn production_chain_produces_items() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run for 100 ticks
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     // Verify power satisfaction
     assert_eq!(

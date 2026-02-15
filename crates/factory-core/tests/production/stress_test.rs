@@ -28,6 +28,7 @@
 //! - Power network management across segments
 //! - Complex item flow graphs
 
+use super::super::common::{run_checked, run_checked_multi};
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
@@ -545,9 +546,7 @@ fn stress_test_dense_world() {
     // Segment 3 has mergers (need both seg 1 and 2 inputs), reduction layer (needs 10 inputs),
     // and final factory (needs 5 inputs) - significant waiting time for multi-input factories.
     let num_ticks = 5000;
-    for _ in 0..num_ticks {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[seg_1_id, seg_2_id, seg_3_id], num_ticks);
 
     // Verify results
 
@@ -742,9 +741,7 @@ fn stress_test_large_factory_count() {
     // Run simulation for enough ticks to produce output
     // Pipeline latency: 11 stages × 10 ticks + belt transit ≈ 200 ticks minimum
     let num_ticks = 500;
-    for _ in 0..num_ticks {
-        world.run();
-    }
+    run_checked(&mut world, seg_id, num_ticks);
 
     // Verify items were produced
     let seg = world.segment(seg_id).unwrap();

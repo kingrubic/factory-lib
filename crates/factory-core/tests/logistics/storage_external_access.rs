@@ -3,7 +3,7 @@
 //! These test the ability to edit and query storage contents through the
 //! World API, verifying wake propagation for downstream/upstream belts.
 
-use super::super::common::{ITEM_A, ITEM_B, ITEM_C, add_power_network};
+use super::super::common::{ITEM_A, ITEM_B, ITEM_C, add_power_network, run_checked};
 use factory_core::logistics::{Stack, StorageMode};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -382,9 +382,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
 
     // Let the system settle (belt + factory should be sleeping)
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 10);
 
     assert_eq!(world.storage_item_count(storage_ref).unwrap(), 0);
 
@@ -395,9 +393,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
     assert!(overflow.is_empty());
 
     // Run ticks — downstream belt should wake and deliver items
-    for _ in 0..50 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 50);
 
     let remaining = world.storage_item_count(storage_ref).unwrap();
     assert!(
@@ -422,9 +418,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
 
     // Run until storage is full
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     let count_before = world.storage_item_count(storage_ref).unwrap();
     assert!(count_before > 0, "storage should have items");
@@ -434,9 +428,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
     assert_eq!(world.storage_item_count(storage_ref).unwrap(), 0);
 
     // Run more ticks — upstream belt should wake and deliver more items
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     let count_after = world.storage_item_count(storage_ref).unwrap();
     assert!(
@@ -461,9 +453,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
 
     // Run until source has produced items (they merge into slot 0)
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     let count_b = world
         .storage_item_count_by_type(storage_ref, ITEM_B)
@@ -504,9 +494,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     let count_after_merge = world.storage_item_count(storage_ref).unwrap();
 
     // Run more ticks — upstream belt should wake and deliver ITEM_B items
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     let count_after = world.storage_item_count(storage_ref).unwrap();
     assert!(

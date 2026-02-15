@@ -9,6 +9,7 @@
 //! - Power network query methods
 //! - Drone logistics
 
+use super::super::common::{run_checked, run_checked_multi};
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
@@ -438,9 +439,7 @@ fn cross_segment_item_transfer() {
     );
 
     // Run more ticks to transfer remaining items
-    for _ in 0..4 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 4);
 
     // After 5 ticks total: factory produces 5 items per tick = 25 items produced
     // Each tick transfers 1 item = 5 items transferred
@@ -924,9 +923,7 @@ fn drone_logistics_end_to_end() {
     // - Capacity broadcast (every 10 ticks)
     // - Trip scheduling (demander pulls from supplier via network)
     // - Flight there and back
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment, 30);
 
     // Demander should have received items
     let demander_items = world
@@ -1044,9 +1041,7 @@ fn segment_local_capacity_broadcasting() {
 
     // Run world for enough ticks to trigger capacity broadcast
     // (broadcast happens every CAPACITY_BROADCAST_INTERVAL ticks)
-    for _ in 0..15 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 15);
 
     // Now segment 1's cache should have the supplier's capacity
     let segment_1_lock = world.segment(segment_1_id).unwrap();

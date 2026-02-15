@@ -6,8 +6,10 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
+mod belt_checker;
 mod segments;
 
+pub use belt_checker::*;
 pub use segments::*;
 
 use factory_core::world::{Segment, World};

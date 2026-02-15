@@ -4,6 +4,7 @@
 //! their wake times to complete earlier rather than waiting for their
 //! originally scheduled wake time.
 
+use super::super::common::BeltOrderChecker;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -45,8 +46,10 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run a few ticks to let factory start its cycle at 50% satisfaction
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..10 {
         world.run();
+        checker.verify_world(&world);
     }
 
     // Verify we're at 50% satisfaction
@@ -65,6 +68,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 
     // Run one tick to trigger the satisfaction increase detection
     world.run();
+    checker.verify_world(&world);
 
     let new_satisfaction = world.power_satisfaction(network_id);
     assert_eq!(
@@ -80,6 +84,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let mut ticks_run = 11; // Already ran 11 ticks (10 + 1)
     for _ in 0..150 {
         world.run();
+        checker.verify_world(&world);
         ticks_run += 1;
 
         let items = world
@@ -134,8 +139,10 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run until factory starts
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..5 {
         world.run();
+        checker.verify_world(&world);
     }
 
     // Verify 25% satisfaction
@@ -146,11 +153,13 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .add_passive_generator(network_id, 25)
         .expect("network should exist");
     world.run();
+    checker.verify_world(&world);
     assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 2);
 
     // Run a bit more
     for _ in 0..10 {
         world.run();
+        checker.verify_world(&world);
     }
 
     // Jump to 100%
@@ -158,12 +167,14 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .add_passive_generator(network_id, 50)
         .expect("network should exist");
     world.run();
+    checker.verify_world(&world);
     assert_eq!(world.power_satisfaction(network_id), POWER_SCALE);
 
     // Count ticks until first production
     let mut total_ticks = 17; // Already ran 17 ticks
     for _ in 0..200 {
         world.run();
+        checker.verify_world(&world);
         total_ticks += 1;
 
         let items = world

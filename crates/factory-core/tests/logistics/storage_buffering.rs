@@ -4,7 +4,7 @@
 //! This was a bug where belts connected to storage outputs were not woken
 //! when items arrived in storage.
 
-use super::super::common::{ITEM_A, add_power_network, with_segment};
+use super::super::common::{ITEM_A, add_power_network, run_checked, with_segment};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 
@@ -33,9 +33,7 @@ fn storage_to_factory_flow() {
     // 1. Travel to storage via belt
     // 2. Be pulled from storage by the next belt
     // 3. Travel to sink factory
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     // Verify items have flowed through the system
     // The sink factory should have consumed items (observable via storage count)
@@ -88,9 +86,7 @@ fn storage_buffers_between_factories() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run simulation
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     let storage_count = with_segment(&world, segment_id, |seg| {
         seg.storages()[0].total_item_count()

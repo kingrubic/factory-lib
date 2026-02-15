@@ -4,6 +4,7 @@
 //! that allow players to manually feed items into factory input buffers
 //! and take completed items from output buffers.
 
+use super::super::common::run_checked;
 use factory_core::logistics::Stack;
 use factory_core::logistics::buffer::ConnectionBufferId;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -169,7 +170,7 @@ fn pull_more_than_available() {
 
 #[test]
 fn push_wakes_factory_to_start_cycle() {
-    let (mut world, _, factory_ref) = setup_processor();
+    let (mut world, segment_id, factory_ref) = setup_processor();
     let info = world.factory_buffer_info(factory_ref).unwrap();
     let input_buf = info.inputs[0].buffer_id;
 
@@ -179,9 +180,7 @@ fn push_wakes_factory_to_start_cycle() {
         .unwrap();
 
     // Run enough ticks for the factory to complete a cycle
-    for _ in 0..(CYCLE_TICKS + 2) {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, CYCLE_TICKS + 2);
 
     // Output buffer should have produced items
     let info = world.factory_buffer_info(factory_ref).unwrap();
@@ -193,7 +192,7 @@ fn push_wakes_factory_to_start_cycle() {
 
 #[test]
 fn pull_from_output_wakes_factory_to_resume() {
-    let (mut world, _, factory_ref) = setup_processor();
+    let (mut world, segment_id, factory_ref) = setup_processor();
     let info = world.factory_buffer_info(factory_ref).unwrap();
     let input_buf = info.inputs[0].buffer_id;
     let output_buf = info.outputs[0].buffer_id;
@@ -209,9 +208,11 @@ fn pull_from_output_wakes_factory_to_resume() {
         .unwrap();
 
     // Run enough ticks to fill the output buffer completely
-    for _ in 0..((CYCLE_TICKS + 1) * output_capacity as u64) {
-        world.run();
-    }
+    run_checked(
+        &mut world,
+        segment_id,
+        (CYCLE_TICKS + 1) * output_capacity as u64,
+    );
 
     // Output should be full (or near full)
     let info = world.factory_buffer_info(factory_ref).unwrap();
@@ -229,9 +230,7 @@ fn pull_from_output_wakes_factory_to_resume() {
         .unwrap();
 
     // Run more ticks — factory should resume producing
-    for _ in 0..(CYCLE_TICKS + 2) {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, CYCLE_TICKS + 2);
 
     let info = world.factory_buffer_info(factory_ref).unwrap();
     assert!(

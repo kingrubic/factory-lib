@@ -3,6 +3,7 @@
 //! These tests verify that fuel generators can bootstrap a power network
 //! from zero satisfaction when fuel arrives.
 
+use super::super::common::BeltOrderChecker;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -79,8 +80,10 @@ fn fuel_generator_enables_powered_factories() {
     }
 
     // Run simulation and track satisfaction progression
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for tick in 0..100 {
         world.run();
+        checker.verify_world(&world);
         let satisfaction = world.power_satisfaction(network_id);
 
         if tick < 5 && satisfaction == 0 {
@@ -160,8 +163,10 @@ fn no_power_without_fuel() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run simulation
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..50 {
         world.run();
+        checker.verify_world(&world);
 
         // Satisfaction should always be 0 (no fuel = no power)
         let satisfaction = world.power_satisfaction(network_id);
@@ -213,8 +218,10 @@ fn consumer_on_empty_network_remains_idle() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run simulation
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..50 {
         world.run();
+        checker.verify_world(&world);
 
         // Satisfaction should always be 0 (no generators at all)
         let satisfaction = world.power_satisfaction(network_id);

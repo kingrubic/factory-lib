@@ -3,7 +3,7 @@
 //! These tests verify the key behavioral guarantees of the streaming pipeline
 //! introduced to replace the classify-then-execute pattern in `execute_factory_batch`.
 
-use super::super::common::{ITEM_A, ITEM_B, setup_powered_world};
+use super::super::common::{ITEM_A, ITEM_B, run_checked, setup_powered_world};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_types::{StorageId, StorageRef};
 
@@ -49,9 +49,7 @@ fn factory_does_not_consume_when_output_blocked() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run for enough ticks for the source to produce many items
-    for _ in 0..300 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 300);
 
     // Count all items in the system
     let storage_count = world
@@ -114,9 +112,7 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
 
     let segment_id = world.add_segment(segment).unwrap();
 
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     // Source: 20-tick cycle, 200 ticks → ~9-10 completions.
     // Each ITEM_A is processed in 5 ticks and emitted as ITEM_B.

@@ -6,6 +6,10 @@
 //! - FactorySpec builder methods
 //! - Error paths (InvalidEdgeEndpoint, StorageNotFound, etc.)
 
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{BeltOrderChecker, run_checked, run_segment_checked};
 use factory_core::logistics::Stack;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::Segment;
@@ -1067,9 +1071,7 @@ fn dangling_belt_ticks_without_panic() {
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
 
     // Tick multiple times — should not panic
-    for _ in 0..20 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 20);
 
     // Item should still be on the belt (stalled at front, no output)
     assert_eq!(segment.belts()[belt_id.idx()].item_count(), 1);
@@ -1113,9 +1115,7 @@ fn dangling_belt_from_factory_receives_items() {
         .unwrap();
 
     // Run enough ticks for factory to produce and items to flow onto belt
-    for _ in 0..20 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 20);
 
     // Items should be on the belt, stalled at front (no output endpoint)
     let seg_lock = world.segment(segment_id).unwrap();
@@ -1176,9 +1176,7 @@ fn dangling_belt_to_factory_delivers_items() {
     }
 
     // Run enough ticks for items to travel and be consumed
-    for _ in 0..20 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 20);
 
     // Items should have left the belt (delivered to factory input buffer)
     let seg_lock = world.segment(segment_id).unwrap();
@@ -1223,9 +1221,7 @@ fn extend_belt_then_tick() {
 
     // Wake belt and tick — should not panic, item should remain (stalled at front)
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
-    for _ in 0..10 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 10);
 
     // Item should still be on the belt (no output to drain to)
     assert_eq!(segment.belts()[belt_id.idx()].item_count(), 1);
@@ -1262,9 +1258,7 @@ fn shrink_belt_then_tick() {
 
     // Wake the belt and tick — should not panic regardless of item state
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
-    for _ in 0..10 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 10);
 }
 
 // =============================================================================
@@ -1341,9 +1335,7 @@ fn shrink_displaces_multiple_items() {
     // Remaining items should be valid (no panic on tick)
     let tick = segment.current_tick();
     segment.belt_sleep_arrays_mut().wake(belt_id, tick);
-    for _ in 0..5 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 5);
 }
 
 /// Shrinking from the front displaces items that are at the front of the belt.
@@ -1367,9 +1359,7 @@ fn shrink_from_front_displaces_items() {
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
 
     // Run belt until item reaches the front (stalls there since no output)
-    for _ in 0..10 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 10);
 
     let items_before = segment.belts()[belt_id.idx()].item_count();
     assert_eq!(
@@ -1408,9 +1398,7 @@ fn shrink_from_front_displaces_items() {
     // Belt ticks cleanly after shrink
     let tick = segment.current_tick();
     segment.belt_sleep_arrays_mut().wake(belt_id, tick);
-    for _ in 0..5 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 5);
 }
 
 // =============================================================================
@@ -1443,8 +1431,10 @@ fn remove_factory_cascade_then_continue_execution() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
 
     // Run to establish steady state
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..50 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_before = world.storage_item_count(storage_ref).unwrap();
     assert!(items_before > 0, "both factories should be producing");
@@ -1458,8 +1448,10 @@ fn remove_factory_cascade_then_continue_execution() {
         .unwrap();
 
     // Continue running — should not panic, factory 1 keeps producing
+    checker.reset_from_world(&world);
     for _ in 0..200 {
         world.run();
+        checker.verify_world(&world);
     }
 
     let items_after = world.storage_item_count(storage_ref).unwrap();
@@ -1496,8 +1488,10 @@ fn remove_storage_cascade_then_continue_execution() {
     let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
 
     // Run to establish flow
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..50 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_b_before = world.storage_item_count(storage_b).unwrap();
     assert!(items_b_before > 0, "storage B should have items");
@@ -1511,8 +1505,10 @@ fn remove_storage_cascade_then_continue_execution() {
         .unwrap();
 
     // Continue running — should not panic
+    checker.reset_from_world(&world);
     for _ in 0..200 {
         world.run();
+        checker.verify_world(&world);
     }
 
     let items_b_after = world.storage_item_count(storage_b).unwrap();
@@ -1552,8 +1548,10 @@ fn remove_router_cascade_then_continue_execution() {
     let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
 
     // Run to establish flow
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_a = world.storage_item_count(storage_a).unwrap();
     let items_b = world.storage_item_count(storage_b).unwrap();
@@ -1571,8 +1569,10 @@ fn remove_router_cascade_then_continue_execution() {
         .unwrap();
 
     // Continue running — no panic
+    checker.reset_from_world(&world);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
 
     // Storages should not gain new items (all routes gone)
@@ -1636,8 +1636,10 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     let storage_ref = StorageRef::new(segment_id, storage_id);
 
     // Run 100 ticks (steady state with one source)
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_at_100 = world.storage_item_count(storage_ref).unwrap();
     assert!(items_at_100 > 0, "first source should produce");
@@ -1666,8 +1668,10 @@ fn add_factory_to_running_segment_integrates_into_execution() {
         .unwrap();
 
     // Run 100 more ticks
+    checker.reset_from_world(&world);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_at_200 = world.storage_item_count(storage_ref).unwrap();
     let growth_after_mutation = items_at_200 - items_at_100;
@@ -1736,8 +1740,10 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     let storage_b = StorageRef::new(segment_id, storage_b_id);
 
     // Run 50 ticks — items flow to storage A
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..50 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_a_before = world.storage_item_count(storage_a).unwrap();
     assert!(items_a_before > 0, "items should flow to storage A");
@@ -1767,8 +1773,10 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
         .unwrap();
 
     // Run 200 ticks — items should now flow to storage B
+    checker.reset_from_world(&world);
     for _ in 0..200 {
         world.run();
+        checker.verify_world(&world);
     }
 
     let items_a_after = world.storage_item_count(storage_a).unwrap();
@@ -1816,8 +1824,10 @@ fn remove_one_router_output_branch_other_continues() {
     let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
 
     // Run to establish flow
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_a = world.storage_item_count(storage_a).unwrap();
     let items_b = world.storage_item_count(storage_b).unwrap();
@@ -1835,8 +1845,10 @@ fn remove_one_router_output_branch_other_continues() {
         .unwrap();
 
     // Run 200 more ticks
+    checker.reset_from_world(&world);
     for _ in 0..200 {
         world.run();
+        checker.verify_world(&world);
     }
 
     let items_a_after = world.storage_item_count(storage_a).unwrap();
@@ -1905,8 +1917,10 @@ fn lifecycle_add_run_remove_run() {
     let storage_ref = StorageRef::new(segment_id, storage_id);
 
     // Run 100 ticks
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_phase1 = world.storage_item_count(storage_ref).unwrap();
     assert!(items_phase1 > 0, "source should produce items");
@@ -1920,8 +1934,10 @@ fn lifecycle_add_run_remove_run() {
         .unwrap();
 
     // Run 100 more ticks — no panic, no new items
+    checker.reset_from_world(&world);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_phase2 = world.storage_item_count(storage_ref).unwrap();
     assert_eq!(
@@ -1953,8 +1969,10 @@ fn lifecycle_add_run_remove_run() {
         .unwrap();
 
     // Run 100 more ticks
+    checker.reset_from_world(&world);
     for _ in 0..100 {
         world.run();
+        checker.verify_world(&world);
     }
     let items_phase3 = world.storage_item_count(storage_ref).unwrap();
     assert!(

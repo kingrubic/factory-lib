@@ -7,7 +7,8 @@
 //! to test parallel power distribution.
 
 use super::super::common::{
-    ITEM_A, ITEM_B, ITEM_C, add_power_network, build_dual_source_dual_processor_segment,
+    BeltOrderChecker, ITEM_A, ITEM_B, ITEM_C, add_power_network,
+    build_dual_source_dual_processor_segment, run_checked_multi,
 };
 use factory_core::power::POWER_SCALE;
 use factory_core::world::World;
@@ -51,8 +52,10 @@ fn parallel_segments_produce_identical_results_per_tick() {
     );
 
     // Run 100 ticks, verifying per-tick equivalence
+    let mut checker = BeltOrderChecker::from_world(&world, &[seg_0_id, seg_1_id]);
     for tick in 0..100 {
         world.run();
+        checker.verify_world(&world);
 
         // Get storage item counts for both segments
         let storage_0 = world
@@ -101,9 +104,7 @@ fn parallel_execution_matches_sequential() {
         .add_segment(build_production_segment(power_node_seq))
         .unwrap();
 
-    for _ in 0..100 {
-        world_seq.run();
-    }
+    run_checked_multi(&mut world_seq, &[seg_0_id_seq, seg_1_id_seq], 100);
 
     let seq_storage_0 = world_seq
         .storage_item_count(StorageRef::new(seg_0_id_seq, StorageId::new(0, 0)))
@@ -122,9 +123,7 @@ fn parallel_execution_matches_sequential() {
         .add_segment(build_production_segment(power_node_par))
         .unwrap();
 
-    for _ in 0..100 {
-        world_par.run();
-    }
+    run_checked_multi(&mut world_par, &[seg_0_id_par, seg_1_id_par], 100);
 
     let par_storage_0 = world_par
         .storage_item_count(StorageRef::new(seg_0_id_par, StorageId::new(0, 0)))

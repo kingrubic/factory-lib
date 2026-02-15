@@ -21,6 +21,7 @@
 //! - Records endpoint mappings for proper GraphEdge construction
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
+use super::super::common::run_segment_checked;
 use factory_core::logistics::{Belt, Stack, Storage};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
@@ -68,9 +69,7 @@ fn test_1_to_n_split() {
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
 
     // Run simulation
-    for _ in 0..1000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 1000);
 
     let s0 = count_items(&segment.storages()[1], ITEM_A);
     let s1 = count_items(&segment.storages()[2], ITEM_A);
@@ -96,9 +95,7 @@ fn test_n_to_1_merge() {
         .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
         .build();
 
-    for _ in 0..1000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 1000);
 
     let a = count_items(&segment.storages()[3], ITEM_A);
     let b = count_items(&segment.storages()[3], ITEM_B);
@@ -132,9 +129,7 @@ fn test_m_to_n_round_robin() {
         )
         .build();
 
-    for _ in 0..1000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 1000);
 
     let o0 =
         count_items(&segment.storages()[2], ITEM_A) + count_items(&segment.storages()[2], ITEM_B);
@@ -227,9 +222,7 @@ fn test_manifold_split() {
         ))
         .build();
 
-    for _ in 0..2000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 2000);
 
     let s1 = count_items(&segment.storages()[1], ITEM_A);
     let s2 = count_items(&segment.storages()[2], ITEM_A);
@@ -311,9 +304,7 @@ fn test_manifold_merge() {
         ))
         .build();
 
-    for _ in 0..2000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 2000);
 
     let a = count_items(&segment.storages()[4], ITEM_A);
     let b = count_items(&segment.storages()[4], ITEM_B);
@@ -566,9 +557,7 @@ fn test_merge_rr_all_items_flow() {
         .build();
 
     // Run enough ticks for all items to flow through
-    for _ in 0..1000 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 1000);
 
     // Verify all items arrived in output storage
     let a = count_items(&segment.storages()[3], ITEM_A);
@@ -647,9 +636,7 @@ fn test_merge_then_split_preserves_segregation() {
         .build();
 
     // Run until all items transferred
-    for _ in 0..500 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 500);
 
     // Debug output
     println!("Source storages after transfer:");

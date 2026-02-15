@@ -4,7 +4,9 @@
 //! is blocked (buffer full, filter rejection, etc.) and wake via events rather
 //! than busy-waiting every tick.
 
-use super::super::common::{ITEM_A, ITEM_B, with_segment};
+use super::super::common::{
+    BeltOrderChecker, ITEM_A, ITEM_B, run_checked, run_segment_checked, with_segment,
+};
 use factory_core::logistics::Stack;
 use factory_core::production::Recipe;
 use factory_core::utils::WakeableArrays;
@@ -82,9 +84,7 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         .unwrap();
 
     // Run enough ticks for the middle storage to fill up and belt 0 to block
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     // Middle storage should have items; belt 0 may be sleeping
     let (middle_count, dest_count) = with_segment(&world, segment_id, |seg| {
@@ -101,9 +101,7 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
     );
 
     // Run many more ticks — all items should eventually reach dest storage
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     let (source_count, middle_count, dest_count) = with_segment(&world, segment_id, |seg| {
         (
@@ -145,9 +143,7 @@ fn belt_sleeps_on_filter_rejection() {
     segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Run until source produces items and they pile up on the belt
-    for _ in 0..50 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 50);
 
     let belt_items = segment.belts()[0].item_count();
     assert!(
@@ -243,9 +239,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
 
     // Run enough ticks for items to flow: source → belt 0 → middle → belt 1 → dest
     // Belt 0 traversal: ~4 ticks. Belt 1 traversal: ~4 ticks. Total: ~8+ ticks.
-    for _ in 0..30 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 30);
 
     let (source_count, dest_count) = with_segment(&world, segment_id, |seg| {
         (
@@ -263,9 +257,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
     );
 
     // Run more ticks — all items should eventually flow through
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     let (source_final, dest_final) = with_segment(&world, segment_id, |seg| {
         (
@@ -345,9 +337,7 @@ fn storage_full_to_non_full_wakes_upstream() {
         .unwrap();
 
     // Run the system for a while — items should flow through the bottleneck
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     let (source_count, bottleneck_count, dest_count) = with_segment(&world, segment_id, |seg| {
         (
@@ -394,9 +384,7 @@ fn filter_mutation_wakes_blocked_belt() {
     segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Run until items pile up
-    for _ in 0..50 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 50);
 
     let belt_items_before = segment.belts()[0].item_count();
     assert!(
@@ -436,9 +424,7 @@ fn filter_mutation_wakes_blocked_belt() {
     );
 
     // Run more ticks — items should drain from belt into buffer
-    for _ in 0..20 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 20);
 
     // The buffer should now have items (belt pushed them after filter opened)
     let buffer_count_after = segment
@@ -480,9 +466,7 @@ fn recipe_change_wakes_blocked_belt() {
     segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Run until items pile up on belt
-    for _ in 0..50 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 50);
 
     let belt_id = factory_types::BeltId::new(0, 0);
     let wake_before = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
@@ -516,9 +500,7 @@ fn recipe_change_wakes_blocked_belt() {
     );
 
     // Run more ticks — items should drain
-    for _ in 0..100 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 100);
 
     let belt_items_after = segment.belts()[0].item_count();
     assert!(
@@ -557,9 +539,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Phase 1: Run until items pile up on belt and belt sleeps.
-    for _ in 0..200 {
-        segment.run(&[]);
-    }
+    run_segment_checked(&mut segment, &[], 200);
 
     let belt_id = factory_types::BeltId::new(0, 0);
     let belt_items_before = segment.belts()[0].item_count();
@@ -601,9 +581,11 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     //   ...
     // Rate: 1 item every 2 ticks = 0.5 items/tick.
 
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     let mut front_consumed_per_tick = Vec::new();
     for _ in 0..10 {
         segment.run(&[]);
+        checker.verify_segment(&segment);
         front_consumed_per_tick.push(segment.belts()[0].last_run_front_consumed());
     }
 
@@ -702,9 +684,7 @@ fn factory_consumes_wakes_upstream_belt() {
 
     // Run for a while — factory should cycle multiple times, consuming items
     // and upstream belt should keep feeding it
-    for _ in 0..200 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 200);
 
     // The factory input buffer should have been refilled multiple times.
     // The source storage should have lost significantly more items than
@@ -795,9 +775,7 @@ fn router_consumes_wakes_upstream_belt() {
         .unwrap();
 
     // Run for a while — items should flow through the system
-    for _ in 0..100 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 100);
 
     let (source_count, dest_count) = with_segment(&world, segment_id, |seg| {
         (
@@ -870,21 +848,15 @@ fn belt_sleeps_on_full_factory_buffer() {
 
     // Run enough to fill the factory's input buffer
     // Belt speed = ITEM_SIZE means ~1 item/tick, buffer fills quickly
-    for _ in 0..20 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 20);
 
     // After the buffer fills, the belt should be sleeping or still running
     // Let's run a few more ticks to let it stabilize
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 10);
 
     // Now run for many cycles — factory should keep consuming and belt
     // should keep feeding despite the slow cycle
-    for _ in 0..300 {
-        world.run();
-    }
+    run_checked(&mut world, segment_id, 300);
 
     // Verify items flowed through: source should have lost many items
     let source_count = with_segment(&world, segment_id, |seg| {

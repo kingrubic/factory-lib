@@ -4,6 +4,7 @@
 //! external outputs to interpreted mode, handles decompilation correctly,
 //! and properly responds to power changes.
 
+use super::super::common::BeltOrderChecker;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{DecompileReason, World};
 use factory_types::{FactoryId, ItemType, SegmentId};
@@ -157,11 +158,13 @@ fn decompile_on_no_power() {
     network_arc.write().unwrap().update(0);
 
     // Run some ticks to prime (let items flow through)
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Compile the segment
@@ -216,11 +219,13 @@ fn decompile_restores_state() {
         .expect("network should exist");
 
     // Run for a few ticks to prime
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Compile
@@ -233,6 +238,7 @@ fn decompile_restores_state() {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Manually decompile
@@ -275,11 +281,13 @@ fn compiled_advances_tick_counter() {
         .expect("network should exist");
 
     // Run a few ticks in interpreted mode
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..5 {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
     let tick_after_interpreted = segment.current_tick();
 
@@ -292,6 +300,7 @@ fn compiled_advances_tick_counter() {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Tick should have advanced by 10
@@ -341,12 +350,14 @@ fn factory_classification() {
     network_arc.write().unwrap().update(0);
 
     // Run to prime (let some products flow through)
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
 
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Compile
@@ -399,11 +410,13 @@ fn compilation_captures_factory_state() {
         .expect("network should exist");
 
     // Run to prime
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Compile
@@ -602,11 +615,13 @@ fn balanced_chain_compiles() {
         .expect("network should exist");
 
     // Run to let items flow
+    let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..30 {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
 
     // Compile
@@ -624,6 +639,7 @@ fn balanced_chain_compiles() {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         segment.run(&[network_ref]);
+        checker.verify_segment(&segment);
     }
     assert!(
         segment.is_compiled(),
@@ -668,6 +684,8 @@ fn compiled_vs_interpreted_output_equivalence() {
 
     // Run both for initial ticks in interpreted mode to prime
     let prime_ticks = 10;
+    let mut checker_interpreted = BeltOrderChecker::from_segment(&interpreted);
+    let mut checker_compiled = BeltOrderChecker::from_segment(&compiled);
     for _ in 0..prime_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
@@ -675,6 +693,8 @@ fn compiled_vs_interpreted_output_equivalence() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         interpreted.run(&[network_ref]);
         compiled.run(&[network_ref]);
+        checker_interpreted.verify_segment(&interpreted);
+        checker_compiled.verify_segment(&compiled);
     }
 
     // Verify both have same output after priming
@@ -698,6 +718,8 @@ fn compiled_vs_interpreted_output_equivalence() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         interpreted.run(&[network_ref]);
         compiled.run(&[network_ref]);
+        checker_interpreted.verify_segment(&interpreted);
+        checker_compiled.verify_segment(&compiled);
 
         // Check output equivalence every 10 ticks
         if tick % 10 == 9 {
@@ -767,6 +789,8 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
 
     // Prime both segments
     let prime_ticks = 30;
+    let mut checker_interpreted = BeltOrderChecker::from_segment(&interpreted);
+    let mut checker_compiled = BeltOrderChecker::from_segment(&compiled);
     for _ in 0..prime_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
@@ -774,6 +798,8 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         interpreted.run(&[network_ref]);
         compiled.run(&[network_ref]);
+        checker_interpreted.verify_segment(&interpreted);
+        checker_compiled.verify_segment(&compiled);
     }
 
     // Compile one
@@ -788,6 +814,8 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
         interpreted.run(&[network_ref]);
         compiled.run(&[network_ref]);
+        checker_interpreted.verify_segment(&interpreted);
+        checker_compiled.verify_segment(&compiled);
     }
 
     // Verify tick equivalence

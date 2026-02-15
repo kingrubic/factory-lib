@@ -8,6 +8,7 @@
 //! - Diamond, linear chain, and fanout topologies
 //! - Bidirectional flows
 
+use super::super::common::run_checked_multi;
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::power::PowerNetwork;
@@ -112,9 +113,7 @@ fn cross_segment_factory_to_factory() {
     // Tick 1: Source emits 5 items, 1 transferred to processor input
     // Tick 2: Processor starts with input, source continues
     // Tick 3: Processor emits, source emits again
-    for _ in 0..4 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 4);
 
     // Check processor output
     let segment_lock = world.segment(segment_1_id).unwrap();
@@ -214,9 +213,7 @@ fn cross_segment_storage_to_factory() {
     assert_eq!(initial_count, 10, "Storage should start with 10 items");
 
     // Run several ticks - items should flow from storage to factory
-    for _ in 0..5 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 5);
 
     // Storage should have fewer items
     let final_count = world
@@ -303,9 +300,7 @@ fn cross_segment_storage_to_storage() {
     );
 
     // Run several ticks
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 10);
 
     // Destination should have received items
     let dest_count = world
@@ -438,9 +433,7 @@ fn cross_segment_multi_input_factory() {
     assert_eq!(world.wave_count(), 2, "Should have 2 waves");
 
     // Run enough ticks for items to flow
-    for _ in 0..6 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 6);
 
     // Check that the processor received cross-segment input
     let segment_lock = world.segment(segment_1_id).unwrap();
@@ -594,9 +587,11 @@ fn cross_segment_diamond_dependency() {
     assert_eq!(world.wave_count(), 3, "Diamond should have 3 waves");
 
     // Run enough ticks
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked_multi(
+        &mut world,
+        &[segment_0_id, segment_1_id, segment_2_id, segment_3_id],
+        10,
+    );
 
     // Segment 3 should have items from both paths
     let final_count = world
@@ -723,9 +718,7 @@ fn cross_segment_linear_chain() {
     assert_eq!(world.wave_count(), 3, "Linear chain should have 3 waves");
 
     // Run enough ticks for full propagation
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id, segment_2_id], 10);
 
     // Storage should have type 2 items (processed through chain)
     let final_count = world
@@ -834,9 +827,7 @@ fn cross_segment_fanout() {
     assert_eq!(world.wave_count(), 2, "Fanout should have 2 waves");
 
     // Run enough ticks
-    for _ in 0..5 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id, segment_2_id], 5);
 
     // Both storages should have items
     let count_1 = world
@@ -928,9 +919,7 @@ fn cross_segment_powered_factory() {
     assert_eq!(world.wave_count(), 2, "Should have 2 waves");
 
     // Run several ticks - factory should produce with power
-    for _ in 0..5 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 5);
 
     // Storage should have items (factory produced with power)
     let count = world
@@ -1050,9 +1039,7 @@ fn cross_segment_wake_propagation() {
 
     // Run enough ticks for source to complete cycle and transfer
     // 3-tick cycle + 1 tick for first emit = 4 ticks
-    for _ in 0..5 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 5);
 
     // Processor should have received items and started processing
     let segment_lock = world.segment(segment_1_id).unwrap();
@@ -1213,9 +1200,7 @@ fn cross_segment_bidirectional() {
         .total_item_count();
 
     // Run several ticks
-    for _ in 0..10 {
-        world.run();
-    }
+    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 10);
 
     // Both storages should have fewer items (consumed by opposite sink)
     let final_a = world
