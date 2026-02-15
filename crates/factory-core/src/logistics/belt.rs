@@ -242,7 +242,8 @@ impl BeltStateSnapshot {
 
         // When the output endpoint blocked (buffer full, filter mismatch, etc.),
         // sleep until event-woken rather than busy-waiting at current_tick + 1.
-        // Lazy evaluation will fast-forward belt state when eventually woken.
+        // BeltSleepArrays::wake() resets last_computed_tick when waking from
+        // TICK_NEVER, preventing fast-forward of accumulated sleep ticks.
         let wake_at_tick = if belt.output_blocked && has_front_item {
             TICK_NEVER
         } else {

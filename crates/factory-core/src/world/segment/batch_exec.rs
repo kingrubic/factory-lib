@@ -5,10 +5,9 @@
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
 use crate::power::PowerNetwork;
-use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 
-use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, TICK_NEVER, Ticks};
+use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, Ticks};
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
@@ -436,14 +435,11 @@ impl Segment {
         {
             let _batch_span = tracing::trace_span!("batch_wake_update").entered();
             for &(belt_id, ref result) in &results {
-                // Clear the one-shot wake that was just processed
-                self.belt_sleep_arrays.clear_scheduled_wake(belt_id);
-                // Schedule the next wake if provided
-                if result.wake_at_tick != TICK_NEVER {
-                    self.belt_sleep_arrays.wake(belt_id, result.wake_at_tick);
-                }
-                // Mark as computed
-                self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+                self.belt_sleep_arrays.reschedule_after_execution(
+                    belt_id,
+                    result.wake_at_tick,
+                    current_tick,
+                );
 
                 // Wake target extraction from topology cache (already filters StationSlot).
                 let cache = self

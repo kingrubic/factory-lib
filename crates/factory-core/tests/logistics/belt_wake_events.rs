@@ -8,7 +8,7 @@ use super::super::common::{ITEM_A, ITEM_B, with_segment};
 use factory_core::logistics::Stack;
 use factory_core::production::Recipe;
 use factory_core::utils::WakeableArrays;
-use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::utils::builders::{EdgeSpec, FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
@@ -525,6 +525,124 @@ fn recipe_change_wakes_blocked_belt() {
         belt_items_after < belt_items_before,
         "Belt should have fewer items after recipe set. \
          Before: {belt_items_before}, After: {belt_items_after}"
+    );
+}
+
+/// After waking from a stall sleep (TICK_NEVER), a belt must deliver items
+/// at belt speed — not "fast forward" all accumulated ticks at once.
+///
+/// Uses belt_speed=64 (< ITEM_SIZE=128) so each item takes 2 ticks to
+/// traverse one ITEM_SIZE of distance. Expected delivery rate: 1 item every
+/// 2 ticks.
+///
+/// Layout: Source factory → Belt (speed=64, length=2560) → Sink factory (no recipe initially)
+///
+/// Phase 1: Items pile up on belt, belt sleeps (output blocked by reject-all filter).
+/// Phase 2: Stop source, set recipe on sink — belt wakes.
+/// Phase 3: Tick-by-tick verification that items leave belt at belt speed.
+#[test]
+fn belt_delivers_at_belt_speed_after_stall_wake() {
+    let belt_speed = 64u32;
+
+    let mut segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5))
+        .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5))
+        .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(2560, belt_speed))
+        .build();
+
+    // Clear sink recipe and set reject-all filter so items can't exit belt.
+    let sink_id = FactoryId::new(1, 0);
+    segment.clear_factory_recipe(sink_id).unwrap();
+    let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
+    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
+
+    // Phase 1: Run until items pile up on belt and belt sleeps.
+    for _ in 0..200 {
+        segment.run(&[]);
+    }
+
+    let belt_id = factory_types::BeltId::new(0, 0);
+    let belt_items_before = segment.belts()[0].item_count();
+    let wake_before = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
+
+    assert!(
+        belt_items_before >= 10,
+        "Belt should have accumulated items, got {belt_items_before}"
+    );
+    assert_eq!(
+        wake_before, TICK_NEVER,
+        "Belt should be sleeping before recipe set"
+    );
+
+    // Phase 2: Set recipe on sink.
+    let sink_recipe = Recipe::new(
+        vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+        vec![],
+    );
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.set_factory_recipe(sink_id, sink_recipe, 60);
+        mutation.commit().unwrap();
+    }
+
+    // Phase 3: Run tick-by-tick and verify delivery rate via last_run_front_consumed.
+    //
+    // This directly measures items leaving the belt front each tick, unaffected
+    // by items entering from the source at the back.
+    //
+    // With speed=64, the pattern is:
+    //   Tick 1: front item at position 0 can always exit → 1 item, 128-gap created
+    //   Tick 2: 64 distance closes gap from 128 to 64 → 0 items
+    //   Tick 3: remaining 64 gap closes, item at front exits → 1 item
+    //   Tick 4: closing gap → 0 items
+    //   ...
+    // Rate: 1 item every 2 ticks = 0.5 items/tick.
+
+    let mut front_consumed_per_tick = Vec::new();
+    for _ in 0..10 {
+        segment.run(&[]);
+        front_consumed_per_tick.push(segment.belts()[0].last_run_front_consumed());
+    }
+
+    let cumulative: Vec<u32> = front_consumed_per_tick
+        .iter()
+        .scan(0u32, |acc, &x| {
+            *acc += x;
+            Some(*acc)
+        })
+        .collect();
+
+    // After first tick: exactly 1 item exits (front item at position 0 can always exit).
+    assert_eq!(
+        cumulative[0], 1,
+        "After 1 tick, exactly 1 item should exit the belt front (got {}). \
+         A fast-forward bug would deliver many items at once.",
+        cumulative[0]
+    );
+
+    // After 2 ticks: still 1 (gap of 128 created, only 64 distance earned → gap not closed).
+    assert_eq!(
+        cumulative[1], 1,
+        "After 2 ticks, still only 1 item should have exited (got {})",
+        cumulative[1]
+    );
+
+    // After 3 ticks: 2 items (gap closed on tick 3, second item exits).
+    assert_eq!(
+        cumulative[2], 2,
+        "After 3 ticks, 2 items should have exited (got {})",
+        cumulative[2]
+    );
+
+    // After 10 ticks: 5 items (1 every 2 ticks).
+    assert_eq!(
+        cumulative[9], 5,
+        "After 10 ticks at speed={belt_speed}, exactly 5 items should exit the belt front \
+         (got {}). Expected rate: 1 item every 2 ticks.",
+        cumulative[9]
     );
 }
 

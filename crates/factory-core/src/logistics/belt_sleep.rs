@@ -9,7 +9,7 @@ use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBatchClassification, BeltClassificationResult,
 };
 use crate::utils::PackedBitmap;
-use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
+use crate::utils::soa_lifecycle::{GenerationalId, TombstonedArrays, WakeableArrays};
 use factory_types::{BeltId, TICK_NEVER, Ticks};
 
 // =============================================================================
@@ -81,7 +81,76 @@ impl BeltSleepArrays {
 
     // === Tombstone Methods ===
     // Note: is_valid(), dead_count(), alive_count() provided by TombstonedArrays trait
-    // Note: wake(), clear_scheduled_wake(), get_wake_at_tick(), drain_due() provided by WakeableArrays trait
+    // Note: get_wake_at_tick() provided by WakeableArrays trait
+    // Note: drain_due() and wake() are shadowed by inherent methods below.
+
+    /// Sentinel used by [`drain_due`](Self::drain_due) to mark belts as
+    /// "not scheduled" without using `TICK_NEVER`. This lets
+    /// [`wake`](Self::wake) distinguish belts genuinely sleeping at
+    /// `TICK_NEVER` from those whose wake was consumed by drain_due.
+    const DRAIN_CLEARED: Ticks = TICK_NEVER - 1;
+
+    /// Drains belt IDs that are due to run at the current tick.
+    ///
+    /// Shadows [`WakeableArrays::drain_due`]. Uses [`DRAIN_CLEARED`](Self::DRAIN_CLEARED)
+    /// instead of `TICK_NEVER` so that event wakes arriving between drain_due
+    /// and the belt's post-execution reschedule don't trigger lct resets.
+    pub fn drain_due(&mut self, current_tick: Ticks) -> Vec<BeltId> {
+        let (alive, generations, wake_ticks) = self.drain_due_parts();
+        let mut result = Vec::new();
+        for idx in alive.iter_set_bits() {
+            if wake_ticks[idx] <= current_tick {
+                wake_ticks[idx] = Self::DRAIN_CLEARED;
+                result.push(BeltId::from_parts(idx as u32, generations[idx]));
+            }
+        }
+        result
+    }
+
+    /// Wakes a belt at the given tick, resetting `last_computed_tick` when
+    /// waking from genuine sleep (`TICK_NEVER`).
+    ///
+    /// Shadows [`WakeableArrays::wake`] to prevent fast-forwarding: when a
+    /// belt sleeps at `TICK_NEVER` (output blocked, empty with no input, etc.),
+    /// items were not making progress. Resetting `last_computed_tick` to
+    /// `tick - 1` ensures the first `run_lazy` after wake gets `elapsed = 1`
+    /// instead of the entire sleep duration.
+    ///
+    /// Belts at [`DRAIN_CLEARED`](Self::DRAIN_CLEARED) (set by drain_due
+    /// earlier this tick) are woken without lct reset — they're about to run
+    /// and will have `mark_computed` called shortly.
+    pub fn wake(&mut self, id: BeltId, tick: Ticks) {
+        let idx = id.idx();
+        if let Some(slot) = self.wake_at_tick.get_mut(idx)
+            && *slot > tick
+        {
+            if *slot == TICK_NEVER
+                && let Some(lct) = self.last_computed_tick.get_mut(idx)
+            {
+                *lct = tick.saturating_sub(1);
+            }
+            *slot = tick;
+        }
+    }
+
+    /// Reschedule a belt after execution.
+    ///
+    /// Directly writes the result's `wake_at_tick` (bypassing [`wake`](Self::wake)'s
+    /// "only-if-earlier" guard — the belt just ran, this IS the correct next
+    /// wake) and marks it computed. Handles both timed wakes and genuine sleep
+    /// (`TICK_NEVER`).
+    #[inline]
+    pub fn reschedule_after_execution(
+        &mut self,
+        id: BeltId,
+        wake_at_tick: Ticks,
+        current_tick: Ticks,
+    ) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
+            *slot = wake_at_tick;
+        }
+        self.mark_computed(id, current_tick);
+    }
 
     /// Removes a belt, marking it as a tombstone.
     ///
@@ -189,24 +258,20 @@ impl BeltSleepArrays {
         current_tick: Ticks,
     ) {
         for &(bid, ref result) in results {
-            // Clear the one-shot wake that was just processed
-            self.clear_scheduled_wake(bid);
-
-            // Schedule the next wake if provided
-            if result.wake_at_tick != TICK_NEVER {
-                self.wake(bid, result.wake_at_tick);
-            }
-
-            self.mark_computed(bid, current_tick);
+            self.reschedule_after_execution(bid, result.wake_at_tick, current_tick);
         }
     }
 
-    /// Batch set multiple belts to sleeping state.
+    /// Batch set multiple belts to genuine sleep (`TICK_NEVER`).
     ///
-    /// Used for empty belts with no input or stalled belts.
+    /// Used for empty belts with no input or stalled belts. Sets `TICK_NEVER`
+    /// directly (not `DRAIN_CLEARED`) so that the next [`wake`](Self::wake)
+    /// resets `last_computed_tick`.
     pub(crate) fn set_sleeping_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
         for &bid in belt_ids {
-            self.clear_scheduled_wake(bid);
+            if let Some(slot) = self.wake_at_tick.get_mut(bid.idx()) {
+                *slot = TICK_NEVER;
+            }
             self.mark_computed(bid, current_tick);
         }
     }

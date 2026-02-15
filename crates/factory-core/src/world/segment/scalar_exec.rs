@@ -5,9 +5,8 @@
 
 use crate::execution::ExecutionStep;
 use crate::power::PowerNetwork;
-use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, NodeId, RouterId, TICK_NEVER, Ticks};
+use factory_types::{BeltId, NodeId, RouterId, Ticks};
 
 use super::NO_EDGE;
 use fixedbitset::FixedBitSet;
@@ -195,13 +194,11 @@ impl Segment {
 
         let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
 
-        // Schedule the next wake if provided (drain_due_belts already cleared the one-shot wake)
-        if result.wake_at_tick != TICK_NEVER {
-            self.belt_sleep_arrays.wake(belt_id, result.wake_at_tick);
-        }
-
-        // Mark the belt as computed
-        self.belt_sleep_arrays.mark_computed(belt_id, current_tick);
+        self.belt_sleep_arrays.reschedule_after_execution(
+            belt_id,
+            result.wake_at_tick,
+            current_tick,
+        );
 
         // Wake downstream/upstream based on state changes.
         // Extract wake targets from graph_edges first, then wake (avoids borrow conflict).
