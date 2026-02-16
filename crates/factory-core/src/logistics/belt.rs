@@ -2251,9 +2251,9 @@ mod tests {
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         let stack = Stack::new(7, 2);
 
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
         run_distance(&mut belt, slot_distance(1));
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
 
         let to_front = belt.empty_space_front;
         run_distance(&mut belt, to_front);
@@ -2689,9 +2689,9 @@ mod tests {
         // Start: empty length-6 belt (speed 1) with two identical stacks that drift together.
         let stack = sample_stack(99);
 
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
 
         // Compact the belt so the two stacks meet and merge.
         belt.run_with_endpoints(
@@ -2730,11 +2730,11 @@ mod tests {
         // Start: empty length-12 belt (speed 1); insert identical stacks with gaps to confirm full merge.
         let stack = sample_stack(88);
 
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
         run_distance(&mut belt, slot_distance(3));
-        assert!(belt.add_item(stack.clone()));
+        assert!(belt.add_item(stack));
 
         // The identical stacks start life as independent entries with gaps between them.
         assert_eq!(belt.items.len(), 3);
@@ -2768,13 +2768,13 @@ mod tests {
         let stack_identical = sample_stack(91);
         let stack_other = sample_stack(92);
 
-        assert!(belt.add_item(stack_identical.clone()));
+        assert!(belt.add_item(stack_identical));
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(stack_identical.clone()));
+        assert!(belt.add_item(stack_identical));
         run_distance(&mut belt, slot_distance(3));
-        assert!(belt.add_item(stack_identical.clone()));
+        assert!(belt.add_item(stack_identical));
         run_distance(&mut belt, slot_distance(4));
-        assert!(belt.add_item(stack_other.clone()));
+        assert!(belt.add_item(stack_other));
 
         // Ensure the identical stacks were inserted as distinct entries and the trailing stack remains separate.
         assert_eq!(belt.items.len(), 4);
@@ -2824,21 +2824,21 @@ mod tests {
         // All stacks share item type 123; only their item_count differs.
 
         // Front block: three size-4 stacks, each separated by one empty slot.
-        assert!(belt.add_item(large_stack.clone()));
+        assert!(belt.add_item(large_stack));
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(large_stack.clone()));
+        assert!(belt.add_item(large_stack));
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(large_stack.clone()));
+        assert!(belt.add_item(large_stack));
 
         // Middle block: single size-1 stack with a gap ahead and behind, so it cannot merge by multiplicity.
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(small_stack.clone()));
+        assert!(belt.add_item(small_stack));
 
         // Tail block: two more size-4 stacks, again buffered by single-slot gaps.
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(large_stack.clone()));
+        assert!(belt.add_item(large_stack));
         run_distance(&mut belt, slot_distance(2));
-        assert!(belt.add_item(large_stack.clone()));
+        assert!(belt.add_item(large_stack));
 
         assert_eq!(belt.items.len(), 6);
         assert!(belt.items.iter().all(|item| item.stack.multiplicity == 1));

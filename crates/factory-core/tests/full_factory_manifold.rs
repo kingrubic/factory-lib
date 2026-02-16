@@ -41,7 +41,10 @@
 //! compilation error. However, increasing belt capacity should be allowed, as it
 //! does not starve anything.
 
-use factory_core::world::Segment;
+#[path = "common/mod.rs"]
+mod common;
+
+use common::empty_segment;
 use factory_core::world::mutation::{BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec};
 use factory_core::world::validation::{FlowGraph, validate_compilation_eligibility};
 use factory_types::ItemBatch;
@@ -119,14 +122,8 @@ fn test_simple_factory_chain_exact_saturation() {
     let throughput_errors = factory_core::world::validation::validate_throughput(&flow_graph);
 
     if !throughput_errors.is_empty() {
-        eprintln!("Throughput validation errors:");
-        for error in &throughput_errors {
-            eprintln!("  {:?}", error);
-        }
         panic!("Throughput validation failed");
     }
-
-    println!("✓ Simple factory chain validates successfully");
 }
 
 #[test]
@@ -193,7 +190,6 @@ fn test_simple_chain_undersized_belt_fails() {
     });
 
     assert!(has_belt_error, "Expected belt speed insufficient error");
-    println!("✓ Undersized belt correctly detected");
 }
 
 #[test]
@@ -262,7 +258,6 @@ fn test_simple_chain_oversized_belt_passes() {
     });
 
     assert!(!has_critical_error, "Oversized belts should not fail");
-    println!("✓ Oversized belt correctly passes validation");
 }
 
 #[test]
@@ -348,41 +343,13 @@ fn test_multi_stage_processing_chain() {
     let errors = factory_core::world::validation::validate_throughput(&flow_graph);
 
     if !errors.is_empty() {
-        eprintln!("Throughput validation errors:");
-        for error in &errors {
-            eprintln!("  {:?}", error);
-        }
         panic!("Multi-stage chain validation failed");
     }
 
     // Check compilation eligibility
     let eligibility = validate_compilation_eligibility(&segment);
 
-    if !eligibility.is_eligible {
-        eprintln!("Compilation errors:");
-        for error in &eligibility.errors {
-            eprintln!("  {:?}", error);
-        }
-    }
+    if !eligibility.is_eligible {}
 
     // We expect this to pass (assuming factories don't need to be ready for this test)
-    println!("✓ Multi-stage processing chain validates successfully");
-    println!("  Source factories: {}", eligibility.source_factories.len());
-    println!("  Exit factories: {}", eligibility.exit_factories.len());
-    println!(
-        "  Intermediate factories: {}",
-        eligibility.intermediate_factories.len()
-    );
-}
-
-/// Helper to create an empty segment for testing.
-fn empty_segment() -> Segment {
-    Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    )
 }

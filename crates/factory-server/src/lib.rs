@@ -241,12 +241,6 @@ impl FactorySubsystem {
         // Build outputs
         let mut outputs = Vec::with_capacity(self.clients.len() + 1);
 
-        // TickCompleted event
-        outputs.push(FactoryOutput::TickCompleted {
-            tick: current,
-            entities_to_sync: entities_to_sync.clone(),
-        });
-
         // SendTick for each client
         for (&client, state) in &self.clients {
             // TODO: Filter incoming flights to only those destined for this client's segments
@@ -258,6 +252,12 @@ impl FactorySubsystem {
                 incoming_flights,
             });
         }
+
+        // TickCompleted event (pushed last to avoid cloning entities_to_sync)
+        outputs.push(FactoryOutput::TickCompleted {
+            tick: current,
+            entities_to_sync,
+        });
 
         debug!("Tick {} complete", current);
         outputs

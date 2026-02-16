@@ -1177,6 +1177,38 @@ impl ConnectionBuffer {
         }
     }
 
+    /// Drains all items from this buffer, returning them as a Stack.
+    ///
+    /// Works for all buffer variants:
+    /// - Stack buffers (InputStack/OutputStack): takes the single stack
+    /// - Item buffers (InputItem/OutputItem): constructs a Stack from buffered count + type
+    ///
+    /// Returns `None` if the buffer is empty.
+    pub fn drain_items(&mut self) -> Option<Stack> {
+        match self {
+            Self::InputStack(b) => b.take(),
+            Self::OutputStack(b) => b.take(),
+            Self::InputItem(b) => {
+                let count = b.buffered_item_count();
+                let item_type = b.current_item_type()?;
+                if count == 0 {
+                    return None;
+                }
+                b.dec_item_count(count);
+                Some(Stack::new(item_type, count))
+            }
+            Self::OutputItem(b) => {
+                let count = b.buffered_item_count();
+                let item_type = b.current_item_type()?;
+                if count == 0 {
+                    return None;
+                }
+                b.dec_item_count(count);
+                Some(Stack::new(item_type, count))
+            }
+        }
+    }
+
     /// Returns the inner input stack buffer if this is the InputStack variant.
     pub fn as_input_stack(&self) -> Option<&InputStackBuffer> {
         match self {
@@ -1359,6 +1391,7 @@ impl ConnectionBufferArrays {
             self.generations[idx] = generation;
             self.buffers[idx] = buffer;
             self.is_alive.set(idx);
+            self.dead_count -= 1;
             ConnectionBufferId::new(reuse_idx, generation)
         } else {
             let idx = self.buffers.len();
@@ -1406,6 +1439,16 @@ impl ConnectionBufferArrays {
             output_stack_size,
             item_filter,
         ))
+    }
+
+    /// Drains all items from a buffer and then deallocates the slot.
+    ///
+    /// Returns the items that were in the buffer, or `None` if the buffer
+    /// was empty or the ID was invalid.
+    pub fn drain_and_remove(&mut self, id: ConnectionBufferId) -> Option<Stack> {
+        let items = self.get_mut(id)?.drain_items();
+        self.remove(id);
+        items
     }
 
     /// Removes a buffer by ID. Returns true if it was removed.

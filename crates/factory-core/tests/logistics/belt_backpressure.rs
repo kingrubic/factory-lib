@@ -6,8 +6,7 @@
 //! - Splitter priority handling with blocked outputs
 //! - Router input priority with starvation fallback
 
-use super::super::common::run_segment_checked;
-use factory_core::logistics::Storage;
+use super::super::common::{count_items, run_segment_checked};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
@@ -24,11 +23,6 @@ const SMALL_STORAGE: u32 = 5; // Small capacity for testing backup
 
 // Factory timing
 const CYCLE_TICKS: u64 = 5;
-
-/// Helper to count items of a specific type in storage.
-fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
-    storage.item_count(item_type)
-}
 
 #[test]
 fn test_factory_to_factory_belt_backup() {

@@ -47,7 +47,6 @@ fn storage_to_factory_flow() {
     // - Sink consumes items at same rate once pipeline is primed
     // - Storage should have some items in transit but not all of them
     // If the bug existed, storage would have all ~20 items backed up
-    println!("Storage has {} items after 100 ticks", storage_count);
 
     // The key assertion: items should have been pulled from storage
     // If the belt couldn't pull, we'd see around 20 items accumulated
@@ -95,10 +94,6 @@ fn storage_buffers_between_factories() {
     // Producer: 200/5 * 2 = 80 items produced
     // Consumer: 200/10 * 1 = 20 items consumed
     // Net accumulation: 60 items, minus items in transit on belts and in factory buffers
-    println!(
-        "Storage has {} items buffered after 200 ticks",
-        storage_count
-    );
 
     // Items should be accumulating in storage since producer is faster than consumer
     // The exact count depends on belt lengths and buffer sizes, but there should be

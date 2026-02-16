@@ -364,29 +364,57 @@ impl RouterArrays {
     ///
     /// Returns the RouterId for the new router.
     pub fn add_buffer_only(&mut self) -> RouterId {
-        let idx = self.wake_at_tick.len();
-        let id = RouterId::new(idx as u32, 0);
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(1); // Schedule for tick 1
+        if let Some(reuse_idx) = self.free_list.pop() {
+            // Reuse a tombstoned slot
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.wake_at_tick[idx] = 1; // Schedule for tick 1
 
-        // Empty connection lists — ports added via append_port when belts connect
-        self.priority_input_connections.push(Vec::new());
-        self.rr_input_connections.push(Vec::new());
-        self.priority_output_connections.push(Vec::new());
-        self.rr_output_connections.push(Vec::new());
+            // Clear connection lists (already empty from remove(), but be explicit)
+            self.priority_input_connections[idx].clear();
+            self.rr_input_connections[idx].clear();
+            self.priority_output_connections[idx].clear();
+            self.rr_output_connections[idx].clear();
 
-        // Empty pre-allocated buffer lists
-        self.preallocated_priority_inputs.push(Vec::new());
-        self.preallocated_rr_inputs.push(Vec::new());
-        self.preallocated_priority_outputs.push(Vec::new());
-        self.preallocated_rr_outputs.push(Vec::new());
+            // Clear pre-allocated buffer lists
+            self.preallocated_priority_inputs[idx].clear();
+            self.preallocated_rr_inputs[idx].clear();
+            self.preallocated_priority_outputs[idx].clear();
+            self.preallocated_rr_outputs[idx].clear();
 
-        self.input_rr_indices.push(0);
-        self.output_rr_indices.push(0);
+            self.input_rr_indices[idx] = 0;
+            self.output_rr_indices[idx] = 0;
 
-        id
+            self.dead_count -= 1;
+            RouterId::new(reuse_idx, generation)
+        } else {
+            // Append new slot
+            let idx = self.wake_at_tick.len();
+            let id = RouterId::new(idx as u32, 0);
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.wake_at_tick.push(1); // Schedule for tick 1
+
+            // Empty connection lists — ports added via append_port when belts connect
+            self.priority_input_connections.push(Vec::new());
+            self.rr_input_connections.push(Vec::new());
+            self.priority_output_connections.push(Vec::new());
+            self.rr_output_connections.push(Vec::new());
+
+            // Empty pre-allocated buffer lists
+            self.preallocated_priority_inputs.push(Vec::new());
+            self.preallocated_rr_inputs.push(Vec::new());
+            self.preallocated_priority_outputs.push(Vec::new());
+            self.preallocated_rr_outputs.push(Vec::new());
+
+            self.input_rr_indices.push(0);
+            self.output_rr_indices.push(0);
+
+            id
+        }
     }
 
     // === Tombstone Methods ===
@@ -860,7 +888,7 @@ impl RouterArrays {
     /// Try to assign a stack to priority outputs (in order).
     fn try_assign_to_priority(stack: &Stack, priority_outputs: &mut [&mut Belt]) -> bool {
         for output in priority_outputs.iter_mut() {
-            if output.add_item(stack.clone()) {
+            if output.add_item(*stack) {
                 return true;
             }
         }
@@ -882,7 +910,7 @@ impl RouterArrays {
         }
         for offset in 0..len {
             let idx = (*output_rr_idx + offset) % len;
-            if rr_outputs[idx].add_item(stack.clone()) {
+            if rr_outputs[idx].add_item(*stack) {
                 *output_rr_idx = (idx + 1) % len;
                 return true;
             }
@@ -1496,7 +1524,7 @@ impl<'a> Router<'a> {
 
     fn try_assign_priority(&mut self, stack: &Stack) -> bool {
         for output in self.priority_outputs.iter_mut() {
-            if output.add_item(stack.clone()) {
+            if output.add_item(*stack) {
                 return true;
             }
         }
@@ -1516,7 +1544,7 @@ impl<'a> Router<'a> {
 
         for offset in 0..len {
             let idx = (self.output_rr_index + offset) % len;
-            if self.rr_outputs[idx].add_item(stack.clone()) {
+            if self.rr_outputs[idx].add_item(*stack) {
                 self.output_rr_index = (idx + 1) % len;
                 return true;
             }

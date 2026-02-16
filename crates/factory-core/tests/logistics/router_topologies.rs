@@ -21,8 +21,8 @@
 //! - Records endpoint mappings for proper GraphEdge construction
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
-use super::super::common::run_segment_checked;
-use factory_core::logistics::{Belt, Stack, Storage};
+use super::super::common::{count_items, run_segment_checked};
+use factory_core::logistics::{Belt, Stack};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
 
@@ -39,11 +39,6 @@ const STORAGE_CAPACITY: u32 = 1000;
 /// Helper to create a standard belt for testing.
 fn standard_belt() -> Belt {
     Belt::new(BELT_LENGTH, BELT_SPEED)
-}
-
-/// Helper to count items of a specific type in storage.
-fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
-    storage.item_count(item_type)
 }
 
 #[test]
@@ -102,8 +97,6 @@ fn test_n_to_1_merge() {
     let c = count_items(&segment.storages()[3], ITEM_C);
     let total = a + b + c;
 
-    println!("3:1 Merge - A: {}, B: {}, C: {}, Total: {}", a, b, c, total);
-
     assert_eq!(a, 12, "All A items merged");
     assert_eq!(b, 12, "All B items merged");
     assert_eq!(c, 12, "All C items merged");
@@ -138,11 +131,6 @@ fn test_m_to_n_round_robin() {
     let o2 =
         count_items(&segment.storages()[4], ITEM_A) + count_items(&segment.storages()[4], ITEM_B);
     let total = o0 + o1 + o2;
-
-    println!(
-        "2:3 Balancer - Out0: {}, Out1: {}, Out2: {}, Total: {}",
-        o0, o1, o2, total
-    );
 
     assert_eq!(total, 60, "All 60 items transferred");
     assert!((18..=22).contains(&o0), "~20 items in output 0");
@@ -231,11 +219,6 @@ fn test_manifold_split() {
     let s5 = count_items(&segment.storages()[5], ITEM_A);
     let total = s1 + s2 + s3 + s4 + s5;
 
-    println!(
-        "Manifold Split - S1: {}, S2: {}, S3: {}, S4: {}, S5: {}, Total: {}",
-        s1, s2, s3, s4, s5, total
-    );
-
     assert_eq!(total, 32, "All 32 items distributed");
     assert_eq!(s1, 16, "S1 = 16");
     assert_eq!(s2, 8, "S2 = 8");
@@ -310,8 +293,6 @@ fn test_manifold_merge() {
     let b = count_items(&segment.storages()[4], ITEM_B);
     let total = a + b;
 
-    println!("Manifold Merge - A: {}, B: {}, Total: {}", a, b, total);
-
     assert_eq!(a, 20, "All A items (20) merged");
     assert_eq!(b, 20, "All B items (20) merged");
     assert_eq!(total, 40, "All 40 items merged");
@@ -336,16 +317,15 @@ fn test_router_rr_direct() {
     let mut output_b = standard_belt();
 
     // Add 10 items to input belt
-    let mut added_count = 0;
+    let mut _added_count = 0;
     let mut tick = 1;
     for _ in 0..10 {
         if input_belt.add_item(Stack::new(ITEM_A, 1)) {
-            added_count += 1;
+            _added_count += 1;
         }
         input_belt.advance_internal(1, tick);
         tick += 1;
     }
-    println!("Added {} items", added_count);
 
     // Advance to move first item to front
     for _ in 0..10 {
@@ -357,7 +337,7 @@ fn test_router_rr_direct() {
     let mut rr_idx = 0;
 
     // Process all items: each cycle does router.run() + belt advance
-    for i in 0..10 {
+    for _i in 0..10 {
         // Run router with current RR index
         let mut router = Router::new_with_indices(
             vec![&mut input_belt],
@@ -371,15 +351,6 @@ fn test_router_rr_direct() {
         let (_, new_rr_idx) = router.rr_indices();
         rr_idx = new_rr_idx;
 
-        println!(
-            "After run {}: input={} items, A={}, B={}, rr={}",
-            i,
-            input_belt.item_count(),
-            output_a.item_count(),
-            output_b.item_count(),
-            rr_idx
-        );
-
         // Advance all belts: input to bring next item to front,
         // outputs to create space at back for more items
         input_belt.advance_internal(1, tick);
@@ -390,8 +361,6 @@ fn test_router_rr_direct() {
 
     let a_count = output_a.item_count();
     let b_count = output_b.item_count();
-
-    println!("Final distribution: A={}, B={}", a_count, b_count);
 
     // Items should be split evenly (5 each)
     assert_eq!(a_count, 5, "Output A should have 5 items");
@@ -639,10 +608,6 @@ fn test_merge_then_split_preserves_segregation() {
     run_segment_checked(&mut segment, &[], 500);
 
     // Debug output
-    println!("Source storages after transfer:");
-    println!("  S0: A={}", segment.storages()[0].total_item_count());
-    println!("  S1: B={}", segment.storages()[1].total_item_count());
-    println!("  S2: C={}", segment.storages()[2].total_item_count());
 
     // Check totals per storage
     let s3_a = count_items(&segment.storages()[3], ITEM_A);
@@ -656,11 +621,6 @@ fn test_merge_then_split_preserves_segregation() {
     let s5_a = count_items(&segment.storages()[5], ITEM_A);
     let s5_b = count_items(&segment.storages()[5], ITEM_B);
     let s5_c = count_items(&segment.storages()[5], ITEM_C);
-
-    println!("Output storage distribution:");
-    println!("  S3: A={}, B={}, C={}", s3_a, s3_b, s3_c);
-    println!("  S4: A={}, B={}, C={}", s4_a, s4_b, s4_c);
-    println!("  S5: A={}, B={}, C={}", s5_a, s5_b, s5_c);
 
     // Verify all items transferred
     let total = s3_a + s3_b + s3_c + s4_a + s4_b + s4_c + s5_a + s5_b + s5_c;

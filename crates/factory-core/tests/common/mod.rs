@@ -12,6 +12,7 @@ mod segments;
 pub use belt_checker::*;
 pub use segments::*;
 
+use factory_core::logistics::Storage;
 use factory_core::world::{Segment, World};
 use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId};
 
@@ -117,4 +118,29 @@ pub fn with_segment_mut<R>(world: &World, id: SegmentId, f: impl FnOnce(&mut Seg
     let seg = world.segment(id).expect("segment should exist");
     let mut guard = seg.lock().expect("segment should not be poisoned");
     f(&mut guard)
+}
+
+// =============================================================================
+// Segment Helpers
+// =============================================================================
+
+/// Creates an empty segment with no entities.
+pub fn empty_segment() -> Segment {
+    Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    )
+}
+
+// =============================================================================
+// Item Counting Helpers
+// =============================================================================
+
+/// Counts items of a specific type in a storage.
+pub fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
+    storage.item_count(item_type)
 }

@@ -119,8 +119,6 @@ impl StationPowerBuffers {
     /// This is a bridge method for station power while factories use satisfaction directly.
     /// Stations accumulate energy proportional to satisfaction each tick.
     pub fn fill_station_buffers(&mut self, satisfactions: &[u64]) -> Vec<PowerConsumerType> {
-        use crate::power::POWER_SCALE;
-
         let mut woken_consumers = Vec::new();
 
         for i in 0..self.network_ids.len() {
@@ -128,10 +126,7 @@ impl StationPowerBuffers {
                 continue;
             };
 
-            let satisfaction = satisfactions
-                .get(network_id.0)
-                .copied()
-                .unwrap_or(POWER_SCALE);
+            let satisfaction = satisfactions.get(network_id.0).copied().unwrap_or(0);
             if satisfaction == 0 {
                 continue;
             }

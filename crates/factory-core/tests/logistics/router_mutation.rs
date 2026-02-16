@@ -4,7 +4,7 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
-use super::super::common::run_segment_checked;
+use super::super::common::{empty_segment, run_segment_checked};
 use factory_core::logistics::Stack;
 use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
@@ -19,17 +19,6 @@ const ITEM_A: ItemType = 1;
 
 const BELT_LENGTH: u32 = ITEM_SIZE * 10;
 const BELT_SPEED: u32 = ITEM_SIZE;
-
-fn empty_segment() -> Segment {
-    Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    )
-}
 
 // =========================================================================
 // World-Level Router Query Tests

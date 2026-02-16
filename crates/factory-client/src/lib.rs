@@ -103,9 +103,9 @@ pub use factory_core::power::{
 pub use factory_core::production::{
     BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
 };
-pub use factory_core::world::AddSegmentError;
 pub use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
 pub use factory_core::world::segment::EntitiesToSync;
+pub use factory_core::world::{AddSegmentError, InsertError};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -262,7 +262,7 @@ impl ClientSubsystem {
         match input {
             ClientInput::ReceiveWelcome {
                 assigned_segments,
-                initial_tick: _,
+                initial_tick: _, // TODO(netcode): Use initial_tick to sync world tick counter on mid-session join
             } => self.handle_welcome(assigned_segments),
             ClientInput::LoadSegment {
                 segment_id,
@@ -315,10 +315,12 @@ impl ClientSubsystem {
     /// Directly adds a power network to the client's world.
     ///
     /// Use this in offline mode for setup.
-    pub fn add_power_network(&mut self, id: PowerNetworkId, network: PowerNetwork) {
-        self.world
-            .insert_power_network(id, network)
-            .expect("duplicate power network ID");
+    pub fn add_power_network(
+        &mut self,
+        id: PowerNetworkId,
+        network: PowerNetwork,
+    ) -> Result<(), InsertError<PowerNetworkId>> {
+        self.world.insert_power_network(id, network)
     }
 
     /// Mutates a segment and automatically prunes caches for removed entities.
@@ -815,7 +817,7 @@ impl ClientSubsystem {
     /// correct state even if it never wakes (e.g. no-recipe).
     pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
         self.services.observe_factory(segment, id);
-        self.sync_observed_factories(segment);
+        self.sync_single_factory(segment, id);
     }
 
     /// Removes a factory from the observation set.
@@ -916,6 +918,22 @@ impl ClientSubsystem {
     /// Ensures every observed factory has a cache entry populated with real
     /// segment data, not defaults. This is important for factories that never
     /// wake (e.g. no-recipe), which would otherwise never get synced.
+    fn sync_single_factory(&mut self, segment_id: SegmentId, factory_id: FactoryId) {
+        let Some(segment_arc) = self.world.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().unwrap();
+        let tick = segment.current_tick();
+
+        if let Some(cache) = self.services.factory_cache_mut(segment_id) {
+            let entry = cache.get_or_create(factory_id);
+            entry.sync(factory_id, &segment, tick);
+        }
+
+        self.services
+            .populate_buffer_cache(segment_id, factory_id, &segment);
+    }
+
     fn sync_observed_factories(&mut self, segment_id: SegmentId) {
         let Some(segment_arc) = self.world.segment(segment_id) else {
             return;
@@ -998,7 +1016,7 @@ impl ClientSubsystem {
 
     fn handle_tick(
         &mut self,
-        _tick: Ticks,
+        _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
         incoming_flights: Vec<DroneFlightSchedule>,
     ) -> Vec<ClientOutput> {
         if !matches!(self.state, ClientState::Running) {

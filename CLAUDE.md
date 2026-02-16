@@ -6,11 +6,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # Run all tests (nextest for unit/integration, cargo test for doctests)
-cargo nextest run
+# IMPORTANT: Always use --all-features to enable the sanity-check feature
+cargo nextest run --all-features
 cargo test --doc
 
 # Run a specific test
-cargo nextest run <test_name>
+cargo nextest run --all-features <test_name>
 
 # Build
 cargo build
@@ -24,6 +25,12 @@ cargo fmt --all
 # Lint (runs on commit, must pass with no warnings)
 cargo clippy --all-targets --all-features -- -D warnings
 ```
+
+### Sanity-Check Feature
+
+The `sanity-check` feature flag enables runtime invariant checking (`debug_assert!`) inside `sanity_check()` methods on `Segment`, `ConnectionBufferArrays`, `RouterArrays`, `FactoryArrays`, etc. These checks catch bugs like tombstone bookkeeping errors that are invisible without the flag.
+
+**Always run tests with `--all-features`** (or `--features sanity-check`). Test failures are almost never transient — if a test fails, it's a real bug. The sanity-check feature is the most common reason a test passes without flags but fails with them.
 
 ## Pre-commit Hooks
 

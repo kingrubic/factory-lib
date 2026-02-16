@@ -1189,11 +1189,13 @@ impl FactoryArrays {
         self.mark_computed(id, current_tick);
         self.set_last_observed_power(id, network_power_delivered);
 
-        // Get config for cycle operations
-        let config = match self.config(id) {
-            Some(c) => c.clone(),
+        // Get config for cycle operations (direct field access to avoid cloning
+        // FactoryConfig — the borrow on self.configs is disjoint from self.wake_at_tick,
+        // self.remaining_ticks_in_cycle, and self.is_online)
+        let config = match self.configs.get(id.idx()) {
+            Some(c) => c,
             None => {
-                self.set_remaining_ticks_in_cycle(id, remaining);
+                self.remaining_ticks_in_cycle[id.idx()] = remaining;
                 return false;
             }
         };
@@ -1201,9 +1203,11 @@ impl FactoryArrays {
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
             self.emit_outputs(id, config.output_products(), buffers);
-            self.set_remaining_ticks_in_cycle(id, 0);
+            self.remaining_ticks_in_cycle[id.idx()] = 0;
             // drain_due_factories already cleared the one-shot wake
-            self.wake(id, current_tick + 1);
+            if self.wake_at_tick[id.idx()] > current_tick + 1 {
+                self.wake_at_tick[id.idx()] = current_tick + 1;
+            }
             return true;
         }
 
@@ -1215,16 +1219,21 @@ impl FactoryArrays {
             if remaining == 0 {
                 // Cycle completes; push products to outputs
                 self.emit_outputs(id, config.output_products(), buffers);
-                self.set_remaining_ticks_in_cycle(id, 0);
+                self.remaining_ticks_in_cycle[id.idx()] = 0;
                 // drain_due_factories already cleared the one-shot wake
-                self.wake(id, current_tick + 1);
+                if self.wake_at_tick[id.idx()] > current_tick + 1 {
+                    self.wake_at_tick[id.idx()] = current_tick + 1;
+                }
                 return true;
             } else {
                 // Still mid-cycle: sleep until expected completion based on current satisfaction
                 let expected_ticks =
                     Self::calculate_expected_ticks(remaining, satisfaction).unwrap_or(remaining);
-                self.wake(id, current_tick + expected_ticks);
-                self.set_remaining_ticks_in_cycle(id, remaining);
+                let wake_tick = current_tick + expected_ticks;
+                if self.wake_at_tick[id.idx()] > wake_tick {
+                    self.wake_at_tick[id.idx()] = wake_tick;
+                }
+                self.remaining_ticks_in_cycle[id.idx()] = remaining;
                 return false;
             }
         }
@@ -1252,7 +1261,7 @@ impl FactoryArrays {
             }
             // Sleep until woken by input arrival or output drain
             // (drain_due_factories already cleared the one-shot wake)
-            self.set_remaining_ticks_in_cycle(id, 0);
+            self.remaining_ticks_in_cycle[id.idx()] = 0;
             return false;
         }
 
@@ -1281,12 +1290,17 @@ impl FactoryArrays {
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
             self.emit_outputs(id, config.output_products(), buffers);
-            self.wake(id, current_tick + 1);
+            if self.wake_at_tick[id.idx()] > current_tick + 1 {
+                self.wake_at_tick[id.idx()] = current_tick + 1;
+            }
         } else {
             // Multi-tick cycle: sleep until expected completion based on current satisfaction.
             let expected_ticks =
                 Self::calculate_expected_ticks(remaining, satisfaction).unwrap_or(1);
-            self.wake(id, current_tick + expected_ticks);
+            let wake_tick = current_tick + expected_ticks;
+            if self.wake_at_tick[id.idx()] > wake_tick {
+                self.wake_at_tick[id.idx()] = wake_tick;
+            }
         }
 
         self.set_remaining_ticks_in_cycle(id, remaining);

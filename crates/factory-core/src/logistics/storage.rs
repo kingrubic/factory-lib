@@ -542,7 +542,7 @@ impl Storage {
                         Some(Stack::new(stack.item_type, stack.item_count - space))
                     }
                 } else {
-                    let displaced = self.slots[index].clone().unwrap();
+                    let displaced = self.slots[index].unwrap();
                     self.slots[index] = Some(stack);
                     Some(displaced)
                 }
@@ -626,7 +626,7 @@ impl Storage {
                     // Partial merge: overflow stays at source
                     to_slot.item_count = limit;
                     let overflow = Stack::new(from_stack.item_type, from_stack.item_count - space);
-                    self.slots[from_index] = Some(overflow.clone());
+                    self.slots[from_index] = Some(overflow);
                     Some(overflow)
                 }
             }
@@ -634,7 +634,7 @@ impl Storage {
                 // Swap different types (occupied_count unchanged)
                 let displaced = self.slots[to_index].take().unwrap();
                 self.slots[to_index] = Some(from_stack);
-                self.slots[from_index] = Some(displaced.clone());
+                self.slots[from_index] = Some(displaced);
                 Some(displaced)
             }
         }
@@ -661,7 +661,7 @@ impl Storage {
         }
 
         let from_stack = match &self.slots[from_index] {
-            Some(s) => s.clone(),
+            Some(s) => *s,
             None => return None,
         };
 

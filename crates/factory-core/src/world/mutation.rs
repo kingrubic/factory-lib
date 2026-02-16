@@ -1797,7 +1797,7 @@ impl<'a> SegmentMutation<'a> {
                             // Collect items from belt before removal (read-only snapshot)
                             if let Some(belt) = segment.belts().get(belt_id.idx()) {
                                 let items: Vec<MultiStack> =
-                                    belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                                    belt.items_iter().map(|(s, _, _)| *s).collect();
                                 if !items.is_empty() {
                                     result.item_loss.belt_items.push((belt_id, items));
                                 }
@@ -1833,7 +1833,25 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    // TODO: Extract items from factory input/output connection buffers
+                    // Extract items from factory connection buffers and deallocate them
+                    {
+                        let input_ids: Vec<_> =
+                            segment.factory_arrays().input_buffer_ids(id).to_vec();
+                        let output_ids: Vec<_> =
+                            segment.factory_arrays().output_buffer_ids(id).to_vec();
+                        let mut lost_stacks = Vec::new();
+                        let buffers = segment.connection_buffers_mut();
+                        for buffer_id in input_ids.iter().chain(output_ids.iter()) {
+                            // drain_and_remove always removes the slot (if valid),
+                            // returning Some(stack) only when the buffer had items.
+                            if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
+                                lost_stacks.push(stack);
+                            }
+                        }
+                        if !lost_stacks.is_empty() {
+                            result.item_loss.factory_buffers.push((id, lost_stacks));
+                        }
+                    }
 
                     // Check for power generator going offline
                     if let Some(config) = segment.factory_arrays().config(id)
@@ -1868,7 +1886,7 @@ impl<'a> SegmentMutation<'a> {
                         for belt_id in edges_to_remove {
                             if let Some(belt) = segment.belts().get(belt_id.idx()) {
                                 let items: Vec<MultiStack> =
-                                    belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                                    belt.items_iter().map(|(s, _, _)| *s).collect();
                                 if !items.is_empty() {
                                     result.item_loss.belt_items.push((belt_id, items));
                                 }
@@ -1935,7 +1953,7 @@ impl<'a> SegmentMutation<'a> {
                         for belt_id in router_belts {
                             if let Some(belt) = segment.belts().get(belt_id.idx()) {
                                 let items: Vec<MultiStack> =
-                                    belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                                    belt.items_iter().map(|(s, _, _)| *s).collect();
                                 if !items.is_empty() {
                                     result.item_loss.belt_items.push((belt_id, items));
                                 }
@@ -1970,7 +1988,15 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    segment.router_arrays_mut().remove(id);
+                    // Remove router and drain its connection buffers
+                    if let Some(buffer_ids) = segment.router_arrays_mut().remove(id) {
+                        let buffers = segment.connection_buffers_mut();
+                        for buffer_id in &buffer_ids {
+                            if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
+                                result.item_loss.router_buffers.push((id, stack));
+                            }
+                        }
+                    }
                     result.removed_routers.push(id);
                 }
                 RemovalOp::Belt(id) => {
@@ -1981,7 +2007,7 @@ impl<'a> SegmentMutation<'a> {
                     // Collect items from belt before removal (read-only snapshot)
                     if let Some(belt) = segment.belts().get(id.idx()) {
                         let items: Vec<MultiStack> =
-                            belt.items_iter().map(|(s, _, _)| s.clone()).collect();
+                            belt.items_iter().map(|(s, _, _)| *s).collect();
                         if !items.is_empty() {
                             result.item_loss.belt_items.push((id, items));
                         }

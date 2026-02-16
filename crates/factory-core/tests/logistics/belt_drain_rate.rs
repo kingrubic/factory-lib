@@ -4,23 +4,12 @@
 //! draining into a downstream storage, exercised through the full segment
 //! execution path (mutation API → segment.run → batch schedule).
 
-use super::super::common::run_checked;
+use super::super::common::{empty_segment, run_checked};
 use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
 };
 use factory_types::{ITEM_SIZE, ItemBatch, StorageRef};
-
-fn empty_segment() -> factory_core::world::Segment {
-    factory_core::world::Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    )
-}
 
 /// Helper: create source factory → belt (given speed/length) → storage via
 /// the mutation API.  Returns (world, segment_id, storage_id).

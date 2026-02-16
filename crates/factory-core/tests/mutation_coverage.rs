@@ -9,28 +9,15 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{BeltOrderChecker, run_checked, run_segment_checked};
+use common::{BeltOrderChecker, empty_segment, run_checked, run_segment_checked};
 use factory_core::logistics::Stack;
 use factory_core::logistics::StackSizeConfig;
 use factory_core::utils::TombstonedArrays;
-use factory_core::world::Segment;
 use factory_core::world::mutation::{
     BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
     PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_types::{FactoryId, RouterId, StorageId};
-
-/// Helper to create an empty segment for testing.
-fn empty_segment() -> Segment {
-    Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    )
-}
 
 // =============================================================================
 // FactorySpec Builder Methods
@@ -1981,4 +1968,443 @@ fn lifecycle_add_run_remove_run() {
         items_phase3 > items_phase2,
         "new source should resume production: phase2={items_phase2}, phase3={items_phase3}"
     );
+}
+
+// =============================================================================
+// Buffer Item Loss on Entity Removal
+// =============================================================================
+
+/// Removing a factory that has items in its input/output buffers should report
+/// those items in `result.item_loss.factory_buffers`.
+#[test]
+fn test_remove_factory_reports_buffer_item_loss() {
+    use factory_types::ItemBatch;
+
+    let mut segment = empty_segment();
+
+    // Create a factory with 1 input and 1 output buffer
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            60,
+            1,
+            1,
+        ));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Push items into the input buffer
+    {
+        let input_ids = segment
+            .factory_arrays()
+            .input_buffer_ids(factory_id)
+            .to_vec();
+        assert!(!input_ids.is_empty(), "factory should have input buffers");
+        let buf = segment
+            .connection_buffers_mut()
+            .get_mut(input_ids[0])
+            .unwrap();
+        match buf {
+            factory_core::logistics::ConnectionBuffer::InputItem(b) => {
+                let leftover = b.inc_item_count(1, 5);
+                assert_eq!(leftover, 0, "should accept all items");
+            }
+            _ => panic!("expected InputItem buffer for factory input"),
+        }
+    }
+
+    // Push items into the output buffer
+    {
+        let output_ids = segment
+            .factory_arrays()
+            .output_buffer_ids(factory_id)
+            .to_vec();
+        assert!(!output_ids.is_empty(), "factory should have output buffers");
+        let buf = segment
+            .connection_buffers_mut()
+            .get_mut(output_ids[0])
+            .unwrap();
+        match buf {
+            factory_core::logistics::ConnectionBuffer::OutputItem(b) => {
+                let leftover = b.inc_item_count(2, 3);
+                assert_eq!(leftover, 0, "should accept all items");
+            }
+            _ => panic!("expected OutputItem buffer for factory output"),
+        }
+    }
+
+    // Remove the factory (cascade)
+    let result = {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_factory(factory_id);
+        mutation.commit().unwrap()
+    };
+
+    // Check item loss report
+    assert!(result.item_loss.has_losses());
+    assert_eq!(result.item_loss.factory_buffers.len(), 1);
+    let (lost_factory_id, lost_stacks) = &result.item_loss.factory_buffers[0];
+    assert_eq!(*lost_factory_id, factory_id);
+
+    let total_lost: u32 = lost_stacks.iter().map(|s| s.item_count as u32).sum();
+    assert_eq!(total_lost, 8, "should lose 5 input + 3 output items");
+}
+
+/// Removing a router that has items in its stack buffers should report
+/// those items in `result.item_loss.router_buffers`.
+#[test]
+fn test_remove_router_reports_buffer_item_loss() {
+    let mut segment = empty_segment();
+
+    // Create a router with belts to get active connection buffers
+    let (router_id, _belt_ids) = {
+        let mut mutation = segment.begin_mutation();
+        let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        let belt1 = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let belt2 = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit().unwrap();
+        let rid = result.router(router).unwrap();
+        let b1 = result.belt(belt1).unwrap();
+        let b2 = result.belt(belt2).unwrap();
+        (rid, vec![b1, b2])
+    };
+
+    // Find the router's input buffer and push a stack into it
+    {
+        let input_buffers = segment
+            .router_arrays()
+            .priority_input_connections(router_id)
+            .to_vec();
+        assert!(
+            !input_buffers.is_empty(),
+            "router should have input connections"
+        );
+        let buf = segment
+            .connection_buffers_mut()
+            .get_mut(input_buffers[0])
+            .unwrap();
+        match buf {
+            factory_core::logistics::ConnectionBuffer::InputStack(b) => {
+                assert!(b.put(Stack::new(1, 7)), "should accept stack");
+            }
+            _ => panic!("expected InputStack buffer for router input"),
+        }
+    }
+
+    // Remove the router (cascade)
+    let result = {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_router(router_id);
+        mutation.commit().unwrap()
+    };
+
+    // Check item loss report
+    assert!(result.item_loss.has_losses());
+    assert!(!result.item_loss.router_buffers.is_empty());
+
+    let total_lost: u32 = result
+        .item_loss
+        .router_buffers
+        .iter()
+        .filter(|(rid, _)| *rid == router_id)
+        .map(|(_, stack)| stack.item_count as u32)
+        .sum();
+    assert_eq!(total_lost, 7, "should lose 7 items from router buffer");
+}
+
+// =============================================================================
+// Buffer Deallocation on Entity Removal
+// =============================================================================
+
+/// Removing a factory should deallocate its connection buffer slots from the pool.
+#[test]
+fn test_remove_factory_deallocates_connection_buffers() {
+    use factory_types::ItemBatch;
+
+    let mut segment = empty_segment();
+
+    let factory_id = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            60,
+            1,
+            1,
+        ));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Record buffer IDs and pool size before removal
+    let input_ids = segment
+        .factory_arrays()
+        .input_buffer_ids(factory_id)
+        .to_vec();
+    let output_ids = segment
+        .factory_arrays()
+        .output_buffer_ids(factory_id)
+        .to_vec();
+    let buffers_before = segment.connection_buffers().len();
+    assert!(buffers_before >= input_ids.len() + output_ids.len());
+
+    // Remove factory
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_factory(factory_id);
+        mutation.commit().unwrap();
+    }
+
+    let buffers_after = segment.connection_buffers().len();
+    assert_eq!(
+        buffers_after,
+        buffers_before - input_ids.len() - output_ids.len(),
+        "buffer pool should shrink by the number of factory buffers"
+    );
+
+    // Old buffer IDs should no longer be valid
+    for buf_id in input_ids.iter().chain(output_ids.iter()) {
+        assert!(
+            segment.connection_buffers().get(*buf_id).is_none(),
+            "old buffer ID should be invalid after removal"
+        );
+    }
+}
+
+/// Removing a router should deallocate its connection buffer slots from the pool.
+#[test]
+fn test_remove_router_deallocates_connection_buffers() {
+    let mut segment = empty_segment();
+
+    let router_id = {
+        let mut mutation = segment.begin_mutation();
+        let storage1 = mutation.add_storage(StorageSpec::new(100, 10));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, 10));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    // Count router buffers (input + output connections)
+    let router_buffer_count = segment
+        .router_arrays()
+        .priority_input_connections(router_id)
+        .len()
+        + segment
+            .router_arrays()
+            .priority_output_connections(router_id)
+            .len();
+    assert!(
+        router_buffer_count >= 2,
+        "router should have at least 2 buffers"
+    );
+
+    let buffers_before = segment.connection_buffers().len();
+
+    // Remove router (cascade)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_router(router_id);
+        mutation.commit().unwrap();
+    }
+
+    let buffers_after = segment.connection_buffers().len();
+    assert!(
+        buffers_after < buffers_before,
+        "buffer pool should shrink after router removal: before={buffers_before}, after={buffers_after}"
+    );
+}
+
+// =============================================================================
+// Slot Reuse After Create/Remove/Create Cycles
+// =============================================================================
+
+/// Creating a factory, removing it, then creating another should reuse the slot
+/// with an incremented generation. The old ID should be invalid.
+#[test]
+fn test_factory_create_remove_create_reuses_slots() {
+    use factory_types::ItemBatch;
+
+    let mut segment = empty_segment();
+
+    // Create first factory
+    let factory_id_1 = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![],
+            10,
+            1,
+            0,
+        ));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    assert!(segment.factory_arrays().is_valid(factory_id_1));
+    let array_len_after_first = segment.factory_arrays().len();
+
+    // Remove it
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_factory(factory_id_1);
+        mutation.commit().unwrap();
+    }
+
+    assert!(!segment.factory_arrays().is_valid(factory_id_1));
+
+    // Create a second factory — should reuse the slot
+    let factory_id_2 = {
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
+        let result = mutation.commit().unwrap();
+        result.factory(pending).unwrap()
+    };
+
+    // Same index but different generation
+    assert_eq!(
+        factory_id_2.index, factory_id_1.index,
+        "second factory should reuse the same slot index"
+    );
+    assert_ne!(
+        factory_id_2.generation, factory_id_1.generation,
+        "second factory should have a different generation"
+    );
+
+    // Array should not have grown
+    assert_eq!(
+        segment.factory_arrays().len(),
+        array_len_after_first,
+        "array should not grow when reusing slots"
+    );
+
+    // Old ID is invalid, new ID is valid
+    assert!(!segment.factory_arrays().is_valid(factory_id_1));
+    assert!(segment.factory_arrays().is_valid(factory_id_2));
+}
+
+/// Creating a router, removing it, then creating another should reuse the slot
+/// with an incremented generation. The old ID should be invalid.
+#[test]
+fn test_router_create_remove_create_reuses_slots() {
+    let mut segment = empty_segment();
+
+    // Create first router (with belts for it to have connections)
+    let router_id_1 = {
+        let mut mutation = segment.begin_mutation();
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    assert!(segment.router_arrays().is_valid(router_id_1));
+    let array_len_after_first = segment.router_arrays().len();
+
+    // Remove it
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.remove_router(router_id_1);
+        mutation.commit().unwrap();
+    }
+
+    assert!(!segment.router_arrays().is_valid(router_id_1));
+
+    // Create a second router — should reuse the slot
+    let router_id_2 = {
+        let mut mutation = segment.begin_mutation();
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 0,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+        let result = mutation.commit().unwrap();
+        result.router(router).unwrap()
+    };
+
+    // Same index but different generation
+    assert_eq!(
+        router_id_2.index, router_id_1.index,
+        "second router should reuse the same slot index"
+    );
+    assert_ne!(
+        router_id_2.generation, router_id_1.generation,
+        "second router should have a different generation"
+    );
+
+    // Array should not have grown
+    assert_eq!(
+        segment.router_arrays().len(),
+        array_len_after_first,
+        "array should not grow when reusing slots"
+    );
+
+    // Old ID is invalid, new ID is valid
+    assert!(!segment.router_arrays().is_valid(router_id_1));
+    assert!(segment.router_arrays().is_valid(router_id_2));
 }

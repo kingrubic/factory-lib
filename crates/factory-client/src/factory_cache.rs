@@ -48,7 +48,7 @@ impl FactoryCacheEntry {
             remaining_at_sync: 0,
             ticks_per_cycle: 0,
             status: FactoryStatus::Ready,
-            power_satisfaction: 1024,
+            power_satisfaction: 0,
         }
     }
 
@@ -151,7 +151,7 @@ impl Default for FactoryCacheEntry {
             remaining_at_sync: 0,
             ticks_per_cycle: 0,
             status: FactoryStatus::Ready,
-            power_satisfaction: 1024,
+            power_satisfaction: 0,
         }
     }
 }
@@ -178,6 +178,7 @@ mod tests {
         entry.sync_tick = 100;
         entry.remaining_at_sync = 10;
         entry.ticks_per_cycle = 20;
+        entry.power_satisfaction = 1024; // Full power
 
         // At sync tick: progress = 1 - 10/20 = 0.5
         assert_eq!(entry.progress(RenderTick::at_tick(100)), 0.5);
@@ -208,6 +209,7 @@ mod tests {
         let mut entry = FactoryCacheEntry::new(make_factory_id(0));
         entry.sync_tick = 100;
         entry.remaining_at_sync = 10;
+        entry.power_satisfaction = 1024; // Full power
 
         assert_eq!(entry.remaining_ticks(RenderTick::at_tick(100)), 10.0);
         assert_eq!(entry.remaining_ticks(RenderTick::at_tick(105)), 5.0);
