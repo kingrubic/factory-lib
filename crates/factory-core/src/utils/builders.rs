@@ -5,7 +5,7 @@
 //! segment internals.
 
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, RouterArrays, Storage};
+use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
 use crate::production::factory::{FactoryConfig, Recipe};
@@ -612,6 +612,14 @@ impl SegmentBuilder {
     /// Adds a storage with custom stack limit.
     pub fn storage_with_limit(mut self, capacity: u32, stack_limit: u16) -> Self {
         self.storages.push(Storage::new(capacity, stack_limit));
+        self
+    }
+
+    /// Adds a storage with the given capacity and extraction mode.
+    pub fn storage_with_mode(mut self, capacity: u32, mode: StorageMode) -> Self {
+        let mut storage = Storage::new(capacity, u16::MAX);
+        storage.set_mode(mode);
+        self.storages.push(storage);
         self
     }
 

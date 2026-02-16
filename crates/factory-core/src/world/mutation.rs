@@ -59,7 +59,7 @@
 
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
-    Stack, Storage,
+    Stack, Storage, StorageMode,
 };
 use crate::production::factory::DisplacedStack;
 use crate::production::factory::FactoryBufferConfig;
@@ -863,6 +863,8 @@ pub struct StorageSpec {
     pub stack_size: u32,
     /// Initial contents (default: empty).
     pub initial_contents: Vec<Stack>,
+    /// Extraction mode (default: FIFO).
+    pub mode: StorageMode,
 }
 
 impl StorageSpec {
@@ -872,6 +874,7 @@ impl StorageSpec {
             capacity,
             stack_size,
             initial_contents: vec![],
+            mode: StorageMode::Fifo,
         }
     }
 
@@ -881,7 +884,14 @@ impl StorageSpec {
             capacity,
             stack_size,
             initial_contents: contents,
+            mode: StorageMode::Fifo,
         }
+    }
+}
+
+impl Default for StorageSpec {
+    fn default() -> Self {
+        Self::new(0, 1)
     }
 }
 
@@ -1437,6 +1447,7 @@ impl<'a> SegmentMutation<'a> {
         // Step 2: Add storages
         for (pending_id, spec) in storage_adds {
             let mut storage = Storage::new(spec.capacity, spec.stack_size as u16);
+            storage.set_mode(spec.mode);
             for stack in spec.initial_contents {
                 // Push item_count items (not multiplicity - multiplicity is for batch representation)
                 storage.push(stack.item_type, stack.item_count);
