@@ -4,6 +4,7 @@
 //! They are separate from the `Belt` data structure itself to keep concerns focused.
 
 use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::stack::StackSizeConfig;
 use factory_types::{BeltId, TICK_NEVER, Ticks};
 
 // ============================================================================
@@ -149,20 +150,28 @@ pub struct BeltEndpoints<'a> {
     pub input: Option<&'a mut dyn BeltSource>,
     /// Sink for items from the belt (where items go to).
     pub output: Option<&'a mut dyn BeltSink>,
+    /// Global stack size configuration (for output stack sizes on belt sources).
+    pub stack_size_config: &'a StackSizeConfig,
 }
 
 impl<'a> BeltEndpoints<'a> {
     pub fn new(
         input: Option<&'a mut dyn BeltSource>,
         output: Option<&'a mut dyn BeltSink>,
+        stack_size_config: &'a StackSizeConfig,
     ) -> Self {
-        Self { input, output }
+        Self {
+            input,
+            output,
+            stack_size_config,
+        }
     }
 
-    pub fn disconnected() -> Self {
+    pub fn disconnected(stack_size_config: &'a StackSizeConfig) -> Self {
         Self {
             input: None,
             output: None,
+            stack_size_config,
         }
     }
 }

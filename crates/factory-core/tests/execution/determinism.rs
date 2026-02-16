@@ -5,6 +5,7 @@
 //!
 //! Note: Comparison helpers are available in `tests/common/assertions.rs` if needed.
 
+use factory_core::logistics::StackSizeConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::{ItemType, PowerNodeId, SegmentId};
@@ -107,6 +108,7 @@ fn build_complex_segment(
 /// Tests that two identical segments produce identical results when run tick-by-tick.
 #[test]
 fn segment_determinism_with_power_and_routers() {
+    let config = StackSizeConfig::default();
     // Create a world with a power node
     let mut world = World::new();
     let power_node_id = world.add_power_node();
@@ -152,8 +154,8 @@ fn segment_determinism_with_power_and_routers() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
 
         // Run both segments
-        segment_a.run(&[network_ref]);
-        segment_b.run(&[network_ref]);
+        segment_a.run(&[network_ref], &config);
+        segment_b.run(&[network_ref], &config);
 
         // Compare state every 10 ticks to avoid excessive overhead
         if tick % 10 == 0 || tick == tick_count - 1 {
@@ -181,6 +183,7 @@ fn segment_determinism_with_power_and_routers() {
 /// Tests determinism with a simpler fuel-powered factory setup.
 #[test]
 fn segment_determinism_simple_fuel_bootstrap() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -238,8 +241,8 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment_a.run(&[network_ref]);
-        segment_b.run(&[network_ref]);
+        segment_a.run(&[network_ref], &config);
+        segment_b.run(&[network_ref], &config);
     }
 
     // Final comparison
@@ -256,6 +259,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
 /// Tests determinism with router-based distribution.
 #[test]
 fn segment_determinism_router_distribution() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -318,8 +322,8 @@ fn segment_determinism_router_distribution() {
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment_a.run(&[network_ref]);
-        segment_b.run(&[network_ref]);
+        segment_a.run(&[network_ref], &config);
+        segment_b.run(&[network_ref], &config);
 
         if tick % 10 == 0 {
             assert!(

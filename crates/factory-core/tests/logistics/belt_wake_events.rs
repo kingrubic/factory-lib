@@ -8,6 +8,7 @@ use super::super::common::{
     BeltOrderChecker, ITEM_A, ITEM_B, run_checked, run_segment_checked, with_segment,
 };
 use factory_core::logistics::Stack;
+use factory_core::logistics::StackSizeConfig;
 use factory_core::production::Recipe;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{EdgeSpec, FactoryBuilder, SegmentBuilder};
@@ -524,6 +525,7 @@ fn recipe_change_wakes_blocked_belt() {
 /// Phase 3: Tick-by-tick verification that items leave belt at belt speed.
 #[test]
 fn belt_delivers_at_belt_speed_after_stall_wake() {
+    let config = StackSizeConfig::default();
     let belt_speed = 64u32;
 
     let mut segment = SegmentBuilder::new()
@@ -584,7 +586,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     let mut front_consumed_per_tick = Vec::new();
     for _ in 0..10 {
-        segment.run(&[]);
+        segment.run(&[], &config);
         checker.verify_segment(&segment);
         front_consumed_per_tick.push(segment.belts()[0].last_run_front_consumed());
     }

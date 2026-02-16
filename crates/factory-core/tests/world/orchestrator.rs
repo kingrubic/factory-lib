@@ -159,7 +159,7 @@ fn factory_wakes_when_power_becomes_available() {
     let mut buffers = ConnectionBufferArrays::new();
 
     // Allocate buffer for factory output
-    let output_buffer_id = buffers.allocate_output_item(10, 1, None);
+    let output_buffer_id = buffers.allocate_output_item(10, Some(1), None);
 
     factory_arrays.add_from_config(
         FactoryConfig {
@@ -344,7 +344,7 @@ fn cross_segment_item_transfer() {
     let mut buffers_0 = ConnectionBufferArrays::new();
 
     // Allocate connection buffers for factory
-    let output_buffer_id = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_id = buffers_0.allocate_output_item(10, Some(1), None);
 
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -576,7 +576,7 @@ fn remove_segment_removes_cross_segment_edges() {
     // Segment 0: Factory that produces items
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
-    let output_buf = buffers_0.allocate_output_item(10, 1, None);
+    let output_buf = buffers_0.allocate_output_item(10, Some(1), None);
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(

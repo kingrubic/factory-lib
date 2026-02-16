@@ -25,5 +25,5 @@ pub use router::{
     PortDirection, Router, RouterArrays, RouterBatchClassification, RouterClassificationResult,
     RouterInfo, RouterPortKind,
 };
-pub use stack::{MultiStack, Stack};
+pub use stack::{MultiStack, Stack, StackSizeConfig};
 pub use storage::{ObservedStorageState, Storage, StorageMode};

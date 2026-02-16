@@ -93,7 +93,9 @@ pub use factory_core;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
-pub use factory_core::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
+pub use factory_core::logistics::{
+    MultiStack, ObservedStorageState, RouterInfo, Stack, StackSizeConfig,
+};
 pub use factory_core::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNodeError,
@@ -233,6 +235,16 @@ impl ClientSubsystem {
     /// Returns a reference to the world.
     pub fn world(&self) -> &World {
         &self.world
+    }
+
+    /// Returns a reference to the global stack size configuration.
+    pub fn stack_size_config(&self) -> &StackSizeConfig {
+        self.world.stack_size_config()
+    }
+
+    /// Returns a mutable reference to the global stack size configuration.
+    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
+        self.world.stack_size_config_mut()
     }
 
     /// Returns a reference to the client services.

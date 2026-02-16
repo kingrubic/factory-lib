@@ -4,6 +4,7 @@
 //! for cache-efficient parallel processing.
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
+use crate::logistics::StackSizeConfig;
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
 
@@ -18,6 +19,7 @@ pub(super) struct BatchExecutionContext<'a> {
     pub current_tick: Ticks,
     pub scc_blocks: &'a [SccBlock],
     pub networks: &'a [&'a PowerNetwork],
+    pub stack_size_config: &'a StackSizeConfig,
     pub due_factory_set: &'a FixedBitSet,
     pub due_belt_set: &'a FixedBitSet,
     pub due_router_set: &'a FixedBitSet,
@@ -53,6 +55,7 @@ impl Segment {
     pub(super) fn run_batched(
         &mut self,
         networks: &[&PowerNetwork],
+        stack_size_config: &StackSizeConfig,
         due_factories: &[FactoryId],
         due_belts: &[BeltId],
         due_routers: &[RouterId],
@@ -98,6 +101,7 @@ impl Segment {
             current_tick,
             scc_blocks: &schedule.scc_blocks,
             networks,
+            stack_size_config,
             due_factory_set: &due_factory_set,
             due_belt_set: &due_belt_set,
             due_router_set: &due_router_set,
@@ -125,7 +129,12 @@ impl Segment {
         match *step {
             BatchStep::BeltBatch(idx) => {
                 if let Some(batch) = layer.belt_batches.get(idx) {
-                    self.execute_belt_batch(batch, ctx.current_tick, ctx.due_belt_set);
+                    self.execute_belt_batch(
+                        batch,
+                        ctx.current_tick,
+                        ctx.stack_size_config,
+                        ctx.due_belt_set,
+                    );
                 }
             }
             BatchStep::FactoryBatch(idx) => {
@@ -148,6 +157,7 @@ impl Segment {
                 step,
                 ctx.current_tick,
                 ctx.networks,
+                ctx.stack_size_config,
                 ctx.due_factory_set,
                 ctx.due_belt_set,
                 ctx.due_router_set,
@@ -158,6 +168,7 @@ impl Segment {
                         block,
                         ctx.current_tick,
                         ctx.networks,
+                        ctx.stack_size_config,
                         ctx.due_factory_set,
                         ctx.due_belt_set,
                         ctx.due_router_set,
@@ -168,11 +179,13 @@ impl Segment {
     }
 
     /// Execute an SCC block (cycle in dependency graph).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_scc_block(
         &mut self,
         block: &SccBlock,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        stack_size_config: &StackSizeConfig,
         due_factory_set: &FixedBitSet,
         due_belt_set: &FixedBitSet,
         due_router_set: &FixedBitSet,
@@ -182,7 +195,12 @@ impl Segment {
             match *step {
                 BatchStep::BeltBatch(idx) => {
                     if let Some(batch) = block.belt_batches.get(idx) {
-                        self.execute_belt_batch(batch, current_tick, due_belt_set);
+                        self.execute_belt_batch(
+                            batch,
+                            current_tick,
+                            stack_size_config,
+                            due_belt_set,
+                        );
                     }
                 }
                 BatchStep::FactoryBatch(idx) => {
@@ -203,6 +221,7 @@ impl Segment {
                         step,
                         current_tick,
                         networks,
+                        stack_size_config,
                         due_factory_set,
                         due_belt_set,
                         due_router_set,
@@ -219,6 +238,7 @@ impl Segment {
         &mut self,
         batch: &BatchGroup<BeltId>,
         current_tick: Ticks,
+        stack_size_config: &StackSizeConfig,
         due_belt_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_belt_batch").entered();
@@ -357,7 +377,7 @@ impl Segment {
         self.belt_classification = classified;
 
         if !io_belts.is_empty() {
-            self.execute_belt_io_batch(&io_belts, current_tick);
+            self.execute_belt_io_batch(&io_belts, current_tick, stack_size_config);
         }
     }
 
@@ -368,7 +388,12 @@ impl Segment {
     /// 2. Running belt I/O in a tight loop with a single tracing span
     /// 3. Collapsing wake-state updates and wake-target extraction into one pass
     /// 4. Applying wake propagation in a final compact pass
-    pub(super) fn execute_belt_io_batch(&mut self, belt_ids: &[BeltId], current_tick: Ticks) {
+    pub(super) fn execute_belt_io_batch(
+        &mut self,
+        belt_ids: &[BeltId],
+        current_tick: Ticks,
+        stack_size_config: &StackSizeConfig,
+    ) {
         let _span = tracing::trace_span!("execute_belt_io_batch", count = belt_ids.len()).entered();
 
         // Phase 1: Run I/O for each belt, collecting results
@@ -404,6 +429,7 @@ impl Segment {
                     to_buf,
                     &mut self.connection_buffers,
                     &mut self.storages,
+                    stack_size_config,
                 );
 
                 let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);

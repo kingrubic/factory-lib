@@ -28,7 +28,7 @@ fn cross_segment_factory_to_factory() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_id = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_id = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -61,7 +61,7 @@ fn cross_segment_factory_to_factory() {
     let mut buffers_1 = ConnectionBufferArrays::new();
 
     let input_buffer_id = buffers_1.allocate_input_item(10, None);
-    let output_buffer_id_1 = buffers_1.allocate_output_item(10, 1, None);
+    let output_buffer_id_1 = buffers_1.allocate_output_item(10, Some(1), None);
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -323,7 +323,7 @@ fn cross_segment_multi_input_factory() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_id = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_id = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -356,7 +356,7 @@ fn cross_segment_multi_input_factory() {
     let mut buffers_1 = ConnectionBufferArrays::new();
 
     // Local source factory for type 2
-    let local_output_buffer = buffers_1.allocate_output_item(10, 1, None);
+    let local_output_buffer = buffers_1.allocate_output_item(10, Some(1), None);
     let fid_local_source = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -377,7 +377,7 @@ fn cross_segment_multi_input_factory() {
     // Dual-input processor: needs type 1 (from cross-segment) and type 2 (local)
     let input_buffer_0 = buffers_1.allocate_input_item(10, None); // For type 1 (cross-segment)
     let input_buffer_1 = buffers_1.allocate_input_item(10, None); // For type 2 (local)
-    let processor_output = buffers_1.allocate_output_item(10, 1, None);
+    let processor_output = buffers_1.allocate_output_item(10, Some(1), None);
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -464,8 +464,8 @@ fn cross_segment_diamond_dependency() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_0 = buffers_0.allocate_output_item(10, 1, None);
-    let output_buffer_1 = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_0 = buffers_0.allocate_output_item(10, Some(1), None);
+    let output_buffer_1 = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -613,7 +613,7 @@ fn cross_segment_linear_chain() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_0 = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_0 = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -646,7 +646,7 @@ fn cross_segment_linear_chain() {
     let mut buffers_1 = ConnectionBufferArrays::new();
 
     let input_buffer_1 = buffers_1.allocate_input_item(10, None);
-    let output_buffer_1 = buffers_1.allocate_output_item(10, 1, None);
+    let output_buffer_1 = buffers_1.allocate_output_item(10, Some(1), None);
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -740,8 +740,8 @@ fn cross_segment_fanout() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_0 = buffers_0.allocate_output_item(10, 1, None);
-    let output_buffer_1 = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_0 = buffers_0.allocate_output_item(10, Some(1), None);
+    let output_buffer_1 = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -864,7 +864,7 @@ fn cross_segment_powered_factory() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_id = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_id = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -945,7 +945,7 @@ fn cross_segment_wake_propagation() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let output_buffer_id = buffers_0.allocate_output_item(10, 1, None);
+    let output_buffer_id = buffers_0.allocate_output_item(10, Some(1), None);
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -978,7 +978,7 @@ fn cross_segment_wake_propagation() {
     let mut buffers_1 = ConnectionBufferArrays::new();
 
     let input_buffer_id = buffers_1.allocate_input_item(10, None);
-    let output_buffer_id_1 = buffers_1.allocate_output_item(10, 1, None);
+    let output_buffer_id_1 = buffers_1.allocate_output_item(10, Some(1), None);
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(

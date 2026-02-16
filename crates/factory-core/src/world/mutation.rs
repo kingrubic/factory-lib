@@ -726,8 +726,9 @@ pub struct FactorySpec {
     pub input_buffer_capacity: u32,
     /// Output buffer capacity per connection (default: 100).
     pub output_buffer_capacity: u32,
-    /// Output stack size (default: 1).
-    pub output_stack_size: u32,
+    /// Output stack size override.
+    /// `Some(n)` = local override per buffer; `None` = use global `StackSizeConfig`.
+    pub output_stack_size: Option<u32>,
     /// Per-input filters. If None, no filter. If Some, length must match num_inputs.
     pub input_filters: Option<Vec<Option<Vec<ItemType>>>>,
 }
@@ -745,7 +746,7 @@ impl Default for FactorySpec {
             num_outputs: 0,
             input_buffer_capacity: 100,
             output_buffer_capacity: 100,
-            output_stack_size: 1,
+            output_stack_size: None,
             input_filters: None,
         }
     }
@@ -802,9 +803,10 @@ impl FactorySpec {
         self
     }
 
-    /// Sets output stack size for all output connections.
+    /// Sets output stack size override for all output connections.
+    /// Use `None` to inherit from global `StackSizeConfig`.
     pub fn with_output_stack_size(mut self, size: u32) -> Self {
-        self.output_stack_size = size;
+        self.output_stack_size = Some(size);
         self
     }
 
@@ -861,6 +863,9 @@ pub struct StorageSpec {
     pub capacity: u32,
     /// Maximum size of each stack (for output grouping).
     pub stack_size: u32,
+    /// Output stack size override for belt pulls.
+    /// `Some(n)` = local override; `None` = use global `StackSizeConfig`.
+    pub output_stack_size: Option<u32>,
     /// Initial contents (default: empty).
     pub initial_contents: Vec<Stack>,
     /// Extraction mode (default: FIFO).
@@ -873,6 +878,7 @@ impl StorageSpec {
         Self {
             capacity,
             stack_size,
+            output_stack_size: None,
             initial_contents: vec![],
             mode: StorageMode::Fifo,
         }
@@ -883,6 +889,7 @@ impl StorageSpec {
         Self {
             capacity,
             stack_size,
+            output_stack_size: None,
             initial_contents: contents,
             mode: StorageMode::Fifo,
         }
@@ -1389,7 +1396,7 @@ impl<'a> SegmentMutation<'a> {
             let buffer_config = FactoryBufferConfig {
                 input_capacity: spec.input_buffer_capacity as u16,
                 output_capacity: spec.output_buffer_capacity as u16,
-                output_stack_size: spec.output_stack_size as u16,
+                output_stack_size: spec.output_stack_size.map(|s| s as u16),
             };
             let factory_id = segment.add_factory_with_buffers(
                 spec.to_config(),
@@ -1425,7 +1432,7 @@ impl<'a> SegmentMutation<'a> {
                     .map(|_| {
                         segment.connection_buffers_mut().allocate_output_item(
                             spec.output_buffer_capacity as u16,
-                            spec.output_stack_size as u16,
+                            spec.output_stack_size.map(|s| s as u16),
                             Some(vec![]),
                         )
                     })
@@ -1448,6 +1455,9 @@ impl<'a> SegmentMutation<'a> {
         for (pending_id, spec) in storage_adds {
             let mut storage = Storage::new(spec.capacity, spec.stack_size as u16);
             storage.set_mode(spec.mode);
+            if let Some(override_size) = spec.output_stack_size {
+                storage.set_output_stack_size_override(Some(override_size as u16));
+            }
             for stack in spec.initial_contents {
                 // Push item_count items (not multiplicity - multiplicity is for batch representation)
                 storage.push(stack.item_type, stack.item_count);
@@ -2457,7 +2467,7 @@ fn allocate_buffer_for_node(
             NodeId::StationSlot(_, _) => {
                 let id = segment.connection_buffers_mut().allocate_output_item(
                     DEFAULT_BUFFER_LIMIT,
-                    DEFAULT_OUTPUT_STACK_SIZE,
+                    Some(DEFAULT_OUTPUT_STACK_SIZE),
                     None,
                 );
                 BufferRef::Buffer(id)

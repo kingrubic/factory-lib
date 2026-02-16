@@ -11,6 +11,7 @@ mod common;
 
 use common::{BeltOrderChecker, run_checked, run_segment_checked};
 use factory_core::logistics::Stack;
+use factory_core::logistics::StackSizeConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::Segment;
 use factory_core::world::mutation::{
@@ -50,7 +51,7 @@ fn test_factory_spec_with_output_buffer_capacity() {
 #[test]
 fn test_factory_spec_with_output_stack_size() {
     let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_output_stack_size(5);
-    assert_eq!(spec.output_stack_size, 5);
+    assert_eq!(spec.output_stack_size, Some(5));
 }
 
 #[test]
@@ -1268,6 +1269,7 @@ fn shrink_belt_then_tick() {
 /// Shrinking through multiple items displaces them correctly while preserving others.
 #[test]
 fn shrink_displaces_multiple_items() {
+    let config = StackSizeConfig::default();
     let mut segment = empty_segment();
 
     // Create a long belt (8 item slots)
@@ -1285,14 +1287,14 @@ fn shrink_displaces_multiple_items() {
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1)));
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
     // Advance 2 ticks so item moves forward and frees back space
-    segment.run(&[]);
-    segment.run(&[]);
+    segment.run(&[], &config);
+    segment.run(&[], &config);
 
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(2, 1)));
     let tick = segment.current_tick();
     segment.belt_sleep_arrays_mut().wake(belt_id, tick);
-    segment.run(&[]);
-    segment.run(&[]);
+    segment.run(&[], &config);
+    segment.run(&[], &config);
 
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(3, 1)));
 

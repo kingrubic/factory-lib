@@ -622,7 +622,7 @@ fn set_buffer_filters_updates_filters() {
     let mut buffers = ConnectionBufferArrays::new();
 
     let id1 = buffers.allocate_input_item(10, Some(vec![]));
-    let id2 = buffers.allocate_output_item(10, 1, Some(vec![]));
+    let id2 = buffers.allocate_output_item(10, Some(1), Some(vec![]));
 
     // Set filters
     let updated =

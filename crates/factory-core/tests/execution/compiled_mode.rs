@@ -5,6 +5,7 @@
 //! and properly responds to power changes.
 
 use super::super::common::BeltOrderChecker;
+use factory_core::logistics::StackSizeConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{DecompileReason, World};
 use factory_types::{FactoryId, ItemType, SegmentId};
@@ -124,6 +125,7 @@ fn multiple_networks_prevents_compilation() {
 /// Tests decompilation when power drops to zero.
 #[test]
 fn decompile_on_no_power() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -163,7 +165,7 @@ fn decompile_on_no_power() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -177,7 +179,7 @@ fn decompile_on_no_power() {
     {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
     }
     assert!(segment.is_compiled(), "Should still be compiled with power");
 
@@ -186,7 +188,7 @@ fn decompile_on_no_power() {
     {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
     }
     assert!(
         !segment.is_compiled(),
@@ -197,6 +199,7 @@ fn decompile_on_no_power() {
 /// Tests that decompilation properly restores state.
 #[test]
 fn decompile_restores_state() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -224,7 +227,7 @@ fn decompile_restores_state() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -237,7 +240,7 @@ fn decompile_restores_state() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -250,7 +253,7 @@ fn decompile_restores_state() {
     segment.set_network_satisfactions(&[1024]);
     let network_guard = network_arc.read().unwrap();
     let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-    segment.run(&[network_ref]);
+    segment.run(&[network_ref], &config);
     assert!(
         segment.current_tick() > tick_before,
         "Segment should continue running after decompile"
@@ -260,6 +263,7 @@ fn decompile_restores_state() {
 /// Tests that compiled and interpreted modes produce equivalent tick counts.
 #[test]
 fn compiled_advances_tick_counter() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -286,7 +290,7 @@ fn compiled_advances_tick_counter() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
     let tick_after_interpreted = segment.current_tick();
@@ -299,7 +303,7 @@ fn compiled_advances_tick_counter() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -314,6 +318,7 @@ fn compiled_advances_tick_counter() {
 /// Tests factory classification in compiled state.
 #[test]
 fn factory_classification() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -356,7 +361,7 @@ fn factory_classification() {
 
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -388,6 +393,7 @@ fn factory_classification() {
 /// Tests that compilation captures factory state.
 #[test]
 fn compilation_captures_factory_state() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -415,7 +421,7 @@ fn compilation_captures_factory_state() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -588,6 +594,7 @@ fn decompile_reason_display() {
 /// Tests that a balanced source->sink chain can compile and run.
 #[test]
 fn balanced_chain_compiles() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -620,7 +627,7 @@ fn balanced_chain_compiles() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
 
@@ -638,7 +645,7 @@ fn balanced_chain_compiles() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment.run(&[network_ref]);
+        segment.run(&[network_ref], &config);
         checker.verify_segment(&segment);
     }
     assert!(
@@ -655,6 +662,7 @@ fn balanced_chain_compiles() {
 /// Tests that compiled and interpreted modes produce identical outputs.
 #[test]
 fn compiled_vs_interpreted_output_equivalence() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -691,8 +699,8 @@ fn compiled_vs_interpreted_output_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        interpreted.run(&[network_ref]);
-        compiled.run(&[network_ref]);
+        interpreted.run(&[network_ref], &config);
+        compiled.run(&[network_ref], &config);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
     }
@@ -716,8 +724,8 @@ fn compiled_vs_interpreted_output_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        interpreted.run(&[network_ref]);
-        compiled.run(&[network_ref]);
+        interpreted.run(&[network_ref], &config);
+        compiled.run(&[network_ref], &config);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
 
@@ -756,6 +764,7 @@ fn compiled_vs_interpreted_output_equivalence() {
 /// Tests output equivalence with a more complex balanced chain.
 #[test]
 fn compiled_vs_interpreted_balanced_chain_equivalence() {
+    let config = StackSizeConfig::default();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -796,8 +805,8 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        interpreted.run(&[network_ref]);
-        compiled.run(&[network_ref]);
+        interpreted.run(&[network_ref], &config);
+        compiled.run(&[network_ref], &config);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
     }
@@ -812,8 +821,8 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        interpreted.run(&[network_ref]);
-        compiled.run(&[network_ref]);
+        interpreted.run(&[network_ref], &config);
+        compiled.run(&[network_ref], &config);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
     }

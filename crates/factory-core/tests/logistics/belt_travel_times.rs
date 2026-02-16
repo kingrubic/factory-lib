@@ -4,6 +4,7 @@
 //! across belts of varying lengths and speeds. Belt speed represents how many
 //! distance units items move per tick (up to ITEM_SIZE = 128).
 
+use factory_core::logistics::StackSizeConfig;
 use factory_core::logistics::{Belt, Stack};
 use factory_types::ITEM_SIZE;
 
@@ -21,6 +22,7 @@ fn expected_travel_ticks(belt_length: u32, belt_speed: u32) -> u64 {
 
 #[test]
 fn travel_time_multiple_items_speed_64() {
+    let config = StackSizeConfig::default();
     // Test multiple items on same belt don't affect each other's travel time
     let mut belt = Belt::new(ITEM_SIZE * 20, 64);
 
@@ -28,7 +30,10 @@ fn travel_time_multiple_items_speed_64() {
     assert!(belt.add_item(test_stack(10)));
 
     // Run a few ticks
-    belt.run_with_endpoints(5, factory_core::logistics::BeltEndpoints::disconnected());
+    belt.run_with_endpoints(
+        5,
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
+    );
 
     // Add second item
     assert!(belt.add_item(test_stack(11)));
@@ -42,7 +47,7 @@ fn travel_time_multiple_items_speed_64() {
     // Run until first item reaches front
     belt.run_with_endpoints(
         remaining_ticks_first,
-        factory_core::logistics::BeltEndpoints::disconnected(),
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
     );
     assert_eq!(belt.empty_space_front(), 0, "First item should be at front");
 
@@ -62,7 +67,7 @@ fn travel_time_multiple_items_speed_64() {
 
     belt.run_with_endpoints(
         remaining_ticks_second,
-        factory_core::logistics::BeltEndpoints::disconnected(),
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
     );
     assert_eq!(
         belt.empty_space_front(),
@@ -73,6 +78,7 @@ fn travel_time_multiple_items_speed_64() {
 
 #[test]
 fn travel_time_comparison_different_speeds() {
+    let config = StackSizeConfig::default();
     // Demonstrate that higher speed = faster travel time
 
     // Speed 1 belt
@@ -81,7 +87,7 @@ fn travel_time_comparison_different_speeds() {
     let ticks_slow = expected_travel_ticks(ITEM_SIZE * 10, 1);
     belt_slow.run_with_endpoints(
         ticks_slow,
-        factory_core::logistics::BeltEndpoints::disconnected(),
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
     );
     assert_eq!(belt_slow.empty_space_front(), 0);
 
@@ -91,7 +97,7 @@ fn travel_time_comparison_different_speeds() {
     let ticks_medium = expected_travel_ticks(ITEM_SIZE * 10, 64);
     belt_medium.run_with_endpoints(
         ticks_medium,
-        factory_core::logistics::BeltEndpoints::disconnected(),
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
     );
     assert_eq!(belt_medium.empty_space_front(), 0);
 
@@ -101,7 +107,7 @@ fn travel_time_comparison_different_speeds() {
     let ticks_fast = expected_travel_ticks(ITEM_SIZE * 10, ITEM_SIZE);
     belt_fast.run_with_endpoints(
         ticks_fast,
-        factory_core::logistics::BeltEndpoints::disconnected(),
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
     );
     assert_eq!(belt_fast.empty_space_front(), 0);
 
@@ -117,6 +123,7 @@ fn travel_time_comparison_different_speeds() {
 
 #[test]
 fn travel_time_exact_calculations() {
+    let config = StackSizeConfig::default();
     // Test exact travel time calculations for various belt configurations
 
     struct TestCase {
@@ -193,7 +200,7 @@ fn travel_time_exact_calculations() {
         // Run for expected ticks and verify item reaches front
         belt.run_with_endpoints(
             expected,
-            factory_core::logistics::BeltEndpoints::disconnected(),
+            factory_core::logistics::BeltEndpoints::disconnected(&config),
         );
         assert_eq!(
             belt.empty_space_front(),
@@ -207,15 +214,22 @@ fn travel_time_exact_calculations() {
 
 #[test]
 fn travel_time_with_item_removal() {
+    let config = StackSizeConfig::default();
     // Test that removing items doesn't affect travel time of remaining items
     let mut belt = Belt::new(ITEM_SIZE * 15, 64);
 
     // Add three items with spacing
     assert!(belt.add_item(test_stack(1)));
-    belt.run_with_endpoints(3, factory_core::logistics::BeltEndpoints::disconnected());
+    belt.run_with_endpoints(
+        3,
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
+    );
 
     assert!(belt.add_item(test_stack(2)));
-    belt.run_with_endpoints(3, factory_core::logistics::BeltEndpoints::disconnected());
+    belt.run_with_endpoints(
+        3,
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
+    );
 
     assert!(belt.add_item(test_stack(3)));
 
@@ -227,7 +241,7 @@ fn travel_time_with_item_removal() {
     // Run until first item reaches front
     belt.run_with_endpoints(
         remaining_for_first,
-        factory_core::logistics::BeltEndpoints::disconnected(),
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
     );
     assert_eq!(belt.empty_space_front(), 0);
 
@@ -238,7 +252,10 @@ fn travel_time_with_item_removal() {
 
     // Second item should continue at same speed
     // It was added 3 ticks after first item, so needs 3 more ticks
-    belt.run_with_endpoints(3, factory_core::logistics::BeltEndpoints::disconnected());
+    belt.run_with_endpoints(
+        3,
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
+    );
     assert_eq!(
         belt.empty_space_front(),
         0,
@@ -250,6 +267,9 @@ fn travel_time_with_item_removal() {
     assert_eq!(removed2.item_count, 1);
 
     // Third item continues as expected
-    belt.run_with_endpoints(3, factory_core::logistics::BeltEndpoints::disconnected());
+    belt.run_with_endpoints(
+        3,
+        factory_core::logistics::BeltEndpoints::disconnected(&config),
+    );
     assert_eq!(belt.empty_space_front(), 0, "Third item should reach front");
 }

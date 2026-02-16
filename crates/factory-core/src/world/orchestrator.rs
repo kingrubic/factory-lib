@@ -6,7 +6,7 @@
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::logistics::buffer::ConnectionBufferId;
-use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack};
+use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack, StackSizeConfig};
 use crate::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
@@ -99,6 +99,13 @@ pub struct World {
     pub(super) drone_networks: HashMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
     pub(super) current_tick: Ticks,
 
+    /// Global output stack size configuration.
+    ///
+    /// Controls how many items are batched into a single stack when buffers
+    /// and storages emit items onto belts. Individual entities can override
+    /// this via a local `output_stack_size_override`.
+    stack_size_config: StackSizeConfig,
+
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     next_power_network_id: usize,
@@ -131,6 +138,7 @@ impl World {
             power_node_graph: PowerNodeGraph::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
+            stack_size_config: StackSizeConfig::default(),
             next_segment: 0,
             next_power_network_id: 0,
             next_drone_network_id: 0,
@@ -1193,6 +1201,16 @@ impl World {
         self.current_tick
     }
 
+    /// Returns a reference to the global stack size configuration.
+    pub fn stack_size_config(&self) -> &StackSizeConfig {
+        &self.stack_size_config
+    }
+
+    /// Returns a mutable reference to the global stack size configuration.
+    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
+        &mut self.stack_size_config
+    }
+
     // Cross-segment connection methods are in cross_segment.rs
 
     // -------------------------------------------------------------------------
@@ -1551,6 +1569,7 @@ impl World {
                             satisfactions,
                             power_delivered,
                             &network_refs,
+                            &self.stack_size_config,
                         );
                         let _span =
                             trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
@@ -1597,6 +1616,7 @@ impl World {
             .map(|(&id, arc)| (id.0, arc.clone()))
             .collect();
 
+        let stack_size_config: Arc<StackSizeConfig> = Arc::new(self.stack_size_config.clone());
         let jobs: Vec<_> = wave
             .iter()
             .filter_map(|seg_id| self.segments.get(seg_id).map(|arc| (*seg_id, arc.clone())))
@@ -1605,6 +1625,7 @@ impl World {
                 let power_delivered = Arc::clone(&power_delivered);
                 let networks = networks.clone();
                 let results = Arc::clone(results);
+                let stack_size_config = Arc::clone(&stack_size_config);
                 move || {
                     // Lock all networks indexed by PowerNetworkId for correct lookup
                     let dummy = PowerNetwork::new();
@@ -1625,6 +1646,7 @@ impl World {
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
+                        &stack_size_config,
                     );
                     let _span =
                         trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
@@ -1650,6 +1672,7 @@ impl World {
         satisfactions: &[u64],
         power_delivered: &[u64],
         networks: &[&PowerNetwork],
+        stack_size_config: &StackSizeConfig,
     ) -> EntitiesToSync {
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
@@ -1662,7 +1685,7 @@ impl World {
             segment.wake_station(station_id);
         }
 
-        segment.run(networks)
+        segment.run(networks, stack_size_config)
     }
 
     // transfer_cross_segment_items and collect_cross_segment_outputs are in cross_segment.rs

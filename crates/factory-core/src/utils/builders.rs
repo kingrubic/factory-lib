@@ -37,8 +37,8 @@ pub struct FactoryBuilder {
     pub input_buffer: u16,
     /// Buffer capacity for output connections (default: 10)
     pub output_buffer: u16,
-    /// Output stack size (default: 1)
-    pub output_stack_size: u16,
+    /// Output stack size override. `None` = use global `StackSizeConfig`.
+    pub output_stack_size: Option<u16>,
     /// Number of output connections (default: 1 if has outputs, 0 otherwise)
     pub output_connection_count: Option<usize>,
     /// Power node this factory attaches to
@@ -58,7 +58,7 @@ impl FactoryBuilder {
             cycle_ticks,
             input_buffer: 10,
             output_buffer: 10,
-            output_stack_size: 1,
+            output_stack_size: None,
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
@@ -78,7 +78,7 @@ impl FactoryBuilder {
             cycle_ticks,
             input_buffer: 10,
             output_buffer: 10,
-            output_stack_size: 1,
+            output_stack_size: None,
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
@@ -94,7 +94,7 @@ impl FactoryBuilder {
             cycle_ticks,
             input_buffer: 10,
             output_buffer: 10,
-            output_stack_size: 1,
+            output_stack_size: None,
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
@@ -132,9 +132,9 @@ impl FactoryBuilder {
         self
     }
 
-    /// Sets output stack size.
+    /// Sets output stack size override.
     pub fn with_output_stack_size(mut self, stack_size: u16) -> Self {
-        self.output_stack_size = stack_size;
+        self.output_stack_size = Some(stack_size);
         self
     }
 
@@ -236,7 +236,7 @@ impl FactoryBuilder {
             num_outputs,
             input_buffer_capacity: self.input_buffer as u32,
             output_buffer_capacity: self.output_buffer as u32,
-            output_stack_size: self.output_stack_size as u32,
+            output_stack_size: self.output_stack_size.map(|s| s as u32),
             input_filters,
         }
     }
@@ -899,11 +899,13 @@ impl SegmentBuilder {
             .iter()
             .map(|storage| {
                 let contents: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
-                mutation.add_storage(StorageSpec::with_contents(
+                let mut spec = StorageSpec::with_contents(
                     storage.capacity(),
                     storage.default_stack_limit() as u32,
                     contents,
-                ))
+                );
+                spec.output_stack_size = storage.output_stack_size_override().map(|s| s as u32);
+                mutation.add_storage(spec)
             })
             .collect();
 
@@ -1474,7 +1476,7 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
     for (fid, input_count, output_count) in counts {
         if output_count > 0 {
             let output_buffer_ids: Vec<_> = (0..output_count)
-                .map(|_| pool.allocate_output_item(10, 1, None))
+                .map(|_| pool.allocate_output_item(10, Some(1), None))
                 .collect();
             factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
         }

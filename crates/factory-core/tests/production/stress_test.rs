@@ -126,7 +126,7 @@ fn build_linear_pipeline_segment(
         // Layer 0: Producer (no input, one output)
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
         let _producer_id = add_producer(&mut factory_arrays, layer0_item, power_node_id);
-        let producer_output = pool.allocate_output_item(50, 1, None);
+        let producer_output = pool.allocate_output_item(50, Some(1), None);
         factory_output_buffers.push(producer_output);
         factory_input_buffers.push(None); // Producers have no inputs
 
@@ -142,7 +142,7 @@ fn build_linear_pipeline_segment(
                 power_node_id,
             );
             let processor_input = pool.allocate_input_item(50, None);
-            let processor_output = pool.allocate_output_item(50, 1, None);
+            let processor_output = pool.allocate_output_item(50, Some(1), None);
             factory_input_buffers.push(Some(processor_input));
             factory_output_buffers.push(processor_output);
         }
@@ -279,7 +279,7 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
         // Allocate 2 input buffers (cross-segment inputs) and 1 output buffer
         let input0 = pool.allocate_input_item(100, None);
         let input1 = pool.allocate_input_item(100, None);
-        let output = pool.allocate_output_item(50, 1, None);
+        let output = pool.allocate_output_item(50, Some(1), None);
         factory_input_buffers.push(vec![input0, input1]);
         factory_output_buffers.push(output);
     }
@@ -304,7 +304,7 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
         let input_bufs: Vec<_> = (0..10)
             .map(|_| pool.allocate_input_item(100, None))
             .collect();
-        let output = pool.allocate_output_item(50, 1, None);
+        let output = pool.allocate_output_item(50, Some(1), None);
         factory_input_buffers.push(input_bufs);
         factory_output_buffers.push(output);
     }
@@ -327,7 +327,7 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
     let final_input_bufs: Vec<_> = (0..5)
         .map(|_| pool.allocate_input_item(100, None))
         .collect();
-    let final_output_buf = pool.allocate_output_item(50, 1, None);
+    let final_output_buf = pool.allocate_output_item(50, Some(1), None);
     factory_input_buffers.push(final_input_bufs);
     factory_output_buffers.push(final_output_buf);
 

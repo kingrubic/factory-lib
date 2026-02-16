@@ -430,15 +430,16 @@ impl std::error::Error for RecipeChangeError {}
 pub struct BufferParams {
     /// Maximum item count for input buffers.
     pub item_limit: u16,
-    /// Output stack size for output buffers.
-    pub output_stack_size: u16,
+    /// Output stack size override for output buffers.
+    /// `Some(n)` = local override; `None` = use global `StackSizeConfig`.
+    pub output_stack_size: Option<u16>,
 }
 
 impl Default for BufferParams {
     fn default() -> Self {
         Self {
             item_limit: 20,
-            output_stack_size: 1,
+            output_stack_size: None,
         }
     }
 }
@@ -453,8 +454,9 @@ pub struct FactoryBufferConfig {
     pub input_capacity: u16,
     /// Maximum item count for each output buffer.
     pub output_capacity: u16,
-    /// Stack size for output buffers (items emitted per cycle).
-    pub output_stack_size: u16,
+    /// Stack size override for output buffers.
+    /// `Some(n)` = local override; `None` = use global `StackSizeConfig`.
+    pub output_stack_size: Option<u16>,
 }
 
 impl Default for FactoryBufferConfig {
@@ -462,14 +464,14 @@ impl Default for FactoryBufferConfig {
         Self {
             input_capacity: 100,
             output_capacity: 100,
-            output_stack_size: 10,
+            output_stack_size: None,
         }
     }
 }
 
 impl FactoryBufferConfig {
     /// Creates buffer config with the given capacities.
-    pub fn new(input_capacity: u16, output_capacity: u16, output_stack_size: u16) -> Self {
+    pub fn new(input_capacity: u16, output_capacity: u16, output_stack_size: Option<u16>) -> Self {
         Self {
             input_capacity,
             output_capacity,
@@ -3166,7 +3168,7 @@ pub(crate) mod tests {
         );
 
         // Allocate output buffer with capacity 1
-        let output_buf = buffers.allocate_output_item(1, 1, None);
+        let output_buf = buffers.allocate_output_item(1, Some(1), None);
         arrays.set_output_buffer_ids(fid, vec![output_buf]);
 
         // Empty buffer → has space

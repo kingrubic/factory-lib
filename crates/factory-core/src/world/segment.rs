@@ -10,7 +10,7 @@ use crate::logistics::buffer::{
 };
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
-    ObservedStorageState, RouterArrays, RouterInfo, Stack, Storage, StorageMode,
+    ObservedStorageState, RouterArrays, RouterInfo, Stack, StackSizeConfig, Storage, StorageMode,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -993,7 +993,11 @@ impl Segment {
     /// The returned [`EntitiesToSync`] can be used by clients to sync rendering state
     /// only for entities that changed. This is particularly useful for belt position
     /// caching - sync `LocalBeltCache` for the returned belt IDs.
-    pub fn run(&mut self, networks: &[&PowerNetwork]) -> EntitiesToSync {
+    pub fn run(
+        &mut self,
+        networks: &[&PowerNetwork],
+        stack_size_config: &StackSizeConfig,
+    ) -> EntitiesToSync {
         let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
         let result = if self.compiled_state.is_some() {
@@ -1004,12 +1008,12 @@ impl Segment {
                     // Need to decompile
                     self.decompile(reason);
                     // Continue with interpreted execution for this tick
-                    self.run_interpreted(networks)
+                    self.run_interpreted(networks, stack_size_config)
                 }
             }
         } else {
             // Run in interpreted mode
-            self.run_interpreted(networks)
+            self.run_interpreted(networks, stack_size_config)
         };
 
         self.sanity_check();
@@ -1124,7 +1128,11 @@ impl Segment {
     /// is not compiled or has been decompiled.
     ///
     /// Returns the entities that were executed this tick.
-    fn run_interpreted(&mut self, networks: &[&PowerNetwork]) -> EntitiesToSync {
+    fn run_interpreted(
+        &mut self,
+        networks: &[&PowerNetwork],
+        stack_size_config: &StackSizeConfig,
+    ) -> EntitiesToSync {
         let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
@@ -1147,7 +1155,13 @@ impl Segment {
         self.batch_metrics.belts_timed_wakes += due_belts.len() as u64;
 
         // 5. Execute components using batched execution
-        self.run_batched(networks, &due_factories, &due_belts, &due_routers);
+        self.run_batched(
+            networks,
+            stack_size_config,
+            &due_factories,
+            &due_belts,
+            &due_routers,
+        );
 
         // Return executed entities for client cache sync
         // satisfaction_changed_factories is populated by World::run() after segment execution
@@ -2737,6 +2751,7 @@ impl Segment {
         &mut self,
         from_node: BufferedNodeId,
         from_output_idx: usize,
+        stack_size_config: &StackSizeConfig,
     ) -> Option<crate::logistics::Stack> {
         match from_node {
             BufferedNodeId::Factory(fid) => {
@@ -2744,19 +2759,24 @@ impl Segment {
                 if let Some(&buffer_id) = buffer_ids.get(from_output_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(output_buffer) = buffer.as_output_item_mut()
-                    && let Some(multi_stack) = output_buffer.take_output_stack()
                 {
-                    // Convert MultiStack to Stack for cross-segment transfer
-                    return Some(multi_stack.to_stack());
+                    let stack_size = output_buffer.resolve_stack_size(stack_size_config);
+                    if let Some(multi_stack) = output_buffer.take_output_stack(stack_size) {
+                        // Convert MultiStack to Stack for cross-segment transfer
+                        return Some(multi_stack.to_stack());
+                    }
                 }
                 None
             }
             BufferedNodeId::Storage(sid) => {
                 if let Some(storage) = self.storages.get_mut(sid.idx()) {
-                    // Pull items from storage
-                    let stack_size = 1;
-                    let max_stacks = 1;
-                    let stacks = storage.pull(max_stacks, stack_size);
+                    let override_size = storage.output_stack_size_override().unwrap_or(1);
+                    let config = if storage.output_stack_size_override().is_some() {
+                        None
+                    } else {
+                        Some(stack_size_config)
+                    };
+                    let stacks = storage.pull_with_config(1, override_size, config);
                     if let Some(first) = stacks.into_iter().next() {
                         // Convert MultiStack to Stack for cross-segment transfer
                         return Some(first.to_stack());
@@ -2773,12 +2793,14 @@ fn storage_pair_endpoints<'a>(
     storages: &'a mut [Storage],
     from_id: StorageId,
     to_id: StorageId,
+    stack_size_config: &'a StackSizeConfig,
 ) -> BeltEndpoints<'a> {
     if from_id.idx() == to_id.idx() {
         // Same storage, can't borrow twice
         return BeltEndpoints {
             input: None,
             output: None,
+            stack_size_config,
         };
     }
 
@@ -2788,12 +2810,14 @@ fn storage_pair_endpoints<'a>(
         BeltEndpoints {
             input: left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource),
             output: right.first_mut().map(|s| s as &mut dyn BeltSink),
+            stack_size_config,
         }
     } else {
         let (left, right) = storages.split_at_mut(from_idx);
         BeltEndpoints {
             input: right.first_mut().map(|s| s as &mut dyn BeltSource),
             output: left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink),
+            stack_size_config,
         }
     }
 }
@@ -2819,8 +2843,15 @@ fn endpoints_for_graph_edge<'a>(
     edge: &GraphEdge,
     buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
+    stack_size_config: &'a StackSizeConfig,
 ) -> BeltEndpoints<'a> {
-    endpoints_for_buffer_refs(edge.from_buffer(), edge.to_buffer(), buffers, storages)
+    endpoints_for_buffer_refs(
+        edge.from_buffer(),
+        edge.to_buffer(),
+        buffers,
+        storages,
+        stack_size_config,
+    )
 }
 
 /// Resolve belt endpoints from pre-extracted buffer references.
@@ -2833,6 +2864,7 @@ fn endpoints_for_buffer_refs<'a>(
     to_buffer: Option<BufferRef>,
     buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
+    stack_size_config: &'a StackSizeConfig,
 ) -> BeltEndpoints<'a> {
     match (from_buffer, to_buffer) {
         // Both connected in buffers - need safe pair access
@@ -2841,11 +2873,12 @@ fn endpoints_for_buffer_refs<'a>(
             BeltEndpoints {
                 input: source.map(|b| b as &mut dyn BeltSource),
                 output: sink.map(|b| b as &mut dyn BeltSink),
+                stack_size_config,
             }
         }
         // Both storage - need safe pair access
         (Some(BufferRef::Storage(from_id)), Some(BufferRef::Storage(to_id))) => {
-            storage_pair_endpoints(storages, from_id, to_id)
+            storage_pair_endpoints(storages, from_id, to_id, stack_size_config)
         }
         // Buffer -> Storage - disjoint borrows
         (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Storage(to_id))) => BeltEndpoints {
@@ -2853,6 +2886,7 @@ fn endpoints_for_buffer_refs<'a>(
             output: storages
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
+            stack_size_config,
         },
         // Storage -> Buffer - disjoint borrows
         (Some(BufferRef::Storage(from_id)), Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
@@ -2860,31 +2894,36 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource),
             output: buffers.sink_mut(to_id),
+            stack_size_config,
         },
         // Dangling source (from is None)
         (None, Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
             input: None,
             output: buffers.sink_mut(to_id),
+            stack_size_config,
         },
         (None, Some(BufferRef::Storage(to_id))) => BeltEndpoints {
             input: None,
             output: storages
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
+            stack_size_config,
         },
         // Dangling sink (to is None)
         (Some(BufferRef::Buffer(from_id)), None) => BeltEndpoints {
             input: buffers.source_mut(from_id),
             output: None,
+            stack_size_config,
         },
         (Some(BufferRef::Storage(from_id)), None) => BeltEndpoints {
             input: storages
                 .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource),
             output: None,
+            stack_size_config,
         },
         // Both dangling
-        (None, None) => BeltEndpoints::disconnected(),
+        (None, None) => BeltEndpoints::disconnected(stack_size_config),
     }
 }
 
@@ -2900,7 +2939,7 @@ mod buffer_endpoint_tests {
     fn test_buffer_to_buffer_endpoints() {
         // Test that two buffers can be resolved via endpoints_for_graph_edge
         let mut buffers = ConnectionBufferArrays::new();
-        let from_id = buffers.allocate_output_item(10, 1, None);
+        let from_id = buffers.allocate_output_item(10, Some(1), None);
         let to_id = buffers.allocate_input_item(10, None);
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
@@ -2918,7 +2957,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_some(), "from_buffer should resolve");
         assert!(endpoints.output.is_some(), "to_buffer should resolve");
@@ -2928,7 +2968,7 @@ mod buffer_endpoint_tests {
     fn test_buffer_to_storage_endpoints() {
         // Test mixed buffer and storage endpoints
         let mut buffers = ConnectionBufferArrays::new();
-        let from_id = buffers.allocate_output_item(10, 1, None);
+        let from_id = buffers.allocate_output_item(10, Some(1), None);
 
         let storage_id = StorageId::new(0, 0);
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
@@ -2946,7 +2986,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages = vec![Storage::new(1000, 64)];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_some(), "buffer should resolve");
         assert!(endpoints.output.is_some(), "storage should resolve");
@@ -2974,7 +3015,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages = vec![Storage::new(1000, 64)];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_some(), "storage should resolve");
         assert!(endpoints.output.is_some(), "buffer should resolve");
@@ -3003,7 +3045,8 @@ mod buffer_endpoint_tests {
 
         let mut storages = vec![Storage::new(1000, 64), Storage::new(1000, 64)];
         let mut buffers = buffers;
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_some(), "from storage should resolve");
         assert!(endpoints.output.is_some(), "to storage should resolve");
@@ -3031,7 +3074,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(
             endpoints.input.is_some(),
@@ -3064,7 +3108,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         // Invalid IDs should return None
         assert!(
@@ -3084,7 +3129,7 @@ mod buffer_endpoint_tests {
     #[test]
     fn dangling_from_source_resolves_source_only() {
         let mut buffers = ConnectionBufferArrays::new();
-        let from_id = buffers.allocate_output_item(10, 1, None);
+        let from_id = buffers.allocate_output_item(10, Some(1), None);
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_from_source(
@@ -3096,7 +3141,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_some(), "source buffer should resolve");
         assert!(endpoints.output.is_none(), "dangling sink should be None");
@@ -3117,7 +3163,8 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_none(), "dangling source should be None");
         assert!(endpoints.output.is_some(), "sink buffer should resolve");
@@ -3129,7 +3176,8 @@ mod buffer_endpoint_tests {
         let edge = GraphEdge::disconnected(BeltId::new(0, 0));
 
         let mut storages: Vec<Storage> = vec![];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(
             endpoints.input.is_none(),
@@ -3157,7 +3205,8 @@ mod buffer_endpoint_tests {
 
         let mut buffers = buffers;
         let mut storages = vec![Storage::new(1000, 64)];
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages);
+        let config = StackSizeConfig::default();
+        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
         assert!(endpoints.input.is_some(), "storage source should resolve");
         assert!(endpoints.output.is_none(), "dangling sink should be None");
@@ -3191,7 +3240,7 @@ mod dangling_wake_tests {
         let edge = match dangling_end {
             "sink" => {
                 // Source connected to factory output, sink dangling
-                let buf_id = buffers.allocate_output_item(10, 1, None);
+                let buf_id = buffers.allocate_output_item(10, Some(1), None);
                 GraphEdge::dangling_from_source(
                     belt_id,
                     GraphEndpoint::new(
@@ -3235,7 +3284,7 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing sink endpoint
         for _ in 0..10 {
-            segment.run(&networks);
+            segment.run(&networks, &StackSizeConfig::default());
         }
 
         // Belt should have executed (item stalled at front since no output)
@@ -3255,7 +3304,7 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing source endpoint
         for _ in 0..10 {
-            segment.run(&networks);
+            segment.run(&networks, &StackSizeConfig::default());
         }
 
         // Belt has an output (factory input buffer) so item may have been transferred.
@@ -3275,7 +3324,7 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip both missing endpoints
         for _ in 0..10 {
-            segment.run(&networks);
+            segment.run(&networks, &StackSizeConfig::default());
         }
 
         // Belt should have executed (item stalled at front since no output)

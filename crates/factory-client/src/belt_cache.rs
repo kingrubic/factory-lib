@@ -1132,6 +1132,7 @@ mod tests {
     /// Calling sync twice with the same belt state (same run_gen) is a no-op (path 2).
     #[test]
     fn sync_idempotent() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::BeltEndpoints;
 
         let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
@@ -1144,7 +1145,7 @@ mod tests {
         let stacks_after_first = entry.num_stacks();
 
         // Run the belt once to get a new run_gen
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         entry.sync(&belt, 101);
         let base_after_exec = entry.base_distances().to_vec();
 
@@ -1158,6 +1159,7 @@ mod tests {
     /// When deltas are (0, empty), sync skips rescan but recomputes is_stalled (path 3).
     #[test]
     fn sync_skips_on_advance_only() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::BeltEndpoints;
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
@@ -1171,7 +1173,7 @@ mod tests {
         let sync_tick_before = entry.sync_tick();
 
         // Run with disconnected endpoints (advance only, no IO)
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         assert_eq!(belt.last_run_front_consumed(), 0);
         assert_eq!(belt.last_run_back_added(), 0);
 
@@ -1185,6 +1187,7 @@ mod tests {
     /// is_stalled is recomputed even on the skip path (path 3).
     #[test]
     fn stalled_flag_updates_on_skip_path() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::BeltEndpoints;
 
         // Belt with a single item NOT at front (not stalled)
@@ -1198,7 +1201,7 @@ mod tests {
 
         // Advance belt until item reaches front (4 ticks at speed=ITEM_SIZE on a 5-slot belt)
         for tick in 1..=5 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
             entry.sync(&belt, 100 + tick);
         }
         // Item should now be at front → stalled
@@ -1208,6 +1211,7 @@ mod tests {
     /// Incremental sync correctly removes front items via start_idx (path 4).
     #[test]
     fn incremental_sync_removes_front() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::buffer::BeltSink;
         use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
 
@@ -1228,7 +1232,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
         );
 
         let consumed = belt.last_run_front_consumed();
@@ -1242,6 +1246,7 @@ mod tests {
     /// Incremental sync correctly adds back items with adjusted base distances (path 4).
     #[test]
     fn incremental_sync_adds_back() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::buffer::BeltSource;
         use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer};
 
@@ -1253,7 +1258,7 @@ mod tests {
         assert_eq!(entry.num_stacks(), 0);
 
         // Run with disconnected to establish run_gen in cache
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         entry.sync(&belt, 101);
 
         // Now feed items via an input source
@@ -1262,7 +1267,7 @@ mod tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
         );
 
         assert!(belt.last_run_back_added() > 0);
@@ -1276,6 +1281,7 @@ mod tests {
     /// Incremental sync produces correct interpolated positions across multiple syncs.
     #[test]
     fn incremental_sync_interpolation_correct() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::buffer::BeltSource;
         use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer};
 
@@ -1287,7 +1293,7 @@ mod tests {
         entry.sync(&belt, 100);
 
         // Run once to seed run_gen
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         entry.sync(&belt, 101);
 
         // Feed items and run
@@ -1296,7 +1302,7 @@ mod tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None),
+            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
         );
         entry.sync(&belt, 102);
 
@@ -1320,6 +1326,7 @@ mod tests {
     /// Full sync triggers when direct_access_gen changes (path 1).
     #[test]
     fn full_sync_on_direct_access() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::BeltEndpoints;
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
@@ -1329,7 +1336,7 @@ mod tests {
         entry.sync(&belt, 100);
 
         // Run belt once (establishes run_gen in cache)
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         entry.sync(&belt, 101);
 
         let stacks_before = entry.num_stacks();
@@ -1338,7 +1345,7 @@ mod tests {
         belt.place_item_at_position(factory_core::logistics::Stack::new(2, 1), ITEM_SIZE * 5);
 
         // Run belt to get a new run_gen
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         entry.sync(&belt, 102);
 
         // Full rescan should see the new item
@@ -1374,6 +1381,7 @@ mod tests {
     /// Compact resets start_idx after enough front removals.
     #[test]
     fn compact_resets_start_idx() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::buffer::BeltSink;
         use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
 
@@ -1396,7 +1404,7 @@ mod tests {
         while entry.num_stacks() > 2 {
             belt.run_with_endpoints(
                 1,
-                BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+                BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
             );
             entry.sync(&belt, tick);
             tick += 1;
@@ -1415,6 +1423,7 @@ mod tests {
     /// Display impl works correctly with start_idx offset.
     #[test]
     fn display_correct_with_start_idx() {
+        let config = factory_core::logistics::StackSizeConfig::default();
         use factory_core::logistics::buffer::BeltSink;
         use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
 
@@ -1434,7 +1443,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink)),
+            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
         );
         entry.sync(&belt, 101);
 

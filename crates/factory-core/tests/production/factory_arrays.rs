@@ -60,7 +60,7 @@ fn sample_factory(
 
     // Allocate connection buffers
     let input_buf = fixture.buffers.allocate_input_item(10, None);
-    let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+    let output_buf = fixture.buffers.allocate_output_item(10, Some(3), None);
 
     // Set buffer IDs on factory
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
@@ -513,7 +513,7 @@ fn buffer_info_returns_filter_and_contents() {
         .allocate_input_item(20, Some(vec![INPUT_TYPE]));
     let output_buf = fixture
         .buffers
-        .allocate_output_item(30, 5, Some(vec![OUTPUT_TYPE]));
+        .allocate_output_item(30, Some(5), Some(vec![OUTPUT_TYPE]));
 
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
@@ -602,7 +602,7 @@ fn buffer_info_reflects_recipe_filter_change() {
         .allocate_input_item(10, Some(vec![INPUT_TYPE]));
     let output_buf = fixture
         .buffers
-        .allocate_output_item(10, 3, Some(vec![OUTPUT_TYPE]));
+        .allocate_output_item(10, Some(3), Some(vec![OUTPUT_TYPE]));
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
 

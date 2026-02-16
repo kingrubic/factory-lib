@@ -288,8 +288,11 @@ impl World {
             // Take output from source segment and buffer in edge
             if let Some(segment_arc) = self.segments.get(&from_segment) {
                 let mut segment = segment_arc.lock().unwrap();
-                if let Some(stack) = segment.take_cross_segment_output(from_node, from_output_idx)
-                    && let Some(edge) = self.dependency_graph.edge_mut(edge_id)
+                if let Some(stack) = segment.take_cross_segment_output(
+                    from_node,
+                    from_output_idx,
+                    self.stack_size_config(),
+                ) && let Some(edge) = self.dependency_graph.edge_mut(edge_id)
                 {
                     edge.push_items(stack);
                 }

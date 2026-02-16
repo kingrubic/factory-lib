@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use factory_types::ItemType;
 
 /// Represents a single stack of homogeneous items.
@@ -110,5 +112,68 @@ impl From<Stack> for MultiStack {
             item_count: stack.item_count,
             multiplicity: 1,
         }
+    }
+}
+
+/// Global configuration for output stack sizes on belts.
+///
+/// Stored in `World` and passed by reference through the execution chain.
+/// Controls how many items are batched into a single stack when buffers
+/// and storages emit items onto belts.
+///
+/// Individual entities can override this via a local `output_stack_size_override`.
+#[derive(Debug, Clone)]
+pub struct StackSizeConfig {
+    default: u16,
+    per_item: HashMap<ItemType, u16>,
+}
+
+impl StackSizeConfig {
+    /// Creates a new config with the given default stack size and no per-item overrides.
+    pub fn new(default: u16) -> Self {
+        debug_assert!(default > 0, "default stack size must be non-zero");
+        Self {
+            default,
+            per_item: HashMap::new(),
+        }
+    }
+
+    /// Returns the stack size for the given item type.
+    ///
+    /// Returns the per-item override if one is set, otherwise the default.
+    #[inline]
+    pub fn get(&self, item_type: ItemType) -> u16 {
+        self.per_item
+            .get(&item_type)
+            .copied()
+            .unwrap_or(self.default)
+    }
+
+    /// Returns the default stack size.
+    pub fn default_size(&self) -> u16 {
+        self.default
+    }
+
+    /// Sets the default stack size used for items without a per-item override.
+    pub fn set_default(&mut self, size: u16) {
+        debug_assert!(size > 0, "default stack size must be non-zero");
+        self.default = size;
+    }
+
+    /// Sets a per-item stack size override.
+    pub fn set_for_item(&mut self, item_type: ItemType, size: u16) {
+        debug_assert!(size > 0, "per-item stack size must be non-zero");
+        self.per_item.insert(item_type, size);
+    }
+
+    /// Removes a per-item stack size override, reverting to the default.
+    pub fn remove_for_item(&mut self, item_type: ItemType) {
+        self.per_item.remove(&item_type);
+    }
+}
+
+impl Default for StackSizeConfig {
+    fn default() -> Self {
+        Self::new(1)
     }
 }

@@ -43,7 +43,7 @@ fn sample_factory(
 
     let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
     let input_buf = fixture.buffers.allocate_input_item(10, None);
-    let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+    let output_buf = fixture.buffers.allocate_output_item(10, Some(3), None);
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
     (fid, input_buf, output_buf)
@@ -72,7 +72,7 @@ fn consumer_factory(
 
     let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
     let input_buf = fixture.buffers.allocate_input_item(10, None);
-    let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+    let output_buf = fixture.buffers.allocate_output_item(10, Some(3), None);
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
     (fid, input_buf, output_buf)
@@ -101,7 +101,7 @@ fn producer_factory(
 
     let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
     let input_buf = fixture.buffers.allocate_input_item(10, None);
-    let output_buf = fixture.buffers.allocate_output_item(10, 3, None);
+    let output_buf = fixture.buffers.allocate_output_item(10, Some(3), None);
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
     (fid, input_buf, output_buf)

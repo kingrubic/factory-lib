@@ -20,6 +20,7 @@
 //! - `ConnectionBufferId`: Generational ID for safe slot reuse
 //! - `BufferRef`: Reference enum pointing to buffer arrays or direct Storage
 
+use crate::logistics::stack::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
@@ -80,9 +81,12 @@ pub trait BeltSource {
 
     /// Pulls up to `max_stacks` from the source for belt insertion.
     ///
+    /// The `config` provides global stack size defaults (with per-item-type overrides).
+    /// Implementations may use a local override instead of looking up the config.
+    ///
     /// Returns multi-stacks suitable for appending to a belt. Each stack may have
     /// `multiplicity > 1` for efficient batch representation.
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack>;
+    fn pull_for_belt(&mut self, max_stacks: u32, config: &StackSizeConfig) -> Vec<MultiStack>;
 }
 
 // =============================================================================
@@ -236,7 +240,7 @@ impl BeltSource for OutputStackBuffer {
         self.has_item()
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
+    fn pull_for_belt(&mut self, max_stacks: u32, _config: &StackSizeConfig) -> Vec<MultiStack> {
         if max_stacks == 0 {
             return Vec::new();
         }
@@ -679,10 +683,15 @@ impl BeltSink for InputItemBuffer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputItemBuffer {
     state: ItemBufferState,
-    output_stack_size: u16,
+    /// Local override for output stack size.
+    /// `Some(n)` = use this fixed value; `None` = use global `StackSizeConfig`.
+    output_stack_size_override: Option<u16>,
 }
 
 impl OutputItemBuffer {
+    /// Creates a buffer with an explicit (local override) output stack size.
+    ///
+    /// All existing callers set an explicit value, preserving backward compat.
     pub fn new(
         item_limit: u16,
         output_stack_size: u16,
@@ -692,12 +701,45 @@ impl OutputItemBuffer {
 
         Self {
             state: ItemBufferState::new(item_limit, item_filter),
-            output_stack_size,
+            output_stack_size_override: Some(output_stack_size),
         }
     }
 
-    pub fn output_stack_size(&self) -> u16 {
-        self.output_stack_size
+    /// Creates a buffer that uses the global `StackSizeConfig` (no local override).
+    pub fn new_with_global(item_limit: u16, item_filter: Option<Vec<ItemType>>) -> Self {
+        Self {
+            state: ItemBufferState::new(item_limit, item_filter),
+            output_stack_size_override: None,
+        }
+    }
+
+    /// Returns the local output stack size override, if any.
+    pub fn output_stack_size_override(&self) -> Option<u16> {
+        self.output_stack_size_override
+    }
+
+    /// Sets the local output stack size override.
+    /// `None` = use global config; `Some(n)` = use this fixed value.
+    pub fn set_output_stack_size_override(&mut self, size: Option<u16>) {
+        if let Some(s) = size {
+            debug_assert!(s > 0, "output stack size must be non-zero");
+        }
+        self.output_stack_size_override = size;
+    }
+
+    /// Resolves the output stack size: local override, or per-item from config.
+    pub fn resolve_stack_size(&self, config: &StackSizeConfig) -> u16 {
+        match self.output_stack_size_override {
+            Some(size) => size,
+            None => {
+                // Look up per-item or default from config.
+                // Use the buffer's current item type if available, otherwise default.
+                match self.state.buffer.as_ref() {
+                    Some(stack) => config.get(stack.item_type),
+                    None => config.default_size(),
+                }
+            }
+        }
     }
 
     /// Returns the buffered stack if any. Used for serialization.
@@ -719,14 +761,14 @@ impl OutputItemBuffer {
 
     /// Takes a single output stack from the buffer.
     ///
-    /// This is a simplified version of `take_output_batch` for the common case
-    /// where only one stack is needed. Returns full stack if available, otherwise partial.
-    pub fn take_output_stack(&mut self) -> Option<MultiStack> {
-        self.take_output_batch(1)
+    /// `stack_size` determines the maximum items per stack.
+    pub fn take_output_stack(&mut self, stack_size: u16) -> Option<MultiStack> {
+        self.take_output_batch(1, stack_size)
             .and_then(|b| b.full_stack.or(b.partial_stack))
     }
 
-    pub fn take_output_batch(&mut self, max_stacks: u32) -> Option<OutputBatch> {
+    /// Takes up to `max_stacks` output stacks, each of up to `stack_size` items.
+    pub fn take_output_batch(&mut self, max_stacks: u32, stack_size: u16) -> Option<OutputBatch> {
         if max_stacks == 0 {
             return None;
         }
@@ -736,7 +778,7 @@ impl OutputItemBuffer {
             return None;
         }
 
-        let output_size = self.output_stack_size as u32;
+        let output_size = stack_size as u32;
         let mut items_available = buffer.item_count as u32;
         let mut slots_remaining = max_stacks;
 
@@ -762,7 +804,7 @@ impl OutputItemBuffer {
         let full_stack = if full_stack_count > 0 {
             Some(MultiStack {
                 item_type: buffer.item_type,
-                item_count: self.output_stack_size,
+                item_count: stack_size,
                 multiplicity: full_stack_count,
             })
         } else {
@@ -793,9 +835,9 @@ impl OutputItemBuffer {
     }
 
     #[cfg(test)]
-    pub fn peek_next_output(&self) -> Option<MultiStack> {
+    pub fn peek_next_output(&self, stack_size: u16) -> Option<MultiStack> {
         let buffer = self.state.buffer.as_ref()?;
-        let count = buffer.item_count.min(self.output_stack_size);
+        let count = buffer.item_count.min(stack_size);
 
         if count == 0 {
             return None;
@@ -809,14 +851,14 @@ impl OutputItemBuffer {
     }
 
     #[cfg(test)]
-    pub fn take_next_output(&mut self) -> Option<MultiStack> {
+    pub fn take_next_output(&mut self, stack_size: u16) -> Option<MultiStack> {
         let count;
         {
             let buffer = self.state.buffer.as_ref()?;
             if buffer.item_count == 0 {
                 return None;
             }
-            count = buffer.item_count.min(self.output_stack_size);
+            count = buffer.item_count.min(stack_size);
         }
 
         let buffer = self.state.buffer.take().expect("buffer existed");
@@ -906,17 +948,17 @@ impl OutputItemBuffer {
         self.state.max_acceptable_multistacks(stack)
     }
 
-    /// Resizes the buffer capacity and output stack size. Buffer must be empty.
+    /// Resizes the buffer capacity and output stack size override. Buffer must be empty.
     ///
     /// # Panics
     /// Debug-asserts if the buffer contains items.
-    pub fn resize(&mut self, new_limit: u16, new_stack_size: u16) {
+    pub fn resize(&mut self, new_limit: u16, new_stack_size: Option<u16>) {
         debug_assert!(
             self.state.buffer.is_none(),
             "Cannot resize non-empty buffer"
         );
         self.state.item_limit = new_limit;
-        self.output_stack_size = new_stack_size;
+        self.output_stack_size_override = new_stack_size;
     }
 
     /// Verifies the internal invariants of this buffer, panicking when something is inconsistent.
@@ -925,10 +967,9 @@ impl OutputItemBuffer {
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
         self.state.sanity_check();
-        debug_assert!(
-            self.output_stack_size > 0,
-            "output_stack_size must be positive"
-        );
+        if let Some(size) = self.output_stack_size_override {
+            debug_assert!(size > 0, "output_stack_size_override must be positive");
+        }
     }
 
     /// No-op when sanity-check feature is disabled.
@@ -950,8 +991,9 @@ impl Buffer for OutputItemBuffer {
         let mut result = Vec::new();
         let mut stacks_remaining = max_stacks;
 
-        // Use the configured output_stack_size, but cap at requested stack_size
-        let effective_stack_size = self.output_stack_size.min(stack_size);
+        // Use the local override if set, but cap at requested stack_size
+        let base = self.output_stack_size_override.unwrap_or(stack_size);
+        let effective_stack_size = base.min(stack_size);
 
         while stacks_remaining > 0 {
             let available = self.state.buffered_item_count();
@@ -989,8 +1031,9 @@ impl BeltSource for OutputItemBuffer {
         !self.is_empty()
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
-        match self.take_output_batch(max_stacks) {
+    fn pull_for_belt(&mut self, max_stacks: u32, config: &StackSizeConfig) -> Vec<MultiStack> {
+        let stack_size = self.resolve_stack_size(config);
+        match self.take_output_batch(max_stacks, stack_size) {
             None => Vec::new(),
             Some(batch) => {
                 let mut result = Vec::with_capacity(2);
@@ -1100,16 +1143,17 @@ impl ConnectionBuffer {
     }
 
     /// Creates a new output (batching source) buffer.
+    ///
+    /// `output_stack_size`: `Some(n)` = local override; `None` = use global `StackSizeConfig`.
     pub fn output_item(
         item_limit: u16,
-        output_stack_size: u16,
+        output_stack_size: Option<u16>,
         item_filter: Option<Vec<ItemType>>,
     ) -> Self {
-        Self::OutputItem(OutputItemBuffer::new(
-            item_limit,
-            output_stack_size,
-            item_filter,
-        ))
+        match output_stack_size {
+            Some(size) => Self::OutputItem(OutputItemBuffer::new(item_limit, size, item_filter)),
+            None => Self::OutputItem(OutputItemBuffer::new_with_global(item_limit, item_filter)),
+        }
     }
 
     /// Returns true if this buffer is empty.
@@ -1240,10 +1284,10 @@ impl BeltSource for ConnectionBuffer {
         }
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
+    fn pull_for_belt(&mut self, max_stacks: u32, config: &StackSizeConfig) -> Vec<MultiStack> {
         match self {
-            Self::OutputStack(b) => b.pull_for_belt(max_stacks),
-            Self::OutputItem(b) => b.pull_for_belt(max_stacks),
+            Self::OutputStack(b) => b.pull_for_belt(max_stacks, config),
+            Self::OutputItem(b) => b.pull_for_belt(max_stacks, config),
             // Input buffers are not sources
             Self::InputStack(_) | Self::InputItem(_) => Vec::new(),
         }
@@ -1349,10 +1393,12 @@ impl ConnectionBufferArrays {
     }
 
     /// Allocates an output (batching source) buffer.
+    ///
+    /// `output_stack_size`: `Some(n)` = local override; `None` = use global `StackSizeConfig`.
     pub fn allocate_output_item(
         &mut self,
         item_limit: u16,
-        output_stack_size: u16,
+        output_stack_size: Option<u16>,
         item_filter: Option<Vec<ItemType>>,
     ) -> ConnectionBufferId {
         self.allocate(ConnectionBuffer::output_item(
@@ -1671,16 +1717,16 @@ mod tests {
         let mut buffer = OutputItemBuffer::new(6, 2, None);
         buffer.inc_item_count(3, 5);
 
-        let first = buffer.take_next_output().expect("stack available");
+        let first = buffer.take_next_output(2).expect("stack available");
         assert_eq!(first.item_type, 3);
         assert_eq!(first.item_count, 2);
         assert_eq!(buffer.buffered_item_count(), 3);
 
-        let second = buffer.take_next_output().expect("stack available");
+        let second = buffer.take_next_output(2).expect("stack available");
         assert_eq!(second.item_count, 2);
         assert_eq!(buffer.buffered_item_count(), 1);
 
-        let third = buffer.take_next_output().expect("stack available");
+        let third = buffer.take_next_output(2).expect("stack available");
         assert_eq!(third.item_count, 1);
         assert!(buffer.is_empty());
     }
@@ -1694,7 +1740,7 @@ mod tests {
         let input_stack_id = buffers.allocate_input_stack();
         let output_stack_id = buffers.allocate_output_stack();
         let input_item_id = buffers.allocate_input_item(10, None);
-        let output_item_id = buffers.allocate_output_item(10, 5, None);
+        let output_item_id = buffers.allocate_output_item(10, Some(5), None);
 
         assert_eq!(buffers.len(), 4);
         assert!(buffers.is_valid(input_stack_id));
@@ -1820,7 +1866,7 @@ mod tests {
         }
 
         // OutputItem works as source only
-        let output_item_id = buffers.allocate_output_item(10, 5, None);
+        let output_item_id = buffers.allocate_output_item(10, Some(5), None);
         {
             let buf = buffers.get_mut(output_item_id).unwrap();
             let stack = MultiStack::new(1, 5);

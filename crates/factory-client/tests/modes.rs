@@ -721,9 +721,10 @@ fn stalled_belt_interpolation_no_jitter() {
 /// 4. Stalled items maintain their positions (no piling at distance 0)
 #[test]
 fn belt_with_source_no_sink_fills_and_stalls() {
-    use factory_core::logistics::{Belt, BeltEndpoints};
+    use factory_core::logistics::{Belt, BeltEndpoints, StackSizeConfig};
     use factory_types::ITEM_SIZE;
 
+    let config = StackSizeConfig::default();
     // Create a 5-slot belt with no sink
     let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
     let belt_id = BeltId::new(0, 0);
@@ -737,13 +738,13 @@ fn belt_with_source_no_sink_fills_and_stalls() {
 
         // Advance 1 tick to move item forward and make room at back (except last item)
         if i < 4 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
         }
     }
 
     // Run the belt more to compress items at the front (no output to drain)
     for _ in 0..10 {
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected());
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
     }
 
     // Verify items are stalled at front

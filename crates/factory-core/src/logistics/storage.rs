@@ -13,6 +13,7 @@
 //! pulled from the highest occupied slot.
 
 use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
+use crate::logistics::stack::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, StorageId};
 use std::collections::HashMap;
@@ -61,7 +62,9 @@ pub struct Storage {
     item_stack_limits: HashMap<ItemType, u16>,
     default_stack_limit: u16,
     mode: StorageMode,
-    output_stack_size: u16,
+    /// Local override for output stack size.
+    /// `Some(n)` = use this fixed value; `None` = use global `StackSizeConfig`.
+    output_stack_size_override: Option<u16>,
     became_non_empty: bool,
     became_non_full: bool,
 }
@@ -78,7 +81,7 @@ impl Storage {
             item_stack_limits: HashMap::new(),
             default_stack_limit,
             mode: StorageMode::Fifo,
-            output_stack_size: 1,
+            output_stack_size_override: None,
             // Initialize to true so newly-created storages with pre-loaded
             // items trigger downstream wake on first execution.
             became_non_empty: true,
@@ -109,12 +112,18 @@ impl Storage {
     // Configuration
     // =========================================================================
 
-    pub fn set_output_stack_size(&mut self, size: u16) {
-        self.output_stack_size = size;
+    /// Sets the local output stack size override.
+    /// `None` = use global config; `Some(n)` = use this fixed value.
+    pub fn set_output_stack_size_override(&mut self, size: Option<u16>) {
+        if let Some(s) = size {
+            debug_assert!(s > 0, "output stack size must be non-zero");
+        }
+        self.output_stack_size_override = size;
     }
 
-    pub fn output_stack_size(&self) -> u16 {
-        self.output_stack_size
+    /// Returns the local output stack size override, if any.
+    pub fn output_stack_size_override(&self) -> Option<u16> {
+        self.output_stack_size_override
     }
 
     pub fn set_mode(&mut self, mode: StorageMode) {
@@ -420,12 +429,25 @@ impl Storage {
     // Pull
     // =========================================================================
 
-    /// Pulls items from storage as stacks suitable for belt transport.
+    /// Pulls items from storage as stacks with a uniform stack size.
     ///
     /// In FIFO mode, items are pulled starting from the drain cursor.
     /// In LIFO mode, items are pulled from the highest occupied slot.
     pub fn pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
-        if max_stacks == 0 || stack_size == 0 || self.occupied_count == 0 {
+        self.pull_with_config(max_stacks, stack_size, None)
+    }
+
+    /// Pulls items from storage with optional per-item-type stack size config.
+    ///
+    /// When `config` is `Some`, each slot's stack size is resolved via
+    /// `config.get(item_type)`. When `None`, uses `stack_size` uniformly.
+    pub fn pull_with_config(
+        &mut self,
+        max_stacks: u32,
+        stack_size: u16,
+        config: Option<&StackSizeConfig>,
+    ) -> Vec<MultiStack> {
+        if max_stacks == 0 || self.occupied_count == 0 {
             return Vec::new();
         }
 
@@ -439,7 +461,8 @@ impl Storage {
                         break;
                     };
                     let slot = self.slots[idx as usize].as_mut().unwrap();
-                    let to_take = slot.item_count.min(stack_size);
+                    let effective_size = config.map_or(stack_size, |c| c.get(slot.item_type));
+                    let to_take = slot.item_count.min(effective_size);
                     let item_type = slot.item_type;
                     slot.item_count -= to_take;
 
@@ -465,7 +488,8 @@ impl Storage {
                         break;
                     };
                     let slot = self.slots[idx as usize].as_mut().unwrap();
-                    let to_take = slot.item_count.min(stack_size);
+                    let effective_size = config.map_or(stack_size, |c| c.get(slot.item_type));
+                    let to_take = slot.item_count.min(effective_size);
                     let item_type = slot.item_type;
                     slot.item_count -= to_take;
 
@@ -837,10 +861,16 @@ impl BeltSource for Storage {
         !self.is_empty()
     }
 
-    fn pull_for_belt(&mut self, max_stacks: u32) -> Vec<MultiStack> {
+    fn pull_for_belt(&mut self, max_stacks: u32, config: &StackSizeConfig) -> Vec<MultiStack> {
         let was_full = self.is_full();
 
-        let result = self.pull(max_stacks, self.output_stack_size);
+        let override_size = self.output_stack_size_override.unwrap_or(1);
+        let config = if self.output_stack_size_override.is_some() {
+            None
+        } else {
+            Some(config)
+        };
+        let result = self.pull_with_config(max_stacks, override_size, config);
 
         if was_full && !self.is_full() {
             self.became_non_full = true;
