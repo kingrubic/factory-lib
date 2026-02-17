@@ -7,7 +7,8 @@ use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::logistics::buffer::ConnectionBufferId;
 use crate::logistics::{
-    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, Stack, StackSizeConfig,
+    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
+    StackSizeConfig,
 };
 use crate::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
@@ -18,7 +19,7 @@ use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
     Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
-    StationRef, StorageRef, Ticks, TimeCostFn,
+    SlotLimitConfigId, StationRef, StorageRef, Ticks, TimeCostFn,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -107,10 +108,16 @@ pub struct World {
     /// and storages emit items onto belts. Individual entities can override
     /// this via a local `output_stack_size_override`.
     ///
-    /// Wrapped in `Arc<RwLock<...>>` for shared ownership — callers can hold
-    /// their own Arc clone and mutate through the RwLock. Updates are visible
-    /// to all holders.
-    stack_size_config: Arc<RwLock<StackSizeConfig>>,
+    /// Owned directly by World. The sequential path passes `&self.stack_size_config`,
+    /// the parallel path clones it into `Arc<StackSizeConfig>` for thread-safe sharing.
+    stack_size_config: StackSizeConfig,
+
+    /// Registry of slot limit configurations for storage tiers.
+    ///
+    /// Storages reference configs by `SlotLimitConfigId`. Multiple storages
+    /// can share the same config (same tier). Modifying a config in the
+    /// registry is instantly visible to all storages using that ID.
+    slot_limit_registry: SlotLimitConfigRegistry,
 
     // ID generation for auto-assignment (server use)
     next_segment: usize,
@@ -144,7 +151,8 @@ impl World {
             power_node_graph: PowerNodeGraph::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
-            stack_size_config: Arc::new(RwLock::new(StackSizeConfig::default())),
+            stack_size_config: StackSizeConfig::default(),
+            slot_limit_registry: SlotLimitConfigRegistry::new(),
             next_segment: 0,
             next_power_network_id: 0,
             next_drone_network_id: 0,
@@ -982,27 +990,24 @@ impl World {
             .set_storage_mode(storage.local, mode)
     }
 
-    /// Returns the slot limit configuration for a storage.
-    pub fn storage_slot_limit_config(
-        &self,
-        storage: StorageRef,
-    ) -> Option<Arc<RwLock<SlotLimitConfig>>> {
+    /// Returns the slot limit config ID for a storage.
+    pub fn storage_slot_limit_config_id(&self, storage: StorageRef) -> Option<SlotLimitConfigId> {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storage_slot_limit_config(storage.local)
+            .storage_slot_limit_config_id(storage.local)
     }
 
-    /// Sets the slot limit configuration for a storage (e.g., for tier upgrades).
-    pub fn set_storage_slot_limit_config(
+    /// Sets the slot limit config ID for a storage (e.g., for tier upgrades).
+    pub fn set_storage_slot_limit_config_id(
         &self,
         storage: StorageRef,
-        config: Arc<RwLock<SlotLimitConfig>>,
+        config_id: SlotLimitConfigId,
     ) -> Option<()> {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .set_storage_slot_limit_config(storage.local, config)
+            .set_storage_slot_limit_config_id(storage.local, config_id)
     }
 
     /// Places a stack at a specific slot in a storage.
@@ -1020,7 +1025,7 @@ impl World {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storage_set_slot(storage.local, index, stack)
+            .storage_set_slot(storage.local, index, stack, &self.slot_limit_registry)
     }
 
     /// Removes and returns the stack at a specific slot in a storage.
@@ -1046,7 +1051,7 @@ impl World {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storage_move_stack(storage.local, from, to)
+            .storage_move_stack(storage.local, from, to, &self.slot_limit_registry)
     }
 
     /// Splits items from one slot into another within a storage.
@@ -1062,7 +1067,7 @@ impl World {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storage_split_stack(storage.local, from, count, to)
+            .storage_split_stack(storage.local, from, count, to, &self.slot_limit_registry)
     }
 
     /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
@@ -1072,7 +1077,7 @@ impl World {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storage_push_stacks(storage.local, stacks)
+            .storage_push_stacks(storage.local, stacks, &self.slot_limit_registry)
     }
 
     /// Pulls items from a storage as stacks.
@@ -1230,14 +1235,43 @@ impl World {
         self.current_tick
     }
 
-    /// Returns the shared stack size configuration.
-    pub fn stack_size_config(&self) -> &Arc<RwLock<StackSizeConfig>> {
+    /// Returns a reference to the stack size configuration.
+    pub fn stack_size_config(&self) -> &StackSizeConfig {
         &self.stack_size_config
     }
 
-    /// Replaces the stack size configuration with a caller-managed instance.
-    pub fn set_stack_size_config(&mut self, config: Arc<RwLock<StackSizeConfig>>) {
-        self.stack_size_config = config;
+    /// Returns a mutable reference to the stack size configuration.
+    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
+        &mut self.stack_size_config
+    }
+
+    // -------------------------------------------------------------------------
+    // Slot Limit Config Registry
+    // -------------------------------------------------------------------------
+
+    /// Returns the slot limit config registry.
+    pub fn slot_limit_registry(&self) -> &SlotLimitConfigRegistry {
+        &self.slot_limit_registry
+    }
+
+    /// Returns a mutable reference to the slot limit config registry.
+    pub fn slot_limit_registry_mut(&mut self) -> &mut SlotLimitConfigRegistry {
+        &mut self.slot_limit_registry
+    }
+
+    /// Registers a new slot limit config and returns its ID.
+    pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
+        self.slot_limit_registry.add(config)
+    }
+
+    /// Returns a reference to a slot limit config by ID.
+    pub fn slot_limit_config(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
+        self.slot_limit_registry.get(id)
+    }
+
+    /// Returns a mutable reference to a slot limit config by ID.
+    pub fn slot_limit_config_mut(&mut self, id: SlotLimitConfigId) -> Option<&mut SlotLimitConfig> {
+        self.slot_limit_registry.get_mut(id)
     }
 
     // Cross-segment connection methods are in cross_segment.rs
@@ -1261,7 +1295,7 @@ impl World {
     /// ```ignore
     /// let result = world.mutate_segment(segment, |mutation| {
     ///     let factory = mutation.add_factory(FactorySpec::simple(...));
-    ///     let storage = mutation.add_storage(StorageSpec::new(100, Arc::new(RwLock::new(SlotLimitConfig::new(10)))));
+    ///     let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
     ///     mutation.add_edge(PendingEdgeSpec { ... });
     /// });
     /// ```
@@ -1277,7 +1311,7 @@ impl World {
         let mut segment = segment_arc.lock().unwrap();
         let mut mutation = segment.begin_mutation();
         f(&mut mutation);
-        let result = mutation.commit();
+        let result = mutation.commit_with_registry(&self.slot_limit_registry);
 
         // Process power generator removals
         if let Ok(ref commit_result) = result {
@@ -1590,7 +1624,7 @@ impl World {
                     }
                 }
 
-                let stack_size_guard = self.stack_size_config.read().unwrap();
+                let slot_limit_registry = &self.slot_limit_registry;
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id) {
                         let mut segment = segment_arc.lock().unwrap();
@@ -1599,7 +1633,8 @@ impl World {
                             satisfactions,
                             power_delivered,
                             &network_refs,
-                            &stack_size_guard,
+                            &self.stack_size_config,
+                            slot_limit_registry,
                         );
                         let _span =
                             trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
@@ -1646,7 +1681,9 @@ impl World {
             .map(|(&id, arc)| (id.0, arc.clone()))
             .collect();
 
-        let stack_size_config = Arc::clone(&self.stack_size_config);
+        let stack_size_config: Arc<StackSizeConfig> = Arc::new(self.stack_size_config.clone());
+        let slot_limit_registry: Arc<SlotLimitConfigRegistry> =
+            Arc::new(self.slot_limit_registry.clone());
         let jobs: Vec<_> = wave
             .iter()
             .filter_map(|seg_id| self.segments.get(seg_id).map(|arc| (*seg_id, arc.clone())))
@@ -1656,6 +1693,7 @@ impl World {
                 let networks = networks.clone();
                 let results = Arc::clone(results);
                 let stack_size_config = Arc::clone(&stack_size_config);
+                let slot_limit_registry = Arc::clone(&slot_limit_registry);
                 move || {
                     // Lock all networks indexed by PowerNetworkId for correct lookup
                     let dummy = PowerNetwork::new();
@@ -1670,14 +1708,14 @@ impl World {
                         }
                     }
 
-                    let stack_size_guard = stack_size_config.read().unwrap();
                     let mut segment = segment_arc.lock().unwrap();
                     let entities_to_sync = Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
-                        &stack_size_guard,
+                        &stack_size_config,
+                        &slot_limit_registry,
                     );
                     let _span =
                         trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
@@ -1704,6 +1742,7 @@ impl World {
         power_delivered: &[u64],
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> EntitiesToSync {
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
@@ -1716,7 +1755,7 @@ impl World {
             segment.wake_station(station_id);
         }
 
-        segment.run(networks, stack_size_config)
+        segment.run(networks, stack_size_config, slot_limit_registry)
     }
 
     // transfer_cross_segment_items and collect_cross_segment_outputs are in cross_segment.rs

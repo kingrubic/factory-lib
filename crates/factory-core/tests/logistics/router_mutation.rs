@@ -4,7 +4,7 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
-use super::super::common::{empty_segment, run_segment_checked, slot_cfg};
+use super::super::common::{empty_segment, run_segment_checked};
 use factory_core::logistics::Stack;
 use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
@@ -13,6 +13,7 @@ use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, World};
+use factory_types::SlotLimitConfigId;
 use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER};
 
 const ITEM_A: ItemType = 1;
@@ -71,7 +72,7 @@ fn mutation_created_router_has_correct_info() {
 
     let router_id = {
         let mut mutation = segment.begin_mutation();
-        let storage = mutation.add_storage(StorageSpec::new(100, slot_cfg(10)));
+        let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
@@ -682,12 +683,13 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
         // New source storage with items
         let new_source = mutation.add_storage(StorageSpec::with_contents(
             1000,
-            slot_cfg(10),
+            SlotLimitConfigId::UNREGISTERED,
             vec![Stack::new(ITEM_A, 30)],
         ));
 
         // New destination storage
-        let new_dest = mutation.add_storage(StorageSpec::new(1000, slot_cfg(10)));
+        let new_dest =
+            mutation.add_storage(StorageSpec::new(1000, SlotLimitConfigId::UNREGISTERED));
 
         // Belt from new source → router (new RR input)
         mutation.add_edge(PendingEdgeSpec {
@@ -741,7 +743,8 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
     let (extra_belt_id, _new_storage_idx) = {
         let mut mutation = segment.begin_mutation();
 
-        let new_dest = mutation.add_storage(StorageSpec::new(1000, slot_cfg(10)));
+        let new_dest =
+            mutation.add_storage(StorageSpec::new(1000, SlotLimitConfigId::UNREGISTERED));
 
         // Create dangling belt ending at new storage
         let belt = mutation.add_edge(PendingEdgeSpec {
@@ -795,10 +798,10 @@ fn mutation_created_router_processes_items_without_manual_wake() {
 
         let source = mutation.add_storage(StorageSpec::with_contents(
             1000,
-            slot_cfg(10),
+            SlotLimitConfigId::UNREGISTERED,
             vec![Stack::new(ITEM_A, 20)],
         ));
-        let dest = mutation.add_storage(StorageSpec::new(1000, slot_cfg(10)));
+        let dest = mutation.add_storage(StorageSpec::new(1000, SlotLimitConfigId::UNREGISTERED));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,

@@ -10,8 +10,8 @@ use crate::logistics::buffer::{
 };
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
-    ObservedStorageState, RouterArrays, RouterInfo, SlotLimitConfig, Stack, StackSizeConfig,
-    Storage, StorageMode,
+    ObservedStorageState, RouterArrays, RouterInfo, SlotLimitConfigRegistry, Stack,
+    StackSizeConfig, Storage, StorageMode,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -25,11 +25,10 @@ use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     BeltId, Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, RouterId, SegmentId,
-    SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
+    SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
 use tracing::trace_span;
 
 /// Entities that need cache synchronization after a tick.
@@ -448,11 +447,13 @@ impl Segment {
         storage_id: StorageId,
         index: usize,
         stack: Stack,
+        registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
+        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
         let was_empty = storage.is_empty();
         let was_full = storage.is_full();
-        let result = storage.set_slot(index, stack);
+        let result = storage.set_slot(index, stack, config);
         if was_empty && !storage.is_empty() {
             storage.set_became_non_empty();
         }
@@ -491,24 +492,21 @@ impl Segment {
         Some(())
     }
 
-    /// Returns the slot limit configuration for a storage.
-    pub fn storage_slot_limit_config(
-        &self,
-        storage_id: StorageId,
-    ) -> Option<Arc<RwLock<SlotLimitConfig>>> {
+    /// Returns the slot limit config ID for a storage.
+    pub fn storage_slot_limit_config_id(&self, storage_id: StorageId) -> Option<SlotLimitConfigId> {
         self.storages
             .get(storage_id.idx())
-            .map(|s| s.slot_limit_config().clone())
+            .map(|s| s.slot_limit_config_id())
     }
 
-    /// Sets the slot limit configuration for a storage (e.g., for tier upgrades).
-    pub fn set_storage_slot_limit_config(
+    /// Sets the slot limit config ID for a storage (e.g., for tier upgrades).
+    pub fn set_storage_slot_limit_config_id(
         &mut self,
         storage_id: StorageId,
-        config: Arc<RwLock<SlotLimitConfig>>,
+        config_id: SlotLimitConfigId,
     ) -> Option<()> {
         let storage = self.storages.get_mut(storage_id.idx())?;
-        storage.set_slot_limit_config(config);
+        storage.set_slot_limit_config_id(config_id);
         Some(())
     }
 
@@ -523,10 +521,12 @@ impl Segment {
         storage_id: StorageId,
         from: usize,
         to: usize,
+        registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
+        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
         let was_full = storage.is_full();
-        let result = storage.move_stack(from, to);
+        let result = storage.move_stack(from, to, config);
         if was_full && !storage.is_full() {
             storage.set_became_non_full();
         }
@@ -546,9 +546,11 @@ impl Segment {
         from: usize,
         count: u16,
         to: usize,
+        registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
-        Some(storage.split_stack(from, count, to))
+        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
+        Some(storage.split_stack(from, count, to, config))
     }
 
     /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
@@ -560,10 +562,12 @@ impl Segment {
         &mut self,
         storage_id: StorageId,
         stacks: &[Stack],
+        registry: &SlotLimitConfigRegistry,
     ) -> Option<Vec<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
+        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
         let was_empty = storage.is_empty();
-        let result = storage.push_stacks(stacks);
+        let result = storage.push_stacks(stacks, config);
         if was_empty && !storage.is_empty() {
             storage.set_became_non_empty();
         }
@@ -667,7 +671,7 @@ impl Segment {
     /// ```ignore
     /// let mut mutation = segment.begin_mutation();
     /// let factory = mutation.add_factory(spec);
-    /// let storage = mutation.add_storage(StorageSpec::new(100, Arc::new(RwLock::new(SlotLimitConfig::new(10)))));
+    /// let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
     /// mutation.add_edge(PendingEdgeSpec { ... });
     /// let result = mutation.commit()?;
     /// ```
@@ -1020,26 +1024,27 @@ impl Segment {
         &mut self,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> EntitiesToSync {
         let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
         let result = if self.compiled_state.is_some() {
             // Run in compiled mode
-            match self.run_compiled(networks) {
+            match self.run_compiled(networks, slot_limit_registry) {
                 Ok(entities) => entities,
                 Err(reason) => {
                     // Need to decompile
                     self.decompile(reason);
                     // Continue with interpreted execution for this tick
-                    self.run_interpreted(networks, stack_size_config)
+                    self.run_interpreted(networks, stack_size_config, slot_limit_registry)
                 }
             }
         } else {
             // Run in interpreted mode
-            self.run_interpreted(networks, stack_size_config)
+            self.run_interpreted(networks, stack_size_config, slot_limit_registry)
         };
 
-        self.sanity_check();
+        self.sanity_check(slot_limit_registry);
         result
     }
 
@@ -1054,6 +1059,7 @@ impl Segment {
     fn run_compiled(
         &mut self,
         networks: &[&PowerNetwork],
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Result<EntitiesToSync, super::compiled_state::DecompileReason> {
         let _phase = tracing::trace_span!("run_compiled").entered();
 
@@ -1116,7 +1122,10 @@ impl Segment {
                         // Deposit items directly to storage using push()
                         // push() returns overflow count (items that didn't fit)
                         let storage = &mut self.storages[output.storage.idx()];
-                        let overflow = storage.push(output.item_type, output.quantity as u16);
+                        let config =
+                            slot_limit_registry.get_or_unlimited(storage.slot_limit_config_id());
+                        let overflow =
+                            storage.push(output.item_type, output.quantity as u16, config);
                         if overflow > 0 {
                             // Storage is full - decompile to allow proper backpressure handling
                             return Err(super::compiled_state::DecompileReason::StorageOverflow {
@@ -1155,6 +1164,7 @@ impl Segment {
         &mut self,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> EntitiesToSync {
         let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
@@ -1181,6 +1191,7 @@ impl Segment {
         self.run_batched(
             networks,
             stack_size_config,
+            slot_limit_registry,
             &due_factories,
             &due_belts,
             &due_routers,
@@ -1201,7 +1212,7 @@ impl Segment {
     /// Delegates to per-component sanity checks and validates cross-cutting structural consistency.
     /// This is only compiled when the `sanity-check` feature is enabled.
     #[cfg(feature = "sanity-check")]
-    pub fn sanity_check(&self) {
+    pub fn sanity_check(&self, slot_limit_registry: &SlotLimitConfigRegistry) {
         // === Component-level checks ===
 
         // 1. All alive belts
@@ -1211,7 +1222,8 @@ impl Segment {
 
         // 2. All storages
         for storage in &self.storages {
-            storage.sanity_check();
+            let config = slot_limit_registry.get_or_unlimited(storage.slot_limit_config_id());
+            storage.sanity_check(config);
         }
 
         // 3. Connection buffer pool
@@ -1279,7 +1291,7 @@ impl Segment {
     /// No-op when sanity-check feature is disabled.
     #[cfg(not(feature = "sanity-check"))]
     #[inline]
-    pub fn sanity_check(&self) {}
+    pub fn sanity_check(&self, _slot_limit_registry: &SlotLimitConfigRegistry) {}
 
     /// Wakes a graph node for a specific tick.
     ///
@@ -2739,6 +2751,7 @@ impl Segment {
         to_node: BufferedNodeId,
         to_input_idx: usize,
         stack: crate::logistics::Stack,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         match to_node {
             BufferedNodeId::Factory(fid) => {
@@ -2749,7 +2762,7 @@ impl Segment {
                 {
                     // Convert Stack to MultiStack for the buffer
                     let multi_stack = crate::logistics::MultiStack::from(stack);
-                    if input_buffer.accept_stack(&multi_stack) {
+                    if input_buffer.accept_stack(&multi_stack, slot_limit_registry) {
                         // Wake the factory for next tick since it received input
                         self.factory_arrays.wake(fid, self.current_tick + 1);
                     }
@@ -2757,8 +2770,9 @@ impl Segment {
             }
             BufferedNodeId::Storage(sid) => {
                 if let Some(storage) = self.storages.get_mut(sid.idx()) {
-                    // Push items into storage
-                    storage.push(stack.item_type, stack.item_count);
+                    let config =
+                        slot_limit_registry.get_or_unlimited(storage.slot_limit_config_id());
+                    storage.push(stack.item_type, stack.item_count, config);
                 }
             }
         }
@@ -2817,6 +2831,7 @@ fn storage_pair_endpoints<'a>(
     from_id: StorageId,
     to_id: StorageId,
     stack_size_config: &'a StackSizeConfig,
+    slot_limit_registry: &'a SlotLimitConfigRegistry,
 ) -> BeltEndpoints<'a> {
     if from_id.idx() == to_id.idx() {
         // Same storage, can't borrow twice
@@ -2824,6 +2839,7 @@ fn storage_pair_endpoints<'a>(
             input: None,
             output: None,
             stack_size_config,
+            slot_limit_registry,
         };
     }
 
@@ -2834,6 +2850,7 @@ fn storage_pair_endpoints<'a>(
             input: left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource),
             output: right.first_mut().map(|s| s as &mut dyn BeltSink),
             stack_size_config,
+            slot_limit_registry,
         }
     } else {
         let (left, right) = storages.split_at_mut(from_idx);
@@ -2841,6 +2858,7 @@ fn storage_pair_endpoints<'a>(
             input: right.first_mut().map(|s| s as &mut dyn BeltSource),
             output: left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink),
             stack_size_config,
+            slot_limit_registry,
         }
     }
 }
@@ -2867,6 +2885,7 @@ fn endpoints_for_graph_edge<'a>(
     buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
     stack_size_config: &'a StackSizeConfig,
+    slot_limit_registry: &'a SlotLimitConfigRegistry,
 ) -> BeltEndpoints<'a> {
     endpoints_for_buffer_refs(
         edge.from_buffer(),
@@ -2874,6 +2893,7 @@ fn endpoints_for_graph_edge<'a>(
         buffers,
         storages,
         stack_size_config,
+        slot_limit_registry,
     )
 }
 
@@ -2888,6 +2908,7 @@ fn endpoints_for_buffer_refs<'a>(
     buffers: &'a mut ConnectionBufferArrays,
     storages: &'a mut [Storage],
     stack_size_config: &'a StackSizeConfig,
+    slot_limit_registry: &'a SlotLimitConfigRegistry,
 ) -> BeltEndpoints<'a> {
     match (from_buffer, to_buffer) {
         // Both connected in buffers - need safe pair access
@@ -2897,11 +2918,18 @@ fn endpoints_for_buffer_refs<'a>(
                 input: source.map(|b| b as &mut dyn BeltSource),
                 output: sink.map(|b| b as &mut dyn BeltSink),
                 stack_size_config,
+                slot_limit_registry,
             }
         }
         // Both storage - need safe pair access
         (Some(BufferRef::Storage(from_id)), Some(BufferRef::Storage(to_id))) => {
-            storage_pair_endpoints(storages, from_id, to_id, stack_size_config)
+            storage_pair_endpoints(
+                storages,
+                from_id,
+                to_id,
+                stack_size_config,
+                slot_limit_registry,
+            )
         }
         // Buffer -> Storage - disjoint borrows
         (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Storage(to_id))) => BeltEndpoints {
@@ -2910,6 +2938,7 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
             stack_size_config,
+            slot_limit_registry,
         },
         // Storage -> Buffer - disjoint borrows
         (Some(BufferRef::Storage(from_id)), Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
@@ -2918,12 +2947,14 @@ fn endpoints_for_buffer_refs<'a>(
                 .map(|s| s as &mut dyn BeltSource),
             output: buffers.sink_mut(to_id),
             stack_size_config,
+            slot_limit_registry,
         },
         // Dangling source (from is None)
         (None, Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
             input: None,
             output: buffers.sink_mut(to_id),
             stack_size_config,
+            slot_limit_registry,
         },
         (None, Some(BufferRef::Storage(to_id))) => BeltEndpoints {
             input: None,
@@ -2931,12 +2962,14 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
             stack_size_config,
+            slot_limit_registry,
         },
         // Dangling sink (to is None)
         (Some(BufferRef::Buffer(from_id)), None) => BeltEndpoints {
             input: buffers.source_mut(from_id),
             output: None,
             stack_size_config,
+            slot_limit_registry,
         },
         (Some(BufferRef::Storage(from_id)), None) => BeltEndpoints {
             input: storages
@@ -2944,9 +2977,10 @@ fn endpoints_for_buffer_refs<'a>(
                 .map(|s| s as &mut dyn BeltSource),
             output: None,
             stack_size_config,
+            slot_limit_registry,
         },
         // Both dangling
-        (None, None) => BeltEndpoints::disconnected(stack_size_config),
+        (None, None) => BeltEndpoints::disconnected(stack_size_config, slot_limit_registry),
     }
 }
 
@@ -2981,7 +3015,9 @@ mod buffer_endpoint_tests {
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "from_buffer should resolve");
         assert!(endpoints.output.is_some(), "to_buffer should resolve");
@@ -3008,12 +3044,11 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(
-            1000,
-            Arc::new(RwLock::new(SlotLimitConfig::new(64))),
-        )];
+        let mut storages = vec![Storage::new(1000, SlotLimitConfigId::UNREGISTERED)];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "buffer should resolve");
         assert!(endpoints.output.is_some(), "storage should resolve");
@@ -3040,12 +3075,11 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(
-            1000,
-            Arc::new(RwLock::new(SlotLimitConfig::new(64))),
-        )];
+        let mut storages = vec![Storage::new(1000, SlotLimitConfigId::UNREGISTERED)];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "storage should resolve");
         assert!(endpoints.output.is_some(), "buffer should resolve");
@@ -3073,12 +3107,14 @@ mod buffer_endpoint_tests {
         );
 
         let mut storages = vec![
-            Storage::new(1000, Arc::new(RwLock::new(SlotLimitConfig::new(64)))),
-            Storage::new(1000, Arc::new(RwLock::new(SlotLimitConfig::new(64)))),
+            Storage::new(1000, SlotLimitConfigId::UNREGISTERED),
+            Storage::new(1000, SlotLimitConfigId::UNREGISTERED),
         ];
         let mut buffers = buffers;
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "from storage should resolve");
         assert!(endpoints.output.is_some(), "to storage should resolve");
@@ -3107,7 +3143,9 @@ mod buffer_endpoint_tests {
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(
             endpoints.input.is_some(),
@@ -3141,7 +3179,9 @@ mod buffer_endpoint_tests {
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         // Invalid IDs should return None
         assert!(
@@ -3174,7 +3214,9 @@ mod buffer_endpoint_tests {
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "source buffer should resolve");
         assert!(endpoints.output.is_none(), "dangling sink should be None");
@@ -3196,7 +3238,9 @@ mod buffer_endpoint_tests {
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_none(), "dangling source should be None");
         assert!(endpoints.output.is_some(), "sink buffer should resolve");
@@ -3209,7 +3253,9 @@ mod buffer_endpoint_tests {
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(
             endpoints.input.is_none(),
@@ -3236,12 +3282,11 @@ mod buffer_endpoint_tests {
         );
 
         let mut buffers = buffers;
-        let mut storages = vec![Storage::new(
-            1000,
-            Arc::new(RwLock::new(SlotLimitConfig::new(64))),
-        )];
+        let mut storages = vec![Storage::new(1000, SlotLimitConfigId::UNREGISTERED)];
         let config = StackSizeConfig::default();
-        let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
+        let registry = SlotLimitConfigRegistry::new();
+        let endpoints =
+            endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "storage source should resolve");
         assert!(endpoints.output.is_none(), "dangling sink should be None");
@@ -3319,7 +3364,11 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing sink endpoint
         for _ in 0..10 {
-            segment.run(&networks, &StackSizeConfig::default());
+            segment.run(
+                &networks,
+                &StackSizeConfig::default(),
+                &SlotLimitConfigRegistry::new(),
+            );
         }
 
         // Belt should have executed (item stalled at front since no output)
@@ -3339,7 +3388,11 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing source endpoint
         for _ in 0..10 {
-            segment.run(&networks, &StackSizeConfig::default());
+            segment.run(
+                &networks,
+                &StackSizeConfig::default(),
+                &SlotLimitConfigRegistry::new(),
+            );
         }
 
         // Belt has an output (factory input buffer) so item may have been transferred.
@@ -3359,7 +3412,11 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip both missing endpoints
         for _ in 0..10 {
-            segment.run(&networks, &StackSizeConfig::default());
+            segment.run(
+                &networks,
+                &StackSizeConfig::default(),
+                &SlotLimitConfigRegistry::new(),
+            );
         }
 
         // Belt should have executed (item stalled at front since no output)

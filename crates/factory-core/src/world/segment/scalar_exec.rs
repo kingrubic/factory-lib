@@ -4,7 +4,7 @@
 //! when batch execution is not applicable.
 
 use crate::execution::ExecutionStep;
-use crate::logistics::StackSizeConfig;
+use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, NodeId, RouterId, Ticks};
@@ -24,6 +24,7 @@ impl Segment {
         current_tick: Ticks,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
         due_factory_set: &FixedBitSet,
         due_belt_set: &FixedBitSet,
         due_router_set: &FixedBitSet,
@@ -55,7 +56,13 @@ impl Segment {
                 self.run_graph_node_scalar(graph_node, current_tick, 0, networks);
             }
             ExecutionStep::Belt(belt_id) => {
-                self.run_belt_scalar(belt_id, current_tick, 0, stack_size_config);
+                self.run_belt_scalar(
+                    belt_id,
+                    current_tick,
+                    0,
+                    stack_size_config,
+                    slot_limit_registry,
+                );
             }
         }
     }
@@ -168,6 +175,7 @@ impl Segment {
         current_tick: Ticks,
         _order_idx: usize,
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         let _span = tracing::trace_span!("run_belt_scalar").entered();
         // Find the graph edge for this belt to get endpoints (using unified graph model).
@@ -188,6 +196,7 @@ impl Segment {
             &mut self.connection_buffers,
             &mut self.storages,
             stack_size_config,
+            slot_limit_registry,
         );
 
         // Run the belt (computes elapsed ticks from BeltSleepArrays' last_computed_tick)

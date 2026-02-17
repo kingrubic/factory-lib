@@ -46,21 +46,22 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             // Source storage with many items
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 20)],
             ));
 
             // Middle storage with small capacity (bottleneck)
-            let middle = mutation.add_storage(StorageSpec::new(3, slot_cfg(1)));
+            let middle = mutation.add_storage(StorageSpec::new(3, cfg1));
 
             // Destination storage with large capacity
-            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
+            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
 
             // Belt 0: source → middle
             mutation.add_edge(PendingEdgeSpec {
@@ -188,21 +189,22 @@ fn storage_empty_to_non_empty_wakes_downstream() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             // Source storage with items to push through
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 10)],
             ));
 
             // Middle storage starts empty
-            let middle = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
+            let middle = mutation.add_storage(StorageSpec::new(100, cfg1));
 
             // Destination storage (large)
-            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
+            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
 
             // Belt 0: source → middle
             mutation.add_edge(PendingEdgeSpec {
@@ -299,21 +301,22 @@ fn storage_full_to_non_full_wakes_upstream() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             // Source with plenty of items
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
             // Bottleneck storage (small capacity)
-            let bottleneck = mutation.add_storage(StorageSpec::new(3, slot_cfg(1)));
+            let bottleneck = mutation.add_storage(StorageSpec::new(3, cfg1));
 
             // Destination with large capacity
-            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
+            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
 
             // Belt 0: source → bottleneck
             mutation.add_edge(PendingEdgeSpec {
@@ -527,6 +530,7 @@ fn recipe_change_wakes_blocked_belt() {
 #[test]
 fn belt_delivers_at_belt_speed_after_stall_wake() {
     let config = StackSizeConfig::default();
+    let registry = factory_core::logistics::SlotLimitConfigRegistry::new();
     let belt_speed = 64u32;
 
     let mut segment = SegmentBuilder::new()
@@ -587,7 +591,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     let mut front_consumed_per_tick = Vec::new();
     for _ in 0..10 {
-        segment.run(&[], &config);
+        segment.run(&[], &config, &registry);
         checker.verify_segment(&segment);
         front_consumed_per_tick.push(segment.belts()[0].last_run_front_consumed());
     }
@@ -660,13 +664,14 @@ fn factory_consumes_wakes_upstream_belt() {
         .build();
 
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     // Add source storage with items and connect via belt to factory input
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -735,16 +740,17 @@ fn router_consumes_wakes_upstream_belt() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 30)],
             ));
 
-            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
+            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
 
             // Router: 1 priority input, 1 priority output
             let router = mutation.add_router(RouterSpec {
@@ -825,13 +831,14 @@ fn belt_sleeps_on_full_factory_buffer() {
         .build();
 
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     // Add source storage and connect to factory input
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 

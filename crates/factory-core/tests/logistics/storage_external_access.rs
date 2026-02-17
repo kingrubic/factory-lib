@@ -3,7 +3,7 @@
 //! These test the ability to edit and query storage contents through the
 //! World API, verifying wake propagation for downstream/upstream belts.
 
-use super::super::common::{ITEM_A, ITEM_B, ITEM_C, add_power_network, run_checked};
+use super::super::common::{ITEM_A, ITEM_B, ITEM_C, add_power_network, run_checked, slot_cfg};
 use factory_core::logistics::{Stack, StorageMode};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -109,7 +109,10 @@ fn storage_set_slot_swap_different_type() {
 #[test]
 fn storage_set_slot_merge_same_type() {
     let mut world = World::new();
-    let segment = SegmentBuilder::new().storage_with_limit(10, 64).build();
+    let cfg64 = slot_cfg(&mut world, 64);
+    let segment = SegmentBuilder::new()
+        .storage_with_config_id(10, cfg64)
+        .build();
     let segment_id = world.add_segment(segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
 

@@ -59,7 +59,7 @@
 
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
-    SlotLimitConfig, Stack, Storage, StorageMode,
+    SlotLimitConfigRegistry, Stack, Storage, StorageMode,
 };
 use crate::production::factory::DisplacedStack;
 use crate::production::factory::FactoryBufferConfig;
@@ -73,10 +73,9 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltId, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    RouterId, SegmentLocalStationId, StationSlotId, StorageId, Ticks,
+    RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
 /// Default buffer limit for factory inputs/outputs when created via mutation API.
 const DEFAULT_BUFFER_LIMIT: u16 = 100;
@@ -862,8 +861,8 @@ impl FactorySpec {
 pub struct StorageSpec {
     /// Maximum total item capacity.
     pub capacity: u32,
-    /// Slot limit configuration controlling max items per slot.
-    pub slot_limit_config: Arc<RwLock<SlotLimitConfig>>,
+    /// Slot limit config ID referencing a config in the registry.
+    pub slot_limit_config_id: SlotLimitConfigId,
     /// Output stack size override for belt pulls.
     /// `Some(n)` = local override; `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u32>,
@@ -875,10 +874,10 @@ pub struct StorageSpec {
 
 impl StorageSpec {
     /// Creates a new storage specification with no initial contents.
-    pub fn new(capacity: u32, slot_limit_config: Arc<RwLock<SlotLimitConfig>>) -> Self {
+    pub fn new(capacity: u32, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             capacity,
-            slot_limit_config,
+            slot_limit_config_id,
             output_stack_size: None,
             initial_contents: vec![],
             mode: StorageMode::Fifo,
@@ -888,12 +887,12 @@ impl StorageSpec {
     /// Creates a storage specification with initial contents.
     pub fn with_contents(
         capacity: u32,
-        slot_limit_config: Arc<RwLock<SlotLimitConfig>>,
+        slot_limit_config_id: SlotLimitConfigId,
         contents: Vec<Stack>,
     ) -> Self {
         Self {
             capacity,
-            slot_limit_config,
+            slot_limit_config_id,
             output_stack_size: None,
             initial_contents: contents,
             mode: StorageMode::Fifo,
@@ -903,7 +902,7 @@ impl StorageSpec {
 
 impl Default for StorageSpec {
     fn default() -> Self {
-        Self::new(0, SlotLimitConfig::default_shared())
+        Self::new(0, SlotLimitConfigId::UNREGISTERED)
     }
 }
 
@@ -1318,6 +1317,19 @@ impl<'a> SegmentMutation<'a> {
     /// - No changes are applied
     /// - The mutation handle is consumed (changes are lost)
     pub fn commit(self) -> Result<CommitResult, MutationError> {
+        static EMPTY: SlotLimitConfigRegistry = SlotLimitConfigRegistry::new();
+        self.commit_with_registry(&EMPTY)
+    }
+
+    /// Commits all pending operations, using the provided registry to resolve
+    /// slot limit configs for initial storage contents and sanity checking.
+    ///
+    /// `World::mutate_segment` calls this with the world's registry so that
+    /// registered configs are properly respected.
+    pub fn commit_with_registry(
+        self,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Result<CommitResult, MutationError> {
         let mut result = CommitResult::default();
         let segment = self.segment;
         let pending = self.pending;
@@ -1458,14 +1470,16 @@ impl<'a> SegmentMutation<'a> {
 
         // Step 2: Add storages
         for (pending_id, spec) in storage_adds {
-            let mut storage = Storage::new(spec.capacity, spec.slot_limit_config.clone());
+            let mut storage = Storage::new(spec.capacity, spec.slot_limit_config_id);
             storage.set_mode(spec.mode);
             if let Some(override_size) = spec.output_stack_size {
                 storage.set_output_stack_size_override(Some(override_size as u16));
             }
+            // Resolve slot limit config for initial contents push
+            let config = registry.get_or_unlimited(spec.slot_limit_config_id);
             for stack in spec.initial_contents {
                 // Push item_count items (not multiplicity - multiplicity is for batch representation)
-                storage.push(stack.item_type, stack.item_count);
+                storage.push(stack.item_type, stack.item_count, config);
             }
             let storage_id = segment.add_storage(storage);
             result.storage_id_map.insert(pending_id, storage_id);
@@ -2253,7 +2267,7 @@ impl<'a> SegmentMutation<'a> {
         // topology-derived state (e.g. belt_has_input) immediately after commit.
         segment.recompute_execution_order();
 
-        segment.sanity_check();
+        segment.sanity_check(registry);
 
         Ok(result)
     }
@@ -2779,10 +2793,7 @@ mod tests {
         let mut segment = empty_segment();
 
         let mut mutation = segment.begin_mutation();
-        let pending = mutation.add_storage(StorageSpec::new(
-            100,
-            Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-        ));
+        let pending = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
         assert_eq!(pending.0, 0);
 
         let result = mutation.commit().unwrap();
@@ -2800,10 +2811,7 @@ mod tests {
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
 
         // Add a storage
-        let storage = mutation.add_storage(StorageSpec::new(
-            100,
-            Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-        ));
+        let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
 
         // Connect factory output to storage input
         let belt = mutation.add_edge(PendingEdgeSpec {
@@ -2835,10 +2843,8 @@ mod tests {
         {
             let mut mutation = segment.begin_mutation();
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -2922,10 +2928,7 @@ mod tests {
         {
             let mut mutation = segment.begin_mutation();
             mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
-            mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             // Discard without committing
             mutation.discard();
         }
@@ -2965,10 +2968,8 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let result = mutation.commit().unwrap();
             (
                 result.factory(factory).unwrap(),
@@ -3010,10 +3011,8 @@ mod tests {
         // Create a storage and a dangling belt (no source)
         let (factory_id, belt_id, _storage_id) = {
             let mut mutation = segment.begin_mutation();
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -3063,10 +3062,8 @@ mod tests {
         let (belt_id, _storage_id) = {
             let mut mutation = segment.begin_mutation();
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -3105,10 +3102,8 @@ mod tests {
         let belt_id = {
             let mut mutation = segment.begin_mutation();
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -3122,10 +3117,7 @@ mod tests {
         // Try to connect the already-connected front end
         let another_storage = {
             let mut mutation = segment.begin_mutation();
-            let s = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let s = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             mutation.commit().unwrap().storage(s).unwrap()
         };
 
@@ -3186,10 +3178,8 @@ mod tests {
         let (factory_id, belt_id, storage_id) = {
             let mut mutation = segment.begin_mutation();
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -3252,10 +3242,8 @@ mod tests {
                 belt_speed: 100,
             });
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let result = mutation.commit().unwrap();
             (
                 result.belt(belt).unwrap(),
@@ -3306,10 +3294,8 @@ mod tests {
         // Router ports are pre-allocated; belts connect via ConnectionTarget::Router.
         let (belt_id, belt2_id, router_id) = {
             let mut mutation = segment.begin_mutation();
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
 
             // Create router with 1 priority input and 1 priority output
             let router = mutation.add_router(RouterSpec {
@@ -3387,10 +3373,8 @@ mod tests {
         let (factory_id, belt_id) = {
             let mut mutation = segment.begin_mutation();
             let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -3465,10 +3449,8 @@ mod tests {
                 belt_speed: 128,
             });
 
-            let storage = mutation.add_storage(StorageSpec::new(
-                100,
-                Arc::new(RwLock::new(SlotLimitConfig::new(10))),
-            ));
+            let storage =
+                mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
 
             let result = mutation.commit().unwrap();
             (

@@ -347,6 +347,20 @@ pub enum NodeId {
 }
 
 // =============================================================================
+// Config IDs (Globally Unique - shared across segments)
+// =============================================================================
+
+define_simple_id!(SlotLimitConfigId, usize);
+
+impl SlotLimitConfigId {
+    /// Sentinel value for storages not associated with a registry.
+    ///
+    /// Used by `SegmentBuilder` convenience methods in tests where no registry
+    /// is needed. Looking up this ID in a registry will always return `None`.
+    pub const UNREGISTERED: Self = Self(usize::MAX);
+}
+
+// =============================================================================
 // Power IDs (Globally Unique - no segment qualifier needed)
 // =============================================================================
 

@@ -10,7 +10,7 @@
 
 use super::super::common::{run_checked_multi, slot_cfg_unlimited};
 use factory_core::execution::BufferedNodeId;
-use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
+use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
@@ -144,7 +144,7 @@ fn cross_segment_storage_to_factory() {
     // Segment 0: Storage with items
     let mut storage = Storage::new(100, slot_cfg_unlimited());
     // Pre-fill storage with 10 items of type 1
-    storage.push(1, 10);
+    storage.push(1, 10, &SlotLimitConfig::unlimited());
 
     let segment_0 = Segment::new(
         vec![],
@@ -238,7 +238,7 @@ fn cross_segment_storage_to_storage() {
 
     // Segment 0: Source storage with items
     let mut source_storage = Storage::new(100, slot_cfg_unlimited());
-    source_storage.push(1, 20);
+    source_storage.push(1, 20, &SlotLimitConfig::unlimited());
 
     let segment_0 = Segment::new(
         vec![],
@@ -1082,7 +1082,7 @@ fn cross_segment_bidirectional() {
 
     // Segment 0: Storage with type 1, sink for type 2
     let mut storage_a = Storage::new(100, slot_cfg_unlimited());
-    storage_a.push(1, 10); // 10 items of type 1
+    storage_a.push(1, 10, &SlotLimitConfig::unlimited()); // 10 items of type 1
 
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
@@ -1117,7 +1117,7 @@ fn cross_segment_bidirectional() {
 
     // Segment 1: Storage with type 2, sink for type 1
     let mut storage_b = Storage::new(100, slot_cfg_unlimited());
-    storage_b.push(2, 10); // 10 items of type 2
+    storage_b.push(2, 10, &SlotLimitConfig::unlimited()); // 10 items of type 2
 
     let mut factory_arrays_1 = FactoryArrays::new();
     let mut buffers_1 = ConnectionBufferArrays::new();

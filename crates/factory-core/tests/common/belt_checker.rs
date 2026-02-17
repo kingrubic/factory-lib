@@ -26,7 +26,7 @@
 //! ```
 
 use factory_core::logistics::Belt;
-use factory_core::logistics::StackSizeConfig;
+use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::power::PowerNetwork;
 use factory_core::world::{Segment, World};
 use factory_types::{ItemType, SegmentId};
@@ -236,9 +236,10 @@ pub fn run_checked_multi(world: &mut World, segment_ids: &[SegmentId], ticks: u6
 /// invariant each tick.
 pub fn run_segment_checked(segment: &mut Segment, networks: &[&PowerNetwork], ticks: u64) {
     let config = StackSizeConfig::default();
+    let registry = SlotLimitConfigRegistry::new();
     let mut checker = BeltOrderChecker::from_segment(segment);
     for _ in 0..ticks {
-        segment.run(networks, &config);
+        segment.run(networks, &config, &registry);
         checker.verify_segment(segment);
     }
 }

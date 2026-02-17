@@ -19,6 +19,7 @@ fn setup_source_belt_storage(
 ) -> (World, factory_types::SegmentId, factory_types::StorageId) {
     let mut world = World::new();
     let segment_id = world.add_segment(empty_segment()).unwrap();
+    let cfg_id = slot_cfg(&mut world, 100);
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
@@ -34,7 +35,7 @@ fn setup_source_belt_storage(
                 1,
             ));
 
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, cfg_id));
 
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),

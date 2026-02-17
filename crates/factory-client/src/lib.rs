@@ -94,7 +94,8 @@ pub use factory_types;
 
 // Re-export commonly used types for convenience
 pub use factory_core::logistics::{
-    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, Stack, StackSizeConfig,
+    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
+    StackSizeConfig,
 };
 pub use factory_core::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
@@ -108,7 +109,7 @@ pub use factory_core::world::segment::EntitiesToSync;
 pub use factory_core::world::{AddSegmentError, InsertError};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::StorageMode;
@@ -119,8 +120,8 @@ use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
     Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
-    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, StationRef,
-    StorageRef, Ticks, TimeCostFn,
+    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StorageRef, Ticks, TimeCostFn,
 };
 use tracing::info;
 
@@ -237,14 +238,39 @@ impl ClientSubsystem {
         &self.world
     }
 
-    /// Returns the shared stack size configuration.
-    pub fn stack_size_config(&self) -> &Arc<RwLock<StackSizeConfig>> {
+    /// Returns a reference to the stack size configuration.
+    pub fn stack_size_config(&self) -> &StackSizeConfig {
         self.world.stack_size_config()
     }
 
-    /// Replaces the stack size configuration with a caller-managed instance.
-    pub fn set_stack_size_config(&mut self, config: Arc<RwLock<StackSizeConfig>>) {
-        self.world.set_stack_size_config(config);
+    /// Returns a mutable reference to the stack size configuration.
+    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
+        self.world.stack_size_config_mut()
+    }
+
+    /// Returns the slot limit config registry.
+    pub fn slot_limit_registry(&self) -> &SlotLimitConfigRegistry {
+        self.world.slot_limit_registry()
+    }
+
+    /// Returns a mutable reference to the slot limit config registry.
+    pub fn slot_limit_registry_mut(&mut self) -> &mut SlotLimitConfigRegistry {
+        self.world.slot_limit_registry_mut()
+    }
+
+    /// Registers a new slot limit config and returns its ID.
+    pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
+        self.world.add_slot_limit_config(config)
+    }
+
+    /// Returns a reference to a slot limit config by ID.
+    pub fn slot_limit_config(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
+        self.world.slot_limit_config(id)
+    }
+
+    /// Returns a mutable reference to a slot limit config by ID.
+    pub fn slot_limit_config_mut(&mut self, id: SlotLimitConfigId) -> Option<&mut SlotLimitConfig> {
+        self.world.slot_limit_config_mut(id)
     }
 
     /// Returns a reference to the client services.
@@ -555,25 +581,23 @@ impl ClientSubsystem {
         self.world.set_storage_mode(storage, mode)
     }
 
-    /// Returns the slot limit configuration for a storage.
+    /// Returns the slot limit config ID for a storage.
     ///
     /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_slot_limit_config(
-        &self,
-        storage: StorageRef,
-    ) -> Option<Arc<RwLock<SlotLimitConfig>>> {
-        self.world.storage_slot_limit_config(storage)
+    pub fn storage_slot_limit_config_id(&self, storage: StorageRef) -> Option<SlotLimitConfigId> {
+        self.world.storage_slot_limit_config_id(storage)
     }
 
-    /// Sets the slot limit configuration for a storage.
+    /// Sets the slot limit config ID for a storage.
     ///
     /// Returns `None` if the segment or storage doesn't exist.
-    pub fn set_storage_slot_limit_config(
+    pub fn set_storage_slot_limit_config_id(
         &mut self,
         storage: StorageRef,
-        config: Arc<RwLock<SlotLimitConfig>>,
+        config_id: SlotLimitConfigId,
     ) -> Option<()> {
-        self.world.set_storage_slot_limit_config(storage, config)
+        self.world
+            .set_storage_slot_limit_config_id(storage, config_id)
     }
 
     /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.

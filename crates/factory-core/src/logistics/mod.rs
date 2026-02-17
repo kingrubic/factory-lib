@@ -4,6 +4,7 @@ pub mod belt;
 pub mod belt_endpoints;
 pub mod belt_sleep;
 pub mod buffer;
+pub mod config;
 pub mod router;
 pub mod stack;
 pub mod storage;
@@ -20,10 +21,11 @@ pub use buffer::{
     ConnectionBufferId, InputItemBuffer, InputStackBuffer, OutputBatch, OutputItemBuffer,
     OutputStackBuffer,
 };
+pub use config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 pub(crate) use router::RouterPort;
 pub use router::{
     PortDirection, Router, RouterArrays, RouterBatchClassification, RouterClassificationResult,
     RouterInfo, RouterPortKind,
 };
-pub use stack::{MultiStack, Stack, StackSizeConfig};
-pub use storage::{ObservedStorageState, SlotLimitConfig, Storage, StorageMode};
+pub use stack::{MultiStack, Stack};
+pub use storage::{ObservedStorageState, Storage, StorageMode};

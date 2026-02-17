@@ -5,7 +5,7 @@
 //!
 //! Note: Comparison helpers are available in `tests/common/assertions.rs` if needed.
 
-use factory_core::logistics::StackSizeConfig;
+use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::{ItemType, PowerNodeId, SegmentId};
@@ -109,6 +109,7 @@ fn build_complex_segment(
 #[test]
 fn segment_determinism_with_power_and_routers() {
     let config = StackSizeConfig::default();
+    let registry = SlotLimitConfigRegistry::new();
     // Create a world with a power node
     let mut world = World::new();
     let power_node_id = world.add_power_node();
@@ -154,8 +155,8 @@ fn segment_determinism_with_power_and_routers() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
 
         // Run both segments
-        segment_a.run(&[network_ref], &config);
-        segment_b.run(&[network_ref], &config);
+        segment_a.run(&[network_ref], &config, &registry);
+        segment_b.run(&[network_ref], &config, &registry);
 
         // Compare state every 10 ticks to avoid excessive overhead
         if tick % 10 == 0 || tick == tick_count - 1 {
@@ -184,6 +185,7 @@ fn segment_determinism_with_power_and_routers() {
 #[test]
 fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
+    let registry = SlotLimitConfigRegistry::new();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -241,8 +243,8 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment_a.run(&[network_ref], &config);
-        segment_b.run(&[network_ref], &config);
+        segment_a.run(&[network_ref], &config, &registry);
+        segment_b.run(&[network_ref], &config, &registry);
     }
 
     // Final comparison
@@ -260,6 +262,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
 #[test]
 fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
+    let registry = SlotLimitConfigRegistry::new();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -322,8 +325,8 @@ fn segment_determinism_router_distribution() {
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
-        segment_a.run(&[network_ref], &config);
-        segment_b.run(&[network_ref], &config);
+        segment_a.run(&[network_ref], &config, &registry);
+        segment_b.run(&[network_ref], &config, &registry);
 
         if tick % 10 == 0 {
             assert!(

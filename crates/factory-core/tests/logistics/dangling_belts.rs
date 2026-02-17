@@ -43,6 +43,7 @@ fn dangling_belt_fills_from_storage() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 8;
     let commit = world
@@ -51,7 +52,7 @@ fn dangling_belt_fills_from_storage() {
             // a single item — making belt item positions easy to reason about.
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -250,13 +251,14 @@ fn dangling_belt_stalls_when_full() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 5;
     let commit = world
         .mutate_segment(segment_id, |mutation| {
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -338,6 +340,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 10;
     let num_items: u32 = 10;
@@ -347,7 +350,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
             // Storage with 10 items (slot_limit=1 for predictable flow)
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, num_items as u16)],
             ));
 
@@ -505,6 +508,7 @@ fn full_dangling_belt_wake_is_tick_never() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 5;
     let commit = world
@@ -512,7 +516,7 @@ fn full_dangling_belt_wake_is_tick_never() {
             // Storage with plenty of items
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -569,6 +573,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 8;
     let belt_speed = ITEM_SIZE / 4; // Takes 4 ticks to move one item slot
@@ -578,7 +583,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
             // Storage with plenty of items
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -659,6 +664,7 @@ fn slow_belt_pull_rate_matches_speed() {
         vec![],
     );
     let segment_id = world.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 8;
     let belt_speed = ITEM_SIZE / 4; // 32 units per tick, takes 4 ticks per item
@@ -668,7 +674,7 @@ fn slow_belt_pull_rate_matches_speed() {
             // Storage with plenty of items
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                slot_cfg(1),
+                cfg1,
                 vec![Stack::new(ITEM_A, 50)],
             ));
 

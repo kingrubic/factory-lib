@@ -4,7 +4,7 @@
 //! They are separate from the `Belt` data structure itself to keep concerns focused.
 
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::stack::StackSizeConfig;
+use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_types::{BeltId, TICK_NEVER, Ticks};
 
 // ============================================================================
@@ -152,6 +152,8 @@ pub struct BeltEndpoints<'a> {
     pub output: Option<&'a mut dyn BeltSink>,
     /// Global stack size configuration (for output stack sizes on belt sources).
     pub stack_size_config: &'a StackSizeConfig,
+    /// Slot limit config registry (for storage sinks that resolve config by ID).
+    pub slot_limit_registry: &'a SlotLimitConfigRegistry,
 }
 
 impl<'a> BeltEndpoints<'a> {
@@ -159,19 +161,25 @@ impl<'a> BeltEndpoints<'a> {
         input: Option<&'a mut dyn BeltSource>,
         output: Option<&'a mut dyn BeltSink>,
         stack_size_config: &'a StackSizeConfig,
+        slot_limit_registry: &'a SlotLimitConfigRegistry,
     ) -> Self {
         Self {
             input,
             output,
             stack_size_config,
+            slot_limit_registry,
         }
     }
 
-    pub fn disconnected(stack_size_config: &'a StackSizeConfig) -> Self {
+    pub fn disconnected(
+        stack_size_config: &'a StackSizeConfig,
+        slot_limit_registry: &'a SlotLimitConfigRegistry,
+    ) -> Self {
         Self {
             input: None,
             output: None,
             stack_size_config,
+            slot_limit_registry,
         }
     }
 }

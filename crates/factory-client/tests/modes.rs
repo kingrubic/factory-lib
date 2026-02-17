@@ -1,17 +1,15 @@
 //! Integration tests for offline client mode.
 
-use std::sync::{Arc, RwLock};
-
 use factory_client::{ClientOutput, ClientSubsystem, RenderTick, SlotLimitConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 
-fn slot_cfg(limit: u16) -> Arc<RwLock<SlotLimitConfig>> {
-    Arc::new(RwLock::new(SlotLimitConfig::new(limit)))
+fn slot_cfg(client: &mut ClientSubsystem, limit: u16) -> SlotLimitConfigId {
+    client.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{BeltId, ITEM_SIZE, SegmentId};
+use factory_types::{BeltId, ITEM_SIZE, SegmentId, SlotLimitConfigId};
 
 /// Extract the entities to sync map from ClientOutput::TickCompleted.
 fn extract_entities(
@@ -317,18 +315,20 @@ fn belt_observation_shows_backup_when_full() {
     let cycle_ticks: u64 = 2;
     let belt_slots = 5;
 
+    let mut client = ClientSubsystem::new_offline();
+    let config_id = slot_cfg(&mut client, 1);
+
     // Create segment with a fast factory, short belt, and tiny storage
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         // Storage with capacity of only 2 items - will fill quickly
-        .storage_with_limit(2, 1)
+        .storage_with_config_id(2, config_id)
         // Short belt: 5 slots
         .edge(
             EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
         )
         .build();
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -464,16 +464,18 @@ fn factory_stalls_when_belt_backed_up() {
     let cycle_ticks: u64 = 1;
     let belt_slots = 3;
 
+    let mut client = ClientSubsystem::new_offline();
+    let config_id = slot_cfg(&mut client, 1);
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         // Tiny storage - fills immediately
-        .storage_with_limit(1, 1)
+        .storage_with_config_id(1, config_id)
         .edge(
             EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
         )
         .build();
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -727,10 +729,12 @@ fn stalled_belt_interpolation_no_jitter() {
 /// 4. Stalled items maintain their positions (no piling at distance 0)
 #[test]
 fn belt_with_source_no_sink_fills_and_stalls() {
+    use factory_client::SlotLimitConfigRegistry;
     use factory_core::logistics::{Belt, BeltEndpoints, StackSizeConfig};
     use factory_types::ITEM_SIZE;
 
     let config = StackSizeConfig::default();
+    let registry = SlotLimitConfigRegistry::new();
     // Create a 5-slot belt with no sink
     let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
     let belt_id = BeltId::new(0, 0);
@@ -744,13 +748,13 @@ fn belt_with_source_no_sink_fills_and_stalls() {
 
         // Advance 1 tick to move item forward and make room at back (except last item)
         if i < 4 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
     }
 
     // Run the belt more to compress items at the front (no output to drain)
     for _ in 0..10 {
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
     }
 
     // Verify items are stalled at front
@@ -1521,6 +1525,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = slot_cfg(&mut client, 100);
     let commit = client
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
@@ -1533,7 +1538,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1641,6 +1646,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = slot_cfg(&mut client, 100);
     let commit = client
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_factory(FactorySpec::simple(
@@ -1653,7 +1659,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1744,6 +1750,8 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = SlotLimitConfigId::UNREGISTERED;
+
     // Create a source factory with a recipe
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -1757,7 +1765,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(1000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(1000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1832,6 +1840,8 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = SlotLimitConfigId::UNREGISTERED;
+
     // Build: source factory → belt → storage
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -1845,7 +1855,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1939,6 +1949,8 @@ fn belt_cache_after_belt_removal() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = SlotLimitConfigId::UNREGISTERED;
+
     // Source → Belt → Storage
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -1952,7 +1964,7 @@ fn belt_cache_after_belt_removal() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -2012,6 +2024,8 @@ fn factory_cache_after_factory_removal() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = SlotLimitConfigId::UNREGISTERED;
+
     // Source → Belt → Storage
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -2025,7 +2039,7 @@ fn factory_cache_after_factory_removal() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -2093,6 +2107,8 @@ fn belt_cache_after_reconnect_edge() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = SlotLimitConfigId::UNREGISTERED;
+
     // Source → Belt → Storage A; Storage B unconnected
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -2106,8 +2122,8 @@ fn belt_cache_after_reconnect_edge() {
                 0,
                 1,
             ));
-            let storage_a = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
-            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage_a = mutation.add_storage(StorageSpec::new(10_000, config_id));
+            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage_a),
@@ -2334,6 +2350,8 @@ fn belt_cache_after_shrink_belt() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
+    let config_id = SlotLimitConfigId::UNREGISTERED;
+
     // Source → long belt (10 slots) → Storage
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -2347,7 +2365,7 @@ fn belt_cache_after_shrink_belt() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),

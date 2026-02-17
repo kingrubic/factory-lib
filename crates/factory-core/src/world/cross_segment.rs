@@ -3,8 +3,6 @@
 //! This module contains functions for managing belt-like connections between
 //! segments, enabling items to flow from one segment to another.
 
-use std::sync::Arc;
-
 use crate::execution::{BufferedNodeId, CrossSegmentEdge};
 use crate::world::graph::GraphNode;
 use factory_types::{CrossSegmentEdgeId, SegmentId};
@@ -261,7 +259,12 @@ impl World {
                 if let Some(segment_arc) = self.segments.get(&to_segment) {
                     let mut segment = segment_arc.lock().unwrap();
                     for stack in items {
-                        segment.accept_cross_segment_input(to_node, to_input_idx, stack);
+                        segment.accept_cross_segment_input(
+                            to_node,
+                            to_input_idx,
+                            stack,
+                            self.slot_limit_registry(),
+                        );
                     }
                 }
             }
@@ -290,11 +293,11 @@ impl World {
             // Take output from source segment and buffer in edge
             if let Some(segment_arc) = self.segments.get(&from_segment) {
                 let mut segment = segment_arc.lock().unwrap();
-                let stack_size_arc = Arc::clone(self.stack_size_config());
-                let stack_size_guard = stack_size_arc.read().unwrap();
-                if let Some(stack) =
-                    segment.take_cross_segment_output(from_node, from_output_idx, &stack_size_guard)
-                    && let Some(edge) = self.dependency_graph.edge_mut(edge_id)
+                if let Some(stack) = segment.take_cross_segment_output(
+                    from_node,
+                    from_output_idx,
+                    self.stack_size_config(),
+                ) && let Some(edge) = self.dependency_graph.edge_mut(edge_id)
                 {
                     edge.push_items(stack);
                 }

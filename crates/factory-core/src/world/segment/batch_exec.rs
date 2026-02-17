@@ -4,7 +4,7 @@
 //! for cache-efficient parallel processing.
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
-use crate::logistics::StackSizeConfig;
+use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
 
@@ -20,6 +20,7 @@ pub(super) struct BatchExecutionContext<'a> {
     pub scc_blocks: &'a [SccBlock],
     pub networks: &'a [&'a PowerNetwork],
     pub stack_size_config: &'a StackSizeConfig,
+    pub slot_limit_registry: &'a SlotLimitConfigRegistry,
     pub due_factory_set: &'a FixedBitSet,
     pub due_belt_set: &'a FixedBitSet,
     pub due_router_set: &'a FixedBitSet,
@@ -56,6 +57,7 @@ impl Segment {
         &mut self,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
         due_factories: &[FactoryId],
         due_belts: &[BeltId],
         due_routers: &[RouterId],
@@ -102,6 +104,7 @@ impl Segment {
             scc_blocks: &schedule.scc_blocks,
             networks,
             stack_size_config,
+            slot_limit_registry,
             due_factory_set: &due_factory_set,
             due_belt_set: &due_belt_set,
             due_router_set: &due_router_set,
@@ -133,6 +136,7 @@ impl Segment {
                         batch,
                         ctx.current_tick,
                         ctx.stack_size_config,
+                        ctx.slot_limit_registry,
                         ctx.due_belt_set,
                     );
                 }
@@ -158,6 +162,7 @@ impl Segment {
                 ctx.current_tick,
                 ctx.networks,
                 ctx.stack_size_config,
+                ctx.slot_limit_registry,
                 ctx.due_factory_set,
                 ctx.due_belt_set,
                 ctx.due_router_set,
@@ -169,6 +174,7 @@ impl Segment {
                         ctx.current_tick,
                         ctx.networks,
                         ctx.stack_size_config,
+                        ctx.slot_limit_registry,
                         ctx.due_factory_set,
                         ctx.due_belt_set,
                         ctx.due_router_set,
@@ -186,6 +192,7 @@ impl Segment {
         current_tick: Ticks,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
         due_factory_set: &FixedBitSet,
         due_belt_set: &FixedBitSet,
         due_router_set: &FixedBitSet,
@@ -199,6 +206,7 @@ impl Segment {
                             batch,
                             current_tick,
                             stack_size_config,
+                            slot_limit_registry,
                             due_belt_set,
                         );
                     }
@@ -222,6 +230,7 @@ impl Segment {
                         current_tick,
                         networks,
                         stack_size_config,
+                        slot_limit_registry,
                         due_factory_set,
                         due_belt_set,
                         due_router_set,
@@ -239,6 +248,7 @@ impl Segment {
         batch: &BatchGroup<BeltId>,
         current_tick: Ticks,
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
         due_belt_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_belt_batch").entered();
@@ -377,7 +387,12 @@ impl Segment {
         self.belt_classification = classified;
 
         if !io_belts.is_empty() {
-            self.execute_belt_io_batch(&io_belts, current_tick, stack_size_config);
+            self.execute_belt_io_batch(
+                &io_belts,
+                current_tick,
+                stack_size_config,
+                slot_limit_registry,
+            );
         }
     }
 
@@ -393,6 +408,7 @@ impl Segment {
         belt_ids: &[BeltId],
         current_tick: Ticks,
         stack_size_config: &StackSizeConfig,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         let _span = tracing::trace_span!("execute_belt_io_batch", count = belt_ids.len()).entered();
 
@@ -430,6 +446,7 @@ impl Segment {
                     &mut self.connection_buffers,
                     &mut self.storages,
                     stack_size_config,
+                    slot_limit_registry,
                 );
 
                 let last_computed_tick = self.belt_sleep_arrays.last_computed_tick(belt_id);

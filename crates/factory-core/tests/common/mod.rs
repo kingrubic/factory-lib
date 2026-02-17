@@ -12,24 +12,23 @@ mod segments;
 pub use belt_checker::*;
 pub use segments::*;
 
-use std::sync::{Arc, RwLock};
-
 use factory_core::logistics::{SlotLimitConfig, Storage};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId};
+use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId};
 
 // =============================================================================
 // Slot Limit Helpers
 // =============================================================================
 
-/// Shorthand for `Arc::new(RwLock::new(SlotLimitConfig::new(limit)))`.
-pub fn slot_cfg(limit: u16) -> Arc<RwLock<SlotLimitConfig>> {
-    Arc::new(RwLock::new(SlotLimitConfig::new(limit)))
+/// Registers a `SlotLimitConfig` with the given limit in the World's registry
+/// and returns the ID.
+pub fn slot_cfg(world: &mut World, limit: u16) -> SlotLimitConfigId {
+    world.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
 
-/// Shorthand for `Arc::new(RwLock::new(SlotLimitConfig::unlimited()))`.
-pub fn slot_cfg_unlimited() -> Arc<RwLock<SlotLimitConfig>> {
-    Arc::new(RwLock::new(SlotLimitConfig::unlimited()))
+/// Returns the `UNREGISTERED` sentinel ID, which resolves to unlimited slot limits.
+pub fn slot_cfg_unlimited() -> SlotLimitConfigId {
+    SlotLimitConfigId::UNREGISTERED
 }
 
 // =============================================================================

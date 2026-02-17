@@ -196,7 +196,7 @@ use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltEndpoints, BeltRunResult,
 };
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::stack::StackSizeConfig;
+use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
 use std::collections::VecDeque;
@@ -884,7 +884,11 @@ impl Belt {
         self.output_blocked = false;
 
         if let Some(connection) = endpoints.output {
-            let (consumed, blocked) = self.drain_to_output(distance_remaining, connection);
+            let (consumed, blocked) = self.drain_to_output(
+                distance_remaining,
+                connection,
+                endpoints.slot_limit_registry,
+            );
             self.output_blocked = blocked;
             if consumed > 0 {
                 transferred = true;
@@ -945,6 +949,7 @@ impl Belt {
         &mut self,
         mut distance_to_move: u32,
         connection: &mut dyn BeltSink,
+        registry: &SlotLimitConfigRegistry,
     ) -> (u32, bool) {
         // Early exit for empty belts - no items to drain, no space changes needed.
         if self.items.is_empty() {
@@ -1003,7 +1008,7 @@ impl Belt {
             }
 
             // Phase 2: ask the output connection how many stacks it can accept right now.
-            let max_by_connection = connection.max_acceptable_stacks(&stack);
+            let max_by_connection = connection.max_acceptable_stacks(&stack, registry);
             if max_by_connection == 0 {
                 blocked = true;
                 break;
@@ -1017,7 +1022,7 @@ impl Belt {
             }
 
             stack.multiplicity = removable;
-            let accepted = connection.accept_stack(&stack);
+            let accepted = connection.accept_stack(&stack, registry);
             debug_assert!(
                 accepted,
                 "connection rejected stack batch after capacity check"
@@ -2133,7 +2138,7 @@ impl fmt::Display for Belt {
 mod tests {
     use super::*;
     use crate::logistics::buffer::BeltSink;
-    use crate::logistics::stack::StackSizeConfig;
+    use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
     fn sample_stack(id: u16) -> Stack {
@@ -2158,9 +2163,10 @@ mod tests {
 
     fn run_distance(belt: &mut Belt, distance: u32) {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let ticks = ticks_for_distance(belt, distance);
         if ticks > 0 {
-            belt.run_with_endpoints(ticks, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(ticks, BeltEndpoints::disconnected(&config, &registry));
         }
     }
 
@@ -2225,6 +2231,7 @@ mod tests {
     #[test]
     fn input_connection_feeds_belt() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         let mut connection = OutputItemBuffer::new(10, 3, None);
 
@@ -2234,7 +2241,12 @@ mod tests {
         // Both output batches (2 stacks of item_count=3) are pulled in 1 tick.
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut connection as &mut dyn BeltSource), None, &config),
+            BeltEndpoints::new(
+                Some(&mut connection as &mut dyn BeltSource),
+                None,
+                &config,
+                &registry,
+            ),
         );
 
         assert_eq!(belt.item_count(), 2);
@@ -2248,6 +2260,7 @@ mod tests {
     #[test]
     fn output_connection_respects_item_limit() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         let stack = Stack::new(7, 2);
 
@@ -2263,7 +2276,12 @@ mod tests {
 
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut connection as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut connection as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
         assert_eq!(connection.buffered_item_count(), 2);
         assert_eq!(belt.item_count(), 1);
@@ -2277,6 +2295,7 @@ mod tests {
     #[test]
     fn slow_belt_drains_item_at_front() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         // Belt speed < ITEM_SIZE: item at front should drain on the very next tick.
         let speed = 10u32;
         let mut belt = Belt::new(5 * ITEM_SIZE, speed);
@@ -2291,7 +2310,12 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut output as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -2304,6 +2328,7 @@ mod tests {
     #[test]
     fn slow_belt_drains_multistack_one_per_item_size() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         // With speed < ITEM_SIZE and a multistack, only as many items should drain
         // as the distance budget allows (at least 1 for the head).
         let speed = 10u32;
@@ -2325,7 +2350,12 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut output as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -2588,6 +2618,7 @@ mod tests {
     #[test]
     fn half_full_belt_gap_propagation_and_compaction() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(12, 1);
         // Start: empty length-12 belt (speed 1); build interleaved groups and gaps to compact later.
 
@@ -2673,7 +2704,7 @@ mod tests {
         // now squeeze the residual 4 items into one group
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         assert_eq!(belt.item_count(), 4);
         assert_eq!(belt.empty_space_front, 0);
@@ -2685,6 +2716,7 @@ mod tests {
     #[test]
     fn identical_items_merge_into_multiplicity() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(6, 1);
         // Start: empty length-6 belt (speed 1) with two identical stacks that drift together.
         let stack = sample_stack(99);
@@ -2696,7 +2728,7 @@ mod tests {
         // Compact the belt so the two stacks meet and merge.
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         belt.sanity_check();
 
@@ -2726,6 +2758,7 @@ mod tests {
     #[test]
     fn separated_identical_items_merge_into_single_entry() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(12, 1);
         // Start: empty length-12 belt (speed 1); insert identical stacks with gaps to confirm full merge.
         let stack = sample_stack(88);
@@ -2744,7 +2777,7 @@ mod tests {
         // Compact the belt so that the three stacks meet and merge into one multiplicity group.
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
@@ -2763,6 +2796,7 @@ mod tests {
     #[test]
     fn separated_identical_group_merges_with_trailing_items() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(14, 1);
         // Start: empty length-14 belt (speed 1) with spaced identical stacks and a distinct trailer.
         let stack_identical = sample_stack(91);
@@ -2795,7 +2829,7 @@ mod tests {
         // Compact and merge the separated identical stacks at the front while keeping the trailing stack intact.
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
@@ -2817,6 +2851,7 @@ mod tests {
     #[test]
     fn gapped_identical_groups_merge_into_three_entries() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(24, 1);
         // Start: empty length-24 belt (speed 1); stage six separated stacks that should collapse into three entries.
         let large_stack = Stack::new(123, 4);
@@ -2854,7 +2889,7 @@ mod tests {
 
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         let to_front = belt.empty_space_front;
         if to_front > 0 {
@@ -2900,6 +2935,7 @@ mod tests {
     #[test]
     fn belt_with_no_output_stalls_items_at_front() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(4, ITEM_SIZE);
 
         // Add item at back
@@ -2909,7 +2945,7 @@ mod tests {
 
         // Run with disconnected endpoints to let item reach front
         for _ in 0..4 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         // Item should be at front (empty_space_front == 0)
@@ -2918,7 +2954,7 @@ mod tests {
 
         // Run many more ticks - item should stay at front, not "run off"
         for _ in 0..20 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         // Item should still be there
@@ -2934,6 +2970,7 @@ mod tests {
     #[test]
     fn multiple_items_stall_and_compress_at_front() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(6, ITEM_SIZE);
 
         // Add two items with a gap
@@ -2952,7 +2989,7 @@ mod tests {
         // Run with no output - items should reach front and stall
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
 
         // Both items should be at front, compressed together
@@ -2976,7 +3013,7 @@ mod tests {
 
         // Run many more ticks - items should stay
         for _ in 0..20 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         // Items should still be there
@@ -2996,6 +3033,7 @@ mod tests {
     #[test]
     fn group_size_consistency_after_partial_drain() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(6, ITEM_SIZE);
 
         // Build a group of 3 items at the front
@@ -3008,7 +3046,7 @@ mod tests {
         // Compact them at the front
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         assert_eq!(belt.empty_space_front, 0);
         assert_eq!(belt.items.len(), 3);
@@ -3022,7 +3060,12 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut output as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
         assert_eq!(output.buffered_item_count(), 1);
         assert_eq!(belt.items.len(), 2);
@@ -3043,7 +3086,12 @@ mod tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                None,
+                &config,
+                &registry,
+            ),
         );
 
         belt.sanity_check();
@@ -3054,6 +3102,7 @@ mod tests {
     #[test]
     fn group_size_consistency_multiple_cycles() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         use crate::logistics::buffer::Buffer;
 
         let mut belt = belt_with_slots(8, ITEM_SIZE);
@@ -3074,20 +3123,30 @@ mod tests {
             // Feed items
             belt.run_with_endpoints(
                 1,
-                BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
+                BeltEndpoints::new(
+                    Some(&mut input as &mut dyn BeltSource),
+                    None,
+                    &config,
+                    &registry,
+                ),
             );
 
             // Compact at front
             belt.run_with_endpoints(
                 Ticks::from(belt.length),
-                BeltEndpoints::disconnected(&config),
+                BeltEndpoints::disconnected(&config, &registry),
             );
 
             // Drain some items
             if belt.peek_front_stack().is_some() {
                 belt.run_with_endpoints(
                     0,
-                    BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+                    BeltEndpoints::new(
+                        None,
+                        Some(&mut output as &mut dyn BeltSink),
+                        &config,
+                        &registry,
+                    ),
                 );
             }
 
@@ -3115,6 +3174,7 @@ mod tests {
     #[test]
     fn group_size_invariant_check() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(8, ITEM_SIZE);
 
         // Helper to check invariant
@@ -3144,7 +3204,7 @@ mod tests {
         // Compact at front
         belt.run_with_endpoints(
             Ticks::from(belt.length),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         check_invariant(&belt, "after compaction");
 
@@ -3152,18 +3212,28 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut output as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
         check_invariant(&belt, "after draining 1 item");
 
         // Drain another
         belt.run_with_endpoints(
             slot_distance(1).into(),
-            BeltEndpoints::disconnected(&config),
+            BeltEndpoints::disconnected(&config, &registry),
         );
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut output as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
         // This is where the invariant may be violated!
         check_invariant(&belt, "after draining 2 items");
@@ -3173,7 +3243,12 @@ mod tests {
         assert!(input.accept_multistack(&MultiStack::new(99, 1)));
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                None,
+                &config,
+                &registry,
+            ),
         );
         check_invariant(&belt, "after adding from connection");
     }
@@ -3192,11 +3267,12 @@ mod tests {
     #[test]
     fn item_positions_single_item_at_front() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         belt.add_item(sample_stack(1));
         // Run until item reaches front
         for _ in 0..5 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         let positions: Vec<_> = belt.item_positions().collect();
@@ -3209,10 +3285,11 @@ mod tests {
     #[test]
     fn item_positions_single_item_mid_belt() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         belt.add_item(sample_stack(42));
         // Run for 2 ticks - item moves 2 slots from back
-        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config, &registry));
 
         let positions: Vec<_> = belt.item_positions().collect();
         assert_eq!(positions.len(), 1);
@@ -3224,9 +3301,10 @@ mod tests {
     #[test]
     fn item_positions_multiple_items() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
         belt.add_item(sample_stack(1));
-        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config)); // Gap of 2 slots
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config, &registry)); // Gap of 2 slots
         belt.add_item(sample_stack(2));
 
         let positions: Vec<_> = belt.item_positions().collect();
@@ -3273,11 +3351,12 @@ mod tests {
     #[test]
     fn display_single_item_at_front() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(8, ITEM_SIZE);
         belt.add_item(sample_stack(0)); // item_type 0 -> '*'
         // Run until item reaches front
         for _ in 0..8 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         let positions: Vec<_> = belt.item_positions().collect();
@@ -3301,16 +3380,17 @@ mod tests {
     #[test]
     fn display_two_items_with_gap() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(8, ITEM_SIZE);
 
         // Add '*' (type 0) at back (slot 7)
         belt.add_item(sample_stack(0));
         // Run 2 ticks: '*' moves from slot 7 to slot 5
-        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config, &registry));
         // Add '+' (type 1) at back (slot 7)
         belt.add_item(sample_stack(1));
         // Run 5 ticks: '*' moves to slot 0 (front), '+' moves to slot 2
-        belt.run_with_endpoints(5, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(5, BeltEndpoints::disconnected(&config, &registry));
 
         let positions: Vec<_> = belt.item_positions().collect();
         assert_eq!(positions.len(), 2);
@@ -3325,13 +3405,14 @@ mod tests {
     #[test]
     fn display_backed_up_items() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
 
         // Add items with different types, run to front and back up
         for i in 0..5 {
             belt.add_item(sample_stack(i));
             // Run one tick to make room at back
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         let positions: Vec<_> = belt.item_positions().collect();
@@ -3390,17 +3471,18 @@ mod tests {
     #[test]
     fn display_matches_positions() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         // Create a more complex belt state and verify display matches positions
         let mut belt = belt_with_slots(10, ITEM_SIZE);
 
         // Add '^' (type 2) at back (slot 9)
         belt.add_item(sample_stack(2));
         // Run 3 ticks: '^' moves to slot 6
-        belt.run_with_endpoints(3, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(3, BeltEndpoints::disconnected(&config, &registry));
         // Add '&' (type 5) at back (slot 9)
         belt.add_item(sample_stack(5));
         // Run 2 ticks: '^' moves to slot 4, '&' moves to slot 7
-        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config, &registry));
         // Add '~' (type 8) at back (slot 9)
         belt.add_item(sample_stack(8));
 
@@ -3426,6 +3508,7 @@ mod tests {
     #[test]
     fn belt_backs_up_with_no_output() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         // Create a 5-slot belt with speed = ITEM_SIZE (1 slot per tick)
         let mut belt = belt_with_slots(5, ITEM_SIZE);
 
@@ -3434,7 +3517,7 @@ mod tests {
 
         // Run until item reaches front
         for _ in 0..5 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         // Item should be at front (stalled, no output to drain to)
@@ -3449,7 +3532,7 @@ mod tests {
             assert!(belt.add_item(sample_stack(i as u16)));
             // Run to advance the new item and compress gaps
             for _ in 0..5 {
-                belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+                belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
             }
         }
 
@@ -3507,6 +3590,7 @@ mod tests {
     #[test]
     fn backed_up_belt_item_positions_are_correct() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         // Create a belt that can hold 10 items
         let mut belt = belt_with_slots(10, ITEM_SIZE);
 
@@ -3519,12 +3603,12 @@ mod tests {
                 i
             );
             // Run one tick to create space at back for next item
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         // Run the belt until items reach the front (but can't exit)
         for _ in 0..15 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
 
         let positions: Vec<_> = belt.item_positions().collect();
@@ -4041,6 +4125,7 @@ mod classification_tests {
 #[cfg(test)]
 mod extend_shrink_tests {
     use super::*;
+    use crate::logistics::config::SlotLimitConfigRegistry;
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
         Belt::new(slots * ITEM_SIZE, speed)
@@ -4048,13 +4133,14 @@ mod extend_shrink_tests {
 
     fn run_distance(belt: &mut Belt, distance: u32) {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let ticks = if distance == 0 {
             0
         } else {
             Ticks::from(distance.div_ceil(belt.speed()))
         };
         if ticks > 0 {
-            belt.run_with_endpoints(ticks, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(ticks, BeltEndpoints::disconnected(&config, &registry));
         }
     }
 
@@ -4448,6 +4534,7 @@ mod extend_shrink_tests {
 mod delta_tracking_tests {
     use super::*;
     use crate::logistics::buffer::BeltSink;
+    use crate::logistics::config::SlotLimitConfigRegistry;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -4461,6 +4548,7 @@ mod delta_tracking_tests {
     #[test]
     fn direct_access_gen_increments_on_successful_mutation() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
         assert_eq!(belt.direct_access_gen(), 0);
 
@@ -4474,7 +4562,7 @@ mod delta_tracking_tests {
 
         // Move item to front for remove_item
         for _ in 0..20 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
         assert_eq!(belt.direct_access_gen(), 1); // execution doesn't bump
 
@@ -4492,13 +4580,14 @@ mod delta_tracking_tests {
     #[test]
     fn direct_access_gen_stable_on_normal_execution() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
         belt.add_item(Stack::new(1, 1)); // gen=1
 
         let gen_before = belt.direct_access_gen();
 
         // run_with_endpoints should NOT bump direct_access_gen
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         assert_eq!(belt.direct_access_gen(), gen_before);
 
         // advance_internal should NOT bump direct_access_gen
@@ -4549,11 +4638,12 @@ mod delta_tracking_tests {
     #[test]
     fn run_gen_increments_each_execution() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
         belt.add_item(Stack::new(1, 1));
         assert_eq!(belt.run_gen(), 0);
 
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         assert_eq!(belt.run_gen(), 1);
 
         belt.advance_internal(1, 10);
@@ -4563,7 +4653,7 @@ mod delta_tracking_tests {
         assert_eq!(belt.run_gen(), 3);
 
         // Multiple calls keep incrementing
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         assert_eq!(belt.run_gen(), 4);
     }
 
@@ -4574,6 +4664,7 @@ mod delta_tracking_tests {
     #[test]
     fn front_consumed_tracks_drain() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
         // Add 3 items and advance them to the front
         belt.add_item(Stack::new(1, 1));
@@ -4582,7 +4673,7 @@ mod delta_tracking_tests {
 
         // Run enough to move items to front
         for _ in 0..10 {
-            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+            belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         }
         assert_eq!(belt.empty_space_front(), 0);
 
@@ -4590,7 +4681,12 @@ mod delta_tracking_tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config),
+            BeltEndpoints::new(
+                None,
+                Some(&mut output as &mut dyn BeltSink),
+                &config,
+                &registry,
+            ),
         );
 
         // Items should have been drained from the front
@@ -4603,6 +4699,7 @@ mod delta_tracking_tests {
     #[test]
     fn back_stacks_tracks_input() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
 
         // Set up an output buffer with items to feed into the belt
@@ -4611,7 +4708,12 @@ mod delta_tracking_tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                None,
+                &config,
+                &registry,
+            ),
         );
 
         assert!(
@@ -4623,6 +4725,7 @@ mod delta_tracking_tests {
     #[test]
     fn deltas_reset_each_execution() {
         let config = StackSizeConfig::default();
+        let registry = SlotLimitConfigRegistry::new();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
         let mut input = OutputItemBuffer::new(10, 1, None);
         assert!(input.accept_multistack(&MultiStack::new(1, 3)));
@@ -4630,12 +4733,17 @@ mod delta_tracking_tests {
         // First run: items enter the belt
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                None,
+                &config,
+                &registry,
+            ),
         );
         assert!(belt.last_run_back_added() > 0);
 
         // Second run: no input, deltas should be fresh (reset)
-        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config, &registry));
         assert_eq!(
             belt.last_run_back_added(),
             0,

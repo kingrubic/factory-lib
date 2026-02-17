@@ -1,5 +1,3 @@
-use std::sync::{Arc, RwLock};
-
 use factory_types::ItemType;
 
 /// Represents a single stack of homogeneous items.
@@ -112,87 +110,5 @@ impl From<Stack> for MultiStack {
             item_count: stack.item_count,
             multiplicity: 1,
         }
-    }
-}
-
-/// Configuration for output stack sizes on belts.
-///
-/// Controls how many items are batched into a single stack when buffers
-/// and storages emit items onto belts. Shared via `Arc<RwLock<StackSizeConfig>>`
-/// so callers can update in one place and all holders see the change.
-///
-/// Per-item overrides are stored in a `Vec` for cache-efficient linear scan.
-/// The override list is designed to stay small — ideally under ~64 bytes (~16 entries)
-/// so the scan fits within a single cache line.
-///
-/// Individual entities can override this via a local `output_stack_size_override`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StackSizeConfig {
-    default: u16,
-    per_item: Vec<(ItemType, u16)>,
-}
-
-impl StackSizeConfig {
-    /// Creates a new config with the given default stack size and no per-item overrides.
-    pub fn new(default: u16) -> Self {
-        debug_assert!(default > 0, "default stack size must be non-zero");
-        Self {
-            default,
-            per_item: Vec::new(),
-        }
-    }
-
-    /// Returns a new shared default config (stack size = 1, no overrides).
-    pub fn default_shared() -> Arc<RwLock<StackSizeConfig>> {
-        Arc::new(RwLock::new(Self::default()))
-    }
-
-    /// Returns the stack size for the given item type.
-    ///
-    /// Returns the per-item override if one is set, otherwise the default.
-    #[inline]
-    pub fn get(&self, item_type: ItemType) -> u16 {
-        for &(ty, size) in &self.per_item {
-            if ty == item_type {
-                return size;
-            }
-        }
-        self.default
-    }
-
-    /// Returns the default stack size.
-    pub fn default_size(&self) -> u16 {
-        self.default
-    }
-
-    /// Sets the default stack size used for items without a per-item override.
-    pub fn set_default(&mut self, size: u16) {
-        debug_assert!(size > 0, "default stack size must be non-zero");
-        self.default = size;
-    }
-
-    /// Sets a per-item stack size override. Upserts by linear scan.
-    pub fn set_for_item(&mut self, item_type: ItemType, size: u16) {
-        debug_assert!(size > 0, "per-item stack size must be non-zero");
-        for entry in &mut self.per_item {
-            if entry.0 == item_type {
-                entry.1 = size;
-                return;
-            }
-        }
-        self.per_item.push((item_type, size));
-    }
-
-    /// Removes a per-item stack size override, reverting to the default.
-    pub fn remove_for_item(&mut self, item_type: ItemType) {
-        if let Some(idx) = self.per_item.iter().position(|&(ty, _)| ty == item_type) {
-            self.per_item.swap_remove(idx);
-        }
-    }
-}
-
-impl Default for StackSizeConfig {
-    fn default() -> Self {
-        Self::new(1)
     }
 }

@@ -4,10 +4,8 @@
 //! use the `World` API to add segments and `World::mutate_segment` to modify
 //! segment internals.
 
-use std::sync::RwLock;
-
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, RouterArrays, SlotLimitConfig, Storage, StorageMode};
+use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
 use crate::production::factory::{FactoryConfig, Recipe};
@@ -18,9 +16,8 @@ use crate::world::graph::{
 use crate::world::segment::Segment;
 use factory_types::{
     BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
-    PowerRole, SegmentId, StorageId, Ticks,
+    PowerRole, SegmentId, SlotLimitConfigId, StorageId, Ticks,
 };
-use std::sync::Arc;
 
 // =============================================================================
 // FactoryBuilder - Compact Factory Description
@@ -608,28 +605,23 @@ impl SegmentBuilder {
 
     /// Adds a storage with the given capacity (unlimited slot limits).
     pub fn storage(mut self, capacity: u32) -> Self {
-        self.storages.push(Storage::new(
-            capacity,
-            Arc::new(RwLock::new(SlotLimitConfig::unlimited())),
-        ));
+        self.storages
+            .push(Storage::new(capacity, SlotLimitConfigId::UNREGISTERED));
         self
     }
 
-    /// Adds a storage with custom slot limit config.
-    pub fn storage_with_limit(mut self, capacity: u32, stack_limit: u16) -> Self {
-        self.storages.push(Storage::new(
-            capacity,
-            Arc::new(RwLock::new(SlotLimitConfig::new(stack_limit))),
-        ));
+    /// Adds a storage with a pre-registered slot limit config ID.
+    ///
+    /// The `config_id` must be registered in the World's `SlotLimitConfigRegistry`
+    /// before the segment is executed.
+    pub fn storage_with_config_id(mut self, capacity: u32, config_id: SlotLimitConfigId) -> Self {
+        self.storages.push(Storage::new(capacity, config_id));
         self
     }
 
     /// Adds a storage with the given capacity and extraction mode.
     pub fn storage_with_mode(mut self, capacity: u32, mode: StorageMode) -> Self {
-        let mut storage = Storage::new(
-            capacity,
-            Arc::new(RwLock::new(SlotLimitConfig::unlimited())),
-        );
+        let mut storage = Storage::new(capacity, SlotLimitConfigId::UNREGISTERED);
         storage.set_mode(mode);
         self.storages.push(storage);
         self
@@ -640,7 +632,7 @@ impl SegmentBuilder {
         use crate::logistics::Stack;
         self.storages.push(Storage::with_contents(
             1000, // default capacity
-            Arc::new(RwLock::new(SlotLimitConfig::unlimited())),
+            SlotLimitConfigId::UNREGISTERED,
             vec![Stack::new(item_type, quantity)],
         ));
         self
@@ -913,7 +905,7 @@ impl SegmentBuilder {
                 let contents: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
                 let mut spec = StorageSpec::with_contents(
                     storage.capacity(),
-                    storage.slot_limit_config().clone(),
+                    storage.slot_limit_config_id(),
                     contents,
                 );
                 spec.output_stack_size = storage.output_stack_size_override().map(|s| s as u32);
@@ -1522,10 +1514,7 @@ pub fn source_to_storage_segment(
     source_factory(&mut factory_arrays, output_type, 1, cycle_ticks);
 
     let belt = standard_belt();
-    let storage = Storage::new(
-        storage_capacity,
-        Arc::new(RwLock::new(SlotLimitConfig::unlimited())),
-    );
+    let storage = Storage::new(storage_capacity, SlotLimitConfigId::UNREGISTERED);
     let graph_edge = edge_factory_to_storage(BeltId::new(0, 0), 0, 0);
 
     Segment::new(
@@ -1549,10 +1538,7 @@ pub fn storage_to_sink_segment(
     sink_factory(&mut factory_arrays, input_type, 1, cycle_ticks);
 
     let belt = standard_belt();
-    let storage = Storage::new(
-        storage_capacity,
-        Arc::new(RwLock::new(SlotLimitConfig::unlimited())),
-    );
+    let storage = Storage::new(storage_capacity, SlotLimitConfigId::UNREGISTERED);
     let graph_edge = edge_storage_to_factory(BeltId::new(0, 0), 0, 0, 0);
 
     Segment::new(
@@ -1579,7 +1565,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
     );
 
     let belts = vec![standard_belt(), standard_belt()];
-    let storage = Storage::new(100, Arc::new(RwLock::new(SlotLimitConfig::unlimited())));
+    let storage = Storage::new(100, SlotLimitConfigId::UNREGISTERED);
 
     let graph_edges = vec![
         edge_factory_to_factory(BeltId::new(0, 0), 0, 0, 1, 0),
