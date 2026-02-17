@@ -35,6 +35,7 @@ fn empty_segment_can_compile() {
 /// Tests that a single source factory can compile.
 #[test]
 fn single_source_factory_can_compile() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let _network_id = world
@@ -49,7 +50,7 @@ fn single_source_factory_can_compile() {
                 .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
         // Output storage
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -72,6 +73,7 @@ fn single_source_factory_can_compile() {
 /// Tests that compilation fails when factories are on multiple power networks.
 #[test]
 fn multiple_networks_prevents_compilation() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_a = world.add_power_node();
     let _network_a = world
@@ -95,7 +97,7 @@ fn multiple_networks_prevents_compilation() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_consumer(power_node_b, FACTORY_ENERGY_PER_TICK),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
         .build();
@@ -126,7 +128,7 @@ fn multiple_networks_prevents_compilation() {
 #[test]
 fn decompile_on_no_power() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -201,7 +203,7 @@ fn decompile_on_no_power() {
 #[test]
 fn decompile_restores_state() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -215,7 +217,7 @@ fn decompile_restores_state() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -266,7 +268,7 @@ fn decompile_restores_state() {
 #[test]
 fn compiled_advances_tick_counter() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -279,7 +281,7 @@ fn compiled_advances_tick_counter() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -322,7 +324,7 @@ fn compiled_advances_tick_counter() {
 #[test]
 fn factory_classification() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -398,7 +400,7 @@ fn factory_classification() {
 #[test]
 fn compilation_captures_factory_state() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -412,7 +414,7 @@ fn compilation_captures_factory_state() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -452,6 +454,7 @@ fn compilation_captures_factory_state() {
 /// Tests can_compile returns appropriate validation errors.
 #[test]
 fn can_compile_reports_errors() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_a = world.add_power_node();
     let _network_a = world
@@ -473,7 +476,7 @@ fn can_compile_reports_errors() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_consumer(power_node_b, FACTORY_ENERGY_PER_TICK),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
         .build();
@@ -497,6 +500,7 @@ fn can_compile_reports_errors() {
 /// Tests that already-compiled segment returns Ok from compile().
 #[test]
 fn compile_idempotent() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let _network_id = world
@@ -509,7 +513,7 @@ fn compile_idempotent() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -525,6 +529,7 @@ fn compile_idempotent() {
 /// Tests TopologyChanged decompile reason.
 #[test]
 fn decompile_reason_topology_changed() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let _network_id = world
@@ -537,7 +542,7 @@ fn decompile_reason_topology_changed() {
             FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                 .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -600,7 +605,7 @@ fn decompile_reason_display() {
 #[test]
 fn balanced_chain_compiles() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -669,7 +674,7 @@ fn balanced_chain_compiles() {
 #[test]
 fn compiled_vs_interpreted_output_equivalence() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -684,7 +689,7 @@ fn compiled_vs_interpreted_output_equivalence() {
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                     .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
             )
-            .storage(1000)
+            .storage(1000, cfg)
             .connect_factory_to_storage(0, 0)
             .build()
     };
@@ -772,7 +777,7 @@ fn compiled_vs_interpreted_output_equivalence() {
 #[test]
 fn compiled_vs_interpreted_balanced_chain_equivalence() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world

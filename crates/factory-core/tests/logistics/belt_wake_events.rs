@@ -10,6 +10,7 @@ use super::super::common::{
 
 use factory_core::logistics::Stack;
 use factory_core::logistics::StackSizeConfig;
+use factory_core::logistics::config::SlotLimitConfigRegistry;
 use factory_core::production::Recipe;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{EdgeSpec, FactoryBuilder, SegmentBuilder};
@@ -530,7 +531,7 @@ fn recipe_change_wakes_blocked_belt() {
 #[test]
 fn belt_delivers_at_belt_speed_after_stall_wake() {
     let config = StackSizeConfig::default();
-    let registry = factory_core::logistics::SlotLimitConfigRegistry::new();
+    let (registry, _) = factory_core::logistics::SlotLimitConfigRegistry::with_unlimited();
     let belt_speed = 64u32;
 
     let mut segment = SegmentBuilder::new()
@@ -649,6 +650,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
 /// belt should wake to push more.
 #[test]
 fn factory_consumes_wakes_upstream_belt() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let (mut world, power_node, _network) = super::super::common::setup_powered_world(10_000);
 
     let segment = SegmentBuilder::new()
@@ -660,7 +662,7 @@ fn factory_consumes_wakes_upstream_belt() {
             )
             .with_power_consumer(power_node, 100),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .build();
 
     let segment_id = world.add_segment(segment).unwrap();
@@ -816,6 +818,7 @@ fn router_consumes_wakes_upstream_belt() {
 /// the factory starts a cycle and consumes from the buffer.
 #[test]
 fn belt_sleeps_on_full_factory_buffer() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let (mut world, power_node, _network) = super::super::common::setup_powered_world(10_000);
 
     let segment = SegmentBuilder::new()
@@ -827,7 +830,7 @@ fn belt_sleeps_on_full_factory_buffer() {
             )
             .with_power_consumer(power_node, 100),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .build();
 
     let segment_id = world.add_segment(segment).unwrap();

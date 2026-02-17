@@ -1,5 +1,6 @@
 //! Integration tests for power node graph API.
 
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::{factories_only_segment, powered_source_factory};
@@ -415,6 +416,7 @@ fn attach_detach_syncs_factory_config() {
 fn generator_auto_attaches_during_segment_insertion() {
     use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world.network_for_node(power_node_id).unwrap();
@@ -425,7 +427,7 @@ fn generator_auto_attaches_during_segment_insertion() {
         .factory(
             FactoryBuilder::source(1, 1, 5).with_power_producer(power_node_id, 1000), // power_output = 1000
         )
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -447,6 +449,7 @@ fn generator_auto_attaches_during_segment_insertion() {
 fn generator_follows_network_merge() {
     use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
 
     // Create two separate power nodes
@@ -461,7 +464,7 @@ fn generator_follows_network_merge() {
     let segment = SegmentBuilder::new()
         .with_id(SegmentId::new(0, 0))
         .factory(FactoryBuilder::source(1, 1, 5).with_power_producer(node_a, 1000))
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 
@@ -497,6 +500,7 @@ fn generator_follows_network_merge() {
 fn generator_follows_network_split() {
     use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
 
     // Create chain: A - B - C
@@ -514,7 +518,7 @@ fn generator_follows_network_split() {
         .with_id(SegmentId::new(0, 0))
         .factory(FactoryBuilder::source(1, 1, 5).with_power_producer(node_a, 1000))
         .factory(FactoryBuilder::source(2, 1, 5).with_power_producer(node_c, 2000))
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
         .build();

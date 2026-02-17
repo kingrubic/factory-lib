@@ -5,8 +5,10 @@
 //! heavy contention on connection buffers and exercises belt scheduling under
 //! extreme convergence ratios (50:1). Factories run without power requirements.
 
-use super::super::common::{run_checked, slot_cfg_unlimited};
-use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
+use super::super::common::run_checked;
+use factory_core::logistics::{
+    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
+};
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::world::World;
@@ -14,7 +16,9 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, StorageId, Ticks};
+use factory_types::{
+    BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SlotLimitConfigId, StorageId, Ticks,
+};
 
 const NUM_PRODUCERS: usize = 50;
 const CYCLE_TICKS: Ticks = 10;
@@ -26,9 +30,10 @@ const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 #[test]
 fn dense_connection_50_inputs() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
-    let segment = build_dense_segment();
+    let segment = build_dense_segment(cfg);
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
@@ -57,9 +62,10 @@ fn dense_connection_50_inputs() {
 #[test]
 fn dense_connection_various_belt_speeds() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)
-    let segment = build_dense_segment_with_speeds();
+    let segment = build_dense_segment_with_speeds(cfg);
     let segment_id = world.add_segment(segment).unwrap();
 
     // Run for many ticks
@@ -83,7 +89,7 @@ fn dense_connection_various_belt_speeds() {
 
 /// Builds a segment with NUM_PRODUCERS source factories and 1 processor
 /// No power requirements - factories run freely.
-fn build_dense_segment() -> Segment {
+fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -164,7 +170,7 @@ fn build_dense_segment() -> Segment {
     belts.push(Belt::new(ITEM_SIZE * 4, ITEM_SIZE));
 
     // Create large storage
-    let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_cfg_unlimited());
+    let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_limit_cfg);
 
     // Create edges: each producer -> processor
     let mut edges: Vec<GraphEdge> = Vec::new();
@@ -224,7 +230,7 @@ fn build_dense_segment() -> Segment {
 
 /// Builds a segment with various belt speeds to test different conditions
 /// No power requirements - factories run freely.
-fn build_dense_segment_with_speeds() -> Segment {
+fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -314,7 +320,7 @@ fn build_dense_segment_with_speeds() -> Segment {
     belts.push(Belt::new(ITEM_SIZE * 4, ITEM_SIZE));
 
     // Create large storage
-    let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_cfg_unlimited());
+    let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_limit_cfg);
 
     // Create edges: each producer -> processor
     let mut edges: Vec<GraphEdge> = Vec::new();

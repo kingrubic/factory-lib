@@ -12,6 +12,7 @@ For game engine integration, use [`factory-client`](../factory-client/README.md)
 
 ```rust
 use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
+use factory_core::logistics::SlotLimitConfig;
 
 let mut world = World::new_sequential();
 
@@ -20,13 +21,16 @@ let power_node = world.add_power_node();
 let network = world.network_for_node(power_node).unwrap();
 world.add_passive_generator(network, 1000).unwrap();
 
+// Slot limit config (registered in World so segments can reference it)
+let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
 // Add segment
 let segment = SegmentBuilder::new()
     .factory(FactoryBuilder::source(1, 2, 60)
         .with_power_consumer(power_node, 100))
-    .storage(1000)
+    .storage(1000, cfg)
     .connect_factory_to_storage(0, 0)
-    .build();
+    .build_with_world(&world);
 let segment_id = world.add_segment(segment).unwrap();
 
 // Run simulation
@@ -348,6 +352,7 @@ Use the builders in `utils` for constructing segments:
 ```rust
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
+let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 let segment = SegmentBuilder::new()
     // Source: produces item type 1, qty 2, every 60 ticks
     .factory(FactoryBuilder::source(1, 2, 60)
@@ -358,10 +363,10 @@ let segment = SegmentBuilder::new()
         vec![(ItemType(2), 1)],  // outputs
         120,                      // ticks per cycle
     ).with_power_consumer(power_node, 100))
-    .storage(1000)
+    .storage(1000, cfg)
     .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
     .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
-    .build();
+    .build_with_world(&world);
 ```
 
 ### Builder Convenience Methods

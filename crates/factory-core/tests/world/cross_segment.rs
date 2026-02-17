@@ -8,7 +8,7 @@
 //! - Diamond, linear chain, and fanout topologies
 //! - Bidirectional flows
 
-use super::super::common::{run_checked_multi, slot_cfg_unlimited};
+use super::super::common::run_checked_multi;
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::PowerNetwork;
@@ -140,9 +140,10 @@ fn cross_segment_storage_to_factory() {
     // Segment 0: Storage pre-filled with items
     // Segment 1: Sink factory consuming items
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Storage with items
-    let mut storage = Storage::new(100, slot_cfg_unlimited());
+    let mut storage = Storage::new(100, cfg);
     // Pre-fill storage with 10 items of type 1
     storage.push(1, 10, &SlotLimitConfig::unlimited());
 
@@ -235,9 +236,10 @@ fn cross_segment_storage_to_storage() {
     // Segment 0: Storage pre-filled with items
     // Segment 1: Empty storage receiving items
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source storage with items
-    let mut source_storage = Storage::new(100, slot_cfg_unlimited());
+    let mut source_storage = Storage::new(100, cfg);
     source_storage.push(1, 20, &SlotLimitConfig::unlimited());
 
     let segment_0 = Segment::new(
@@ -251,7 +253,7 @@ fn cross_segment_storage_to_storage() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Destination storage (empty)
-    let dest_storage = Storage::new(100, slot_cfg_unlimited());
+    let dest_storage = Storage::new(100, cfg);
 
     let segment_1 = Segment::new(
         vec![],
@@ -460,6 +462,7 @@ fn cross_segment_diamond_dependency() {
     // Diamond pattern:
     // Segment 0 (source) -> Segment 1, Segment 2 -> Segment 3 (sink)
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source factory with 2 outputs
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -501,7 +504,7 @@ fn cross_segment_diamond_dependency() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage receiving type 1
-    let storage_1 = Storage::new(100, slot_cfg_unlimited());
+    let storage_1 = Storage::new(100, cfg);
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -513,7 +516,7 @@ fn cross_segment_diamond_dependency() {
     let segment_1_id = world.add_segment(segment_1).unwrap();
 
     // Segment 2: Storage receiving type 2
-    let storage_2 = Storage::new(100, slot_cfg_unlimited());
+    let storage_2 = Storage::new(100, cfg);
     let segment_2 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -525,7 +528,7 @@ fn cross_segment_diamond_dependency() {
     let segment_2_id = world.add_segment(segment_2).unwrap();
 
     // Segment 3: Sink storage receiving from both segment 1 and 2
-    let storage_3 = Storage::new(100, slot_cfg_unlimited());
+    let storage_3 = Storage::new(100, cfg);
     let segment_3 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -609,6 +612,7 @@ fn cross_segment_diamond_dependency() {
 fn cross_segment_linear_chain() {
     // Linear chain: Segment 0 (source) -> Segment 1 (processor) -> Segment 2 (storage)
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source factory
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -680,7 +684,7 @@ fn cross_segment_linear_chain() {
     let segment_1_id = world.add_segment(segment_1).unwrap();
 
     // Segment 2: Destination storage
-    let storage = Storage::new(100, slot_cfg_unlimited());
+    let storage = Storage::new(100, cfg);
     let segment_2 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -736,6 +740,7 @@ fn cross_segment_linear_chain() {
 fn cross_segment_fanout() {
     // Fanout: Segment 0 (factory with 2 outputs) -> Segment 1, Segment 2
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source factory with 2 outputs
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -777,7 +782,7 @@ fn cross_segment_fanout() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage receiving output 0 (type 1)
-    let storage_1 = Storage::new(100, slot_cfg_unlimited());
+    let storage_1 = Storage::new(100, cfg);
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -789,7 +794,7 @@ fn cross_segment_fanout() {
     let segment_1_id = world.add_segment(segment_1).unwrap();
 
     // Segment 2: Storage receiving output 1 (type 2)
-    let storage_2 = Storage::new(100, slot_cfg_unlimited());
+    let storage_2 = Storage::new(100, cfg);
     let segment_2 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -855,6 +860,7 @@ fn cross_segment_powered_factory() {
     // Segment 0: Powered source factory
     // Segment 1: Storage receiving items
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power network with enough power
     let mut network = PowerNetwork::new();
@@ -894,7 +900,7 @@ fn cross_segment_powered_factory() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage to receive items
-    let storage = Storage::new(100, slot_cfg_unlimited());
+    let storage = Storage::new(100, cfg);
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -1079,9 +1085,10 @@ fn cross_segment_bidirectional() {
     // Segment 1: Storage B (has type 2), Sink factory (consumes type 1)
     // Edges: Storage A -> Factory in Seg 1, Storage B -> Factory in Seg 0
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Storage with type 1, sink for type 2
-    let mut storage_a = Storage::new(100, slot_cfg_unlimited());
+    let mut storage_a = Storage::new(100, cfg);
     storage_a.push(1, 10, &SlotLimitConfig::unlimited()); // 10 items of type 1
 
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -1116,7 +1123,7 @@ fn cross_segment_bidirectional() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage with type 2, sink for type 1
-    let mut storage_b = Storage::new(100, slot_cfg_unlimited());
+    let mut storage_b = Storage::new(100, cfg);
     storage_b.push(2, 10, &SlotLimitConfig::unlimited()); // 10 items of type 2
 
     let mut factory_arrays_1 = FactoryArrays::new();

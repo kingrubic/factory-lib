@@ -236,7 +236,7 @@ pub fn run_checked_multi(world: &mut World, segment_ids: &[SegmentId], ticks: u6
 /// invariant each tick.
 pub fn run_segment_checked(segment: &mut Segment, networks: &[&PowerNetwork], ticks: u64) {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut checker = BeltOrderChecker::from_segment(segment);
     for _ in 0..ticks {
         segment.run(networks, &config, &registry);

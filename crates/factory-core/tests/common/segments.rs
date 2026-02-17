@@ -3,8 +3,9 @@
 //! Common segment configurations used across test files.
 
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
 use factory_core::world::segment::Segment;
-use factory_types::{ItemType, Power, PowerNodeId, Ticks};
+use factory_types::{ItemType, Power, PowerNodeId, SlotLimitConfigId, Ticks};
 
 /// Builds a production chain segment with two sources feeding two processors.
 ///
@@ -14,6 +15,7 @@ use factory_types::{ItemType, Power, PowerNodeId, Ticks};
 /// - Factory 2 (Processor C1): 2 inputs -> 1 output -> Storage
 /// - Factory 3 (Processor C2): 2 inputs -> 1 output -> Storage
 /// - Storage 0: Collects output from both processors
+#[allow(clippy::too_many_arguments)]
 pub fn build_dual_source_dual_processor_segment(
     item_a: ItemType,
     item_b: ItemType,
@@ -21,6 +23,8 @@ pub fn build_dual_source_dual_processor_segment(
     cycle_ticks: Ticks,
     watts: Power,
     power_node_id: PowerNodeId,
+    cfg: SlotLimitConfigId,
+    world: &World,
 ) -> Segment {
     SegmentBuilder::new()
         // Factory 0: Source A (outputs to C1 and C2)
@@ -54,7 +58,7 @@ pub fn build_dual_source_dual_processor_segment(
             .with_power_consumer(power_node_id, watts),
         )
         // Storage for output
-        .storage(1000)
+        .storage(1000, cfg)
         // Connections: Source A -> C1, C2
         .connect_factories(0, 0, 2, 0) // A out 0 -> C1 in 0
         .connect_factories(0, 1, 3, 0) // A out 1 -> C2 in 0
@@ -64,5 +68,5 @@ pub fn build_dual_source_dual_processor_segment(
         // Connections: Processors -> Storage
         .connect_factory_to_storage(2, 0)
         .connect_factory_to_storage(3, 0)
-        .build()
+        .build_with_world(world)
 }

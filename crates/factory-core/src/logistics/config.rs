@@ -88,15 +88,6 @@ impl SlotLimitConfig {
             self.per_item.swap_remove(idx);
         }
     }
-
-    /// Returns a static reference to an unlimited config.
-    ///
-    /// Useful as a fallback when resolving from a registry for an unregistered ID
-    /// (e.g., in tests using `SlotLimitConfigId::UNREGISTERED`).
-    pub fn unlimited_static() -> &'static SlotLimitConfig {
-        static INSTANCE: std::sync::OnceLock<SlotLimitConfig> = std::sync::OnceLock::new();
-        INSTANCE.get_or_init(SlotLimitConfig::unlimited)
-    }
 }
 
 impl Default for SlotLimitConfig {
@@ -221,8 +212,22 @@ impl SlotLimitConfigRegistry {
 
     /// Returns a reference to the config, or `None` if the ID is invalid.
     #[inline]
-    pub fn get(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
+    pub fn try_get(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
         self.configs.get(id.0)
+    }
+
+    /// Returns a reference to the config for the given ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the ID is not registered. An invalid lookup means internal
+    /// state is corrupted — the mutation API prevents creation of storages
+    /// with unregistered config IDs, and config removal is not supported.
+    #[inline]
+    pub fn get(&self, id: SlotLimitConfigId) -> &SlotLimitConfig {
+        self.configs
+            .get(id.0)
+            .expect("SlotLimitConfigId not found in registry — stale or invalid ID")
     }
 
     /// Replaces the config at `id` with `config`. Returns `true` if the ID was valid.
@@ -235,15 +240,15 @@ impl SlotLimitConfigRegistry {
         }
     }
 
-    /// Returns the config for the given ID, or a static unlimited config as fallback.
+    /// Creates a registry with a single unlimited config registered.
     ///
-    /// This handles `SlotLimitConfigId::UNREGISTERED` and any other invalid IDs
-    /// gracefully, making it safe for tests and builder-created storages.
-    #[inline]
-    pub fn get_or_unlimited(&self, id: SlotLimitConfigId) -> &SlotLimitConfig {
-        self.configs
-            .get(id.0)
-            .unwrap_or(SlotLimitConfig::unlimited_static())
+    /// Returns the registry and the ID of the unlimited config. Useful for
+    /// tests and builders that need a valid config ID without setting up a
+    /// full `World`.
+    pub fn with_unlimited() -> (Self, SlotLimitConfigId) {
+        let mut registry = Self::new();
+        let id = registry.add(SlotLimitConfig::unlimited());
+        (registry, id)
     }
 
     /// Returns the number of registered configs.
@@ -341,14 +346,21 @@ mod tests {
     fn registry_add_and_get() {
         let mut registry = SlotLimitConfigRegistry::new();
         let id = registry.add(SlotLimitConfig::new(64));
-        assert_eq!(registry.get(id).unwrap().default_limit(), 64);
+        assert_eq!(registry.get(id).default_limit(), 64);
     }
 
     #[test]
-    fn registry_returns_none_for_invalid_id() {
+    fn registry_try_get_returns_none_for_invalid_id() {
         let registry = SlotLimitConfigRegistry::new();
-        assert!(registry.get(SlotLimitConfigId(0)).is_none());
-        assert!(registry.get(SlotLimitConfigId(999)).is_none());
+        assert!(registry.try_get(SlotLimitConfigId(0)).is_none());
+        assert!(registry.try_get(SlotLimitConfigId(999)).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "SlotLimitConfigId not found in registry")]
+    fn registry_get_panics_for_invalid_id() {
+        let registry = SlotLimitConfigRegistry::new();
+        registry.get(SlotLimitConfigId(0));
     }
 
     #[test]
@@ -356,7 +368,7 @@ mod tests {
         let mut registry = SlotLimitConfigRegistry::new();
         let id = registry.add(SlotLimitConfig::new(64));
         assert!(registry.set(id, SlotLimitConfig::new(128)));
-        assert_eq!(registry.get(id).unwrap().default_limit(), 128);
+        assert_eq!(registry.get(id).default_limit(), 128);
     }
 
     #[test]
@@ -366,14 +378,15 @@ mod tests {
         let id2 = registry.add(SlotLimitConfig::new(20));
         let id3 = registry.add(SlotLimitConfig::unlimited());
         assert_eq!(registry.len(), 3);
-        assert_eq!(registry.get(id1).unwrap().default_limit(), 10);
-        assert_eq!(registry.get(id2).unwrap().default_limit(), 20);
-        assert_eq!(registry.get(id3).unwrap().default_limit(), u16::MAX);
+        assert_eq!(registry.get(id1).default_limit(), 10);
+        assert_eq!(registry.get(id2).default_limit(), 20);
+        assert_eq!(registry.get(id3).default_limit(), u16::MAX);
     }
 
     #[test]
-    fn registry_unregistered_id_returns_none() {
-        let registry = SlotLimitConfigRegistry::new();
-        assert!(registry.get(SlotLimitConfigId::UNREGISTERED).is_none());
+    fn registry_with_unlimited_creates_valid_config() {
+        let (registry, id) = SlotLimitConfigRegistry::with_unlimited();
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.get(id).default_limit(), u16::MAX);
     }
 }

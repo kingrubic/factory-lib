@@ -1527,6 +1527,7 @@ mod tests {
         use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Two connected nodes, generator only on A
         let node_a = client.add_power_node();
@@ -1539,9 +1540,9 @@ mod tests {
         // Consumer factory on node_b
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_b, 100))
-            .storage(1000)
+            .storage(1000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build();
+            .build_with_world(client.world());
 
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
@@ -1597,6 +1598,7 @@ mod tests {
         use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Create node_b FIRST so it gets the lower PowerNetworkId.
         // Its network will survive the merge, preserving its 100W generator.
@@ -1611,9 +1613,9 @@ mod tests {
 
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
-            .storage(1000)
+            .storage(1000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build();
+            .build_with_world(client.world());
 
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
@@ -1673,6 +1675,7 @@ mod tests {
         use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Two nodes, connected into one network
         let node_a = client.add_power_node();
@@ -1687,11 +1690,11 @@ mod tests {
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
             .factory(FactoryBuilder::source(2, 1, 10).with_power_consumer(node_b, 100))
-            .storage(1000)
-            .storage(1000)
+            .storage(1000, cfg)
+            .storage(1000, cfg)
             .connect_factory_to_storage(0, 0)
             .connect_factory_to_storage(1, 1)
-            .build();
+            .build_with_world(client.world());
 
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();

@@ -19,10 +19,11 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, PowerNodeId, SegmentId, Ticks};
+use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId, Ticks};
 
 // === Item Types ===
 
@@ -231,6 +232,8 @@ fn build_segment(
     segment_id: SegmentId,
     power_node_id: PowerNodeId,
     scale_divisor: usize,
+    cfg: SlotLimitConfigId,
+    world: &World,
 ) -> Segment {
     // Calculate scaled counts
     let num_miners = scaled(MINERS_PER_SEGMENT, scale_divisor);
@@ -258,7 +261,7 @@ fn build_segment(
         // Stage 6: MF Assemblers
         .factories(num_mf_assemblers, mf_assembler_spec(power_node_id))
         // Stage 7: Storage
-        .storage(100000);
+        .storage(100000, cfg);
 
     // Calculate factory index ranges
     let miner_start = 0;
@@ -449,7 +452,7 @@ fn build_segment(
         builder = builder.connect_factory_to_storage(mf_idx, storage_idx);
     }
 
-    builder.build()
+    builder.build_with_world(world)
 }
 
 // === Statistics ===
@@ -560,6 +563,9 @@ fn main() {
         .add_passive_generator(network_id, with_headroom)
         .expect("network should exist");
 
+    // Register slot limit config
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     // Build and add segments
     let mut segment_ids = Vec::new();
 
@@ -568,6 +574,8 @@ fn main() {
             SegmentId::new(i as u16, 0),
             power_node_id,
             config.scale_divisor,
+            cfg,
+            &world,
         );
         let seg_id = world.add_segment(segment).unwrap();
         segment_ids.push(seg_id);

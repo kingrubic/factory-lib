@@ -11,6 +11,7 @@ use super::super::common::{
     ITEM_A, ITEM_B, ITEM_C, add_power_network, build_dual_source_dual_processor_segment,
     run_checked,
 };
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::world::World;
 use factory_types::{StorageId, StorageRef};
@@ -25,6 +26,7 @@ fn production_chain_produces_items() {
 
     // Create a power node (4 factories at 100 energy each = 400 J/tick)
     let (power_node_id, network_id) = add_power_network(&mut world, ENERGY_PER_TICK * 4);
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build and add segment
     let segment = build_dual_source_dual_processor_segment(
@@ -34,6 +36,8 @@ fn production_chain_produces_items() {
         CYCLE_TICKS,
         ENERGY_PER_TICK,
         power_node_id,
+        cfg,
+        &world,
     );
     let segment_id = world.add_segment(segment).unwrap();
 

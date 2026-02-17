@@ -19,10 +19,11 @@ use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
 use factory_core::execution::BufferedNodeId;
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{FactoryId, ItemType, PowerNodeId, SegmentId, Ticks};
+use factory_types::{FactoryId, ItemType, PowerNodeId, SegmentId, SlotLimitConfigId, Ticks};
 
 // === Configuration ===
 
@@ -158,6 +159,8 @@ fn build_linear_pipeline_segment(
     power_node_id: PowerNodeId,
     num_producers: usize,
     num_layers: usize,
+    cfg: SlotLimitConfigId,
+    world: &World,
 ) -> Segment {
     let mut builder = SegmentBuilder::new().with_id(segment_id);
 
@@ -183,7 +186,7 @@ fn build_linear_pipeline_segment(
 
     // Add storages (one per pipeline)
     for _ in 0..num_producers {
-        builder = builder.storage(10000);
+        builder = builder.storage(10000, cfg);
     }
 
     // Connect factories within each pipeline using connect_chain
@@ -202,7 +205,7 @@ fn build_linear_pipeline_segment(
         builder = builder.connect_factory_to_storage(last_factory_idx, pipeline_idx);
     }
 
-    builder.build()
+    builder.build_with_world(world)
 }
 
 fn build_merging_segment(
@@ -210,6 +213,8 @@ fn build_merging_segment(
     power_node_id: PowerNodeId,
     num_producers: usize,
     num_layers: usize,
+    cfg: SlotLimitConfigId,
+    world: &World,
 ) -> Segment {
     let mut builder = SegmentBuilder::new().with_id(segment_id);
 
@@ -264,7 +269,7 @@ fn build_merging_segment(
     ));
 
     // Add storage
-    builder = builder.storage(10000);
+    builder = builder.storage(10000, cfg);
 
     // Calculate factory indices
     let merger_start = 0;
@@ -288,7 +293,7 @@ fn build_merging_segment(
     // Connect final factory to storage
     builder = builder.connect_factory_to_storage(final_factory_idx, storage_idx);
 
-    builder.build()
+    builder.build_with_world(world)
 }
 
 // === Statistics ===
@@ -481,6 +486,9 @@ fn main() {
         .add_passive_generator(network_3, seg3_power_with_headroom)
         .expect("network should exist");
 
+    // Register slot limit config
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     // Build segments
     let segment_1 = build_linear_pipeline_segment(
         SegmentId::new(0, 0),
@@ -488,6 +496,8 @@ fn main() {
         power_node_1,
         config.num_producers,
         config.num_layers,
+        cfg,
+        &world,
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
@@ -497,6 +507,8 @@ fn main() {
         power_node_2,
         config.num_producers,
         config.num_layers,
+        cfg,
+        &world,
     );
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
@@ -505,6 +517,8 @@ fn main() {
         power_node_3,
         config.num_producers,
         config.num_layers,
+        cfg,
+        &world,
     );
     let seg_3_id = world.add_segment(segment_3).unwrap();
 

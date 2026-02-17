@@ -1269,7 +1269,7 @@ impl World {
 
     /// Returns a reference to a slot limit config by ID.
     pub fn slot_limit_config(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
-        self.slot_limit_registry.get(id)
+        self.slot_limit_registry.try_get(id)
     }
 
     /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
@@ -1302,7 +1302,7 @@ impl World {
     /// ```ignore
     /// let result = world.mutate_segment(segment, |mutation| {
     ///     let factory = mutation.add_factory(FactorySpec::simple(...));
-    ///     let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+    ///     let storage = mutation.add_storage(StorageSpec::new(100, config_id));
     ///     mutation.add_edge(PendingEdgeSpec { ... });
     /// });
     /// ```

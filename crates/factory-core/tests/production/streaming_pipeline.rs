@@ -4,6 +4,7 @@
 //! introduced to replace the classify-then-execute pattern in `execute_factory_batch`.
 
 use super::super::common::{ITEM_A, ITEM_B, run_checked, setup_powered_world};
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_types::{StorageId, StorageRef};
 
@@ -20,6 +21,7 @@ use factory_types::{StorageId, StorageRef};
 #[test]
 fn factory_does_not_consume_when_output_blocked() {
     let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source (fast, cycle=3) → Processor (slow, cycle=10) → Storage
     //
@@ -40,11 +42,11 @@ fn factory_does_not_consume_when_output_blocked() {
                 .with_buffers(10, 1),
         )
         // Storage collects output
-        .storage(1000)
+        .storage(1000, cfg)
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -89,6 +91,7 @@ fn factory_does_not_consume_when_output_blocked() {
 #[test]
 fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
     let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Slow source (cycle=20) → Fast processor (cycle=5) → Storage
     //
@@ -104,11 +107,11 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
                 .with_power_consumer(power_node, 100),
         )
         // Storage for output
-        .storage(100)
+        .storage(100, cfg)
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 

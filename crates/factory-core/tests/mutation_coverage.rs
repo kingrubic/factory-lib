@@ -11,13 +11,13 @@ mod common;
 
 use common::{BeltOrderChecker, empty_segment, run_checked, run_segment_checked};
 
-use factory_core::logistics::{SlotLimitConfigRegistry, Stack, StackSizeConfig};
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Stack, StackSizeConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::mutation::{
     BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
     PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_types::{FactoryId, RouterId, SlotLimitConfigId, StorageId};
+use factory_types::{FactoryId, RouterId, StorageId};
 
 // =============================================================================
 // FactorySpec Builder Methods
@@ -61,13 +61,14 @@ fn test_factory_spec_with_power_producer() {
 
 #[test]
 fn test_storage_spec_with_contents() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let contents = vec![Stack {
         item_type: 1,
         item_count: 50,
     }];
-    let spec = StorageSpec::with_contents(100, SlotLimitConfigId::UNREGISTERED, contents.clone());
+    let spec = StorageSpec::with_contents(100, cfg, contents.clone());
     assert_eq!(spec.capacity, 100);
-    assert_eq!(spec.slot_limit_config_id, SlotLimitConfigId::UNREGISTERED);
+    assert_eq!(spec.slot_limit_config_id, cfg);
     assert_eq!(spec.initial_contents.len(), 1);
     assert_eq!(spec.initial_contents[0].item_type, 1);
     assert_eq!(spec.initial_contents[0].item_count, 50);
@@ -79,6 +80,7 @@ fn test_storage_spec_with_contents() {
 
 #[test]
 fn test_remove_storage_reports_item_loss() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a storage with items
@@ -86,7 +88,7 @@ fn test_remove_storage_reports_item_loss() {
         let mut mutation = segment.begin_mutation();
         let pending = mutation.add_storage(StorageSpec::with_contents(
             100,
-            SlotLimitConfigId::UNREGISTERED,
+            cfg,
             vec![Stack {
                 item_type: 1,
                 item_count: 25,
@@ -117,13 +119,14 @@ fn test_remove_storage_reports_item_loss() {
 
 #[test]
 fn test_add_router_via_mutation() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let mut mutation = segment.begin_mutation();
 
     // Create a simple chain: Storage -> Belt -> Router -> Belt -> Storage
-    let storage1 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
-    let storage2 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+    let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
+    let storage2 = mutation.add_storage(StorageSpec::new(100, cfg));
 
     // Create a router first (edges will reference it)
     let router = mutation.add_router(RouterSpec {
@@ -157,13 +160,14 @@ fn test_add_router_via_mutation() {
 
 #[test]
 fn test_remove_router_cascade() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a router with a belt as input
     let router_id = {
         let mut mutation = segment.begin_mutation();
 
-        let storage1 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
@@ -199,12 +203,13 @@ fn test_remove_router_cascade() {
 
 #[test]
 fn test_remove_router_only() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let router_id = {
         let mut mutation = segment.begin_mutation();
 
-        let storage1 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
@@ -249,8 +254,9 @@ fn test_invalid_edge_endpoint_pending_factory() {
     let mut mutation = segment.begin_mutation();
 
     // Try to create an edge with an invalid pending factory ID
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let invalid_factory = factory_core::world::mutation::PendingFactoryId(999);
-    let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+    let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
     mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::pending_factory(invalid_factory, 0),
@@ -333,7 +339,8 @@ fn test_factory_not_found_error() {
 
     let mut mutation = segment.begin_mutation();
 
-    let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let storage = mutation.add_storage(StorageSpec::new(100, cfg));
     let nonexistent_factory = FactoryId::new(999, 0);
 
     mutation.add_edge(PendingEdgeSpec {
@@ -442,11 +449,12 @@ fn test_commit_result_belt_lookup() {
 
 #[test]
 fn test_remove_storage_only() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let (storage_id, _factory_id) = {
         let mut mutation = segment.begin_mutation();
-        let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage = mutation.add_storage(StorageSpec::new(100, cfg));
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0));
 
         mutation.add_edge(PendingEdgeSpec {
@@ -480,12 +488,13 @@ fn test_remove_storage_only() {
 
 #[test]
 fn test_remove_factory_only() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let factory_id = {
         let mut mutation = segment.begin_mutation();
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
-        let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
         mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_factory(factory, 0),
@@ -518,12 +527,13 @@ fn test_remove_factory_only() {
 
 #[test]
 fn test_remove_belt() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let belt_id = {
         let mut mutation = segment.begin_mutation();
-        let storage1 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
-        let storage2 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, cfg));
 
         let belt = mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_storage(storage1),
@@ -1257,7 +1267,7 @@ fn shrink_belt_then_tick() {
 #[test]
 fn shrink_displaces_multiple_items() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a long belt (8 item slots)
@@ -1404,6 +1414,7 @@ fn remove_factory_cascade_then_continue_execution() {
     use factory_types::{FactoryId, StorageId, StorageRef};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
@@ -1412,7 +1423,7 @@ fn remove_factory_cascade_then_continue_execution() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
         .factory(FactoryBuilder::source(2, 1, 5).with_power_consumer(power_node, 100))
-        .storage(10_000)
+        .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
         .build_with_world(&world);
@@ -1460,6 +1471,7 @@ fn remove_storage_cascade_then_continue_execution() {
     use factory_types::StorageRef;
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
@@ -1468,8 +1480,8 @@ fn remove_storage_cascade_then_continue_execution() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
         .factory(FactoryBuilder::source(2, 1, 5).with_power_consumer(power_node, 100))
-        .storage(10_000)
-        .storage(10_000)
+        .storage(10_000, cfg)
+        .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
         .build_with_world(&world);
@@ -1517,6 +1529,7 @@ fn remove_router_cascade_then_continue_execution() {
     use factory_types::{RouterId, StorageRef};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
@@ -1524,8 +1537,8 @@ fn remove_router_cascade_then_continue_execution() {
     // Source → Router (splitter) → [Storage A, Storage B]
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
-        .storage(10_000)
-        .storage(10_000)
+        .storage(10_000, cfg)
+        .storage(10_000, cfg)
         .splitter(
             Endpoint::factory(0),
             0,
@@ -1589,6 +1602,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 2000).unwrap();
@@ -1609,8 +1623,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
                 0,
                 1,
             ));
-            let storage =
-                mutation.add_storage(StorageSpec::new(10_000, SlotLimitConfigId::UNREGISTERED));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -1686,6 +1699,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
@@ -1706,10 +1720,8 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
                 0,
                 1,
             ));
-            let storage_a =
-                mutation.add_storage(StorageSpec::new(10_000, SlotLimitConfigId::UNREGISTERED));
-            let _storage_b =
-                mutation.add_storage(StorageSpec::new(10_000, SlotLimitConfigId::UNREGISTERED));
+            let storage_a = mutation.add_storage(StorageSpec::new(10_000, cfg));
+            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, cfg));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage_a),
@@ -1795,6 +1807,7 @@ fn remove_one_router_output_branch_other_continues() {
     use factory_types::{BeltId, StorageRef};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
@@ -1803,8 +1816,8 @@ fn remove_one_router_output_branch_other_continues() {
     // Belt 0: source → router, Belt 1: router → storage 0, Belt 2: router → storage 1
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node, 100))
-        .storage(10_000)
-        .storage(10_000)
+        .storage(10_000, cfg)
+        .storage(10_000, cfg)
         .splitter(
             Endpoint::factory(0),
             0,
@@ -1870,6 +1883,7 @@ fn lifecycle_add_run_remove_run() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 2000).unwrap();
@@ -1890,8 +1904,7 @@ fn lifecycle_add_run_remove_run() {
                 0,
                 1,
             ));
-            let storage =
-                mutation.add_storage(StorageSpec::new(10_000, SlotLimitConfigId::UNREGISTERED));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -2068,13 +2081,14 @@ fn test_remove_factory_reports_buffer_item_loss() {
 /// those items in `result.item_loss.router_buffers`.
 #[test]
 fn test_remove_router_reports_buffer_item_loss() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a router with belts to get active connection buffers
     let (router_id, _belt_ids) = {
         let mut mutation = segment.begin_mutation();
-        let storage1 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
-        let storage2 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, cfg));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
@@ -2215,12 +2229,13 @@ fn test_remove_factory_deallocates_connection_buffers() {
 /// Removing a router should deallocate its connection buffer slots from the pool.
 #[test]
 fn test_remove_router_deallocates_connection_buffers() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let router_id = {
         let mut mutation = segment.begin_mutation();
-        let storage1 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
-        let storage2 = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
+        let storage2 = mutation.add_storage(StorageSpec::new(100, cfg));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,

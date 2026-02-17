@@ -5,18 +5,22 @@ Client library for integrating factory-lib simulations into game engines like Go
 ## Quick Start
 
 ```rust
-use factory_client::{ClientSubsystem, RenderTick};
+use factory_client::ClientSubsystem;
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
 // Create an offline client (single-player, no networking)
 let mut client = ClientSubsystem::new_offline();
 
+// Register slot limit config in the client's world
+let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
 // Build and add a segment
 let segment = SegmentBuilder::new()
     .factory(FactoryBuilder::source(1, 2, 60))  // Produce item type 1 every 60 ticks
-    .storage(1000)
+    .storage(1000, cfg)
     .connect_factory_to_storage(0, 0)
-    .build();
+    .build_with_world(client.world());
 let segment_id = client.add_segment(segment)?;
 
 // Game loop

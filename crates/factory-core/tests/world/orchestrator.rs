@@ -9,10 +9,10 @@
 //! - Power network query methods
 //! - Drone logistics
 
-use super::super::common::{run_checked, run_checked_multi, slot_cfg_unlimited};
+use super::super::common::{run_checked, run_checked_multi};
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::execution::BufferedNodeId;
-use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
+use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
@@ -338,6 +338,7 @@ fn independent_segments_run_in_same_wave() {
 #[test]
 fn cross_segment_item_transfer() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Factory that produces item type 1
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -374,7 +375,7 @@ fn cross_segment_item_transfer() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage to receive items
-    let storage = Storage::new(100, slot_cfg_unlimited());
+    let storage = Storage::new(100, cfg);
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -572,6 +573,7 @@ fn remove_segment_invalid_id_returns_none() {
 #[test]
 fn remove_segment_removes_cross_segment_edges() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Factory that produces items
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -605,7 +607,7 @@ fn remove_segment_removes_cross_segment_edges() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage to receive items
-    let storage = Storage::new(100, slot_cfg_unlimited());
+    let storage = Storage::new(100, cfg);
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -1086,13 +1088,14 @@ fn set_buffer_filters_via_world() {
     use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build a segment with a source factory (produces item type 1)
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 10))
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 

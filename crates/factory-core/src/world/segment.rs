@@ -450,7 +450,7 @@ impl Segment {
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
+        let config = registry.get(storage.slot_limit_config_id());
         let was_empty = storage.is_empty();
         let was_full = storage.is_full();
         let result = storage.set_slot(index, stack, config);
@@ -524,7 +524,7 @@ impl Segment {
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
+        let config = registry.get(storage.slot_limit_config_id());
         let was_full = storage.is_full();
         let result = storage.move_stack(from, to, config);
         if was_full && !storage.is_full() {
@@ -549,7 +549,7 @@ impl Segment {
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
+        let config = registry.get(storage.slot_limit_config_id());
         Some(storage.split_stack(from, count, to, config))
     }
 
@@ -565,7 +565,7 @@ impl Segment {
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Vec<Stack>> {
         let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get_or_unlimited(storage.slot_limit_config_id());
+        let config = registry.get(storage.slot_limit_config_id());
         let was_empty = storage.is_empty();
         let result = storage.push_stacks(stacks, config);
         if was_empty && !storage.is_empty() {
@@ -671,7 +671,7 @@ impl Segment {
     /// ```ignore
     /// let mut mutation = segment.begin_mutation();
     /// let factory = mutation.add_factory(spec);
-    /// let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+    /// let storage = mutation.add_storage(StorageSpec::new(100, slot_limit_config_id));
     /// mutation.add_edge(PendingEdgeSpec { ... });
     /// let result = mutation.commit()?;
     /// ```
@@ -1122,8 +1122,7 @@ impl Segment {
                         // Deposit items directly to storage using push()
                         // push() returns overflow count (items that didn't fit)
                         let storage = &mut self.storages[output.storage.idx()];
-                        let config =
-                            slot_limit_registry.get_or_unlimited(storage.slot_limit_config_id());
+                        let config = slot_limit_registry.get(storage.slot_limit_config_id());
                         let overflow =
                             storage.push(output.item_type, output.quantity as u16, config);
                         if overflow > 0 {
@@ -1222,7 +1221,7 @@ impl Segment {
 
         // 2. All storages
         for storage in &self.storages {
-            let config = slot_limit_registry.get_or_unlimited(storage.slot_limit_config_id());
+            let config = slot_limit_registry.get(storage.slot_limit_config_id());
             storage.sanity_check(config);
         }
 
@@ -2770,8 +2769,7 @@ impl Segment {
             }
             BufferedNodeId::Storage(sid) => {
                 if let Some(storage) = self.storages.get_mut(sid.idx()) {
-                    let config =
-                        slot_limit_registry.get_or_unlimited(storage.slot_limit_config_id());
+                    let config = slot_limit_registry.get(storage.slot_limit_config_id());
                     storage.push(stack.item_type, stack.item_count, config);
                 }
             }
@@ -3044,9 +3042,9 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(1000, SlotLimitConfigId::UNREGISTERED)];
+        let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut storages = vec![Storage::new(1000, cfg)];
         let config = StackSizeConfig::default();
-        let registry = SlotLimitConfigRegistry::new();
         let endpoints =
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
@@ -3075,9 +3073,9 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(1000, SlotLimitConfigId::UNREGISTERED)];
+        let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut storages = vec![Storage::new(1000, cfg)];
         let config = StackSizeConfig::default();
-        let registry = SlotLimitConfigRegistry::new();
         let endpoints =
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
@@ -3106,13 +3104,10 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![
-            Storage::new(1000, SlotLimitConfigId::UNREGISTERED),
-            Storage::new(1000, SlotLimitConfigId::UNREGISTERED),
-        ];
+        let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut storages = vec![Storage::new(1000, cfg), Storage::new(1000, cfg)];
         let mut buffers = buffers;
         let config = StackSizeConfig::default();
-        let registry = SlotLimitConfigRegistry::new();
         let endpoints =
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
@@ -3282,9 +3277,9 @@ mod buffer_endpoint_tests {
         );
 
         let mut buffers = buffers;
-        let mut storages = vec![Storage::new(1000, SlotLimitConfigId::UNREGISTERED)];
+        let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut storages = vec![Storage::new(1000, cfg)];
         let config = StackSizeConfig::default();
-        let registry = SlotLimitConfigRegistry::new();
         let endpoints =
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 

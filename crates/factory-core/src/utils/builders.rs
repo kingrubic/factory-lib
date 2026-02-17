@@ -5,6 +5,7 @@
 //! segment internals.
 
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::config::SlotLimitConfigRegistry;
 use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
@@ -603,36 +604,36 @@ impl SegmentBuilder {
         }
     }
 
-    /// Adds a storage with the given capacity (unlimited slot limits).
-    pub fn storage(mut self, capacity: u32) -> Self {
-        self.storages
-            .push(Storage::new(capacity, SlotLimitConfigId::UNREGISTERED));
-        self
-    }
-
-    /// Adds a storage with a pre-registered slot limit config ID.
-    ///
-    /// The `config_id` must be registered in the World's `SlotLimitConfigRegistry`
-    /// before the segment is executed.
-    pub fn storage_with_config_id(mut self, capacity: u32, config_id: SlotLimitConfigId) -> Self {
+    /// Adds a storage with the given capacity.
+    pub fn storage(mut self, capacity: u32, config_id: SlotLimitConfigId) -> Self {
         self.storages.push(Storage::new(capacity, config_id));
         self
     }
 
     /// Adds a storage with the given capacity and extraction mode.
-    pub fn storage_with_mode(mut self, capacity: u32, mode: StorageMode) -> Self {
-        let mut storage = Storage::new(capacity, SlotLimitConfigId::UNREGISTERED);
+    pub fn storage_with_mode(
+        mut self,
+        capacity: u32,
+        config_id: SlotLimitConfigId,
+        mode: StorageMode,
+    ) -> Self {
+        let mut storage = Storage::new(capacity, config_id);
         storage.set_mode(mode);
         self.storages.push(storage);
         self
     }
 
     /// Adds a storage pre-populated with items.
-    pub fn storage_with_items(mut self, item_type: ItemType, quantity: u16) -> Self {
+    pub fn storage_with_items(
+        mut self,
+        config_id: SlotLimitConfigId,
+        item_type: ItemType,
+        quantity: u16,
+    ) -> Self {
         use crate::logistics::Stack;
         self.storages.push(Storage::with_contents(
             1000, // default capacity
-            SlotLimitConfigId::UNREGISTERED,
+            config_id,
             vec![Stack::new(item_type, quantity)],
         ));
         self
@@ -851,7 +852,16 @@ impl SegmentBuilder {
     }
 
     /// Builds the Segment using the mutation API for all entities.
+    ///
+    /// Uses an internal unlimited registry for commit validation. If you need
+    /// a specific registry (e.g., from a `World`), use [`build_with_registry`].
     pub fn build(self) -> Segment {
+        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+        self.build_with_registry(&registry)
+    }
+
+    /// Builds the Segment using the provided registry for commit validation.
+    pub fn build_with_registry(self, registry: &SlotLimitConfigRegistry) -> Segment {
         use crate::logistics::Stack;
         use crate::world::mutation::{
             BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, PendingRouterId, RouterRef,
@@ -1019,7 +1029,7 @@ impl SegmentBuilder {
 
         // Commit all entities atomically
         mutation
-            .commit()
+            .commit_with_registry(registry)
             .expect("SegmentBuilder mutation should not fail");
 
         segment
@@ -1047,7 +1057,7 @@ impl SegmentBuilder {
     ///     .build_with_world(&world);
     /// ```
     pub fn build_with_world(self, world: &World) -> Segment {
-        let mut segment = self.build();
+        let mut segment = self.build_with_registry(world.slot_limit_registry());
 
         // Resolve network_id for factories with power_node_id set
         for idx in 0..segment.factory_count() {
@@ -1509,12 +1519,13 @@ pub fn source_to_storage_segment(
     output_type: ItemType,
     cycle_ticks: Ticks,
     storage_capacity: u32,
+    config_id: SlotLimitConfigId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     source_factory(&mut factory_arrays, output_type, 1, cycle_ticks);
 
     let belt = standard_belt();
-    let storage = Storage::new(storage_capacity, SlotLimitConfigId::UNREGISTERED);
+    let storage = Storage::new(storage_capacity, config_id);
     let graph_edge = edge_factory_to_storage(BeltId::new(0, 0), 0, 0);
 
     Segment::new(
@@ -1533,12 +1544,13 @@ pub fn storage_to_sink_segment(
     input_type: ItemType,
     cycle_ticks: Ticks,
     storage_capacity: u32,
+    config_id: SlotLimitConfigId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     sink_factory(&mut factory_arrays, input_type, 1, cycle_ticks);
 
     let belt = standard_belt();
-    let storage = Storage::new(storage_capacity, SlotLimitConfigId::UNREGISTERED);
+    let storage = Storage::new(storage_capacity, config_id);
     let graph_edge = edge_storage_to_factory(BeltId::new(0, 0), 0, 0, 0);
 
     Segment::new(
@@ -1552,7 +1564,12 @@ pub fn storage_to_sink_segment(
 }
 
 /// Creates a source->processor->storage chain.
-pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ticks) -> Segment {
+pub fn chain_segment(
+    raw_type: ItemType,
+    product_type: ItemType,
+    cycle_ticks: Ticks,
+    config_id: SlotLimitConfigId,
+) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     source_factory(&mut factory_arrays, raw_type, 1, cycle_ticks);
     processor_factory(
@@ -1565,7 +1582,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
     );
 
     let belts = vec![standard_belt(), standard_belt()];
-    let storage = Storage::new(100, SlotLimitConfigId::UNREGISTERED);
+    let storage = Storage::new(100, config_id);
 
     let graph_edges = vec![
         edge_factory_to_factory(BeltId::new(0, 0), 0, 0, 1, 0),
@@ -1616,9 +1633,10 @@ mod tests {
 
     #[test]
     fn segment_builder_basic() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 1))
-            .storage(100)
+            .storage(100, cfg)
             .connect_factory_to_storage(0, 0)
             .build();
 
@@ -1629,11 +1647,12 @@ mod tests {
 
     #[test]
     fn segment_builder_populates_factory_buffer_ids() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         // Create a chain: Source Factory 0 -> Processor Factory 1 -> Storage
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 5)) // Factory 0: produces item type 1
             .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 5)) // Factory 1
-            .storage(100)
+            .storage(100, cfg)
             .connect_factories(0, 0, 1, 0) // Factory 0 output 0 -> Factory 1 input 0
             .connect_factory_to_storage(1, 0)
             .build();
@@ -1693,11 +1712,12 @@ mod tests {
 
     #[test]
     fn segment_builder_with_router() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         // Create a splitter: Storage 0 -> Router 0 -> (Storage 1, Storage 2)
         let segment = SegmentBuilder::new()
-            .storage(100) // Storage 0: source
-            .storage(100) // Storage 1: destination 1
-            .storage(100) // Storage 2: destination 2
+            .storage(100, cfg) // Storage 0: source
+            .storage(100, cfg) // Storage 1: destination 1
+            .storage(100, cfg) // Storage 2: destination 2
             .splitter(
                 Endpoint::storage(0),
                 0,
@@ -1759,14 +1779,15 @@ mod tests {
 
     #[test]
     fn segment_builder_multiple_routers() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         // Create a chain of 2 routers using EdgeSpec
         // Factory 0 -> Router 0 -> Storage 0
         // Factory 1 -> Router 1 -> Storage 1
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 1))
             .factory(FactoryBuilder::source(2, 1, 1))
-            .storage(100)
-            .storage(100)
+            .storage(100, cfg)
+            .storage(100, cfg)
             // Router 0: Factory 0 -> Storage 0
             .splitter(Endpoint::factory(0), 0, [Endpoint::storage(0)])
             // Router 1: Factory 1 -> Storage 1
@@ -1786,11 +1807,12 @@ mod tests {
 
     #[test]
     fn segment_builder_router_to_router() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         // Create a chain: Storage 0 -> Router 0 -> Router 1 -> Storage 1
         // This tests the router-to-router connection capability
         let segment = SegmentBuilder::new()
-            .storage_with_items(1, 10) // Storage 0: source with 10 items
-            .storage(100) // Storage 1: destination
+            .storage_with_items(cfg, 1, 10) // Storage 0: source with 10 items
+            .storage(100, cfg) // Storage 1: destination
             // Router 0: receives from storage, outputs to router 1
             .edge(EdgeSpec::to_router(
                 Endpoint::storage(0),
@@ -1855,7 +1877,8 @@ mod tests {
 
     #[test]
     fn source_to_storage_segment_builds() {
-        let segment = source_to_storage_segment(1, 5, 100);
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let segment = source_to_storage_segment(1, 5, 100, cfg);
         assert_eq!(segment.factory_count(), 1);
         assert_eq!(segment.belts().len(), 1);
         assert_eq!(segment.storages().len(), 1);
@@ -1863,7 +1886,8 @@ mod tests {
 
     #[test]
     fn chain_segment_builds() {
-        let segment = chain_segment(1, 2, 5);
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let segment = chain_segment(1, 2, 5, cfg);
         assert_eq!(segment.factory_count(), 2);
         assert_eq!(segment.belts().len(), 2);
         assert_eq!(segment.storages().len(), 1);

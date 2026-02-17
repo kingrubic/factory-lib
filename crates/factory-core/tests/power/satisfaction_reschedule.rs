@@ -5,6 +5,7 @@
 //! originally scheduled wake time.
 
 use super::super::common::BeltOrderChecker;
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -24,6 +25,7 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with initial 50% capacity
     let power_node_id = world.add_power_node();
@@ -39,9 +41,9 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     // Build segment with a consumer factory that has a 100-tick cycle
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node_id, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -118,6 +120,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 #[test]
 fn multiple_satisfaction_increases_reschedule_correctly() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -132,9 +135,9 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     // Factory with 40-tick cycle at full power
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 40).with_power_consumer(power_node_id, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 

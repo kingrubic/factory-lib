@@ -7,9 +7,10 @@
 //!
 //! Each segment has its own power network.
 
-use super::super::common::slot_cfg_unlimited;
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
-use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
+use factory_core::logistics::{
+    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
+};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
@@ -20,7 +21,8 @@ use factory_core::world::graph::{
 use factory_core::world::segment::Segment;
 use factory_types::{
     BeltId, Coordinates, DroneNetworkId, Energy, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId,
-    PowerNodeId, SegmentId, SegmentLocalStationId, StationSlotId, StorageId, Ticks,
+    PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId,
+    Ticks,
 };
 
 // Item type constants
@@ -98,6 +100,7 @@ fn create_segment_power_network(world: &mut World) -> (PowerNodeId, PowerNetwork
 }
 
 /// Builds a producer segment with a supplier drone station: SourceA + SourceB → Processor → Storage + Supplier.
+#[allow(clippy::too_many_arguments)]
 fn build_producer_segment_with_supplier(
     segment_id: SegmentId,
     input1: ItemType,
@@ -106,6 +109,7 @@ fn build_producer_segment_with_supplier(
     power: PowerSetup,
     station_coords: Coordinates,
     initial_items: u32,
+    cfg: SlotLimitConfigId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
 
@@ -146,7 +150,7 @@ fn build_producer_segment_with_supplier(
         .collect();
 
     // Create storage for produced items
-    let storage = Storage::new(1000, slot_cfg_unlimited());
+    let storage = Storage::new(1000, cfg);
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
@@ -272,13 +276,14 @@ fn build_demander_segment(
     segment_id: SegmentId,
     network_id: PowerNetworkId,
     demand_items: &[(ItemType, Coordinates)],
+    cfg: SlotLimitConfigId,
 ) -> Segment {
     let mut segment = Segment::with_id(
         segment_id,
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
-        vec![Storage::new(1000, slot_cfg_unlimited())],
+        vec![Storage::new(1000, cfg)],
         ConnectionBufferArrays::new(),
         vec![],
     );
@@ -304,6 +309,7 @@ fn build_demander_segment(
 #[test]
 fn drone_transfers_items_between_segments() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create separate power networks for each segment
     let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
@@ -324,6 +330,7 @@ fn drone_transfers_items_between_segments() {
         },
         Coordinates::new(0.0, 0.0),
         20, // Start with 20 items in supplier
+        cfg,
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
@@ -332,6 +339,7 @@ fn drone_transfers_items_between_segments() {
         SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_C, Coordinates::new(50.0, 0.0))],
+        cfg,
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
@@ -385,6 +393,7 @@ fn drone_transfers_items_between_segments() {
 #[test]
 fn multi_segment_production_chain() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power networks (one per segment)
     let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
@@ -406,6 +415,7 @@ fn multi_segment_production_chain() {
         },
         Coordinates::new(0.0, 0.0),
         15, // Start with 15 items
+        cfg,
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
@@ -421,6 +431,7 @@ fn multi_segment_production_chain() {
         },
         Coordinates::new(100.0, 0.0),
         15, // Start with 15 items
+        cfg,
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
@@ -432,6 +443,7 @@ fn multi_segment_production_chain() {
             (ITEM_C, Coordinates::new(50.0, 100.0)),
             (ITEM_F, Coordinates::new(50.0, 100.0)),
         ],
+        cfg,
     );
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
@@ -1479,6 +1491,7 @@ fn multi_slot_station_transfers() {
 #[test]
 fn production_to_drone_to_consumption_chain() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
@@ -1497,6 +1510,7 @@ fn production_to_drone_to_consumption_chain() {
         },
         Coordinates::new(0.0, 0.0),
         0, // Start with NO items - must be produced
+        cfg,
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 

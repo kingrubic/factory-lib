@@ -169,18 +169,20 @@ fn belt_observation_sees_items_moving() {
     let cycle_ticks: u64 = 3;
     let belt_slots = 5;
 
+    let mut client = ClientSubsystem::new_offline();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
-        .storage(100)
+        .storage(100, cfg)
         .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots, ITEM_SIZE))
-        .build();
+        .build_with_world(client.world());
 
     // Verify the segment is properly constructed
     assert_eq!(segment.factory_count(), 1, "should have 1 factory");
     assert_eq!(segment.belts().len(), 1, "should have 1 belt");
     assert_eq!(segment.storages().len(), 1, "should have 1 storage");
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -322,12 +324,12 @@ fn belt_observation_shows_backup_when_full() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         // Storage with capacity of only 2 items - will fill quickly
-        .storage_with_config_id(2, config_id)
+        .storage(2, config_id)
         // Short belt: 5 slots
         .edge(
             EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
         )
-        .build();
+        .build_with_world(client.world());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -470,11 +472,11 @@ fn factory_stalls_when_belt_backed_up() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         // Tiny storage - fills immediately
-        .storage_with_config_id(1, config_id)
+        .storage(1, config_id)
         .edge(
             EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
         )
-        .build();
+        .build_with_world(client.world());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -895,15 +897,17 @@ fn factory_status_source_in_cycle() {
     // Source produces 1 item every 10 ticks (long enough to reliably observe InCycle)
     let cycle_ticks: u64 = 10;
 
+    let mut client = ClientSubsystem::new_offline();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
-        .storage(100)
+        .storage(100, cfg)
         .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
             0, 0,
         ))
-        .build();
+        .build_with_world(client.world());
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -950,15 +954,17 @@ fn factory_status_waiting_for_inputs() {
 
     // Processor that requires item type 1 to produce item type 2
     // With no input source, it will always be WaitingForInputs
+    let mut client = ClientSubsystem::new_offline();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 5))
-        .storage(100)
+        .storage(100, cfg)
         .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
             0, 0,
         ))
-        .build();
+        .build_with_world(client.world());
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1157,16 +1163,18 @@ fn factory_status_processor_transitions() {
     // Source feeds processor through a belt (adds travel time)
     // Source cycle = 10 ticks, belt = 5 slots at 1 slot/tick = 5 ticks travel
     // So processor won't get first item until tick ~15
+    let mut client = ClientSubsystem::new_offline();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 10)) // Produces item 1 every 10 ticks
         .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 3))
-        .storage(100)
+        .storage(100, cfg)
         // Belt from source to processor
         .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(ITEM_SIZE * 5, ITEM_SIZE))
         .edge(EdgeSpec::factory_to_storage(1, 0))
-        .build();
+        .build_with_world(client.world());
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1244,11 +1252,12 @@ fn factory_status_no_power_when_network_empty() {
     let power_node_id = client.add_power_node();
 
     // Build segment with consumer factory attached to the powerless network
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node_id, 100))
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(client.world());
 
     let segment_id = client.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0, 0);
@@ -1287,14 +1296,15 @@ fn factory_status_producer_has_full_satisfaction() {
 
     let mut client = ClientSubsystem::new_offline();
     let power_node_id = client.add_power_node();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Producer factory (fuel generator) with fuel input
     let segment = SegmentBuilder::new()
-        .storage_with_items(FUEL, 100) // Fuel source
+        .storage_with_items(cfg, FUEL, 100) // Fuel source
         .factory(FactoryBuilder::sink(vec![(FUEL, 1)], 5).with_power_producer(power_node_id, 200))
-        .storage(100) // Not used but keeps structure consistent
+        .storage(100, cfg) // Not used but keeps structure consistent
         .connect_storage_to_factory(0, 0, 0)
-        .build();
+        .build_with_world(client.world());
 
     let segment_id = client.add_segment(segment).unwrap();
     let producer_id = FactoryId::new(0, 0);
@@ -1354,21 +1364,22 @@ fn factory_status_transitions_no_power_to_in_cycle() {
 
     let mut client = ClientSubsystem::new_offline();
     let power_node_id = client.add_power_node();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         // Storage 0: fuel source (starts with fuel)
-        .storage_with_items(FUEL, 100)
+        .storage_with_items(cfg, FUEL, 100)
         // Factory 0: fuel generator (consumes fuel, produces power)
         .factory(FactoryBuilder::sink(vec![(FUEL, 1)], 3).with_power_producer(power_node_id, 500))
         // Factory 1: consumer (produces items, needs power)
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output collection
-        .storage(100)
+        .storage(100, cfg)
         // Connect: Storage0 → PowerProducer
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(client.world());
 
     let segment_id = client.add_segment(segment).unwrap();
     let consumer_id = FactoryId::new(1, 0);
@@ -1422,13 +1433,15 @@ fn factory_status_unpowered_has_full_satisfaction() {
     use factory_types::FactoryId;
 
     // Factory with no power configuration (default PowerRole::None)
+    let mut client = ClientSubsystem::new_offline();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 3))
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(client.world());
 
-    let mut client = ClientSubsystem::new_offline();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1748,7 +1761,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let config_id = SlotLimitConfigId::UNREGISTERED;
+    let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create a source factory with a recipe
     let commit = client
@@ -1838,7 +1851,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let config_id = SlotLimitConfigId::UNREGISTERED;
+    let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build: source factory → belt → storage
     let commit = client
@@ -1947,7 +1960,7 @@ fn belt_cache_after_belt_removal() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let config_id = SlotLimitConfigId::UNREGISTERED;
+    let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → Belt → Storage
     let commit = client
@@ -2022,7 +2035,7 @@ fn factory_cache_after_factory_removal() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let config_id = SlotLimitConfigId::UNREGISTERED;
+    let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → Belt → Storage
     let commit = client
@@ -2105,7 +2118,7 @@ fn belt_cache_after_reconnect_edge() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let config_id = SlotLimitConfigId::UNREGISTERED;
+    let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → Belt → Storage A; Storage B unconnected
     let commit = client
@@ -2348,7 +2361,7 @@ fn belt_cache_after_shrink_belt() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let config_id = SlotLimitConfigId::UNREGISTERED;
+    let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → long belt (10 slots) → Storage
     let commit = client

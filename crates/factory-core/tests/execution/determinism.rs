@@ -5,10 +5,10 @@
 //!
 //! Note: Comparison helpers are available in `tests/common/assertions.rs` if needed.
 
-use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::{ItemType, PowerNodeId, SegmentId};
+use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId};
 
 // Item type constants
 const FUEL: ItemType = 100;
@@ -29,14 +29,15 @@ const PROCESSOR_CYCLE_TICKS: u64 = 5;
 fn build_complex_segment(
     segment_id: SegmentId,
     power_node_id: PowerNodeId,
+    cfg: SlotLimitConfigId,
     world: &World,
 ) -> factory_core::world::Segment {
     SegmentBuilder::new()
         .with_id(segment_id)
         // Storage 0: Fuel source (enough fuel for the entire test)
-        .storage_with_items(FUEL, 200)
+        .storage_with_items(cfg, FUEL, 200)
         // Storage 1: Raw material source
-        .storage_with_items(RAW_MATERIAL, 100)
+        .storage_with_items(cfg, RAW_MATERIAL, 100)
         // Factory 0: Fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
@@ -80,11 +81,11 @@ fn build_complex_segment(
             .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         // Storage 2: Fuel collection from fuel producer
-        .storage(1000)
+        .storage(1000, cfg)
         // Storage 3: Product collection A
-        .storage(1000)
+        .storage(1000, cfg)
         // Storage 4: Product collection B
-        .storage(1000)
+        .storage(1000, cfg)
         // Connections:
         // Storage 0 (fuel) -> Fuel Generator
         .connect_storage_to_factory(0, 0, 0)
@@ -109,9 +110,10 @@ fn build_complex_segment(
 #[test]
 fn segment_determinism_with_power_and_routers() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     // Create a world with a power node
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
@@ -125,8 +127,8 @@ fn segment_determinism_with_power_and_routers() {
         .expect("should add passive generator");
 
     // Build two identical segments
-    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, &world);
-    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, &world);
+    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &world);
+    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, cfg, &world);
 
     // Verify initial state is identical
     assert!(segment_a == segment_b, "Initial segment states differ");
@@ -185,8 +187,9 @@ fn segment_determinism_with_power_and_routers() {
 #[test]
 fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
@@ -198,12 +201,10 @@ fn segment_determinism_simple_fuel_bootstrap() {
     world
         .add_passive_generator(network_id, GENERATOR_POWER_OUTPUT)
         .expect("should add passive generator");
-
-    // Build a simpler segment: fuel storage -> generator -> powered factory -> output storage
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()
             .with_id(segment_id)
-            .storage_with_items(FUEL, 100)
+            .storage_with_items(cfg, FUEL, 100)
             .factory(
                 FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
                     .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
@@ -212,7 +213,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
                     .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
-            .storage(1000)
+            .storage(1000, cfg)
             .connect_storage_to_factory(0, 0, 0)
             .connect_factory_to_storage(1, 1)
             .build_with_world(&world)
@@ -262,8 +263,9 @@ fn segment_determinism_simple_fuel_bootstrap() {
 #[test]
 fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
@@ -273,12 +275,11 @@ fn segment_determinism_router_distribution() {
     world
         .add_passive_generator(network_id, GENERATOR_POWER_OUTPUT)
         .expect("should add passive generator");
-
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()
             .with_id(segment_id)
             // Source storage with raw materials
-            .storage_with_items(RAW_MATERIAL, 100)
+            .storage_with_items(cfg, RAW_MATERIAL, 100)
             // Producer factory with 2 outputs
             .factory(
                 FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
@@ -345,6 +346,7 @@ fn segment_determinism_router_distribution() {
 fn factory_satisfaction_uses_network_id_from_builder() {
     use factory_core::power::POWER_SCALE;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let network_id = world
@@ -357,7 +359,7 @@ fn factory_satisfaction_uses_network_id_from_builder() {
                 .with_power_consumer(power_node_id, 50)
                 .with_network_id(network_id),
         )
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build();
 

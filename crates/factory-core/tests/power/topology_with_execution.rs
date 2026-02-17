@@ -7,6 +7,7 @@
 //! scenarios.
 
 use super::super::common::{BeltOrderChecker, run_checked, run_checked_multi};
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -24,6 +25,7 @@ const ITEM_B: ItemType = 2;
 #[test]
 fn split_drops_satisfaction_for_factories_losing_generator() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two power nodes, connected into one network
     let node_a = world.add_power_node();
@@ -38,11 +40,11 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(ITEM_B, 1, 5).with_power_consumer(node_b, 100))
-        .storage(1000)
-        .storage(1000)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -104,6 +106,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
 #[test]
 fn split_transfers_online_consumption_correctly() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = world.add_power_node();
     let node_b = world.add_power_node();
@@ -116,11 +119,11 @@ fn split_transfers_online_consumption_correctly() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(ITEM_B, 1, 10).with_power_consumer(node_b, 150))
-        .storage(1000)
-        .storage(1000)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -184,6 +187,7 @@ fn split_transfers_online_consumption_correctly() {
 #[test]
 fn split_mid_cycle_factory_stalls_without_power() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = world.add_power_node();
     let node_b = world.add_power_node();
@@ -195,9 +199,9 @@ fn split_mid_cycle_factory_stalls_without_power() {
     // Long-cycle consumer on node_b
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(node_b, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -231,6 +235,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
 #[test]
 fn split_without_actual_split_no_effect_on_running_factories() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Triangle: A-B, B-C, C-A
     let node_a = world.add_power_node();
@@ -246,9 +251,9 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     // Consumer on node_c
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_c, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -294,6 +299,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
 #[test]
 fn merge_improves_satisfaction_for_underpowered_factory() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create node_b FIRST so it gets the lower PowerNetworkId.
     // Its network will survive the merge, preserving its 100W generator.
@@ -309,9 +315,9 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     // Consumer with 100-tick cycle on node_a at 50% power
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(node_a, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -373,6 +379,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
 #[test]
 fn merge_dilutes_satisfaction_for_well_powered_factory() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Node A: 100W generator, 100W consumer → 100%
     let node_a = world.add_power_node();
@@ -386,11 +393,11 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(ITEM_B, 1, 10).with_power_consumer(node_b, 100))
-        .storage(1000)
-        .storage(1000)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -445,6 +452,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 #[test]
 fn merge_transfers_online_consumption_from_absorbed_network() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: 200W gen, 100W consumer
     let node_a = world.add_power_node();
@@ -459,11 +467,11 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(ITEM_B, 1, 5).with_power_consumer(node_b, 100))
-        .storage(1000)
-        .storage(1000)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -522,6 +530,7 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 #[test]
 fn remove_node_detaches_mid_cycle_factory() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
@@ -529,9 +538,9 @@ fn remove_node_detaches_mid_cycle_factory() {
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(node, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -573,6 +582,7 @@ fn remove_node_detaches_mid_cycle_factory() {
 #[test]
 fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Chain: A - B - C. Generator only on A's side.
     let node_a = world.add_power_node();
@@ -590,11 +600,11 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(ITEM_B, 1, 5).with_power_consumer(node_c, 100))
-        .storage(1000)
-        .storage(1000)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -663,6 +673,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
 #[test]
 fn remove_node_with_generator_factory_retains_stale_satisfaction() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = world.add_power_node();
     let node_b = world.add_power_node();
@@ -674,9 +685,9 @@ fn remove_node_with_generator_factory_retains_stale_satisfaction() {
     // Consumer on node_b
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_b, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -722,6 +733,7 @@ fn remove_node_with_generator_factory_retains_stale_satisfaction() {
 #[test]
 fn split_affects_factories_across_segments() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = world.add_power_node();
     let node_b = world.add_power_node();
@@ -733,16 +745,16 @@ fn split_affects_factories_across_segments() {
     // Segment 1: consumer on node_a
     let segment1 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     // Segment 2: consumer on node_b
     let segment2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_B, 1, 5).with_power_consumer(node_b, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let seg1_id = world.add_segment(segment1).unwrap();
     let seg2_id = world.add_segment(segment2).unwrap();

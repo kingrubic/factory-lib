@@ -6,6 +6,7 @@
 //! 3. Power accumulation works correctly over time
 
 use super::super::common::{BeltOrderChecker, run_segment_checked};
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -29,6 +30,7 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn factory_produces_at_partial_satisfaction() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with weak passive generator
     let power_node_id = world.add_power_node();
@@ -44,10 +46,10 @@ fn factory_produces_at_partial_satisfaction() {
         // Factory 0: consumer - needs 100 power, 5-tick cycle
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 0: output
-        .storage(1000)
+        .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -128,7 +130,7 @@ fn partial_power_bootstraps_to_full_power() {
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Connect: CoalProducer output 0 → PowerProducer input 0
         .connect_factories(0, 0, 1, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -196,6 +198,7 @@ fn partial_power_bootstraps_to_full_power() {
 #[test]
 fn fuel_generator_adds_capacity() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator
     let power_node_id = world.add_power_node();
@@ -210,18 +213,18 @@ fn fuel_generator_adds_capacity() {
     // Storage(coal) → PowerProducer(produces 200 power) + Consumer(needs 100)
     let segment = SegmentBuilder::new()
         // Storage 0: coal source (100 items)
-        .storage_with_items(COAL, 100)
+        .storage_with_items(cfg, COAL, 100)
         // Factory 0: fuel generator - consumes coal, produces 200 power
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Factory 1: consumer - needs 100 power
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output for consumer
-        .storage(1000)
+        .storage(1000, cfg)
         // Connect: Storage0 → PowerProducer
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -281,6 +284,7 @@ fn fuel_generator_adds_capacity() {
 #[test]
 fn fuel_generator_increases_capacity_headroom() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator providing exactly enough
     let power_node_id = world.add_power_node();
@@ -294,7 +298,7 @@ fn fuel_generator_increases_capacity_headroom() {
     // Build segment with consumers and a fuel generator
     let segment = SegmentBuilder::new()
         // Storage 0: coal source
-        .storage_with_items(COAL, 100)
+        .storage_with_items(cfg, COAL, 100)
         // Factory 0: fuel generator
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 150))
         // Factory 1: consumer 1
@@ -302,12 +306,12 @@ fn fuel_generator_increases_capacity_headroom() {
         // Factory 2: consumer 2
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         // Storage 1: output
-        .storage(1000)
+        .storage(1000, cfg)
         // Connect: Storage0 → PowerProducer
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer1 → Storage1
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 

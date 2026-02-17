@@ -7,6 +7,7 @@
 //! - Router input priority with starvation fallback
 
 use super::super::common::{count_items, run_segment_checked};
+use factory_core::logistics::config::SlotLimitConfigRegistry;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
@@ -83,10 +84,11 @@ fn test_merger_output_backup_propagates_upstream() {
     // 3. Router stalls when output is blocked
     // 4. Belt0 and Belt1 (merger inputs) should retain items when router can't pull them
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 50) // Storage 0: Source A
-        .storage_with_items(ITEM_B, 50) // Storage 1: Source B
-        .storage(SMALL_STORAGE) // Storage 2: Small output (fills quickly)
+        .storage_with_items(cfg, ITEM_A, 50) // Storage 0: Source A
+        .storage_with_items(cfg, ITEM_B, 50) // Storage 1: Source B
+        .storage(SMALL_STORAGE, cfg) // Storage 2: Small output (fills quickly)
         // Router 0: Merger - Storage0, Storage1 -> Storage2
         .merger(
             [Endpoint::storage(0), Endpoint::storage(1)],
@@ -143,11 +145,12 @@ fn test_splitter_priority_with_blocked_outputs() {
     // Note: Router priority semantics - priority outputs are tried first,
     // but if not available or full, RR outputs are used.
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 100) // Storage 0: Source
-        .storage(STORAGE_CAPACITY) // Storage 1: Priority output
-        .storage(STORAGE_CAPACITY) // Storage 2: RR output 1
-        .storage(STORAGE_CAPACITY) // Storage 3: RR output 2
+        .storage_with_items(cfg, ITEM_A, 100) // Storage 0: Source
+        .storage(STORAGE_CAPACITY, cfg) // Storage 1: Priority output
+        .storage(STORAGE_CAPACITY, cfg) // Storage 2: RR output 1
+        .storage(STORAGE_CAPACITY, cfg) // Storage 3: RR output 2
         // Manual edge construction for priority control:
         // Input from Storage0 as priority input
         .edge(EdgeSpec::to_router(
@@ -211,11 +214,12 @@ fn test_router_input_priority_with_starvation() {
     // 2. After ITEM_A depletes, ITEM_B and ITEM_C from RR inputs should be processed
     // 3. ITEM_B and ITEM_C should be roughly balanced
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 20) // Storage 0: Priority source (limited)
-        .storage_with_items(ITEM_B, 50) // Storage 1: RR source 1
-        .storage_with_items(ITEM_C, 50) // Storage 2: RR source 2
-        .storage(STORAGE_CAPACITY) // Storage 3: Output
+        .storage_with_items(cfg, ITEM_A, 20) // Storage 0: Priority source (limited)
+        .storage_with_items(cfg, ITEM_B, 50) // Storage 1: RR source 1
+        .storage_with_items(cfg, ITEM_C, 50) // Storage 2: RR source 2
+        .storage(STORAGE_CAPACITY, cfg) // Storage 3: Output
         // Manual edge construction for priority control:
         // Priority input from Storage0
         .edge(EdgeSpec::to_router(

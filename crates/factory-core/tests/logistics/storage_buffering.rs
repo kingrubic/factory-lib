@@ -5,6 +5,7 @@
 //! when items arrived in storage.
 
 use super::super::common::{ITEM_A, add_power_network, run_checked, with_segment};
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 
@@ -13,6 +14,7 @@ use factory_core::world::World;
 #[test]
 fn storage_to_factory_flow() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Add power node and network
     let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
@@ -21,10 +23,10 @@ fn storage_to_factory_flow() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node_id, 100))
         .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power_consumer(power_node_id, 100))
-        .storage(100)
+        .storage(100, cfg)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -63,6 +65,7 @@ fn storage_to_factory_flow() {
 #[test]
 fn storage_buffers_between_factories() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Add power node and network
     let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
@@ -77,10 +80,10 @@ fn storage_buffers_between_factories() {
             FactoryBuilder::sink(vec![(ITEM_A, 1)], 10) // Consumes 1 item every 10 ticks
                 .with_power_consumer(power_node_id, 100),
         )
-        .storage(1000) // Large buffer
+        .storage(1000, cfg) // Large buffer
         .connect_factory_to_storage(0, 0)
         .connect_storage_to_factory(0, 1, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 

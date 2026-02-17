@@ -12,7 +12,7 @@ mod segments;
 pub use belt_checker::*;
 pub use segments::*;
 
-use factory_core::logistics::{SlotLimitConfig, Storage};
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage};
 use factory_core::world::{Segment, World};
 use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId};
 
@@ -26,9 +26,10 @@ pub fn slot_cfg(world: &mut World, limit: u16) -> SlotLimitConfigId {
     world.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
 
-/// Returns the `UNREGISTERED` sentinel ID, which resolves to unlimited slot limits.
+/// Returns a `SlotLimitConfigId` that resolves to unlimited slot limits.
 pub fn slot_cfg_unlimited() -> SlotLimitConfigId {
-    SlotLimitConfigId::UNREGISTERED
+    let (_, id) = SlotLimitConfigRegistry::with_unlimited();
+    id
 }
 
 // =============================================================================

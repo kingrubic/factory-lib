@@ -4,6 +4,7 @@
 //! from zero satisfaction when fuel arrives.
 
 use super::super::common::BeltOrderChecker;
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -37,6 +38,7 @@ const CONSUMER_CYCLE_TICKS: u64 = 5;
 #[test]
 fn fuel_generator_enables_powered_factories() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
     let power_node_id = world.add_power_node();
@@ -48,7 +50,7 @@ fn fuel_generator_enables_powered_factories() {
     // Storage0(fuel) → PowerProducer → Network ← Consumer → Storage1
     let segment = SegmentBuilder::new()
         // Storage 0: fuel source (100 fuel items - enough for the full test)
-        .storage_with_items(FUEL, 100)
+        .storage_with_items(cfg, FUEL, 100)
         // Factory 0: fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
@@ -60,12 +62,12 @@ fn fuel_generator_enables_powered_factories() {
                 .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
         )
         // Storage 1: output collection
-        .storage(1000)
+        .storage(1000, cfg)
         // Connect: Storage0 → PowerProducer (input 0)
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -131,6 +133,7 @@ fn fuel_generator_enables_powered_factories() {
 #[test]
 fn no_power_without_fuel() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
     let power_node_id = world.add_power_node();
@@ -141,7 +144,7 @@ fn no_power_without_fuel() {
     // Build segment same as above but with EMPTY fuel storage
     let segment = SegmentBuilder::new()
         // Storage 0: EMPTY fuel source
-        .storage(1000)
+        .storage(1000, cfg)
         // Factory 0: fuel generator - consumes fuel, produces power
         .factory(
             FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
@@ -153,12 +156,12 @@ fn no_power_without_fuel() {
                 .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
         )
         // Storage 1: output collection
-        .storage(1000)
+        .storage(1000, cfg)
         // Connect: Storage0 → PowerProducer (input 0)
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -195,6 +198,7 @@ fn no_power_without_fuel() {
 #[test]
 fn consumer_on_empty_network_remains_idle() {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node - network has zero generation capacity
     let power_node_id = world.add_power_node();
@@ -210,10 +214,10 @@ fn consumer_on_empty_network_remains_idle() {
                 .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
         )
         // Storage 0: output collection
-        .storage(1000)
+        .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 

@@ -28,10 +28,11 @@
 //! - Power network management across segments
 //! - Complex item flow graphs
 
-use super::super::common::{run_checked, run_checked_multi, slot_cfg_unlimited};
+use super::super::common::{run_checked, run_checked_multi};
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
-    Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
+    Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, SlotLimitConfig,
+    Storage,
 };
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
@@ -41,7 +42,8 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, FactoryId, ITEM_SIZE, ItemType, PowerNodeId, SegmentId, StorageId, Ticks,
+    BeltId, FactoryId, ITEM_SIZE, ItemType, PowerNodeId, SegmentId, SlotLimitConfigId, StorageId,
+    Ticks,
 };
 
 // Configuration constants
@@ -111,6 +113,7 @@ fn build_linear_pipeline_segment(
     segment_id: SegmentId,
     item_type_offset: ItemType,
     power_node_id: PowerNodeId,
+    slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
@@ -167,7 +170,7 @@ fn build_linear_pipeline_segment(
 
     // One storage per pipeline to capture items
     let storages: Vec<Storage> = (0..NUM_PRODUCERS)
-        .map(|_| Storage::new(10000, slot_cfg_unlimited()))
+        .map(|_| Storage::new(10000, slot_limit_config))
         .collect();
 
     // Create edges - linear connections within each pipeline
@@ -249,7 +252,11 @@ fn build_linear_pipeline_segment(
 }
 
 /// Builds segment 3 which merges outputs from segments 1 and 2.
-fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> Segment {
+fn build_merging_segment(
+    segment_id: SegmentId,
+    power_node_id: PowerNodeId,
+    slot_limit_config: SlotLimitConfigId,
+) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -345,7 +352,7 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
         .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
         .collect();
 
-    let storage = Storage::new(10000, slot_cfg_unlimited());
+    let storage = Storage::new(10000, slot_limit_config);
 
     // Create edges
     let mut edges = Vec::new();
@@ -494,14 +501,17 @@ fn stress_test_dense_world() {
         .add_passive_generator(network_id_3, seg3_power_with_headroom)
         .expect("network should exist");
 
+    // Register slot limit config
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     // Build segments
-    let segment_1 = build_linear_pipeline_segment(SegmentId::new(0, 0), 10000, power_node_1);
+    let segment_1 = build_linear_pipeline_segment(SegmentId::new(0, 0), 10000, power_node_1, cfg);
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    let segment_2 = build_linear_pipeline_segment(SegmentId::new(1, 0), 20000, power_node_2);
+    let segment_2 = build_linear_pipeline_segment(SegmentId::new(1, 0), 20000, power_node_2, cfg);
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
-    let segment_3 = build_merging_segment(SegmentId::new(2, 0), power_node_3);
+    let segment_3 = build_merging_segment(SegmentId::new(2, 0), power_node_3, cfg);
     let seg_3_id = world.add_segment(segment_3).unwrap();
 
     // Add cross-segment edges from segments 1 and 2 storages to segment 3 mergers
@@ -718,8 +728,9 @@ fn stress_test_large_factory_count() {
     }
 
     // Add one storage per pipeline
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     for _ in 0..NUM_PIPELINES {
-        builder = builder.storage(1000);
+        builder = builder.storage(1000, cfg);
     }
 
     // Connect factories within each pipeline and to storage
@@ -735,7 +746,7 @@ fn stress_test_large_factory_count() {
         builder = builder.connect_factory_to_storage(pipeline_end - 1, pipeline);
     }
 
-    let segment = builder.build();
+    let segment = builder.build_with_world(&world);
     let seg_id = world.add_segment(segment).unwrap();
 
     // Run simulation for enough ticks to produce output

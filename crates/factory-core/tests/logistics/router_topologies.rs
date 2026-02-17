@@ -21,7 +21,7 @@
 //! - Records endpoint mappings for proper GraphEdge construction
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
-use super::super::common::{count_items, run_segment_checked};
+use super::super::common::{count_items, run_segment_checked, slot_cfg_unlimited};
 use factory_core::logistics::{Belt, Stack};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_types::{ITEM_SIZE, ItemType, RouterId};
@@ -46,10 +46,11 @@ fn test_1_to_n_split() {
     // Test a simple 1:2 splitter using SegmentBuilder
     // Storage0 (source) -> Belt0 -> Router splits -> Belt1, Belt2 -> Storage1, Storage2
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 40) // Storage 0: Source
-        .storage(STORAGE_CAPACITY) // Storage 1: Output 1
-        .storage(STORAGE_CAPACITY) // Storage 2: Output 2
+        .storage_with_items(cfg, ITEM_A, 40) // Storage 0: Source
+        .storage(STORAGE_CAPACITY, cfg) // Storage 1: Output 1
+        .storage(STORAGE_CAPACITY, cfg) // Storage 2: Output 2
         // Router 0: Storage0 -> Router (priority input) -> Storage1, Storage2 (RR outputs)
         .splitter(
             Endpoint::storage(0),
@@ -81,11 +82,12 @@ fn test_n_to_1_merge() {
     // Test 3:1 merger using SegmentBuilder
     // Storage0,1,2 (sources) -> Belt0,1,2 -> Router merges -> Belt3 -> Storage3 (output)
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 12) // Storage 0
-        .storage_with_items(ITEM_B, 12) // Storage 1
-        .storage_with_items(ITEM_C, 12) // Storage 2
-        .storage(STORAGE_CAPACITY) // Storage 3: Output
+        .storage_with_items(cfg, ITEM_A, 12) // Storage 0
+        .storage_with_items(cfg, ITEM_B, 12) // Storage 1
+        .storage_with_items(cfg, ITEM_C, 12) // Storage 2
+        .storage(STORAGE_CAPACITY, cfg) // Storage 3: Output
         // Router 0: Storage0,1,2 (RR inputs) -> Storage3 (priority output)
         .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
         .build();
@@ -108,12 +110,13 @@ fn test_m_to_n_round_robin() {
     // Test 2:3 balancer using SegmentBuilder
     // Storage0,1 (sources) -> Belt0,1 -> Router -> Belt2,3,4 -> Storage2,3,4 (outputs)
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 30) // Storage 0
-        .storage_with_items(ITEM_B, 30) // Storage 1
-        .storage(STORAGE_CAPACITY) // Storage 2: Output 0
-        .storage(STORAGE_CAPACITY) // Storage 3: Output 1
-        .storage(STORAGE_CAPACITY) // Storage 4: Output 2
+        .storage_with_items(cfg, ITEM_A, 30) // Storage 0
+        .storage_with_items(cfg, ITEM_B, 30) // Storage 1
+        .storage(STORAGE_CAPACITY, cfg) // Storage 2: Output 0
+        .storage(STORAGE_CAPACITY, cfg) // Storage 3: Output 1
+        .storage(STORAGE_CAPACITY, cfg) // Storage 4: Output 2
         // Router 0: Storage0,1 (RR inputs) -> Storage2,3,4 (RR outputs)
         .balancer(
             (0..2).map(Endpoint::storage),
@@ -149,13 +152,14 @@ fn test_manifold_split() {
     // Each router splits 50/50 via RR outputs to next router and storage
     // Expected distribution: S1=16, S2=8, S3=4, S4=2, S5=2 (total=32)
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 32) // S0: source
-        .storage(STORAGE_CAPACITY) // S1
-        .storage(STORAGE_CAPACITY) // S2
-        .storage(STORAGE_CAPACITY) // S3
-        .storage(STORAGE_CAPACITY) // S4
-        .storage(STORAGE_CAPACITY) // S5
+        .storage_with_items(cfg, ITEM_A, 32) // S0: source
+        .storage(STORAGE_CAPACITY, cfg) // S1
+        .storage(STORAGE_CAPACITY, cfg) // S2
+        .storage(STORAGE_CAPACITY, cfg) // S3
+        .storage(STORAGE_CAPACITY, cfg) // S4
+        .storage(STORAGE_CAPACITY, cfg) // S5
         // R0: S0 -> (R1, S1) - RR split
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),
@@ -239,12 +243,13 @@ fn test_manifold_merge() {
     // R1: merges S2, S3 -> forwards to R2
     // R2: merges R0, R1 -> outputs to S4
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 10) // S0
-        .storage_with_items(ITEM_A, 10) // S1
-        .storage_with_items(ITEM_B, 10) // S2
-        .storage_with_items(ITEM_B, 10) // S3
-        .storage(STORAGE_CAPACITY) // S4: output
+        .storage_with_items(cfg, ITEM_A, 10) // S0
+        .storage_with_items(cfg, ITEM_A, 10) // S1
+        .storage_with_items(cfg, ITEM_B, 10) // S2
+        .storage_with_items(cfg, ITEM_B, 10) // S3
+        .storage(STORAGE_CAPACITY, cfg) // S4: output
         // R0: S0, S1 -> R2
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),
@@ -516,11 +521,12 @@ fn test_merge_rr_all_items_flow() {
     // The router uses true round-robin input polling, so items interleave
     // as ABCABCABC on the output.
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 12) // S0
-        .storage_with_items(ITEM_B, 12) // S1
-        .storage_with_items(ITEM_C, 12) // S2
-        .storage(STORAGE_CAPACITY) // S3 (output)
+        .storage_with_items(cfg, ITEM_A, 12) // S0
+        .storage_with_items(cfg, ITEM_B, 12) // S1
+        .storage_with_items(cfg, ITEM_C, 12) // S2
+        .storage(STORAGE_CAPACITY, cfg) // S3 (output)
         // R0: merger (RR inputs → priority output)
         .merger((0..3).map(Endpoint::storage), 0, Endpoint::storage(3))
         .build();
@@ -556,13 +562,14 @@ fn test_merge_then_split_preserves_segregation() {
     // - Splitter distributes: A→S3, B→S4, C→S5, A→S3, B→S4, C→S5, ...
     // - Result: S3 gets all A, S4 gets all B, S5 gets all C
 
+    let cfg = slot_cfg_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 12) // S0
-        .storage_with_items(ITEM_B, 12) // S1
-        .storage_with_items(ITEM_C, 12) // S2
-        .storage(STORAGE_CAPACITY) // S3 (output)
-        .storage(STORAGE_CAPACITY) // S4 (output)
-        .storage(STORAGE_CAPACITY) // S5 (output)
+        .storage_with_items(cfg, ITEM_A, 12) // S0
+        .storage_with_items(cfg, ITEM_B, 12) // S1
+        .storage_with_items(cfg, ITEM_C, 12) // S2
+        .storage(STORAGE_CAPACITY, cfg) // S3 (output)
+        .storage(STORAGE_CAPACITY, cfg) // S4 (output)
+        .storage(STORAGE_CAPACITY, cfg) // S5 (output)
         // R0: merger (RR inputs from S0, S1, S2)
         .edge(EdgeSpec::to_router(
             Endpoint::storage(0),

@@ -5,6 +5,7 @@
 //! verifying end-to-end item flow through mutation-created routers.
 
 use super::super::common::{empty_segment, run_segment_checked};
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::logistics::Stack;
 use factory_core::logistics::router::RouterPortKind;
 use factory_core::utils::WakeableArrays;
@@ -13,7 +14,6 @@ use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, World};
-use factory_types::SlotLimitConfigId;
 use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER};
 
 const ITEM_A: ItemType = 1;
@@ -27,13 +27,14 @@ const BELT_SPEED: u32 = ITEM_SIZE;
 
 #[test]
 fn world_router_info_via_builder() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new_sequential();
 
     // Build a segment with a splitter: factory → router → 2 storages
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 30))
-        .storage(1000)
-        .storage(1000)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .splitter(
             Endpoint::factory(0),
             0,
@@ -68,11 +69,12 @@ fn world_router_info_returns_none_for_invalid_segment() {
 
 #[test]
 fn mutation_created_router_has_correct_info() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let router_id = {
         let mut mutation = segment.begin_mutation();
-        let storage = mutation.add_storage(StorageSpec::new(100, SlotLimitConfigId::UNREGISTERED));
+        let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
@@ -329,11 +331,12 @@ fn disconnect_belt_from_router_empty_buffer_no_loss() {
 
 #[test]
 fn items_flow_through_router_to_multiple_storages() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     // Source storage with items → router → 2 destination storages
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 40)
-        .storage(1000)
-        .storage(1000)
+        .storage_with_items(cfg, ITEM_A, 40)
+        .storage(1000, cfg)
+        .storage(1000, cfg)
         .splitter(
             Endpoint::storage(0),
             0,
@@ -642,9 +645,10 @@ fn existing_router_belt_both_ends() {
 /// N round-robin outputs to destination storages), runs until the router sleeps,
 /// and returns the segment, router ID, and storage IDs.
 fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(ITEM_A, 20) // storage 0: source
-        .storage(1000) // storage 1: destination
+        .storage_with_items(cfg, ITEM_A, 20) // storage 0: source
+        .storage(1000, cfg) // storage 1: destination
         .splitter(Endpoint::storage(0), 0, vec![Endpoint::Storage(1)])
         .build();
 
@@ -673,6 +677,7 @@ fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
 
 #[test]
 fn sleeping_router_wakes_when_belt_added_via_existing_router() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let (mut segment, router_id) = setup_sleeping_router_with_storages();
 
     // Add a new destination storage and connect it to the sleeping router
@@ -683,13 +688,12 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
         // New source storage with items
         let new_source = mutation.add_storage(StorageSpec::with_contents(
             1000,
-            SlotLimitConfigId::UNREGISTERED,
+            cfg,
             vec![Stack::new(ITEM_A, 30)],
         ));
 
         // New destination storage
-        let new_dest =
-            mutation.add_storage(StorageSpec::new(1000, SlotLimitConfigId::UNREGISTERED));
+        let new_dest = mutation.add_storage(StorageSpec::new(1000, cfg));
 
         // Belt from new source → router (new RR input)
         mutation.add_edge(PendingEdgeSpec {
@@ -737,14 +741,14 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
 
 #[test]
 fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let (mut segment, router_id) = setup_sleeping_router_with_storages();
 
     // Create a dangling belt and a new storage, then connect the belt to the router
     let (extra_belt_id, _new_storage_idx) = {
         let mut mutation = segment.begin_mutation();
 
-        let new_dest =
-            mutation.add_storage(StorageSpec::new(1000, SlotLimitConfigId::UNREGISTERED));
+        let new_dest = mutation.add_storage(StorageSpec::new(1000, cfg));
 
         // Create dangling belt ending at new storage
         let belt = mutation.add_edge(PendingEdgeSpec {
@@ -790,6 +794,7 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
 
 #[test]
 fn mutation_created_router_processes_items_without_manual_wake() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a complete routing setup via mutation: source storage → router → dest storage
@@ -798,10 +803,10 @@ fn mutation_created_router_processes_items_without_manual_wake() {
 
         let source = mutation.add_storage(StorageSpec::with_contents(
             1000,
-            SlotLimitConfigId::UNREGISTERED,
+            cfg,
             vec![Stack::new(ITEM_A, 20)],
         ));
-        let dest = mutation.add_storage(StorageSpec::new(1000, SlotLimitConfigId::UNREGISTERED));
+        let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
 
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
