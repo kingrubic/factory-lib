@@ -476,11 +476,16 @@ impl Storage {
     ///
     /// Returns the number of items that could not be stored (due to capacity limits).
     pub fn push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        let stack_limit = self.stack_limit_for(item_type);
+        self.push_with_limit(item_type, item_count, stack_limit)
+    }
+
+    /// Inner push using a pre-resolved stack limit, avoiding redundant lock acquisitions.
+    fn push_with_limit(&mut self, item_type: ItemType, item_count: u16, stack_limit: u16) -> u16 {
         if item_count == 0 || self.capacity == 0 {
             return item_count;
         }
 
-        let stack_limit = self.stack_limit_for(item_type);
         let mut remaining = item_count;
 
         // Try to merge with the most recent slot
@@ -820,6 +825,7 @@ impl Storage {
         );
 
         // 3. Per-slot invariants
+        let limit_config = self.slot_limit_config.read().unwrap();
         for (i, slot) in self.slots.iter().enumerate() {
             if let Some(stack) = slot {
                 // Non-zero item count
@@ -830,7 +836,7 @@ impl Storage {
                     stack.item_type
                 );
                 // Stack limit respected
-                let limit = self.stack_limit_for(stack.item_type);
+                let limit = limit_config.get(stack.item_type);
                 debug_assert!(
                     stack.item_count <= limit,
                     "slot[{}] item_count={} exceeds stack_limit={} for item_type={}",
@@ -895,7 +901,8 @@ impl Buffer for Storage {
 
 impl BeltSink for Storage {
     fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
-        if stack.item_count > self.stack_limit_for(stack.item_type) {
+        let stack_limit = self.stack_limit_for(stack.item_type);
+        if stack.item_count > stack_limit {
             return 0;
         }
 
@@ -918,18 +925,17 @@ impl BeltSink for Storage {
         if let Some(idx) = merge_idx
             && let Some(existing) = &self.slots[idx]
             && existing.item_type == stack.item_type
+            && existing.item_count < stack_limit
         {
-            let limit = self.stack_limit_for(stack.item_type);
-            if existing.item_count < limit {
-                capacity = capacity.saturating_add(1);
-            }
+            capacity = capacity.saturating_add(1);
         }
 
         capacity
     }
 
     fn accept_stack(&mut self, stack: &MultiStack) -> bool {
-        if stack.item_count > self.stack_limit_for(stack.item_type) {
+        let stack_limit = self.stack_limit_for(stack.item_type);
+        if stack.item_count > stack_limit {
             return false;
         }
 
@@ -937,7 +943,7 @@ impl BeltSink for Storage {
 
         let mut remaining = stack.multiplicity;
         while remaining > 0 {
-            let leftover = self.push(stack.item_type, stack.item_count);
+            let leftover = self.push_with_limit(stack.item_type, stack.item_count, stack_limit);
             if leftover != 0 {
                 return false;
             }
