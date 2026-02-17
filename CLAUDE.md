@@ -431,7 +431,7 @@ The logistics module models conveyor belt systems:
 - **`ConnectionBufferArrays`**: Unified SoA storage for all connection buffers between belts and other components. Contains `InputItemBuffer`/`OutputItemBuffer` (for factories/stations) and `InputStackBuffer`/`OutputStackBuffer` (single-stack for routers).
 - **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
 - **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Provides `router_info()` for querying connection topology (`RouterInfo`), and `append_port()`/`remove_port()` for runtime modification. `RouterPortKind` enum distinguishes priority vs round-robin; `PortDirection` distinguishes input vs output.
-- **`Storage`**: Item storage containers with configurable capacity and stack limits
+- **`Storage`**: Item storage containers with configurable capacity and per-item slot limits via `Arc<SlotLimitConfig>` (shared across storages of the same tier)
 
 ### Production System
 
@@ -664,6 +664,8 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Pull from factory buffer | factory-client | `client.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
 | Set buffer filters | factory-client | `client.set_buffer_filters(segment, ids, filters)` |
 | Set storage mode | factory-client | `client.set_storage_mode(StorageRef, mode)` |
+| Get slot limit config | factory-client | `client.storage_slot_limit_config(StorageRef)` |
+| Set slot limit config | factory-client | `client.set_storage_slot_limit_config(StorageRef, Arc<SlotLimitConfig>)` |
 | Add drone network | factory-client | `client.add_drone_network()` |
 | Connect segments | factory-client | `client.connect_segments(...)` |
 | Query router topology | factory-client | `client.router_info(RouterRef)` |
