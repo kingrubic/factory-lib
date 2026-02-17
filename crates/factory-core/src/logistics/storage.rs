@@ -798,7 +798,12 @@ impl Storage {
 // =========================================================================
 
 impl BeltSink for Storage {
-    fn max_acceptable_stacks(&self, stack: &MultiStack, registry: &SlotLimitConfigRegistry) -> u32 {
+    fn max_acceptable_stacks(
+        &self,
+        stack: &MultiStack,
+        registry: Option<&SlotLimitConfigRegistry>,
+    ) -> u32 {
+        let registry = registry.expect("SlotLimitConfigRegistry required for Storage BeltSink");
         let config = registry.get_or_unlimited(self.slot_limit_config_id);
         let stack_limit = config.get(stack.item_type);
         if stack.item_count > stack_limit {
@@ -832,7 +837,12 @@ impl BeltSink for Storage {
         capacity
     }
 
-    fn accept_stack(&mut self, stack: &MultiStack, registry: &SlotLimitConfigRegistry) -> bool {
+    fn accept_stack(
+        &mut self,
+        stack: &MultiStack,
+        registry: Option<&SlotLimitConfigRegistry>,
+    ) -> bool {
+        let registry = registry.expect("SlotLimitConfigRegistry required for Storage BeltSink");
         let config = registry.get_or_unlimited(self.slot_limit_config_id);
         let stack_limit = config.get(stack.item_type);
         if stack.item_count > stack_limit {

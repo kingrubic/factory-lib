@@ -4,7 +4,7 @@
 //! endpoint doesn't corrupt group_size metadata (which would cause underflows).
 
 use crate::logistics::buffer::BeltSource;
-use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{Belt, BeltEndpoints, MultiStack, OutputItemBuffer};
 use factory_types::ITEM_SIZE;
 
@@ -17,7 +17,7 @@ use factory_types::ITEM_SIZE;
 #[test]
 fn shrink_back_preserves_group_size_for_append() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+
     // Build a group of 3 contiguous BeltItems at the front: [A B C _ _ _]
     let mut belt = Belt::with_state(
         ITEM_SIZE * 6,
@@ -42,12 +42,7 @@ fn shrink_back_preserves_group_size_for_append() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(
-            Some(&mut input as &mut dyn BeltSource),
-            None,
-            &config,
-            &registry,
-        ),
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
     );
     belt.sanity_check();
 }
@@ -57,7 +52,7 @@ fn shrink_back_preserves_group_size_for_append() {
 #[test]
 fn shrink_back_through_group_preserves_group_size() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+
     // Group of 4 BeltItems: [A B C D _ _]
     let mut belt = Belt::with_state(
         ITEM_SIZE * 6,
@@ -84,12 +79,7 @@ fn shrink_back_through_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(
-            Some(&mut input as &mut dyn BeltSource),
-            None,
-            &config,
-            &registry,
-        ),
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
     );
     belt.sanity_check();
 }
@@ -99,7 +89,7 @@ fn shrink_back_through_group_preserves_group_size() {
 #[test]
 fn shrink_back_multistack_group_preserves_group_size() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+
     // Group of 3 BeltItems, each with multiplicity 2: [AA BB CC]
     // Total occupied space: 3 * 2 * ITEM_SIZE = 6 * ITEM_SIZE
     let mut belt = Belt::with_state(
@@ -126,12 +116,7 @@ fn shrink_back_multistack_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(
-            Some(&mut input as &mut dyn BeltSource),
-            None,
-            &config,
-            &registry,
-        ),
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
     );
     belt.sanity_check();
 }
@@ -141,7 +126,7 @@ fn shrink_back_multistack_group_preserves_group_size() {
 #[test]
 fn shrink_back_partial_multistack_in_group_then_append() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+
     // Group of 2 BeltItems: [A(m=1) B(m=3)] — 4 total stacks
     let mut belt = Belt::with_state(
         ITEM_SIZE * 6,
@@ -168,12 +153,7 @@ fn shrink_back_partial_multistack_in_group_then_append() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(
-            Some(&mut input as &mut dyn BeltSource),
-            None,
-            &config,
-            &registry,
-        ),
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
     );
     belt.sanity_check();
 }
@@ -186,7 +166,7 @@ fn shrink_back_partial_multistack_in_group_then_append() {
 #[test]
 fn shrink_front_through_group_preserves_group_size() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+
     // Group of 4 BeltItems at front: [A B C D _ _]
     let mut belt = Belt::with_state(
         ITEM_SIZE * 6,
@@ -213,12 +193,7 @@ fn shrink_front_through_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(
-            Some(&mut input as &mut dyn BeltSource),
-            None,
-            &config,
-            &registry,
-        ),
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
     );
     belt.sanity_check();
 }
@@ -227,7 +202,7 @@ fn shrink_front_through_group_preserves_group_size() {
 #[test]
 fn shrink_front_multistack_group_preserves_group_size() {
     let config = StackSizeConfig::default();
-    let registry = SlotLimitConfigRegistry::new();
+
     // Group of 3 BeltItems, each with multiplicity 2: [AA BB CC _ _]
     let mut belt = Belt::with_state(
         ITEM_SIZE * 8,
@@ -253,12 +228,7 @@ fn shrink_front_multistack_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(
-            Some(&mut input as &mut dyn BeltSource),
-            None,
-            &config,
-            &registry,
-        ),
+        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
     );
     belt.sanity_check();
 }

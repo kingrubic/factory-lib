@@ -153,7 +153,8 @@ pub struct BeltEndpoints<'a> {
     /// Global stack size configuration (for output stack sizes on belt sources).
     pub stack_size_config: &'a StackSizeConfig,
     /// Slot limit config registry (for storage sinks that resolve config by ID).
-    pub slot_limit_registry: &'a SlotLimitConfigRegistry,
+    /// `None` when the belt has no storage endpoints.
+    pub slot_limit_registry: Option<&'a SlotLimitConfigRegistry>,
 }
 
 impl<'a> BeltEndpoints<'a> {
@@ -161,7 +162,7 @@ impl<'a> BeltEndpoints<'a> {
         input: Option<&'a mut dyn BeltSource>,
         output: Option<&'a mut dyn BeltSink>,
         stack_size_config: &'a StackSizeConfig,
-        slot_limit_registry: &'a SlotLimitConfigRegistry,
+        slot_limit_registry: Option<&'a SlotLimitConfigRegistry>,
     ) -> Self {
         Self {
             input,
@@ -171,15 +172,12 @@ impl<'a> BeltEndpoints<'a> {
         }
     }
 
-    pub fn disconnected(
-        stack_size_config: &'a StackSizeConfig,
-        slot_limit_registry: &'a SlotLimitConfigRegistry,
-    ) -> Self {
+    pub fn disconnected(stack_size_config: &'a StackSizeConfig) -> Self {
         Self {
             input: None,
             output: None,
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: None,
         }
     }
 }

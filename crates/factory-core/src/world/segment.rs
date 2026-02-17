@@ -2762,7 +2762,7 @@ impl Segment {
                 {
                     // Convert Stack to MultiStack for the buffer
                     let multi_stack = crate::logistics::MultiStack::from(stack);
-                    if input_buffer.accept_stack(&multi_stack, slot_limit_registry) {
+                    if input_buffer.accept_stack(&multi_stack, Some(slot_limit_registry)) {
                         // Wake the factory for next tick since it received input
                         self.factory_arrays.wake(fid, self.current_tick + 1);
                     }
@@ -2839,7 +2839,7 @@ fn storage_pair_endpoints<'a>(
             input: None,
             output: None,
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         };
     }
 
@@ -2850,7 +2850,7 @@ fn storage_pair_endpoints<'a>(
             input: left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource),
             output: right.first_mut().map(|s| s as &mut dyn BeltSink),
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         }
     } else {
         let (left, right) = storages.split_at_mut(from_idx);
@@ -2858,7 +2858,7 @@ fn storage_pair_endpoints<'a>(
             input: right.first_mut().map(|s| s as &mut dyn BeltSource),
             output: left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink),
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         }
     }
 }
@@ -2918,7 +2918,7 @@ fn endpoints_for_buffer_refs<'a>(
                 input: source.map(|b| b as &mut dyn BeltSource),
                 output: sink.map(|b| b as &mut dyn BeltSink),
                 stack_size_config,
-                slot_limit_registry,
+                slot_limit_registry: Some(slot_limit_registry),
             }
         }
         // Both storage - need safe pair access
@@ -2938,7 +2938,7 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         },
         // Storage -> Buffer - disjoint borrows
         (Some(BufferRef::Storage(from_id)), Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
@@ -2947,14 +2947,14 @@ fn endpoints_for_buffer_refs<'a>(
                 .map(|s| s as &mut dyn BeltSource),
             output: buffers.sink_mut(to_id),
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         },
         // Dangling source (from is None)
         (None, Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
             input: None,
             output: buffers.sink_mut(to_id),
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         },
         (None, Some(BufferRef::Storage(to_id))) => BeltEndpoints {
             input: None,
@@ -2962,14 +2962,14 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(to_id.idx())
                 .map(|s| s as &mut dyn BeltSink),
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         },
         // Dangling sink (to is None)
         (Some(BufferRef::Buffer(from_id)), None) => BeltEndpoints {
             input: buffers.source_mut(from_id),
             output: None,
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         },
         (Some(BufferRef::Storage(from_id)), None) => BeltEndpoints {
             input: storages
@@ -2977,10 +2977,10 @@ fn endpoints_for_buffer_refs<'a>(
                 .map(|s| s as &mut dyn BeltSource),
             output: None,
             stack_size_config,
-            slot_limit_registry,
+            slot_limit_registry: Some(slot_limit_registry),
         },
         // Both dangling
-        (None, None) => BeltEndpoints::disconnected(stack_size_config, slot_limit_registry),
+        (None, None) => BeltEndpoints::disconnected(stack_size_config),
     }
 }
 
