@@ -16,7 +16,7 @@ use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::logistics::stack::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, StorageId};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Configuration for storage slot item limits.
 ///
@@ -99,6 +99,13 @@ impl Default for SlotLimitConfig {
     }
 }
 
+impl SlotLimitConfig {
+    /// Returns a new shared unlimited config.
+    pub fn default_shared() -> Arc<RwLock<SlotLimitConfig>> {
+        Arc::new(RwLock::new(Self::default()))
+    }
+}
+
 /// Observed storage state suitable for rendering.
 ///
 /// Contains the full slot array (including empty slots) and computed
@@ -129,7 +136,7 @@ pub enum StorageMode {
 ///
 /// Each slot can hold one `Stack` or be empty. Supports FIFO/LIFO extraction modes,
 /// per-item-type stack limits, and player interaction APIs (move, split).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Storage {
     capacity: u32,
     /// Fixed-size slot array. Length always equals capacity.
@@ -140,7 +147,7 @@ pub struct Storage {
     fill_cursor: u32,
     /// FIFO: scan-start for finding the next occupied slot on pull.
     drain_cursor: u32,
-    slot_limit_config: Arc<SlotLimitConfig>,
+    slot_limit_config: Arc<RwLock<SlotLimitConfig>>,
     mode: StorageMode,
     /// Local override for output stack size.
     /// `Some(n)` = use this fixed value; `None` = use global `StackSizeConfig`.
@@ -149,9 +156,24 @@ pub struct Storage {
     became_non_full: bool,
 }
 
+impl PartialEq for Storage {
+    fn eq(&self, other: &Self) -> bool {
+        self.capacity == other.capacity
+            && self.slots == other.slots
+            && self.occupied_count == other.occupied_count
+            && self.fill_cursor == other.fill_cursor
+            && self.drain_cursor == other.drain_cursor
+            && self.mode == other.mode
+            && self.output_stack_size_override == other.output_stack_size_override
+            && self.became_non_empty == other.became_non_empty
+            && self.became_non_full == other.became_non_full
+            && *self.slot_limit_config.read().unwrap() == *other.slot_limit_config.read().unwrap()
+    }
+}
+
 impl Storage {
     /// Creates a new empty storage with the given capacity and slot limit config.
-    pub fn new(capacity: u32, slot_limit_config: Arc<SlotLimitConfig>) -> Self {
+    pub fn new(capacity: u32, slot_limit_config: Arc<RwLock<SlotLimitConfig>>) -> Self {
         Self {
             capacity,
             slots: vec![None; capacity as usize],
@@ -171,7 +193,7 @@ impl Storage {
     /// Creates a storage with pre-populated slots placed at indices 0..n.
     pub fn with_contents(
         capacity: u32,
-        slot_limit_config: Arc<SlotLimitConfig>,
+        slot_limit_config: Arc<RwLock<SlotLimitConfig>>,
         initial_contents: Vec<Stack>,
     ) -> Self {
         let mut storage = Self::new(capacity, slot_limit_config);
@@ -214,17 +236,17 @@ impl Storage {
     }
 
     /// Returns the slot limit configuration for this storage.
-    pub fn slot_limit_config(&self) -> &Arc<SlotLimitConfig> {
+    pub fn slot_limit_config(&self) -> &Arc<RwLock<SlotLimitConfig>> {
         &self.slot_limit_config
     }
 
     /// Replaces the slot limit configuration (e.g., for tier upgrades).
-    pub fn set_slot_limit_config(&mut self, config: Arc<SlotLimitConfig>) {
+    pub fn set_slot_limit_config(&mut self, config: Arc<RwLock<SlotLimitConfig>>) {
         self.slot_limit_config = config;
     }
 
     pub fn stack_limit_for(&self, item_type: ItemType) -> u16 {
-        self.slot_limit_config.get(item_type)
+        self.slot_limit_config.read().unwrap().get(item_type)
     }
 
     // =========================================================================
@@ -962,8 +984,8 @@ mod tests {
         Stack::new(item_type, count)
     }
 
-    fn cfg(limit: u16) -> Arc<SlotLimitConfig> {
-        Arc::new(SlotLimitConfig::new(limit))
+    fn cfg(limit: u16) -> Arc<RwLock<SlotLimitConfig>> {
+        Arc::new(RwLock::new(SlotLimitConfig::new(limit)))
     }
 
     // =========================================================================
@@ -1040,7 +1062,7 @@ mod tests {
 
     #[test]
     fn shared_config_across_storages() {
-        let config = Arc::new(SlotLimitConfig::new(10));
+        let config = Arc::new(RwLock::new(SlotLimitConfig::new(10)));
         let mut storage_a = Storage::new(5, config.clone());
         let mut storage_b = Storage::new(5, config.clone());
 
@@ -1164,7 +1186,7 @@ mod tests {
     fn custom_stack_limits_affect_push() {
         let mut config = SlotLimitConfig::new(64);
         config.set_for_item(1, 10);
-        let mut storage = Storage::new(5, Arc::new(config));
+        let mut storage = Storage::new(5, Arc::new(RwLock::new(config)));
         storage.push(1, 25);
         assert_eq!(storage.used_slots(), 3);
         assert_eq!(storage.item_count(1), 25);
@@ -1418,7 +1440,7 @@ mod tests {
     fn set_slot_merge_respects_custom_stack_limit() {
         let mut config = SlotLimitConfig::new(64);
         config.set_for_item(1, 10);
-        let mut storage = Storage::with_contents(10, Arc::new(config), vec![s(1, 8)]);
+        let mut storage = Storage::with_contents(10, Arc::new(RwLock::new(config)), vec![s(1, 8)]);
         let overflow = storage.set_slot(0, s(1, 5));
         assert_eq!(overflow, Some(s(1, 3)));
         assert_eq!(storage.slots()[0], Some(s(1, 10)));

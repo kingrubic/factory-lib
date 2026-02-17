@@ -108,7 +108,7 @@ pub use factory_core::world::segment::EntitiesToSync;
 pub use factory_core::world::{AddSegmentError, InsertError};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::StorageMode;
@@ -237,14 +237,14 @@ impl ClientSubsystem {
         &self.world
     }
 
-    /// Returns a reference to the global stack size configuration.
-    pub fn stack_size_config(&self) -> &StackSizeConfig {
+    /// Returns the shared stack size configuration.
+    pub fn stack_size_config(&self) -> &Arc<RwLock<StackSizeConfig>> {
         self.world.stack_size_config()
     }
 
-    /// Returns a mutable reference to the global stack size configuration.
-    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
-        self.world.stack_size_config_mut()
+    /// Replaces the stack size configuration with a caller-managed instance.
+    pub fn set_stack_size_config(&mut self, config: Arc<RwLock<StackSizeConfig>>) {
+        self.world.set_stack_size_config(config);
     }
 
     /// Returns a reference to the client services.
@@ -558,7 +558,10 @@ impl ClientSubsystem {
     /// Returns the slot limit configuration for a storage.
     ///
     /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_slot_limit_config(&self, storage: StorageRef) -> Option<Arc<SlotLimitConfig>> {
+    pub fn storage_slot_limit_config(
+        &self,
+        storage: StorageRef,
+    ) -> Option<Arc<RwLock<SlotLimitConfig>>> {
         self.world.storage_slot_limit_config(storage)
     }
 
@@ -568,7 +571,7 @@ impl ClientSubsystem {
     pub fn set_storage_slot_limit_config(
         &mut self,
         storage: StorageRef,
-        config: Arc<SlotLimitConfig>,
+        config: Arc<RwLock<SlotLimitConfig>>,
     ) -> Option<()> {
         self.world.set_storage_slot_limit_config(storage, config)
     }

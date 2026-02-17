@@ -1,12 +1,12 @@
 //! Integration tests for offline client mode.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use factory_client::{ClientOutput, ClientSubsystem, RenderTick, SlotLimitConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 
-fn slot_cfg(limit: u16) -> Arc<SlotLimitConfig> {
-    Arc::new(SlotLimitConfig::new(limit))
+fn slot_cfg(limit: u16) -> Arc<RwLock<SlotLimitConfig>> {
+    Arc::new(RwLock::new(SlotLimitConfig::new(limit)))
 }
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};

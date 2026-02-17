@@ -11,8 +11,7 @@ mod common;
 
 use common::{BeltOrderChecker, empty_segment, run_checked, run_segment_checked, slot_cfg};
 
-use factory_core::logistics::Stack;
-use factory_core::logistics::StackSizeConfig;
+use factory_core::logistics::{SlotLimitConfig, Stack, StackSizeConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::mutation::{
     BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
@@ -68,7 +67,10 @@ fn test_storage_spec_with_contents() {
     }];
     let spec = StorageSpec::with_contents(100, slot_cfg(10), contents.clone());
     assert_eq!(spec.capacity, 100);
-    assert_eq!(spec.slot_limit_config, slot_cfg(10));
+    assert_eq!(
+        *spec.slot_limit_config.read().unwrap(),
+        SlotLimitConfig::new(10)
+    );
     assert_eq!(spec.initial_contents.len(), 1);
     assert_eq!(spec.initial_contents[0].item_type, 1);
     assert_eq!(spec.initial_contents[0].item_count, 50);

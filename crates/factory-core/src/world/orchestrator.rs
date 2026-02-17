@@ -106,7 +106,11 @@ pub struct World {
     /// Controls how many items are batched into a single stack when buffers
     /// and storages emit items onto belts. Individual entities can override
     /// this via a local `output_stack_size_override`.
-    stack_size_config: StackSizeConfig,
+    ///
+    /// Wrapped in `Arc<RwLock<...>>` for shared ownership — callers can hold
+    /// their own Arc clone and mutate through the RwLock. Updates are visible
+    /// to all holders.
+    stack_size_config: Arc<RwLock<StackSizeConfig>>,
 
     // ID generation for auto-assignment (server use)
     next_segment: usize,
@@ -140,7 +144,7 @@ impl World {
             power_node_graph: PowerNodeGraph::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
-            stack_size_config: StackSizeConfig::default(),
+            stack_size_config: Arc::new(RwLock::new(StackSizeConfig::default())),
             next_segment: 0,
             next_power_network_id: 0,
             next_drone_network_id: 0,
@@ -979,7 +983,10 @@ impl World {
     }
 
     /// Returns the slot limit configuration for a storage.
-    pub fn storage_slot_limit_config(&self, storage: StorageRef) -> Option<Arc<SlotLimitConfig>> {
+    pub fn storage_slot_limit_config(
+        &self,
+        storage: StorageRef,
+    ) -> Option<Arc<RwLock<SlotLimitConfig>>> {
         self.segment(storage.segment)?
             .lock()
             .ok()?
@@ -990,7 +997,7 @@ impl World {
     pub fn set_storage_slot_limit_config(
         &self,
         storage: StorageRef,
-        config: Arc<SlotLimitConfig>,
+        config: Arc<RwLock<SlotLimitConfig>>,
     ) -> Option<()> {
         self.segment(storage.segment)?
             .lock()
@@ -1223,14 +1230,14 @@ impl World {
         self.current_tick
     }
 
-    /// Returns a reference to the global stack size configuration.
-    pub fn stack_size_config(&self) -> &StackSizeConfig {
+    /// Returns the shared stack size configuration.
+    pub fn stack_size_config(&self) -> &Arc<RwLock<StackSizeConfig>> {
         &self.stack_size_config
     }
 
-    /// Returns a mutable reference to the global stack size configuration.
-    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
-        &mut self.stack_size_config
+    /// Replaces the stack size configuration with a caller-managed instance.
+    pub fn set_stack_size_config(&mut self, config: Arc<RwLock<StackSizeConfig>>) {
+        self.stack_size_config = config;
     }
 
     // Cross-segment connection methods are in cross_segment.rs
@@ -1254,7 +1261,7 @@ impl World {
     /// ```ignore
     /// let result = world.mutate_segment(segment, |mutation| {
     ///     let factory = mutation.add_factory(FactorySpec::simple(...));
-    ///     let storage = mutation.add_storage(StorageSpec::new(100, Arc::new(SlotLimitConfig::new(10))));
+    ///     let storage = mutation.add_storage(StorageSpec::new(100, Arc::new(RwLock::new(SlotLimitConfig::new(10)))));
     ///     mutation.add_edge(PendingEdgeSpec { ... });
     /// });
     /// ```
@@ -1583,6 +1590,7 @@ impl World {
                     }
                 }
 
+                let stack_size_guard = self.stack_size_config.read().unwrap();
                 for seg_id in &wave {
                     if let Some(segment_arc) = self.segments.get(seg_id) {
                         let mut segment = segment_arc.lock().unwrap();
@@ -1591,7 +1599,7 @@ impl World {
                             satisfactions,
                             power_delivered,
                             &network_refs,
-                            &self.stack_size_config,
+                            &stack_size_guard,
                         );
                         let _span =
                             trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
@@ -1638,7 +1646,7 @@ impl World {
             .map(|(&id, arc)| (id.0, arc.clone()))
             .collect();
 
-        let stack_size_config: Arc<StackSizeConfig> = Arc::new(self.stack_size_config.clone());
+        let stack_size_config = Arc::clone(&self.stack_size_config);
         let jobs: Vec<_> = wave
             .iter()
             .filter_map(|seg_id| self.segments.get(seg_id).map(|arc| (*seg_id, arc.clone())))
@@ -1662,13 +1670,14 @@ impl World {
                         }
                     }
 
+                    let stack_size_guard = stack_size_config.read().unwrap();
                     let mut segment = segment_arc.lock().unwrap();
                     let entities_to_sync = Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
-                        &stack_size_config,
+                        &stack_size_guard,
                     );
                     let _span =
                         trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
