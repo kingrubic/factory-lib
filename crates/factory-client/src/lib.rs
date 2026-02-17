@@ -238,9 +238,9 @@ impl ClientSubsystem {
         &self.world
     }
 
-    /// Returns a reference to the stack size configuration.
-    pub fn stack_size_config(&self) -> &StackSizeConfig {
-        self.world.stack_size_config()
+    /// Returns a copy of the stack size configuration.
+    pub fn stack_size_config(&self) -> StackSizeConfig {
+        self.world.stack_size_config().clone()
     }
 
     /// Replaces the stack size configuration.
@@ -252,24 +252,14 @@ impl ClientSubsystem {
         self.world.set_stack_size_config(config);
     }
 
-    /// Returns the slot limit config registry (read-only).
-    ///
-    /// Config mutations use [`add_slot_limit_config`](Self::add_slot_limit_config)
-    /// and [`set_slot_limit_config`](Self::set_slot_limit_config) instead of
-    /// handing out `&mut` references, which would hold a `&mut ClientSubsystem`
-    /// borrow and block `tick()` for the reference's lifetime.
-    pub fn slot_limit_registry(&self) -> &SlotLimitConfigRegistry {
-        self.world.slot_limit_registry()
-    }
-
     /// Registers a new slot limit config and returns its ID.
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
         self.world.add_slot_limit_config(config)
     }
 
-    /// Returns a reference to a slot limit config by ID.
-    pub fn slot_limit_config(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
-        self.world.slot_limit_config(id)
+    /// Returns a copy of the slot limit config for the given ID.
+    pub fn slot_limit_config(&self, id: SlotLimitConfigId) -> Option<SlotLimitConfig> {
+        self.world.slot_limit_config(id).cloned()
     }
 
     /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
