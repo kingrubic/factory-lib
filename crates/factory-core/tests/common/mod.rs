@@ -12,9 +12,25 @@ mod segments;
 pub use belt_checker::*;
 pub use segments::*;
 
-use factory_core::logistics::Storage;
+use std::sync::Arc;
+
+use factory_core::logistics::{SlotLimitConfig, Storage};
 use factory_core::world::{Segment, World};
 use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId};
+
+// =============================================================================
+// Slot Limit Helpers
+// =============================================================================
+
+/// Shorthand for `Arc::new(SlotLimitConfig::new(limit))`.
+pub fn slot_cfg(limit: u16) -> Arc<SlotLimitConfig> {
+    Arc::new(SlotLimitConfig::new(limit))
+}
+
+/// Shorthand for `Arc::new(SlotLimitConfig::unlimited())`.
+pub fn slot_cfg_unlimited() -> Arc<SlotLimitConfig> {
+    Arc::new(SlotLimitConfig::unlimited())
+}
 
 // =============================================================================
 // Test Item Constants

@@ -1,7 +1,13 @@
 //! Integration tests for offline client mode.
 
-use factory_client::{ClientOutput, ClientSubsystem, RenderTick};
+use std::sync::Arc;
+
+use factory_client::{ClientOutput, ClientSubsystem, RenderTick, SlotLimitConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+
+fn slot_cfg(limit: u16) -> Arc<SlotLimitConfig> {
+    Arc::new(SlotLimitConfig::new(limit))
+}
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
@@ -1527,7 +1533,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1647,7 +1653,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1751,7 +1757,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(1000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(1000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1839,7 +1845,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
@@ -1946,7 +1952,7 @@ fn belt_cache_after_belt_removal() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -2019,7 +2025,7 @@ fn factory_cache_after_factory_removal() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
@@ -2100,8 +2106,8 @@ fn belt_cache_after_reconnect_edge() {
                 0,
                 1,
             ));
-            let storage_a = mutation.add_storage(StorageSpec::new(10_000, 100));
-            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage_a = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
+            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage_a),
@@ -2341,7 +2347,7 @@ fn belt_cache_after_shrink_belt() {
                 0,
                 1,
             ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),

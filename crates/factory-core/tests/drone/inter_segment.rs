@@ -7,6 +7,7 @@
 //!
 //! Each segment has its own power network.
 
+use super::super::common::slot_cfg_unlimited;
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::power::POWER_SCALE;
@@ -145,7 +146,7 @@ fn build_producer_segment_with_supplier(
         .collect();
 
     // Create storage for produced items
-    let storage = Storage::new(1000, u16::MAX);
+    let storage = Storage::new(1000, slot_cfg_unlimited());
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
@@ -277,7 +278,7 @@ fn build_demander_segment(
         vec![],
         FactoryArrays::new(),
         RouterArrays::new(),
-        vec![Storage::new(1000, u16::MAX)],
+        vec![Storage::new(1000, slot_cfg_unlimited())],
         ConnectionBufferArrays::new(),
         vec![],
     );

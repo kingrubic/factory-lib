@@ -6,6 +6,7 @@
 //! - Contiguous batching preserves stable order
 //! - All components are mapped (no Unknown batch types)
 
+use super::super::common::slot_cfg_unlimited;
 use factory_core::execution::{BatchStep, BatchType};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
@@ -68,7 +69,7 @@ fn create_linear_chain() -> Segment {
         Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 1
     ];
 
-    let storages = vec![Storage::new(100, u16::MAX)];
+    let storages = vec![Storage::new(100, slot_cfg_unlimited())];
 
     let edges = vec![
         // Factory0 output -> Belt0 -> Factory1 input
@@ -167,7 +168,10 @@ fn create_parallel_chains() -> Segment {
         Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 1
     ];
 
-    let storages = vec![Storage::new(100, u16::MAX), Storage::new(100, u16::MAX)];
+    let storages = vec![
+        Storage::new(100, slot_cfg_unlimited()),
+        Storage::new(100, slot_cfg_unlimited()),
+    ];
 
     let edges = vec![
         GraphEdge::new(
@@ -265,7 +269,10 @@ fn create_independent_belts() -> Segment {
         Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 1
     ];
 
-    let storages = vec![Storage::new(100, u16::MAX), Storage::new(100, u16::MAX)];
+    let storages = vec![
+        Storage::new(100, slot_cfg_unlimited()),
+        Storage::new(100, slot_cfg_unlimited()),
+    ];
 
     let edges = vec![
         GraphEdge::new(

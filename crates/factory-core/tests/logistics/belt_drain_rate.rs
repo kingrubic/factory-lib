@@ -4,7 +4,7 @@
 //! draining into a downstream storage, exercised through the full segment
 //! execution path (mutation API → segment.run → batch schedule).
 
-use super::super::common::{empty_segment, run_checked};
+use super::super::common::{empty_segment, run_checked, slot_cfg};
 use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
@@ -34,7 +34,7 @@ fn setup_source_belt_storage(
                 1,
             ));
 
-            let storage = mutation.add_storage(StorageSpec::new(10_000, 100));
+            let storage = mutation.add_storage(StorageSpec::new(10_000, slot_cfg(100)));
 
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),

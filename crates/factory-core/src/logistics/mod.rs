@@ -26,4 +26,4 @@ pub use router::{
     RouterInfo, RouterPortKind,
 };
 pub use stack::{MultiStack, Stack, StackSizeConfig};
-pub use storage::{ObservedStorageState, Storage, StorageMode};
+pub use storage::{ObservedStorageState, SlotLimitConfig, Storage, StorageMode};

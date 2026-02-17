@@ -5,7 +5,7 @@
 //! heavy contention on connection buffers and exercises belt scheduling under
 //! extreme convergence ratios (50:1). Factories run without power requirements.
 
-use super::super::common::run_checked;
+use super::super::common::{run_checked, slot_cfg_unlimited};
 use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
@@ -164,7 +164,7 @@ fn build_dense_segment() -> Segment {
     belts.push(Belt::new(ITEM_SIZE * 4, ITEM_SIZE));
 
     // Create large storage
-    let storage = Storage::new(LARGE_STORAGE_CAPACITY, u16::MAX);
+    let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_cfg_unlimited());
 
     // Create edges: each producer -> processor
     let mut edges: Vec<GraphEdge> = Vec::new();
@@ -314,7 +314,7 @@ fn build_dense_segment_with_speeds() -> Segment {
     belts.push(Belt::new(ITEM_SIZE * 4, ITEM_SIZE));
 
     // Create large storage
-    let storage = Storage::new(LARGE_STORAGE_CAPACITY, u16::MAX);
+    let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_cfg_unlimited());
 
     // Create edges: each producer -> processor
     let mut edges: Vec<GraphEdge> = Vec::new();

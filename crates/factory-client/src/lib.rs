@@ -94,7 +94,7 @@ pub use factory_types;
 
 // Re-export commonly used types for convenience
 pub use factory_core::logistics::{
-    MultiStack, ObservedStorageState, RouterInfo, Stack, StackSizeConfig,
+    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, Stack, StackSizeConfig,
 };
 pub use factory_core::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
@@ -553,6 +553,24 @@ impl ClientSubsystem {
     /// Returns `None` if the segment or storage doesn't exist.
     pub fn set_storage_mode(&mut self, storage: StorageRef, mode: StorageMode) -> Option<()> {
         self.world.set_storage_mode(storage, mode)
+    }
+
+    /// Returns the slot limit configuration for a storage.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn storage_slot_limit_config(&self, storage: StorageRef) -> Option<Arc<SlotLimitConfig>> {
+        self.world.storage_slot_limit_config(storage)
+    }
+
+    /// Sets the slot limit configuration for a storage.
+    ///
+    /// Returns `None` if the segment or storage doesn't exist.
+    pub fn set_storage_slot_limit_config(
+        &mut self,
+        storage: StorageRef,
+        config: Arc<SlotLimitConfig>,
+    ) -> Option<()> {
+        self.world.set_storage_slot_limit_config(storage, config)
     }
 
     /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.

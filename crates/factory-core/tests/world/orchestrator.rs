@@ -9,7 +9,7 @@
 //! - Power network query methods
 //! - Drone logistics
 
-use super::super::common::{run_checked, run_checked_multi};
+use super::super::common::{run_checked, run_checked_multi, slot_cfg_unlimited};
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
@@ -374,7 +374,7 @@ fn cross_segment_item_transfer() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage to receive items
-    let storage = Storage::new(100, u16::MAX);
+    let storage = Storage::new(100, slot_cfg_unlimited());
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),
@@ -605,7 +605,7 @@ fn remove_segment_removes_cross_segment_edges() {
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Storage to receive items
-    let storage = Storage::new(100, u16::MAX);
+    let storage = Storage::new(100, slot_cfg_unlimited());
     let segment_1 = Segment::new(
         vec![],
         FactoryArrays::new(),

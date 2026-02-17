@@ -5,8 +5,9 @@
 //! than busy-waiting every tick.
 
 use super::super::common::{
-    BeltOrderChecker, ITEM_A, ITEM_B, run_checked, run_segment_checked, with_segment,
+    BeltOrderChecker, ITEM_A, ITEM_B, run_checked, run_segment_checked, slot_cfg, with_segment,
 };
+
 use factory_core::logistics::Stack;
 use factory_core::logistics::StackSizeConfig;
 use factory_core::production::Recipe;
@@ -51,15 +52,15 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
             // Source storage with many items
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1, // output_stack_size = 1
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 20)],
             ));
 
             // Middle storage with small capacity (bottleneck)
-            let middle = mutation.add_storage(StorageSpec::new(3, 1));
+            let middle = mutation.add_storage(StorageSpec::new(3, slot_cfg(1)));
 
             // Destination storage with large capacity
-            let dest = mutation.add_storage(StorageSpec::new(100, 1));
+            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
 
             // Belt 0: source → middle
             mutation.add_edge(PendingEdgeSpec {
@@ -193,15 +194,15 @@ fn storage_empty_to_non_empty_wakes_downstream() {
             // Source storage with items to push through
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 10)],
             ));
 
             // Middle storage starts empty
-            let middle = mutation.add_storage(StorageSpec::new(100, 1));
+            let middle = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
 
             // Destination storage (large)
-            let dest = mutation.add_storage(StorageSpec::new(100, 1));
+            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
 
             // Belt 0: source → middle
             mutation.add_edge(PendingEdgeSpec {
@@ -304,15 +305,15 @@ fn storage_full_to_non_full_wakes_upstream() {
             // Source with plenty of items
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
             // Bottleneck storage (small capacity)
-            let bottleneck = mutation.add_storage(StorageSpec::new(3, 1));
+            let bottleneck = mutation.add_storage(StorageSpec::new(3, slot_cfg(1)));
 
             // Destination with large capacity
-            let dest = mutation.add_storage(StorageSpec::new(100, 1));
+            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
 
             // Belt 0: source → bottleneck
             mutation.add_edge(PendingEdgeSpec {
@@ -665,7 +666,7 @@ fn factory_consumes_wakes_upstream_belt() {
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -739,11 +740,11 @@ fn router_consumes_wakes_upstream_belt() {
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 30)],
             ));
 
-            let dest = mutation.add_storage(StorageSpec::new(100, 1));
+            let dest = mutation.add_storage(StorageSpec::new(100, slot_cfg(1)));
 
             // Router: 1 priority input, 1 priority output
             let router = mutation.add_router(RouterSpec {
@@ -830,7 +831,7 @@ fn belt_sleeps_on_full_factory_buffer() {
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 

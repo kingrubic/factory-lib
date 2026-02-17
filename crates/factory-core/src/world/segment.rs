@@ -10,7 +10,8 @@ use crate::logistics::buffer::{
 };
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
-    ObservedStorageState, RouterArrays, RouterInfo, Stack, StackSizeConfig, Storage, StorageMode,
+    ObservedStorageState, RouterArrays, RouterInfo, SlotLimitConfig, Stack, StackSizeConfig,
+    Storage, StorageMode,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -28,6 +29,7 @@ use factory_types::{
 };
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tracing::trace_span;
 
 /// Entities that need cache synchronization after a tick.
@@ -489,6 +491,24 @@ impl Segment {
         Some(())
     }
 
+    /// Returns the slot limit configuration for a storage.
+    pub fn storage_slot_limit_config(&self, storage_id: StorageId) -> Option<Arc<SlotLimitConfig>> {
+        self.storages
+            .get(storage_id.idx())
+            .map(|s| s.slot_limit_config().clone())
+    }
+
+    /// Sets the slot limit configuration for a storage (e.g., for tier upgrades).
+    pub fn set_storage_slot_limit_config(
+        &mut self,
+        storage_id: StorageId,
+        config: Arc<SlotLimitConfig>,
+    ) -> Option<()> {
+        let storage = self.storages.get_mut(storage_id.idx())?;
+        storage.set_slot_limit_config(config);
+        Some(())
+    }
+
     /// Moves a stack from one slot to another within a storage.
     ///
     /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
@@ -644,7 +664,7 @@ impl Segment {
     /// ```ignore
     /// let mut mutation = segment.begin_mutation();
     /// let factory = mutation.add_factory(spec);
-    /// let storage = mutation.add_storage(StorageSpec::new(100, 10));
+    /// let storage = mutation.add_storage(StorageSpec::new(100, Arc::new(SlotLimitConfig::new(10))));
     /// mutation.add_edge(PendingEdgeSpec { ... });
     /// let result = mutation.commit()?;
     /// ```
@@ -2985,7 +3005,7 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(1000, 64)];
+        let mut storages = vec![Storage::new(1000, Arc::new(SlotLimitConfig::new(64)))];
         let config = StackSizeConfig::default();
         let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
@@ -3014,7 +3034,7 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(1000, 64)];
+        let mut storages = vec![Storage::new(1000, Arc::new(SlotLimitConfig::new(64)))];
         let config = StackSizeConfig::default();
         let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 
@@ -3043,7 +3063,10 @@ mod buffer_endpoint_tests {
             ),
         );
 
-        let mut storages = vec![Storage::new(1000, 64), Storage::new(1000, 64)];
+        let mut storages = vec![
+            Storage::new(1000, Arc::new(SlotLimitConfig::new(64))),
+            Storage::new(1000, Arc::new(SlotLimitConfig::new(64))),
+        ];
         let mut buffers = buffers;
         let config = StackSizeConfig::default();
         let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
@@ -3204,7 +3227,7 @@ mod buffer_endpoint_tests {
         );
 
         let mut buffers = buffers;
-        let mut storages = vec![Storage::new(1000, 64)];
+        let mut storages = vec![Storage::new(1000, Arc::new(SlotLimitConfig::new(64)))];
         let config = StackSizeConfig::default();
         let endpoints = endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config);
 

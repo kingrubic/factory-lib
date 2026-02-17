@@ -16,7 +16,88 @@ use crate::logistics::buffer::{BeltSink, BeltSource, Buffer};
 use crate::logistics::stack::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, StorageId};
-use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Configuration for storage slot item limits.
+///
+/// Controls the maximum number of items that can be stacked in a single
+/// storage slot. Shared across storages of the same tier via `Arc`.
+///
+/// Per-item overrides are stored in a `Vec` for cache-efficient linear scan.
+/// The override list is designed to stay small — ideally under ~64 bytes (~16 entries)
+/// so the scan fits within a single cache line. At ~30 entries (120 bytes) it spans
+/// 2 cache lines, which is still acceptable. Avoid growing significantly beyond that;
+/// if you need hundreds of overrides, consider a different data structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotLimitConfig {
+    default: u16,
+    per_item: Vec<(ItemType, u16)>,
+}
+
+impl SlotLimitConfig {
+    /// Creates a new config with the given default slot limit and no per-item overrides.
+    pub fn new(default: u16) -> Self {
+        debug_assert!(default > 0, "default slot limit must be non-zero");
+        Self {
+            default,
+            per_item: Vec::new(),
+        }
+    }
+
+    /// Creates an unlimited config (`u16::MAX` default, no per-item overrides).
+    pub fn unlimited() -> Self {
+        Self::new(u16::MAX)
+    }
+
+    /// Returns the slot limit for the given item type.
+    ///
+    /// Returns the per-item override if one is set, otherwise the default.
+    #[inline]
+    pub fn get(&self, item_type: ItemType) -> u16 {
+        for &(ty, limit) in &self.per_item {
+            if ty == item_type {
+                return limit;
+            }
+        }
+        self.default
+    }
+
+    /// Returns the default slot limit.
+    pub fn default_limit(&self) -> u16 {
+        self.default
+    }
+
+    /// Sets the default slot limit used for items without a per-item override.
+    pub fn set_default(&mut self, limit: u16) {
+        debug_assert!(limit > 0, "default slot limit must be non-zero");
+        self.default = limit;
+    }
+
+    /// Sets a per-item slot limit override. Upserts by linear scan.
+    pub fn set_for_item(&mut self, item_type: ItemType, limit: u16) {
+        debug_assert!(limit > 0, "per-item slot limit must be non-zero");
+        for entry in &mut self.per_item {
+            if entry.0 == item_type {
+                entry.1 = limit;
+                return;
+            }
+        }
+        self.per_item.push((item_type, limit));
+    }
+
+    /// Removes a per-item slot limit override, reverting to the default for that item.
+    pub fn remove_for_item(&mut self, item_type: ItemType) {
+        if let Some(idx) = self.per_item.iter().position(|&(ty, _)| ty == item_type) {
+            self.per_item.swap_remove(idx);
+        }
+    }
+}
+
+impl Default for SlotLimitConfig {
+    fn default() -> Self {
+        Self::unlimited()
+    }
+}
 
 /// Observed storage state suitable for rendering.
 ///
@@ -59,8 +140,7 @@ pub struct Storage {
     fill_cursor: u32,
     /// FIFO: scan-start for finding the next occupied slot on pull.
     drain_cursor: u32,
-    item_stack_limits: HashMap<ItemType, u16>,
-    default_stack_limit: u16,
+    slot_limit_config: Arc<SlotLimitConfig>,
     mode: StorageMode,
     /// Local override for output stack size.
     /// `Some(n)` = use this fixed value; `None` = use global `StackSizeConfig`.
@@ -70,16 +150,15 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Creates a new empty storage with the given capacity and default stack limit.
-    pub fn new(capacity: u32, default_stack_limit: u16) -> Self {
+    /// Creates a new empty storage with the given capacity and slot limit config.
+    pub fn new(capacity: u32, slot_limit_config: Arc<SlotLimitConfig>) -> Self {
         Self {
             capacity,
             slots: vec![None; capacity as usize],
             occupied_count: 0,
             fill_cursor: 0,
             drain_cursor: 0,
-            item_stack_limits: HashMap::new(),
-            default_stack_limit,
+            slot_limit_config,
             mode: StorageMode::Fifo,
             output_stack_size_override: None,
             // Initialize to true so newly-created storages with pre-loaded
@@ -92,10 +171,10 @@ impl Storage {
     /// Creates a storage with pre-populated slots placed at indices 0..n.
     pub fn with_contents(
         capacity: u32,
-        default_stack_limit: u16,
+        slot_limit_config: Arc<SlotLimitConfig>,
         initial_contents: Vec<Stack>,
     ) -> Self {
-        let mut storage = Self::new(capacity, default_stack_limit);
+        let mut storage = Self::new(capacity, slot_limit_config);
         for (i, stack) in initial_contents.into_iter().enumerate() {
             if (i as u32) < capacity {
                 storage.slots[i] = Some(stack);
@@ -134,23 +213,18 @@ impl Storage {
         self.mode
     }
 
-    pub fn default_stack_limit(&self) -> u16 {
-        self.default_stack_limit
+    /// Returns the slot limit configuration for this storage.
+    pub fn slot_limit_config(&self) -> &Arc<SlotLimitConfig> {
+        &self.slot_limit_config
     }
 
-    pub fn item_stack_limits(&self) -> &HashMap<ItemType, u16> {
-        &self.item_stack_limits
-    }
-
-    pub fn set_item_stack_limit(&mut self, item_type: ItemType, limit: u16) {
-        self.item_stack_limits.insert(item_type, limit);
+    /// Replaces the slot limit configuration (e.g., for tier upgrades).
+    pub fn set_slot_limit_config(&mut self, config: Arc<SlotLimitConfig>) {
+        self.slot_limit_config = config;
     }
 
     pub fn stack_limit_for(&self, item_type: ItemType) -> u16 {
-        self.item_stack_limits
-            .get(&item_type)
-            .copied()
-            .unwrap_or(self.default_stack_limit)
+        self.slot_limit_config.get(item_type)
     }
 
     // =========================================================================
@@ -888,13 +962,108 @@ mod tests {
         Stack::new(item_type, count)
     }
 
+    fn cfg(limit: u16) -> Arc<SlotLimitConfig> {
+        Arc::new(SlotLimitConfig::new(limit))
+    }
+
+    // =========================================================================
+    // SlotLimitConfig Tests
+    // =========================================================================
+
+    #[test]
+    fn config_new_returns_default_limit() {
+        let config = SlotLimitConfig::new(64);
+        assert_eq!(config.default_limit(), 64);
+        assert_eq!(config.get(1), 64);
+        assert_eq!(config.get(999), 64);
+    }
+
+    #[test]
+    fn config_unlimited_returns_max() {
+        let config = SlotLimitConfig::unlimited();
+        assert_eq!(config.default_limit(), u16::MAX);
+        assert_eq!(config.get(1), u16::MAX);
+    }
+
+    #[test]
+    fn config_set_for_item_overrides_default() {
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(5, 10);
+        assert_eq!(config.get(5), 10);
+        assert_eq!(config.get(1), 64); // other items unchanged
+    }
+
+    #[test]
+    fn config_set_for_item_upserts() {
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(5, 10);
+        config.set_for_item(5, 20);
+        assert_eq!(config.get(5), 20);
+    }
+
+    #[test]
+    fn config_remove_for_item_reverts_to_default() {
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(5, 10);
+        config.remove_for_item(5);
+        assert_eq!(config.get(5), 64);
+    }
+
+    #[test]
+    fn config_remove_nonexistent_item_is_noop() {
+        let mut config = SlotLimitConfig::new(64);
+        config.remove_for_item(5); // no-op
+        assert_eq!(config.get(5), 64);
+    }
+
+    #[test]
+    fn config_multiple_overrides() {
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(10, 100);
+        config.set_for_item(3, 30);
+        config.set_for_item(7, 70);
+        assert_eq!(config.get(3), 30);
+        assert_eq!(config.get(7), 70);
+        assert_eq!(config.get(10), 100);
+        assert_eq!(config.get(5), 64); // no override
+    }
+
+    #[test]
+    fn config_set_default_changes_fallback() {
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(1, 10);
+        config.set_default(128);
+        assert_eq!(config.default_limit(), 128);
+        assert_eq!(config.get(1), 10); // override unchanged
+        assert_eq!(config.get(2), 128); // new default
+    }
+
+    #[test]
+    fn shared_config_across_storages() {
+        let config = Arc::new(SlotLimitConfig::new(10));
+        let mut storage_a = Storage::new(5, config.clone());
+        let mut storage_b = Storage::new(5, config.clone());
+
+        // Both respect the shared limit
+        storage_a.push(1, 25);
+        storage_b.push(1, 25);
+        assert_eq!(storage_a.used_slots(), 3); // 10 + 10 + 5
+        assert_eq!(storage_b.used_slots(), 3);
+
+        // Same Arc identity
+        assert!(Arc::ptr_eq(
+            storage_a.slot_limit_config(),
+            storage_b.slot_limit_config()
+        ));
+    }
+
     // =========================================================================
     // Constructor Tests
     // =========================================================================
 
     #[test]
     fn new_storage_is_empty() {
-        let storage = Storage::new(10, 64);
+        let storage = Storage::new(10, cfg(64));
         assert!(storage.is_empty());
         assert_eq!(storage.capacity(), 10);
         assert_eq!(storage.used_slots(), 0);
@@ -906,7 +1075,7 @@ mod tests {
 
     #[test]
     fn with_contents_initializes_slots() {
-        let storage = Storage::with_contents(10, 64, vec![s(1, 10), s(2, 20)]);
+        let storage = Storage::with_contents(10, cfg(64), vec![s(1, 10), s(2, 20)]);
         assert!(!storage.is_empty());
         assert_eq!(storage.used_slots(), 2);
         assert_eq!(storage.item_count(1), 10);
@@ -925,7 +1094,7 @@ mod tests {
 
     #[test]
     fn push_adds_items_to_storage() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         let leftover = storage.push(1, 32);
         assert_eq!(leftover, 0);
         assert_eq!(storage.used_slots(), 1);
@@ -935,7 +1104,7 @@ mod tests {
 
     #[test]
     fn push_merges_with_previous_slot() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         storage.push(1, 32);
         storage.push(1, 16);
         assert_eq!(storage.used_slots(), 1);
@@ -945,7 +1114,7 @@ mod tests {
 
     #[test]
     fn push_creates_new_slot_when_previous_full() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         storage.push(1, 64);
         storage.push(1, 10);
         assert_eq!(storage.used_slots(), 2);
@@ -954,7 +1123,7 @@ mod tests {
 
     #[test]
     fn push_creates_new_slot_for_different_type() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         storage.push(1, 32);
         storage.push(2, 20);
         assert_eq!(storage.used_slots(), 2);
@@ -964,7 +1133,7 @@ mod tests {
 
     #[test]
     fn push_respects_capacity() {
-        let mut storage = Storage::new(2, 64);
+        let mut storage = Storage::new(2, cfg(64));
         storage.push(1, 64);
         storage.push(2, 64);
         let leftover = storage.push(3, 10);
@@ -974,7 +1143,7 @@ mod tests {
 
     #[test]
     fn push_splits_across_multiple_slots() {
-        let mut storage = Storage::new(5, 10);
+        let mut storage = Storage::new(5, cfg(10));
         let leftover = storage.push(1, 25);
         assert_eq!(leftover, 0);
         assert_eq!(storage.used_slots(), 3);
@@ -983,7 +1152,7 @@ mod tests {
 
     #[test]
     fn push_advances_fill_cursor() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         assert_eq!(storage.fill_cursor(), 0);
         storage.push(1, 10);
         assert_eq!(storage.fill_cursor(), 1);
@@ -993,8 +1162,9 @@ mod tests {
 
     #[test]
     fn custom_stack_limits_affect_push() {
-        let mut storage = Storage::new(5, 64);
-        storage.set_item_stack_limit(1, 10);
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(1, 10);
+        let mut storage = Storage::new(5, Arc::new(config));
         storage.push(1, 25);
         assert_eq!(storage.used_slots(), 3);
         assert_eq!(storage.item_count(1), 25);
@@ -1006,7 +1176,7 @@ mod tests {
 
     #[test]
     fn pull_fifo_extracts_from_drain_cursor() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20), s(2, 30)]);
 
         let stacks = storage.pull(1, 10);
         assert_eq!(stacks.len(), 1);
@@ -1018,7 +1188,7 @@ mod tests {
 
     #[test]
     fn pull_fifo_advances_drain_cursor() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 10), s(2, 30)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 10), s(2, 30)]);
 
         storage.pull(1, 10); // Takes all of slot 0
         assert_eq!(storage.drain_cursor(), 1);
@@ -1027,7 +1197,7 @@ mod tests {
 
     #[test]
     fn pull_fifo_emits_partial_stack_at_slot_boundary() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 15), s(2, 30)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 15), s(2, 30)]);
 
         let stacks = storage.pull(3, 10);
         assert_eq!(stacks.len(), 3);
@@ -1043,7 +1213,7 @@ mod tests {
 
     #[test]
     fn pull_respects_max_stacks() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 100)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 100)]);
         let stacks = storage.pull(2, 10);
         assert_eq!(stacks.len(), 2);
         assert_eq!(storage.item_count(1), 80);
@@ -1051,7 +1221,7 @@ mod tests {
 
     #[test]
     fn pull_across_different_item_types() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 8), s(2, 20)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 8), s(2, 20)]);
         let stacks = storage.pull(3, 10);
         assert_eq!(stacks.len(), 3);
         assert_eq!(stacks[0].item_type, 1);
@@ -1065,14 +1235,14 @@ mod tests {
 
     #[test]
     fn pull_from_empty_storage() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         let stacks = storage.pull(5, 10);
         assert!(stacks.is_empty());
     }
 
     #[test]
     fn pull_clears_empty_slots() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 10)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 10)]);
         let stacks = storage.pull(1, 10);
         assert_eq!(stacks.len(), 1);
         assert!(storage.is_empty());
@@ -1081,7 +1251,7 @@ mod tests {
 
     #[test]
     fn pull_with_small_stack_size() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 50)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 50)]);
         let stacks = storage.pull(4, 5);
         assert_eq!(stacks.len(), 4);
         for stack in &stacks {
@@ -1093,7 +1263,7 @@ mod tests {
 
     #[test]
     fn pull_resets_cursors_when_empty() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 10)]);
         storage.pull(1, 10);
         assert_eq!(storage.drain_cursor(), 0);
         assert_eq!(storage.fill_cursor(), 0);
@@ -1105,7 +1275,7 @@ mod tests {
 
     #[test]
     fn pull_lifo_extracts_from_highest() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20), s(2, 30)]);
         storage.set_mode(StorageMode::Lifo);
 
         let stacks = storage.pull(1, 10);
@@ -1118,7 +1288,7 @@ mod tests {
 
     #[test]
     fn pull_lifo_skips_gaps() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20), s(3, 30)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 10), s(2, 20), s(3, 30)]);
         storage.set_mode(StorageMode::Lifo);
         // Create a gap by taking slot 1
         storage.take_slot(1);
@@ -1135,7 +1305,7 @@ mod tests {
 
     #[test]
     fn fifo_cursors_wrap_around() {
-        let mut storage = Storage::new(3, 64);
+        let mut storage = Storage::new(3, cfg(64));
         // Fill all slots
         storage.push(1, 10); // slot 0
         storage.push(2, 10); // slot 1
@@ -1153,7 +1323,7 @@ mod tests {
 
     #[test]
     fn fifo_drain_wraps_and_finds_items() {
-        let mut storage = Storage::new(4, 64);
+        let mut storage = Storage::new(4, cfg(64));
         // Place items at slots 2 and 3
         storage.slots[2] = Some(s(1, 10));
         storage.slots[3] = Some(s(2, 20));
@@ -1168,7 +1338,7 @@ mod tests {
 
     #[test]
     fn fifo_reset_on_empty() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         storage.push(1, 10);
         storage.push(2, 10);
         // fill_cursor is now 2, drain_cursor is 0
@@ -1179,7 +1349,7 @@ mod tests {
 
     #[test]
     fn fifo_drain_skips_gaps() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20), s(3, 30)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 10), s(2, 20), s(3, 30)]);
         // Create gap at slot 1
         storage.take_slot(1);
         // [Some(1,10), None, Some(3,30), None, None], drain_cursor=0
@@ -1196,7 +1366,7 @@ mod tests {
 
     #[test]
     fn lifo_push_places_after_top() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         storage.set_mode(StorageMode::Lifo);
         storage.push(1, 10); // Should go to slot 0
         assert_eq!(storage.slots()[0], Some(s(1, 10)));
@@ -1207,7 +1377,7 @@ mod tests {
 
     #[test]
     fn lifo_push_merges_with_top() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         storage.set_mode(StorageMode::Lifo);
         storage.push(1, 10);
         storage.push(1, 20);
@@ -1221,7 +1391,7 @@ mod tests {
 
     #[test]
     fn set_slot_swap_different_type() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20), s(2, 30)]);
         let displaced = storage.set_slot(0, s(3, 10));
         assert_eq!(displaced, Some(s(1, 20)));
         assert_eq!(storage.slots()[0], Some(s(3, 10)));
@@ -1230,7 +1400,7 @@ mod tests {
 
     #[test]
     fn set_slot_merge_same_type_fully() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20)]);
         let overflow = storage.set_slot(0, s(1, 30));
         assert_eq!(overflow, None);
         assert_eq!(storage.slots()[0], Some(s(1, 50)));
@@ -1238,7 +1408,7 @@ mod tests {
 
     #[test]
     fn set_slot_merge_same_type_with_overflow() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 40)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 40)]);
         let overflow = storage.set_slot(0, s(1, 30));
         assert_eq!(overflow, Some(s(1, 6)));
         assert_eq!(storage.slots()[0], Some(s(1, 64)));
@@ -1246,8 +1416,9 @@ mod tests {
 
     #[test]
     fn set_slot_merge_respects_custom_stack_limit() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 8)]);
-        storage.set_item_stack_limit(1, 10);
+        let mut config = SlotLimitConfig::new(64);
+        config.set_for_item(1, 10);
+        let mut storage = Storage::with_contents(10, Arc::new(config), vec![s(1, 8)]);
         let overflow = storage.set_slot(0, s(1, 5));
         assert_eq!(overflow, Some(s(1, 3)));
         assert_eq!(storage.slots()[0], Some(s(1, 10)));
@@ -1255,7 +1426,7 @@ mod tests {
 
     #[test]
     fn set_slot_places_at_exact_empty_index() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20)]);
         let result = storage.set_slot(5, s(2, 15));
         assert_eq!(result, None);
         assert_eq!(storage.used_slots(), 2);
@@ -1265,7 +1436,7 @@ mod tests {
 
     #[test]
     fn set_slot_out_of_bounds_rejects() {
-        let mut storage = Storage::new(2, 64);
+        let mut storage = Storage::new(2, cfg(64));
         let result = storage.set_slot(5, s(3, 5));
         assert_eq!(result, Some(s(3, 5)));
         assert_eq!(storage.used_slots(), 0);
@@ -1277,7 +1448,7 @@ mod tests {
 
     #[test]
     fn take_slot_removes_without_shifting() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20), s(2, 30)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20), s(2, 30)]);
         let taken = storage.take_slot(0);
         assert_eq!(taken, Some(s(1, 20)));
         assert_eq!(storage.used_slots(), 1);
@@ -1287,7 +1458,7 @@ mod tests {
 
     #[test]
     fn take_slot_empty_index_returns_none() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20)]);
         let taken = storage.take_slot(5);
         assert_eq!(taken, None);
         assert_eq!(storage.used_slots(), 1);
@@ -1295,7 +1466,7 @@ mod tests {
 
     #[test]
     fn take_slot_last_item_empties_storage() {
-        let mut storage = Storage::with_contents(10, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(10, cfg(64), vec![s(1, 20)]);
         let taken = storage.take_slot(0);
         assert_eq!(taken, Some(s(1, 20)));
         assert!(storage.is_empty());
@@ -1307,7 +1478,7 @@ mod tests {
 
     #[test]
     fn push_stacks_all_fit() {
-        let mut storage = Storage::new(10, 64);
+        let mut storage = Storage::new(10, cfg(64));
         let overflow = storage.push_stacks(&[s(1, 20), s(2, 30)]);
         assert!(overflow.is_empty());
         assert_eq!(storage.item_count(1), 20);
@@ -1316,7 +1487,7 @@ mod tests {
 
     #[test]
     fn push_stacks_partial_overflow() {
-        let mut storage = Storage::new(2, 64);
+        let mut storage = Storage::new(2, cfg(64));
         let overflow = storage.push_stacks(&[s(1, 20), s(2, 30), s(3, 10)]);
         assert_eq!(overflow.len(), 1);
         assert_eq!(overflow[0], s(3, 10));
@@ -1325,7 +1496,7 @@ mod tests {
 
     #[test]
     fn push_stacks_respects_stack_limits() {
-        let mut storage = Storage::new(10, 10);
+        let mut storage = Storage::new(10, cfg(10));
         let overflow = storage.push_stacks(&[s(1, 25)]);
         assert!(overflow.is_empty());
         assert_eq!(storage.used_slots(), 3);
@@ -1338,7 +1509,7 @@ mod tests {
 
     #[test]
     fn move_stack_to_empty_slot() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20)]);
         let result = storage.move_stack(0, 3);
         assert_eq!(result, None);
         assert_eq!(storage.slots()[0], None);
@@ -1348,7 +1519,7 @@ mod tests {
 
     #[test]
     fn move_stack_merge_same_type() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(1, 30)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20), s(1, 30)]);
         let result = storage.move_stack(0, 1);
         assert_eq!(result, None); // Full merge
         assert_eq!(storage.slots()[0], None);
@@ -1358,7 +1529,7 @@ mod tests {
 
     #[test]
     fn move_stack_merge_with_overflow() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 40), s(1, 40)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 40), s(1, 40)]);
         let result = storage.move_stack(0, 1);
         assert_eq!(result, Some(s(1, 16))); // 40+40=80, limit 64, overflow 16
         assert_eq!(storage.slots()[0], Some(s(1, 16)));
@@ -1368,7 +1539,7 @@ mod tests {
 
     #[test]
     fn move_stack_swap_different_type() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(2, 30)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20), s(2, 30)]);
         let result = storage.move_stack(0, 1);
         assert_eq!(result, Some(s(2, 30)));
         assert_eq!(storage.slots()[0], Some(s(2, 30)));
@@ -1377,14 +1548,14 @@ mod tests {
 
     #[test]
     fn move_stack_from_empty_is_noop() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         let result = storage.move_stack(0, 1);
         assert_eq!(result, None);
     }
 
     #[test]
     fn move_stack_same_index_is_noop() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20)]);
         let result = storage.move_stack(0, 0);
         assert_eq!(result, None);
         assert_eq!(storage.slots()[0], Some(s(1, 20)));
@@ -1396,7 +1567,7 @@ mod tests {
 
     #[test]
     fn split_stack_to_empty_slot() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20)]);
         let result = storage.split_stack(0, 8, 2);
         assert_eq!(result, None);
         assert_eq!(storage.slots()[0], Some(s(1, 12)));
@@ -1406,7 +1577,7 @@ mod tests {
 
     #[test]
     fn split_stack_merge_same_type() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(1, 10)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20), s(1, 10)]);
         let result = storage.split_stack(0, 5, 1);
         assert_eq!(result, None);
         assert_eq!(storage.slots()[0], Some(s(1, 15)));
@@ -1415,7 +1586,7 @@ mod tests {
 
     #[test]
     fn split_stack_merge_overflow() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(1, 60)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20), s(1, 60)]);
         let result = storage.split_stack(0, 10, 1);
         // Target has 60, limit 64, space=4. Can only place 4, overflow 6.
         assert_eq!(result, Some(s(1, 6)));
@@ -1425,7 +1596,7 @@ mod tests {
 
     #[test]
     fn split_stack_different_type_rejected() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20), s(2, 30)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20), s(2, 30)]);
         let result = storage.split_stack(0, 5, 1);
         assert_eq!(result, None); // Rejected silently
         // Nothing changed
@@ -1435,7 +1606,7 @@ mod tests {
 
     #[test]
     fn split_stack_invalid_count_rejected() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 20)]);
         // Can't split 0
         assert_eq!(storage.split_stack(0, 0, 2), None);
         // Can't split entire stack
@@ -1447,7 +1618,7 @@ mod tests {
 
     #[test]
     fn split_stack_from_empty_is_noop() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         let result = storage.split_stack(0, 5, 1);
         assert_eq!(result, None);
     }
@@ -1458,7 +1629,7 @@ mod tests {
 
     #[test]
     fn next_drain_fifo_follows_cursor() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 10), s(2, 20)]);
         assert_eq!(storage.next_drain_index(), Some(0));
         storage.pull(1, 10); // Drain slot 0
         assert_eq!(storage.next_drain_index(), Some(1));
@@ -1466,14 +1637,14 @@ mod tests {
 
     #[test]
     fn next_drain_lifo_finds_highest() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 10), s(2, 20)]);
         storage.set_mode(StorageMode::Lifo);
         assert_eq!(storage.next_drain_index(), Some(1));
     }
 
     #[test]
     fn next_fill_fifo_follows_cursor() {
-        let mut storage = Storage::new(5, 64);
+        let mut storage = Storage::new(5, cfg(64));
         assert_eq!(storage.next_fill_index(), Some(0));
         storage.push(1, 10);
         assert_eq!(storage.next_fill_index(), Some(1));
@@ -1481,20 +1652,20 @@ mod tests {
 
     #[test]
     fn next_fill_lifo_after_top() {
-        let mut storage = Storage::with_contents(5, 64, vec![s(1, 10), s(2, 20)]);
+        let mut storage = Storage::with_contents(5, cfg(64), vec![s(1, 10), s(2, 20)]);
         storage.set_mode(StorageMode::Lifo);
         assert_eq!(storage.next_fill_index(), Some(2));
     }
 
     #[test]
     fn next_drain_empty_is_none() {
-        let storage = Storage::new(5, 64);
+        let storage = Storage::new(5, cfg(64));
         assert_eq!(storage.next_drain_index(), None);
     }
 
     #[test]
     fn next_fill_full_is_none() {
-        let storage = Storage::with_contents(2, 64, vec![s(1, 10), s(2, 20)]);
+        let storage = Storage::with_contents(2, cfg(64), vec![s(1, 10), s(2, 20)]);
         assert_eq!(storage.next_fill_index(), None);
     }
 
@@ -1504,7 +1675,7 @@ mod tests {
 
     #[test]
     fn observe_returns_full_slot_array() {
-        let storage = Storage::with_contents(5, 64, vec![s(1, 20), s(2, 30)]);
+        let storage = Storage::with_contents(5, cfg(64), vec![s(1, 20), s(2, 30)]);
         let state = storage.observe(StorageId::new(0, 0));
         assert_eq!(state.capacity, 5);
         assert_eq!(state.slots.len(), 5);
@@ -1519,7 +1690,7 @@ mod tests {
 
     #[test]
     fn observe_empty_storage() {
-        let storage = Storage::new(5, 64);
+        let storage = Storage::new(5, cfg(64));
         let state = storage.observe(StorageId::new(0, 0));
         assert_eq!(state.capacity, 5);
         assert_eq!(state.occupied_count, 0);

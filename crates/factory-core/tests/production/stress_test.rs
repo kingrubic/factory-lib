@@ -28,7 +28,7 @@
 //! - Power network management across segments
 //! - Complex item flow graphs
 
-use super::super::common::{run_checked, run_checked_multi};
+use super::super::common::{run_checked, run_checked_multi, slot_cfg_unlimited};
 use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, ConnectionBufferId, RouterArrays, Storage,
@@ -167,7 +167,7 @@ fn build_linear_pipeline_segment(
 
     // One storage per pipeline to capture items
     let storages: Vec<Storage> = (0..NUM_PRODUCERS)
-        .map(|_| Storage::new(10000, u16::MAX))
+        .map(|_| Storage::new(10000, slot_cfg_unlimited()))
         .collect();
 
     // Create edges - linear connections within each pipeline
@@ -345,7 +345,7 @@ fn build_merging_segment(segment_id: SegmentId, power_node_id: PowerNodeId) -> S
         .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
         .collect();
 
-    let storage = Storage::new(10000, u16::MAX);
+    let storage = Storage::new(10000, slot_cfg_unlimited());
 
     // Create edges
     let mut edges = Vec::new();

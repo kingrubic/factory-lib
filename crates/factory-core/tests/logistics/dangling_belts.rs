@@ -3,7 +3,7 @@
 //! These tests verify that a belt with a dangling front end (no output)
 //! correctly fills up from its input source until completely full, then stalls.
 
-use super::super::common::{BeltOrderChecker, ITEM_A, run_checked, with_segment};
+use super::super::common::{BeltOrderChecker, ITEM_A, run_checked, slot_cfg, with_segment};
 use factory_core::logistics::Stack;
 use factory_core::utils::WakeableArrays;
 use factory_core::world::World;
@@ -51,7 +51,7 @@ fn dangling_belt_fills_from_storage() {
             // a single item — making belt item positions easy to reason about.
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1, // output_stack_size = 1
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -256,7 +256,7 @@ fn dangling_belt_stalls_when_full() {
         .mutate_segment(segment_id, |mutation| {
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -344,10 +344,10 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
-            // Storage with 10 items (stack_size=1 for predictable flow)
+            // Storage with 10 items (slot_limit=1 for predictable flow)
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1, // output_stack_size = 1
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, num_items as u16)],
             ));
 
@@ -512,7 +512,7 @@ fn full_dangling_belt_wake_is_tick_never() {
             // Storage with plenty of items
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -578,7 +578,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
             // Storage with plenty of items
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 
@@ -668,7 +668,7 @@ fn slow_belt_pull_rate_matches_speed() {
             // Storage with plenty of items
             let storage = mutation.add_storage(StorageSpec::with_contents(
                 100,
-                1,
+                slot_cfg(1),
                 vec![Stack::new(ITEM_A, 50)],
             ));
 

@@ -6,7 +6,9 @@
 use crate::drone::DroneNetwork;
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::logistics::buffer::ConnectionBufferId;
-use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack, StackSizeConfig};
+use crate::logistics::{
+    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, Stack, StackSizeConfig,
+};
 use crate::power::{
     NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError, PowerNodeGraph,
@@ -976,6 +978,26 @@ impl World {
             .set_storage_mode(storage.local, mode)
     }
 
+    /// Returns the slot limit configuration for a storage.
+    pub fn storage_slot_limit_config(&self, storage: StorageRef) -> Option<Arc<SlotLimitConfig>> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .storage_slot_limit_config(storage.local)
+    }
+
+    /// Sets the slot limit configuration for a storage (e.g., for tier upgrades).
+    pub fn set_storage_slot_limit_config(
+        &self,
+        storage: StorageRef,
+        config: Arc<SlotLimitConfig>,
+    ) -> Option<()> {
+        self.segment(storage.segment)?
+            .lock()
+            .ok()?
+            .set_storage_slot_limit_config(storage.local, config)
+    }
+
     /// Places a stack at a specific slot in a storage.
     ///
     /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
@@ -1232,7 +1254,7 @@ impl World {
     /// ```ignore
     /// let result = world.mutate_segment(segment, |mutation| {
     ///     let factory = mutation.add_factory(FactorySpec::simple(...));
-    ///     let storage = mutation.add_storage(StorageSpec::new(100, 10));
+    ///     let storage = mutation.add_storage(StorageSpec::new(100, Arc::new(SlotLimitConfig::new(10))));
     ///     mutation.add_edge(PendingEdgeSpec { ... });
     /// });
     /// ```

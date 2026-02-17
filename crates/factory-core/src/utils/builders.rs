@@ -5,7 +5,7 @@
 //! segment internals.
 
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
+use crate::logistics::{Belt, RouterArrays, SlotLimitConfig, Storage, StorageMode};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
 use crate::production::factory::{FactoryConfig, Recipe};
@@ -18,6 +18,7 @@ use factory_types::{
     BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
     PowerRole, SegmentId, StorageId, Ticks,
 };
+use std::sync::Arc;
 
 // =============================================================================
 // FactoryBuilder - Compact Factory Description
@@ -603,21 +604,27 @@ impl SegmentBuilder {
         }
     }
 
-    /// Adds a storage with the given capacity.
+    /// Adds a storage with the given capacity (unlimited slot limits).
     pub fn storage(mut self, capacity: u32) -> Self {
-        self.storages.push(Storage::new(capacity, u16::MAX));
+        self.storages.push(Storage::new(
+            capacity,
+            Arc::new(SlotLimitConfig::unlimited()),
+        ));
         self
     }
 
-    /// Adds a storage with custom stack limit.
+    /// Adds a storage with custom slot limit config.
     pub fn storage_with_limit(mut self, capacity: u32, stack_limit: u16) -> Self {
-        self.storages.push(Storage::new(capacity, stack_limit));
+        self.storages.push(Storage::new(
+            capacity,
+            Arc::new(SlotLimitConfig::new(stack_limit)),
+        ));
         self
     }
 
     /// Adds a storage with the given capacity and extraction mode.
     pub fn storage_with_mode(mut self, capacity: u32, mode: StorageMode) -> Self {
-        let mut storage = Storage::new(capacity, u16::MAX);
+        let mut storage = Storage::new(capacity, Arc::new(SlotLimitConfig::unlimited()));
         storage.set_mode(mode);
         self.storages.push(storage);
         self
@@ -628,7 +635,7 @@ impl SegmentBuilder {
         use crate::logistics::Stack;
         self.storages.push(Storage::with_contents(
             1000, // default capacity
-            u16::MAX,
+            Arc::new(SlotLimitConfig::unlimited()),
             vec![Stack::new(item_type, quantity)],
         ));
         self
@@ -901,7 +908,7 @@ impl SegmentBuilder {
                 let contents: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
                 let mut spec = StorageSpec::with_contents(
                     storage.capacity(),
-                    storage.default_stack_limit() as u32,
+                    storage.slot_limit_config().clone(),
                     contents,
                 );
                 spec.output_stack_size = storage.output_stack_size_override().map(|s| s as u32);
@@ -1510,7 +1517,7 @@ pub fn source_to_storage_segment(
     source_factory(&mut factory_arrays, output_type, 1, cycle_ticks);
 
     let belt = standard_belt();
-    let storage = Storage::new(storage_capacity, u16::MAX);
+    let storage = Storage::new(storage_capacity, Arc::new(SlotLimitConfig::unlimited()));
     let graph_edge = edge_factory_to_storage(BeltId::new(0, 0), 0, 0);
 
     Segment::new(
@@ -1534,7 +1541,7 @@ pub fn storage_to_sink_segment(
     sink_factory(&mut factory_arrays, input_type, 1, cycle_ticks);
 
     let belt = standard_belt();
-    let storage = Storage::new(storage_capacity, u16::MAX);
+    let storage = Storage::new(storage_capacity, Arc::new(SlotLimitConfig::unlimited()));
     let graph_edge = edge_storage_to_factory(BeltId::new(0, 0), 0, 0, 0);
 
     Segment::new(
@@ -1561,7 +1568,7 @@ pub fn chain_segment(raw_type: ItemType, product_type: ItemType, cycle_ticks: Ti
     );
 
     let belts = vec![standard_belt(), standard_belt()];
-    let storage = Storage::new(100, u16::MAX);
+    let storage = Storage::new(100, Arc::new(SlotLimitConfig::unlimited()));
 
     let graph_edges = vec![
         edge_factory_to_factory(BeltId::new(0, 0), 0, 0, 1, 0),
