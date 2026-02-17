@@ -225,9 +225,14 @@ impl SlotLimitConfigRegistry {
         self.configs.get(id.0)
     }
 
-    /// Returns a mutable reference to the config, or `None` if the ID is invalid.
-    pub fn get_mut(&mut self, id: SlotLimitConfigId) -> Option<&mut SlotLimitConfig> {
-        self.configs.get_mut(id.0)
+    /// Replaces the config at `id` with `config`. Returns `true` if the ID was valid.
+    pub fn set(&mut self, id: SlotLimitConfigId, config: SlotLimitConfig) -> bool {
+        if let Some(slot) = self.configs.get_mut(id.0) {
+            *slot = config;
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the config for the given ID, or a static unlimited config as fallback.
@@ -347,10 +352,10 @@ mod tests {
     }
 
     #[test]
-    fn registry_get_mut_updates_in_place() {
+    fn registry_set_replaces_config() {
         let mut registry = SlotLimitConfigRegistry::new();
         let id = registry.add(SlotLimitConfig::new(64));
-        registry.get_mut(id).unwrap().set_default(128);
+        assert!(registry.set(id, SlotLimitConfig::new(128)));
         assert_eq!(registry.get(id).unwrap().default_limit(), 128);
     }
 

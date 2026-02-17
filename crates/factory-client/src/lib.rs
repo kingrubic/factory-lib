@@ -243,19 +243,23 @@ impl ClientSubsystem {
         self.world.stack_size_config()
     }
 
-    /// Returns a mutable reference to the stack size configuration.
-    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
-        self.world.stack_size_config_mut()
+    /// Replaces the stack size configuration.
+    ///
+    /// Avoids handing out `&mut StackSizeConfig` which would hold a
+    /// `&mut ClientSubsystem` borrow and block `tick()` for the reference's
+    /// lifetime.
+    pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
+        self.world.set_stack_size_config(config);
     }
 
-    /// Returns the slot limit config registry.
+    /// Returns the slot limit config registry (read-only).
+    ///
+    /// Config mutations use [`add_slot_limit_config`](Self::add_slot_limit_config)
+    /// and [`set_slot_limit_config`](Self::set_slot_limit_config) instead of
+    /// handing out `&mut` references, which would hold a `&mut ClientSubsystem`
+    /// borrow and block `tick()` for the reference's lifetime.
     pub fn slot_limit_registry(&self) -> &SlotLimitConfigRegistry {
         self.world.slot_limit_registry()
-    }
-
-    /// Returns a mutable reference to the slot limit config registry.
-    pub fn slot_limit_registry_mut(&mut self) -> &mut SlotLimitConfigRegistry {
-        self.world.slot_limit_registry_mut()
     }
 
     /// Registers a new slot limit config and returns its ID.
@@ -268,9 +272,13 @@ impl ClientSubsystem {
         self.world.slot_limit_config(id)
     }
 
-    /// Returns a mutable reference to a slot limit config by ID.
-    pub fn slot_limit_config_mut(&mut self, id: SlotLimitConfigId) -> Option<&mut SlotLimitConfig> {
-        self.world.slot_limit_config_mut(id)
+    /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
+    pub fn set_slot_limit_config(
+        &mut self,
+        id: SlotLimitConfigId,
+        config: SlotLimitConfig,
+    ) -> bool {
+        self.world.set_slot_limit_config(id, config)
     }
 
     /// Returns a reference to the client services.

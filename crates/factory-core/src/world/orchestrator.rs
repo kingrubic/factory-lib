@@ -1240,23 +1240,26 @@ impl World {
         &self.stack_size_config
     }
 
-    /// Returns a mutable reference to the stack size configuration.
-    pub fn stack_size_config_mut(&mut self) -> &mut StackSizeConfig {
-        &mut self.stack_size_config
+    /// Replaces the stack size configuration.
+    ///
+    /// Avoids handing out `&mut StackSizeConfig` which would hold a `&mut World`
+    /// borrow and block `run()` for the reference's lifetime.
+    pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
+        self.stack_size_config = config;
     }
 
     // -------------------------------------------------------------------------
     // Slot Limit Config Registry
     // -------------------------------------------------------------------------
 
-    /// Returns the slot limit config registry.
+    /// Returns the slot limit config registry (read-only).
+    ///
+    /// Config mutations use [`add_slot_limit_config`](Self::add_slot_limit_config)
+    /// and [`set_slot_limit_config`](Self::set_slot_limit_config) instead of
+    /// handing out `&mut` references, which would hold a `&mut World` borrow
+    /// and block `run()` for the reference's lifetime.
     pub fn slot_limit_registry(&self) -> &SlotLimitConfigRegistry {
         &self.slot_limit_registry
-    }
-
-    /// Returns a mutable reference to the slot limit config registry.
-    pub fn slot_limit_registry_mut(&mut self) -> &mut SlotLimitConfigRegistry {
-        &mut self.slot_limit_registry
     }
 
     /// Registers a new slot limit config and returns its ID.
@@ -1269,9 +1272,13 @@ impl World {
         self.slot_limit_registry.get(id)
     }
 
-    /// Returns a mutable reference to a slot limit config by ID.
-    pub fn slot_limit_config_mut(&mut self, id: SlotLimitConfigId) -> Option<&mut SlotLimitConfig> {
-        self.slot_limit_registry.get_mut(id)
+    /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
+    pub fn set_slot_limit_config(
+        &mut self,
+        id: SlotLimitConfigId,
+        config: SlotLimitConfig,
+    ) -> bool {
+        self.slot_limit_registry.set(id, config)
     }
 
     // Cross-segment connection methods are in cross_segment.rs
