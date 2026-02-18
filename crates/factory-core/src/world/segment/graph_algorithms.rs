@@ -8,68 +8,77 @@ use std::collections::HashSet;
 /// Tarjan's algorithm for finding strongly connected components.
 ///
 /// Returns SCCs in reverse topological order (sinks first).
+///
+/// Uses an iterative implementation with an explicit call stack to avoid
+/// O(V) recursion depth that could overflow on large segments.
 pub(crate) fn tarjan_scc(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let n = graph.len();
-    let mut state = TarjanState {
-        graph,
-        index_counter: 0,
-        stack: Vec::new(),
-        on_stack: vec![false; n],
-        index: vec![usize::MAX; n],
-        lowlink: vec![usize::MAX; n],
-        sccs: Vec::new(),
-    };
+    let mut index_counter: usize = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut on_stack = vec![false; n];
+    let mut index = vec![usize::MAX; n];
+    let mut lowlink = vec![usize::MAX; n];
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
 
-    for v in 0..n {
-        if state.index[v] == usize::MAX {
-            state.strongconnect(v);
+    // Explicit call stack: (vertex, neighbor_index).
+    // When neighbor_index == 0, the vertex is being visited for the first time.
+    // When neighbor_index > 0, we're resuming after a recursive call returned.
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
         }
-    }
 
-    state.sccs
-}
+        // Start iterative DFS from root
+        call_stack.push((root, 0));
 
-struct TarjanState<'a> {
-    graph: &'a [Vec<usize>],
-    index_counter: usize,
-    stack: Vec<usize>,
-    on_stack: Vec<bool>,
-    index: Vec<usize>,
-    lowlink: Vec<usize>,
-    sccs: Vec<Vec<usize>>,
-}
-
-impl TarjanState<'_> {
-    fn strongconnect(&mut self, v: usize) {
-        self.index[v] = self.index_counter;
-        self.lowlink[v] = self.index_counter;
-        self.index_counter += 1;
-        self.stack.push(v);
-        self.on_stack[v] = true;
-
-        for i in 0..self.graph[v].len() {
-            let w = self.graph[v][i];
-            if self.index[w] == usize::MAX {
-                self.strongconnect(w);
-                self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
-            } else if self.on_stack[w] {
-                self.lowlink[v] = self.lowlink[v].min(self.index[w]);
+        while let Some(&mut (v, ref mut ni)) = call_stack.last_mut() {
+            if *ni == 0 {
+                // First visit: initialize vertex
+                index[v] = index_counter;
+                lowlink[v] = index_counter;
+                index_counter += 1;
+                stack.push(v);
+                on_stack[v] = true;
             }
-        }
 
-        if self.lowlink[v] == self.index[v] {
-            let mut scc = Vec::new();
-            loop {
-                let w = self.stack.pop().unwrap();
-                self.on_stack[w] = false;
-                scc.push(w);
-                if w == v {
-                    break;
+            if *ni < graph[v].len() {
+                let w = graph[v][*ni];
+                *ni += 1;
+
+                if index[w] == usize::MAX {
+                    // Tree edge: "recurse" into w
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    // Back edge: update lowlink
+                    lowlink[v] = lowlink[v].min(index[w]);
+                }
+            } else {
+                // All neighbors processed: check if v is an SCC root
+                if lowlink[v] == index[v] {
+                    let mut scc = Vec::new();
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(scc);
+                }
+
+                // Pop this frame and propagate lowlink to parent
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
                 }
             }
-            self.sccs.push(scc);
         }
     }
+
+    sccs
 }
 
 /// Result of SCC analysis on the condensation DAG.

@@ -226,9 +226,9 @@ impl World {
         Ok(self.dependency_graph.add_edge(edge))
     }
 
-    /// Disconnects a cross-segment edge.
+    /// Disconnects a cross-segment edge (tombstones the slot).
     ///
-    /// Note: This invalidates edge IDs for edges added after the removed edge.
+    /// Other `CrossSegmentEdgeId` values remain valid after removal.
     pub fn disconnect_segments(&mut self, edge_id: CrossSegmentEdgeId) {
         self.dependency_graph.remove_edge(edge_id);
     }
@@ -236,7 +236,7 @@ impl World {
     /// Transfers items from cross-segment edge buffers to destination segments.
     pub(super) fn transfer_cross_segment_items(&mut self, wave_segments: &[SegmentId]) {
         // Find edges where the destination is in the current wave
-        let edge_count = self.dependency_graph.edges().count();
+        let edge_count = self.dependency_graph.edge_slot_count();
 
         for edge_idx in 0..edge_count {
             let edge_id = CrossSegmentEdgeId(edge_idx);
@@ -274,7 +274,7 @@ impl World {
     /// Collects outputs from source segments and buffers them in cross-segment edges.
     pub(super) fn collect_cross_segment_outputs(&mut self, wave_segments: &[SegmentId]) {
         // Find edges where the source is in the current wave
-        let edge_count = self.dependency_graph.edges().count();
+        let edge_count = self.dependency_graph.edge_slot_count();
 
         for edge_idx in 0..edge_count {
             let edge_id = CrossSegmentEdgeId(edge_idx);

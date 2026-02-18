@@ -1354,14 +1354,17 @@ impl World {
         let mut lost_items = Vec::new();
         let mut edges_to_remove = Vec::new();
 
-        for (idx, edge) in self.dependency_graph.edges().enumerate() {
-            if edge.from_segment == segment || edge.to_segment == segment {
-                edges_to_remove.push(CrossSegmentEdgeId(idx));
+        for idx in 0..self.dependency_graph.edge_slot_count() {
+            let edge_id = CrossSegmentEdgeId(idx);
+            if let Some(edge) = self.dependency_graph.edge(edge_id)
+                && (edge.from_segment == segment || edge.to_segment == segment)
+            {
+                edges_to_remove.push(edge_id);
             }
         }
 
-        // Remove edges and collect transit items (in reverse order to preserve indices)
-        for edge_id in edges_to_remove.into_iter().rev() {
+        // Remove edges and collect transit items (tombstoning preserves other IDs)
+        for edge_id in edges_to_remove {
             if let Some(edge) = self.dependency_graph.edge_mut(edge_id) {
                 lost_items.extend(edge.drain_items());
             }

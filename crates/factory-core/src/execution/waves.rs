@@ -171,10 +171,14 @@ impl CrossSegmentEdge {
 ///
 /// Uses Kahn's algorithm to compute topological waves: segments with no
 /// incoming edges are Wave 0, segments depending only on Wave 0 are Wave 1, etc.
+///
+/// Edges are stored as `Option<CrossSegmentEdge>` with tombstoning on removal.
+/// This preserves `CrossSegmentEdgeId` stability — removing an edge doesn't
+/// shift subsequent IDs. New edges reuse tombstoned slots when available.
 #[derive(Debug, Default)]
 pub struct SegmentDependencyGraph {
-    /// All cross-segment edges.
-    edges: Vec<CrossSegmentEdge>,
+    /// All cross-segment edges (`None` = tombstoned slot).
+    edges: Vec<Option<CrossSegmentEdge>>,
     /// waves[i] = segments that can run in parallel at wave i.
     waves: Vec<Vec<SegmentId>>,
     /// segment -> wave index (supports sparse/non-contiguous IDs).
@@ -192,36 +196,53 @@ impl SegmentDependencyGraph {
     }
 
     /// Adds a cross-segment edge and marks the graph as dirty.
+    ///
+    /// Reuses a tombstoned slot if one is available, otherwise appends.
     pub fn add_edge(&mut self, edge: CrossSegmentEdge) -> CrossSegmentEdgeId {
+        // Reuse first tombstoned slot
+        if let Some(idx) = self.edges.iter().position(|e| e.is_none()) {
+            self.edges[idx] = Some(edge);
+            self.dirty = true;
+            return CrossSegmentEdgeId(idx);
+        }
         let id = CrossSegmentEdgeId(self.edges.len());
-        self.edges.push(edge);
+        self.edges.push(Some(edge));
         self.dirty = true;
         id
     }
 
-    /// Removes a cross-segment edge by ID and marks the graph as dirty.
+    /// Removes a cross-segment edge by ID (tombstones the slot).
     ///
-    /// Note: This invalidates CrossSegmentEdgeIds for edges after the removed one.
+    /// The `CrossSegmentEdgeId` becomes invalid after removal but other IDs
+    /// remain stable.
     pub fn remove_edge(&mut self, id: CrossSegmentEdgeId) {
-        if id.0 < self.edges.len() {
-            self.edges.remove(id.0);
+        if let Some(slot) = self.edges.get_mut(id.0) {
+            *slot = None;
             self.dirty = true;
         }
     }
 
     /// Returns a reference to an edge by ID.
     pub fn edge(&self, id: CrossSegmentEdgeId) -> Option<&CrossSegmentEdge> {
-        self.edges.get(id.0)
+        self.edges.get(id.0).and_then(|e| e.as_ref())
     }
 
     /// Returns a mutable reference to an edge by ID.
     pub fn edge_mut(&mut self, id: CrossSegmentEdgeId) -> Option<&mut CrossSegmentEdge> {
-        self.edges.get_mut(id.0)
+        self.edges.get_mut(id.0).and_then(|e| e.as_mut())
     }
 
-    /// Returns an iterator over all edges.
+    /// Returns an iterator over all live (non-tombstoned) edges.
     pub fn edges(&self) -> impl Iterator<Item = &CrossSegmentEdge> {
-        self.edges.iter()
+        self.edges.iter().filter_map(|e| e.as_ref())
+    }
+
+    /// Returns the total number of edge slots (including tombstoned).
+    ///
+    /// Use this for index-based iteration over edge IDs, combined with `edge()`
+    /// which returns `None` for tombstoned slots.
+    pub fn edge_slot_count(&self) -> usize {
+        self.edges.len()
     }
 
     /// Returns all waves (each wave is a list of segments that can run in parallel).
@@ -271,7 +292,7 @@ impl SegmentDependencyGraph {
         let mut in_degree: HashMap<SegmentId, usize> =
             segment_ids.iter().map(|&id| (id, 0)).collect();
 
-        for edge in &self.edges {
+        for edge in self.edges.iter().flatten() {
             if in_degree.contains_key(&edge.to_segment) {
                 *in_degree.get_mut(&edge.to_segment).unwrap() += 1;
             }
@@ -281,7 +302,7 @@ impl SegmentDependencyGraph {
         let mut adj: HashMap<SegmentId, Vec<SegmentId>> =
             segment_ids.iter().map(|&id| (id, Vec::new())).collect();
 
-        for edge in &self.edges {
+        for edge in self.edges.iter().flatten() {
             if let Some(neighbors) = adj.get_mut(&edge.from_segment)
                 && in_degree.contains_key(&edge.to_segment)
             {
@@ -334,9 +355,9 @@ impl SegmentDependencyGraph {
             wave_idx += 1;
         }
 
-        // If we didn't process all segments, there's a cycle
-        // For now, just add remaining segments to the last wave
-        // (cycles in segment dependencies shouldn't happen in practice)
+        // If we didn't process all segments, there's a cycle in the segment
+        // dependency graph. This should never happen with valid cross-segment edges
+        // (they form a DAG). Fall back to appending remaining segments to a new wave.
         if processed < segment_ids.len() {
             let mut remaining: Vec<SegmentId> = segment_ids
                 .iter()
@@ -345,6 +366,13 @@ impl SegmentDependencyGraph {
                 .collect();
             remaining.sort_by_key(|id| id.index);
             if !remaining.is_empty() {
+                tracing::warn!(
+                    unprocessed = remaining.len(),
+                    "Cycle in segment dependency graph — appending {} segments to wave {}. \
+                     Cross-segment edges should normally form a DAG.",
+                    remaining.len(),
+                    wave_idx,
+                );
                 for &seg_id in &remaining {
                     self.wave_assignments.insert(seg_id, wave_idx);
                 }

@@ -79,6 +79,12 @@ impl Segment {
         match node_id {
             NodeId::Factory(factory_id) => {
                 let _factory_span = tracing::trace_span!("run_factory_scalar").entered();
+                // Note: The scalar factory path uses monolithic run_lazy() while the batch
+                // path uses a streaming pipeline (fast-forward → partition → emit → consume).
+                // This divergence is intentional — the batch path benefits from batched I/O
+                // operations and SoA-friendly iteration patterns that don't apply to single
+                // factory execution.
+
                 // Check power satisfaction
                 let satisfaction = self.factory_satisfaction(factory_id);
                 if satisfaction == 0 {
@@ -123,40 +129,7 @@ impl Segment {
             }
             NodeId::Storage(storage_id) => {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
-                // Event-driven storage wake: only wake neighbors on state transitions.
-                let storage = &mut self.storages[storage_id.idx()];
-                let wake_downstream = storage.became_non_empty();
-                let wake_upstream = storage.became_non_full();
-                storage.clear_transition_flags();
-
-                if wake_downstream || wake_upstream {
-                    let sid_idx = storage_id.idx();
-                    let next_tick = current_tick + 1;
-
-                    if wake_downstream
-                        && let Some(downstream_belts) =
-                            self.storage_to_downstream_belts.get(sid_idx)
-                    {
-                        for &belt_id in downstream_belts {
-                            if let Some(belt) = self.belts.get(belt_id.idx())
-                                && belt.is_full()
-                            {
-                                continue;
-                            }
-                            self.belt_sleep_arrays.wake(belt_id, next_tick);
-                            self.batch_metrics.belts_event_wakes += 1;
-                        }
-                    }
-
-                    if wake_upstream
-                        && let Some(upstream_belts) = self.storage_to_upstream_belts.get(sid_idx)
-                    {
-                        for &belt_id in upstream_belts {
-                            self.belt_sleep_arrays.wake(belt_id, next_tick);
-                            self.batch_metrics.belts_event_wakes += 1;
-                        }
-                    }
-                }
+                self.wake_storage_neighbors(storage_id, current_tick);
             }
             NodeId::StationSlot(_, _) => {
                 let _station_slot_span = tracing::trace_span!("run_station_slot_scalar").entered();

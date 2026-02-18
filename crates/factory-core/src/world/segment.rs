@@ -157,6 +157,13 @@ pub struct Segment {
     /// Reusable scratch bitset for fast-forward completed factory tracking.
     /// Avoids per-batch allocation in `execute_factory_batch`.
     pub(super) ff_completed_scratch: FixedBitSet,
+    /// Reusable scratch vectors for factory batch partition phase.
+    /// Avoids per-batch allocation in `execute_factory_batch`.
+    pub(super) factory_completing_scratch: Vec<FactoryId>,
+    pub(super) factory_idle_scratch: Vec<FactoryId>,
+    pub(super) factory_mid_cycle_scratch: Vec<FactoryId>,
+    pub(super) factory_no_power_scratch: Vec<FactoryId>,
+    pub(super) factory_mid_cycle_sat_scratch: Vec<(FactoryId, u64)>,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -252,7 +259,7 @@ impl PartialEq for Segment {
         // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
         // - station_slot_* maps (cached topology)
         // - router_belt_sources, router_belt_destinations (cached topology)
-        // - ff_completed_scratch (reusable scratch buffer, not state)
+        // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - compiled_state (compilation is deterministic given same input state)
     }
 }
@@ -320,6 +327,11 @@ impl Segment {
             belt_classification: BeltClassificationResult::default(),
             belt_io_results: Vec::new(),
             ff_completed_scratch: FixedBitSet::new(),
+            factory_completing_scratch: Vec::new(),
+            factory_idle_scratch: Vec::new(),
+            factory_mid_cycle_scratch: Vec::new(),
+            factory_no_power_scratch: Vec::new(),
+            factory_mid_cycle_sat_scratch: Vec::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
@@ -1305,6 +1317,47 @@ impl Segment {
             GraphNode::Router(rid) => self.router_arrays.wake(rid, tick),
             GraphNode::StationSlot(_, _) => {
                 // Station slots wake is handled separately
+            }
+        }
+    }
+
+    /// Wakes belt neighbors of a storage based on transition flags.
+    ///
+    /// Checks the storage's `became_non_empty` / `became_non_full` transition flags,
+    /// clears them, and wakes the appropriate neighboring belts for the next tick.
+    /// Used by both batch and scalar execution paths.
+    pub(super) fn wake_storage_neighbors(&mut self, storage_id: StorageId, current_tick: Ticks) {
+        let storage = &mut self.storages[storage_id.idx()];
+        let wake_downstream = storage.became_non_empty();
+        let wake_upstream = storage.became_non_full();
+        storage.clear_transition_flags();
+
+        if !wake_downstream && !wake_upstream {
+            return;
+        }
+
+        let sid_idx = storage_id.idx();
+        let next_tick = current_tick + 1;
+
+        if wake_downstream
+            && let Some(downstream_belts) = self.storage_to_downstream_belts.get(sid_idx)
+        {
+            for &belt_id in downstream_belts {
+                // Skip waking full belts - they can't pull anything anyway
+                if let Some(belt) = self.belts.get(belt_id.idx())
+                    && belt.is_full()
+                {
+                    continue;
+                }
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
+            }
+        }
+
+        if wake_upstream && let Some(upstream_belts) = self.storage_to_upstream_belts.get(sid_idx) {
+            for &belt_id in upstream_belts {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
         }
     }

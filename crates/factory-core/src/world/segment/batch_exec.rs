@@ -169,34 +169,14 @@ impl Segment {
             ),
             BatchStep::SccBlock(idx) => {
                 if let Some(block) = ctx.scc_blocks.get(idx) {
-                    self.execute_scc_block(
-                        block,
-                        ctx.current_tick,
-                        ctx.networks,
-                        ctx.stack_size_config,
-                        ctx.slot_limit_registry,
-                        ctx.due_factory_set,
-                        ctx.due_belt_set,
-                        ctx.due_router_set,
-                    );
+                    self.execute_scc_block(block, ctx);
                 }
             }
         }
     }
 
     /// Execute an SCC block (cycle in dependency graph).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn execute_scc_block(
-        &mut self,
-        block: &SccBlock,
-        current_tick: Ticks,
-        networks: &[&PowerNetwork],
-        stack_size_config: &StackSizeConfig,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-        due_factory_set: &FixedBitSet,
-        due_belt_set: &FixedBitSet,
-        due_router_set: &FixedBitSet,
-    ) {
+    pub(super) fn execute_scc_block(&mut self, block: &SccBlock, ctx: &BatchExecutionContext<'_>) {
         let _span = tracing::trace_span!("execute_scc_block").entered();
         for step in &block.steps {
             match *step {
@@ -204,36 +184,41 @@ impl Segment {
                     if let Some(batch) = block.belt_batches.get(idx) {
                         self.execute_belt_batch(
                             batch,
-                            current_tick,
-                            stack_size_config,
-                            slot_limit_registry,
-                            due_belt_set,
+                            ctx.current_tick,
+                            ctx.stack_size_config,
+                            ctx.slot_limit_registry,
+                            ctx.due_belt_set,
                         );
                     }
                 }
                 BatchStep::FactoryBatch(idx) => {
                     if let Some(batch) = block.factory_batches.get(idx) {
-                        self.execute_factory_batch(batch, current_tick, networks, due_factory_set);
+                        self.execute_factory_batch(
+                            batch,
+                            ctx.current_tick,
+                            ctx.networks,
+                            ctx.due_factory_set,
+                        );
                     }
                 }
                 BatchStep::RouterBatch(idx) => {
                     if let Some(batch) = block.router_batches.get(idx) {
-                        self.execute_router_batch(batch, current_tick, due_router_set);
+                        self.execute_router_batch(batch, ctx.current_tick, ctx.due_router_set);
                     }
                 }
-                BatchStep::Storage(sid) => self.execute_storage(sid, current_tick),
+                BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
                 BatchStep::Scalar(step) => {
                     self.batch_metrics.scc_components_total += 1;
                     self.batch_metrics.scc_components_scalar += 1;
                     self.run_step_scalar(
                         step,
-                        current_tick,
-                        networks,
-                        stack_size_config,
-                        slot_limit_registry,
-                        due_factory_set,
-                        due_belt_set,
-                        due_router_set,
+                        ctx.current_tick,
+                        ctx.networks,
+                        ctx.stack_size_config,
+                        ctx.slot_limit_registry,
+                        ctx.due_factory_set,
+                        ctx.due_belt_set,
+                        ctx.due_router_set,
                     );
                 }
                 BatchStep::SccBlock(_) => {} // Nested SCC blocks are not expected
@@ -626,11 +611,17 @@ impl Segment {
         //
         // 3. mid_cycle: remaining > tick_progress. Reschedule wake.
         let partition_span = tracing::trace_span!("partition_factories").entered();
-        let mut completing_this_tick: Vec<FactoryId> = Vec::new();
-        let mut already_idle: Vec<FactoryId> = Vec::new();
-        let mut mid_cycle: Vec<FactoryId> = Vec::new();
-        let mut no_power: Vec<FactoryId> = Vec::new();
-        let mut mid_cycle_with_sat: Vec<(FactoryId, u64)> = Vec::new();
+        // Use scratch vectors (preserves heap capacity across ticks)
+        let mut completing_this_tick = std::mem::take(&mut self.factory_completing_scratch);
+        let mut already_idle = std::mem::take(&mut self.factory_idle_scratch);
+        let mut mid_cycle = std::mem::take(&mut self.factory_mid_cycle_scratch);
+        let mut no_power = std::mem::take(&mut self.factory_no_power_scratch);
+        let mut mid_cycle_with_sat = std::mem::take(&mut self.factory_mid_cycle_sat_scratch);
+        completing_this_tick.clear();
+        already_idle.clear();
+        mid_cycle.clear();
+        no_power.clear();
+        mid_cycle_with_sat.clear();
 
         // ff_result.completed are factories that fast-forwarded from remaining>0 to 0.
         // They need emission even though remaining is now 0.
@@ -822,6 +813,13 @@ impl Segment {
             }
         }
         wake_upstream_span.exit();
+
+        // Restore scratch vectors (preserves heap capacity for next batch)
+        self.factory_completing_scratch = completing_this_tick;
+        self.factory_idle_scratch = already_idle;
+        self.factory_mid_cycle_scratch = mid_cycle;
+        self.factory_no_power_scratch = no_power;
+        self.factory_mid_cycle_sat_scratch = mid_cycle_with_sat;
     }
 
     /// Process factories that just completed their cycle this tick.
@@ -1044,40 +1042,7 @@ impl Segment {
     /// we only wake on state transitions:
     /// - **empty → non-empty**: wake downstream belts (they can now pull items)
     /// - **full → non-full**: wake upstream belts (they can now push items)
-    pub(super) fn execute_storage(&mut self, storage_id: StorageId, _current_tick: Ticks) {
-        let storage = &mut self.storages[storage_id.idx()];
-        let wake_downstream = storage.became_non_empty();
-        let wake_upstream = storage.became_non_full();
-        storage.clear_transition_flags();
-
-        if !wake_downstream && !wake_upstream {
-            return;
-        }
-
-        self.batch_metrics.components_executed += 1;
-        let sid_idx = storage_id.idx();
-        let next_tick = self.current_tick + 1;
-
-        if wake_downstream
-            && let Some(downstream_belts) = self.storage_to_downstream_belts.get(sid_idx)
-        {
-            for &belt_id in downstream_belts {
-                // Skip waking full belts - they can't pull anything anyway
-                if let Some(belt) = self.belts.get(belt_id.idx())
-                    && belt.is_full()
-                {
-                    continue;
-                }
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
-                self.batch_metrics.belts_event_wakes += 1;
-            }
-        }
-
-        if wake_upstream && let Some(upstream_belts) = self.storage_to_upstream_belts.get(sid_idx) {
-            for &belt_id in upstream_belts {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
-                self.batch_metrics.belts_event_wakes += 1;
-            }
-        }
+    pub(super) fn execute_storage(&mut self, storage_id: StorageId, current_tick: Ticks) {
+        self.wake_storage_neighbors(storage_id, current_tick);
     }
 }

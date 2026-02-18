@@ -106,6 +106,10 @@ fn build_complex_segment(
         .build_with_world(world)
 }
 
+// =========================================================================
+// Determinism Tests
+// =========================================================================
+
 /// Tests that two identical segments produce identical results when run tick-by-tick.
 #[test]
 fn segment_determinism_with_power_and_routers() {
@@ -340,6 +344,10 @@ fn segment_determinism_router_distribution() {
 
     assert!(segment_a == segment_b, "Final segment states differ");
 }
+
+// =========================================================================
+// Power Satisfaction Tests
+// =========================================================================
 
 /// Tests that factory_satisfaction returns the correct value when network_id is set via builder.
 #[test]

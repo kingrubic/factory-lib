@@ -4,6 +4,7 @@
 //! and deriving station slot adjacency information.
 
 use crate::execution::ExecutionStep;
+use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
@@ -41,24 +42,44 @@ impl Segment {
         let mut step_to_vertex: HashMap<ExecutionStep, usize> = HashMap::new();
         let mut vertex_to_step: Vec<ExecutionStep> = Vec::new();
 
-        // Add all components as vertices
+        // Add all live components as vertices (skip tombstoned slots)
+        let factory_alive = self.factory_arrays.is_alive();
+        let factory_gens = self.factory_arrays.generations();
         for i in 0..self.factory_arrays.len() {
-            let step = ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u32, 0)));
+            if !factory_alive.get(i) {
+                continue;
+            }
+            let generation = factory_gens.get(i).copied().unwrap_or(0);
+            let step =
+                ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u32, generation)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
+        // Storages don't use tombstoning
         for i in 0..self.storages.len() {
             let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u32, 0)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
+        let belt_alive = self.belt_sleep_arrays.is_alive();
+        let belt_gens = self.belt_sleep_arrays.generations();
         for i in 0..self.belts.len() {
-            let step = ExecutionStep::Belt(BeltId::new(i as u32, 0));
+            if !belt_alive.get(i) {
+                continue;
+            }
+            let generation = belt_gens.get(i).copied().unwrap_or(0);
+            let step = ExecutionStep::Belt(BeltId::new(i as u32, generation));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
+        let router_alive = self.router_arrays.is_alive();
+        let router_gens = self.router_arrays.generations();
         for i in 0..self.router_arrays.len() {
-            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u32, 0)));
+            if !router_alive.get(i) {
+                continue;
+            }
+            let generation = router_gens.get(i).copied().unwrap_or(0);
+            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u32, generation)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
