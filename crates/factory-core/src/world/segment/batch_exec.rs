@@ -1043,6 +1043,7 @@ impl Segment {
     /// - **empty → non-empty**: wake downstream belts (they can now pull items)
     /// - **full → non-full**: wake upstream belts (they can now push items)
     pub(super) fn execute_storage(&mut self, storage_id: StorageId, current_tick: Ticks) {
+        self.batch_metrics.components_executed += 1;
         self.wake_storage_neighbors(storage_id, current_tick);
     }
 }

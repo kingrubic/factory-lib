@@ -736,49 +736,6 @@ impl FactoryArrays {
         }
     }
 
-    /// Adds a factory with initial runtime state (for deserialization).
-    ///
-    /// Note: This always appends (no slot reuse) since it's used for
-    /// restoring serialized state where indices must be preserved.
-    ///
-    /// After creation, set buffer IDs via `set_input_buffer_ids` and
-    /// `set_output_buffer_ids` to enable buffer-based execution.
-    ///
-    /// The `is_online` parameter is for power-generating factories that were
-    /// mid-cycle during serialization. Pass `true` if the factory was online.
-    ///
-    /// # Panics
-    /// Panics if `ticks_per_cycle` is 0.
-    pub fn add_with_state(
-        &mut self,
-        config: FactoryConfig,
-        ticks_per_cycle: Ticks,
-        remaining_ticks_in_cycle: Ticks,
-        wake_at_tick: Ticks,
-        last_computed_tick: Ticks,
-        is_online: bool,
-    ) -> FactoryId {
-        assert!(
-            ticks_per_cycle >= 1,
-            "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
-        );
-        let idx = self.wake_at_tick.len();
-        let id = FactoryId::new(idx as u32, 0);
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(wake_at_tick);
-        self.remaining_ticks_in_cycle.push(remaining_ticks_in_cycle);
-        self.last_computed_tick.push(last_computed_tick);
-        self.ticks_per_cycle_stored.push(ticks_per_cycle);
-        self.input_buffer_ids.push(Vec::new());
-        self.output_buffer_ids.push(Vec::new());
-        self.configs.push(config);
-        self.last_observed_power.push(0);
-        self.is_online.push(is_online);
-        id
-    }
-
     // === Tombstone Methods ===
     // Note: is_valid(), dead_count(), alive_count() provided by TombstonedArrays trait
     // Note: wake(), clear_scheduled_wake(), get_wake_at_tick() provided by WakeableArrays trait
@@ -2848,20 +2805,18 @@ pub(crate) mod tests {
     fn factory_arrays_overdue_wake_on_load() {
         let mut arrays = FactoryArrays::new();
 
-        // Simulate deserialization with past wake_at_tick
-        // In real usage, segment loads at the same tick it was saved, so the bucket matches
         let config = FactoryConfig {
             recipe: Some(Recipe::new(vec![], vec![])),
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
         };
-        let fid = arrays.add_with_state(
-            config, 10, 5,     // remaining_ticks
-            100,   // wake_at_tick
-            95,    // last_computed_tick
-            false, // is_online
-        );
+        let fid = arrays.add(config, 10);
+        // Set up mid-cycle state: remaining=5, wake at tick 100, last computed at 95
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 95);
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 100);
 
         // Process the same bucket tick - entry fires because wake_at_tick <= now
         // This tests the <= semantics (100 <= 100)
@@ -2884,7 +2839,11 @@ pub(crate) mod tests {
             power_node_id: None,
             network_id: None,
         };
-        let fid = arrays.add_with_state(config, 10, 5, 100, 95, false);
+        let fid = arrays.add(config, 10);
+        arrays.set_remaining_ticks_in_cycle(fid, 5);
+        arrays.mark_computed(fid, 95);
+        arrays.clear_scheduled_wake(fid);
+        arrays.wake(fid, 100);
 
         // Processing tick 4196 (same bucket as 100: 4196 & 4095 = 100)
         // The entry (100, fid) is due because 100 <= 4196

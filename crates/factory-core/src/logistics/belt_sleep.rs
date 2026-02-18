@@ -82,30 +82,6 @@ impl BeltSleepArrays {
         }
     }
 
-    /// Adds a belt with initial state (for deserialization).
-    ///
-    /// Returns a `BeltId` for the new (or reused) slot.
-    pub fn add_with_state(&mut self, wake_at_tick: Ticks, last_computed_tick: Ticks) -> BeltId {
-        if let Some(reuse_idx) = self.free_list.pop() {
-            let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
-            self.is_alive.set(idx);
-            self.wake_at_tick[idx] = wake_at_tick;
-            self.last_computed_tick[idx] = last_computed_tick;
-            self.dead_count -= 1;
-            BeltId::from_parts(reuse_idx, generation)
-        } else {
-            let idx = self.wake_at_tick.len();
-            self.is_alive.resize(idx + 1);
-            self.is_alive.set(idx);
-            self.generations.push(0);
-            self.wake_at_tick.push(wake_at_tick);
-            self.last_computed_tick.push(last_computed_tick);
-            BeltId::from_parts(idx as u32, 0)
-        }
-    }
-
     // === Tombstone Methods ===
     // Note: is_valid(), dead_count(), alive_count() provided by TombstonedArrays trait
     // Note: get_wake_at_tick() provided by WakeableArrays trait
