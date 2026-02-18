@@ -10,9 +10,13 @@
 use std::collections::HashMap;
 
 use crate::drone::messages::CapacityUpdate;
+use crate::drone::transport::TransportDistance;
 use factory_types::{Coordinates, Energy, ItemType, StationRef, StationSlotId, Ticks};
 
 /// Cached capacity information for a supplier slot.
+///
+/// Cost parameters (energy per distance, warp costs) are per-network via
+/// `TransportCostConfig`, not stored here.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CachedCapacity {
     /// Quantity available at this supplier slot.
@@ -29,16 +33,6 @@ pub struct CachedCapacity {
     pub available_warp_drones: u16,
     /// Energy available at this station (shared between modes).
     pub available_energy: Energy,
-    /// Regular drone speed.
-    pub drone_speed: f32,
-    /// Warp drone speed.
-    pub warp_drone_speed: f32,
-    /// Energy cost per unit distance for regular drones.
-    pub energy_per_distance: Energy,
-    /// Fixed energy cost for warp trips.
-    pub warp_energy_cost: Energy,
-    /// Fixed travel time for warp trips.
-    pub warp_travel_ticks: Ticks,
 }
 
 /// Per-network cache of supplier capacities.
@@ -106,13 +100,12 @@ impl SupplierCache {
         best.map(|(station_id, slot_id, capacity, _)| (station_id, slot_id, capacity))
     }
 
-    /// Find best supplier for item type, including cross-dimension suppliers for warp.
+    /// Find best supplier for item type, including cross-warp suppliers for warp transport.
     ///
-    /// Unlike `find_supplier`, this considers suppliers in ANY dimension.
-    /// - Same-dimension suppliers are preferred and sorted by distance.
-    /// - Cross-dimension suppliers are returned if no same-dimension supplier is found.
-    ///
-    /// This enables warp transport to work across dimensions.
+    /// Unlike `find_supplier`, this considers suppliers at ANY warp position.
+    /// - Same-warp-position suppliers are preferred and sorted by local distance.
+    /// - Cross-warp suppliers are returned if no same-warp supplier is found,
+    ///   sorted by warp distance (closest first).
     ///
     /// Note: This function does NOT check drone availability. The network's scheduling
     /// logic determines whether PULL (demander dispatches) or PUSH (supplier dispatches)
@@ -123,13 +116,13 @@ impl SupplierCache {
         min_qty: u32,
         demander_coords: Coordinates,
     ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
-        // First, try same-dimension suppliers (prefer regular transport)
+        // First, try same-warp-position suppliers (prefer regular transport)
         if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords) {
             return Some(result);
         }
 
-        // No same-dimension supplier found, look for cross-dimension suppliers
-        let mut best: Option<(StationRef, StationSlotId, &CachedCapacity)> = None;
+        // No same-warp supplier found, look for cross-warp suppliers (closest first)
+        let mut best: Option<(StationRef, StationSlotId, &CachedCapacity, f32)> = None;
 
         for ((cached_item_type, station_id, slot_id), capacity) in &self.entries {
             if *cached_item_type != item_type {
@@ -138,17 +131,21 @@ impl SupplierCache {
             if capacity.available < min_qty {
                 continue;
             }
-            // Must be cross-dimension (same-dimension already handled above)
+            // Must be cross-warp (same-warp already handled above)
             if demander_coords.same_dimension(&capacity.coordinates) {
                 continue;
             }
-            // Take first match (no meaningful distance ordering for cross-dimension)
-            if best.is_none() {
-                best = Some((*station_id, *slot_id, capacity));
+            let warp_dist = demander_coords.warp_distance_to(&capacity.coordinates);
+            let is_closer = match &best {
+                None => true,
+                Some((_, _, _, best_dist)) => warp_dist < *best_dist,
+            };
+            if is_closer {
+                best = Some((*station_id, *slot_id, capacity, warp_dist));
             }
         }
 
-        best
+        best.map(|(station_id, slot_id, capacity, _)| (station_id, slot_id, capacity))
     }
 
     /// Find all suppliers for item type, sorted by distance to demander.
@@ -185,9 +182,12 @@ impl SupplierCache {
     /// Returns suppliers that:
     /// - Have push_enabled = true
     /// - Have at least `min_qty` items available
-    /// - Have at least one drone available
-    /// - Have sufficient energy for the trip (based on distance)
+    /// - Have at least one drone available (regular or warp)
+    /// - Have sufficient energy for the trip (checked via `min_energy_needed` closure)
     /// - Are in the same dimension as the demander
+    ///
+    /// The `min_energy_needed` closure takes a `TransportDistance` and returns
+    /// the minimum energy needed for a round-trip.
     ///
     /// Results are sorted by distance (closest first).
     pub fn find_push_suppliers(
@@ -195,7 +195,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u32,
         demander_coords: Coordinates,
-        min_energy_needed: impl Fn(f32, Energy) -> Energy, // (distance, energy_per_distance) -> energy
+        min_energy_needed: impl Fn(TransportDistance) -> Energy,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         let mut results: Vec<_> = self
             .entries
@@ -210,17 +210,17 @@ impl SupplierCache {
                 if !capacity.push_enabled {
                     return None;
                 }
-                if capacity.available_drones == 0 {
+                if capacity.available_drones == 0 && capacity.available_warp_drones == 0 {
                     return None;
                 }
-                // distance_to returns None for different dimensions
-                let distance = demander_coords.distance_to(&capacity.coordinates)?;
+                // distance_to returns None for different warp positions
+                let local_distance = demander_coords.distance_to(&capacity.coordinates)?;
                 // Check energy - supplier needs enough for round-trip
-                let energy_needed = min_energy_needed(distance, capacity.energy_per_distance);
+                let energy_needed = min_energy_needed(TransportDistance::Local(local_distance));
                 if capacity.available_energy < energy_needed {
                     return None;
                 }
-                Some((*station_id, *slot_id, *capacity, distance))
+                Some((*station_id, *slot_id, *capacity, local_distance))
             })
             .collect();
 
@@ -228,30 +228,28 @@ impl SupplierCache {
         results
     }
 
-    /// Find push-capable suppliers including cross-dimension for warp transport.
+    /// Find push-capable suppliers including cross-warp for warp transport.
     ///
-    /// Like `find_push_suppliers`, but also considers cross-dimension suppliers
-    /// that have warp drones available. Same-dimension suppliers are preferred
-    /// and returned first (sorted by distance), followed by cross-dimension suppliers.
+    /// Like `find_push_suppliers`, but also considers cross-warp suppliers
+    /// that have warp drones available. Same-warp-position suppliers are preferred
+    /// and returned first (sorted by local distance), followed by cross-warp suppliers
+    /// (sorted by warp distance).
     ///
-    /// For cross-dimension suppliers:
-    /// - Must have `available_warp_drones > 0`
-    /// - Must have sufficient energy for warp round-trip (`warp_energy_cost * 2`)
-    ///
-    /// Returns suppliers with distance (f32::MAX for cross-dimension to sort them last).
+    /// The `min_energy_needed` closure takes a `TransportDistance` and returns the
+    /// minimum energy needed for a round-trip.
     pub fn find_push_suppliers_any_dimension(
         &self,
         item_type: ItemType,
         min_qty: u32,
         demander_coords: Coordinates,
-        min_energy_needed: impl Fn(f32, Energy) -> Energy, // (distance, energy_per_distance) -> energy
+        min_energy_needed: impl Fn(TransportDistance) -> Energy,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
-        // First, get same-dimension suppliers (existing behavior)
+        // First, get same-warp-position suppliers (existing behavior)
         let mut results =
             self.find_push_suppliers(item_type, min_qty, demander_coords, &min_energy_needed);
 
-        // Then add cross-dimension suppliers with warp capability
-        let cross_dim: Vec<_> = self
+        // Then add cross-warp suppliers with warp capability
+        let mut cross_warp: Vec<_> = self
             .entries
             .iter()
             .filter_map(|((cached_item_type, station_id, slot_id), capacity)| {
@@ -264,25 +262,27 @@ impl SupplierCache {
                 if !capacity.push_enabled {
                     return None;
                 }
-                // Must be cross-dimension (same-dimension handled above)
+                // Must be cross-warp (same-warp handled above)
                 if demander_coords.same_dimension(&capacity.coordinates) {
                     return None;
                 }
-                // Cross-dimension requires warp drones
+                // Cross-warp requires warp drones
                 if capacity.available_warp_drones == 0 {
                     return None;
                 }
+                let warp_distance = demander_coords.warp_distance_to(&capacity.coordinates);
                 // Check energy for warp round-trip
-                let warp_round_trip_energy = capacity.warp_energy_cost * 2;
-                if capacity.available_energy < warp_round_trip_energy {
+                let energy_needed = min_energy_needed(TransportDistance::Warp(warp_distance));
+                if capacity.available_energy < energy_needed {
                     return None;
                 }
-                // Use f32::MAX as distance to sort cross-dimension last
-                Some((*station_id, *slot_id, *capacity, f32::MAX))
+                Some((*station_id, *slot_id, *capacity, warp_distance))
             })
             .collect();
 
-        results.extend(cross_dim);
+        // Sort cross-warp suppliers by warp distance (closest first)
+        cross_warp.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+        results.extend(cross_warp);
         results
     }
 
@@ -301,11 +301,6 @@ impl SupplierCache {
                 available_drones: update.available_drones,
                 available_warp_drones: update.available_warp_drones,
                 available_energy: update.available_energy,
-                drone_speed: update.drone_speed,
-                warp_drone_speed: update.warp_drone_speed,
-                energy_per_distance: update.energy_per_distance,
-                warp_energy_cost: update.warp_energy_cost,
-                warp_travel_ticks: update.warp_travel_ticks,
             };
 
             if update.available > 0 {
@@ -395,11 +390,6 @@ mod tests {
             available_drones: 2,
             available_warp_drones: 0,
             available_energy: 1000,
-            drone_speed: 10.0,
-            warp_drone_speed: 5.0,
-            energy_per_distance: 1,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         }
     }
 
@@ -685,11 +675,6 @@ mod tests {
             available_drones: 0,
             available_warp_drones,
             available_energy: 1000,
-            drone_speed: 10.0,
-            warp_drone_speed: 5.0,
-            energy_per_distance: 1,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         }
     }
 
@@ -703,7 +688,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
             0,
             2, // warp drones
         )];
@@ -712,7 +697,7 @@ mod tests {
 
         // Demander in same dimension should find it
         let result =
-            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 0));
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_warp(0.0, 0.0, 0, 0, 0));
         assert!(result.is_some());
         let (station_id, _, _) = result.unwrap();
         assert_eq!(station_id, make_station(0, 0));
@@ -728,7 +713,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
             0,
             2, // warp drones
         )];
@@ -737,7 +722,7 @@ mod tests {
 
         // Demander in dimension 1 should find cross-dimension supplier
         let result =
-            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 1));
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_warp(0.0, 0.0, 1, 0, 0));
         assert!(
             result.is_some(),
             "Should find cross-dimension supplier for warp"
@@ -758,7 +743,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
+            Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
             0,
             0, // NO warp drones (but demander might have warp drones for PULL)
         )];
@@ -768,7 +753,7 @@ mod tests {
         // Demander in dimension 1 SHOULD find supplier - drone check is not the cache's job
         // The network determines if PULL/PUSH is feasible based on who has drones.
         let result =
-            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 1));
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_warp(0.0, 0.0, 1, 0, 0));
         assert!(
             result.is_some(),
             "Should find cross-dimension supplier (demander might have warp drones for PULL)"
@@ -789,7 +774,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::with_dimension(100.0, 0.0, 0), // dimension 0, far
+                Coordinates::with_warp(100.0, 0.0, 0, 0, 0), // dimension 0, far
                 0,
                 2,
             ),
@@ -798,7 +783,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::with_dimension(10.0, 0.0, 1), // dimension 1, close but different dim
+                Coordinates::with_warp(10.0, 0.0, 1, 0, 0), // dimension 1, close but different dim
                 0,
                 2,
             ),
@@ -808,7 +793,7 @@ mod tests {
 
         // Demander in dimension 0 should prefer same-dimension supplier even if farther
         let result =
-            cache.find_supplier_any_dimension(42, 1, Coordinates::with_dimension(0.0, 0.0, 0));
+            cache.find_supplier_any_dimension(42, 1, Coordinates::with_warp(0.0, 0.0, 0, 0, 0));
         assert!(result.is_some());
         let (station_id, _, _) = result.unwrap();
         assert_eq!(
@@ -835,11 +820,6 @@ mod tests {
             available_drones: 0,
             available_warp_drones: 0,
             available_energy: 0,
-            drone_speed: 10.0,
-            warp_drone_speed: 5.0,
-            energy_per_distance: 1,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         }
     }
 
@@ -851,23 +831,26 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            available_drones: 2,                                    // regular drones
-            available_energy: 1000,                                 // enough energy
+            coordinates: Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
+            available_drones: 2,                                     // regular drones
+            available_energy: 1000,                                  // enough energy
             ..base_push_capacity_update()
         }];
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
-            (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
+        let round_trip_energy = |distance: TransportDistance| -> Energy {
+            match distance {
+                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Warp(_) => 200,
+            }
         };
 
         // Demander in same dimension should find the supplier
         let results = cache.find_push_suppliers_any_dimension(
             42,
             1,
-            Coordinates::with_dimension(0.0, 0.0, 0),
+            Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
             round_trip_energy,
         );
         assert_eq!(results.len(), 1);
@@ -882,23 +865,26 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            available_warp_drones: 2,                               // warp drones available
+            coordinates: Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
+            available_warp_drones: 2,                                // warp drones available
             available_energy: 500, // enough energy for warp round-trip (100 * 2 = 200)
             ..base_push_capacity_update()
         }];
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
-            (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
+        let round_trip_energy = |distance: TransportDistance| -> Energy {
+            match distance {
+                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Warp(_) => 200,
+            }
         };
 
         // Demander in dimension 1 should find cross-dimension supplier via warp
         let results = cache.find_push_suppliers_any_dimension(
             42,
             1,
-            Coordinates::with_dimension(0.0, 0.0, 1), // different dimension
+            Coordinates::with_warp(0.0, 0.0, 1, 0, 0), // different dimension
             round_trip_energy,
         );
         assert_eq!(
@@ -917,23 +903,26 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            available_drones: 2,                                    // regular drones only
-            available_energy: 500,                                  // energy
+            coordinates: Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
+            available_drones: 2,                                     // regular drones only
+            available_energy: 500,                                   // energy
             ..base_push_capacity_update()
         }];
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
-            (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
+        let round_trip_energy = |distance: TransportDistance| -> Energy {
+            match distance {
+                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Warp(_) => 200,
+            }
         };
 
         // Demander in dimension 1 should NOT find supplier (no warp drones)
         let results = cache.find_push_suppliers_any_dimension(
             42,
             1,
-            Coordinates::with_dimension(0.0, 0.0, 1), // different dimension
+            Coordinates::with_warp(0.0, 0.0, 1, 0, 0), // different dimension
             round_trip_energy,
         );
         assert!(
@@ -950,23 +939,26 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_dimension(10.0, 0.0, 0), // dimension 0
-            available_warp_drones: 2,                               // warp drones
+            coordinates: Coordinates::with_warp(10.0, 0.0, 0, 0, 0), // dimension 0
+            available_warp_drones: 2,                                // warp drones
             available_energy: 150, // NOT enough for warp round-trip (100 * 2 = 200)
             ..base_push_capacity_update()
         }];
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
-            (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
+        let round_trip_energy = |distance: TransportDistance| -> Energy {
+            match distance {
+                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Warp(_) => 200,
+            }
         };
 
         // Demander in dimension 1 should NOT find supplier (insufficient energy)
         let results = cache.find_push_suppliers_any_dimension(
             42,
             1,
-            Coordinates::with_dimension(0.0, 0.0, 1), // different dimension
+            Coordinates::with_warp(0.0, 0.0, 1, 0, 0), // different dimension
             round_trip_energy,
         );
         assert!(
@@ -985,33 +977,36 @@ mod tests {
             CapacityUpdate {
                 item_type: 42,
                 available: 100,
-                coordinates: Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0, far
-                available_drones: 2,                                    // regular drones
-                available_energy: 1000,                                 // energy
+                coordinates: Coordinates::with_warp(50.0, 0.0, 0, 0, 0), // dimension 0, far
+                available_drones: 2,                                     // regular drones
+                available_energy: 1000,                                  // energy
                 ..base_push_capacity_update()
             },
             CapacityUpdate {
                 supplier: make_station(1, 0),
                 item_type: 42,
                 available: 100,
-                coordinates: Coordinates::with_dimension(10.0, 0.0, 1), // dimension 1
-                available_warp_drones: 2,                               // warp drones
-                available_energy: 1000,                                 // energy
+                coordinates: Coordinates::with_warp(10.0, 0.0, 1, 0, 0), // dimension 1
+                available_warp_drones: 2,                                // warp drones
+                available_energy: 1000,                                  // energy
                 ..base_push_capacity_update()
             },
         ];
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
-            (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
+        let round_trip_energy = |distance: TransportDistance| -> Energy {
+            match distance {
+                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Warp(_) => 200,
+            }
         };
 
         // Demander in dimension 0 should get both suppliers, with same-dimension first
         let results = cache.find_push_suppliers_any_dimension(
             42,
             1,
-            Coordinates::with_dimension(0.0, 0.0, 0),
+            Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
             round_trip_energy,
         );
         assert_eq!(
@@ -1029,7 +1024,7 @@ mod tests {
             make_station(1, 0),
             "Cross-dimension supplier should be second"
         );
-        // Cross-dimension should have f32::MAX distance to sort last
-        assert_eq!(results[1].3, f32::MAX);
+        // Cross-dimension should have actual warp distance (warp coords (0,0,0) vs (1,0,0) = 1.0)
+        assert!((results[1].3 - 1.0).abs() < 0.01);
     }
 }

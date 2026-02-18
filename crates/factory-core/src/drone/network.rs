@@ -16,10 +16,10 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
-use crate::drone::transport::{TripParams, determine_transport_mode, trip_cost_for_mode};
+use crate::drone::transport::{TransportCostConfig, TransportDistance};
 use factory_types::{
-    DroneNetworkId, Energy, EnergyCostFn, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
-    TimeCostFn, TransportMode, default_energy_cost, default_time_cost,
+    DroneNetworkId, Energy, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
+    TransportCostConfigId,
 };
 
 // Re-export matching types and functions for convenience.
@@ -47,6 +47,9 @@ pub type DispatchNotificationBatch = Vec<(SegmentId, DispatchNotification)>;
 /// The network maintains an authoritative supplier cache for matching demand
 /// requests to the closest suitable suppliers, and owns its own FlightArrays
 /// for tracking in-flight drones (enabling parallel network processing).
+///
+/// Transport costs are determined by a [`TransportCostConfig`] referenced by
+/// `transport_cost_config_id` from the World's `TransportCostConfigRegistry`.
 #[derive(Debug)]
 pub struct DroneNetwork {
     /// Network identifier.
@@ -65,15 +68,13 @@ pub struct DroneNetwork {
     /// Tracks demands that were dispatched but not yet confirmed delivered.
     /// On dispatch failure, moved back to pending_demands for re-scheduling.
     pending_dispatches: HashMap<RequestId, DemandRequest>,
-    /// Energy cost function for computing flight costs.
-    energy_cost_fn: EnergyCostFn,
-    /// Time cost function for computing flight duration.
-    time_cost_fn: TimeCostFn,
+    /// Transport cost config ID for this network (references registry in World).
+    transport_cost_config_id: TransportCostConfigId,
 }
 
 impl DroneNetwork {
-    /// Creates a new drone network with the given ID.
-    pub fn new(id: DroneNetworkId) -> Self {
+    /// Creates a new drone network with the given ID and transport cost config.
+    pub fn new(id: DroneNetworkId, transport_cost_config_id: TransportCostConfigId) -> Self {
         Self {
             id,
             current_tick: 0,
@@ -81,8 +82,7 @@ impl DroneNetwork {
             flight_arrays: FlightArrays::new(),
             pending_demands: HashMap::new(),
             pending_dispatches: HashMap::new(),
-            energy_cost_fn: default_energy_cost,
-            time_cost_fn: default_time_cost,
+            transport_cost_config_id,
         }
     }
 
@@ -114,6 +114,16 @@ impl DroneNetwork {
     /// Sets the current tick (for synchronization with World).
     pub fn set_tick(&mut self, tick: Ticks) {
         self.current_tick = tick;
+    }
+
+    /// Returns the transport cost config ID for this network.
+    pub fn transport_cost_config_id(&self) -> TransportCostConfigId {
+        self.transport_cost_config_id
+    }
+
+    /// Sets the transport cost config ID for this network.
+    pub fn set_transport_cost_config_id(&mut self, id: TransportCostConfigId) {
+        self.transport_cost_config_id = id;
     }
 
     /// Returns a reference to the supplier cache.
@@ -160,6 +170,9 @@ impl DroneNetwork {
 
     /// Schedules trips for pending demands using PULL-first, PUSH-fallback strategy.
     ///
+    /// The `cost_config` is looked up from the World's `TransportCostConfigRegistry`
+    /// using this network's `transport_cost_config_id`.
+    ///
     /// Returns dispatch notifications and pickups:
     /// - dispatches: routed to the dispatcher's segment (demander for PULL, supplier for PUSH)
     /// - pickups: routed to the supplier's segment to decrement inventory
@@ -167,17 +180,20 @@ impl DroneNetwork {
     /// Two-phase scheduling:
     /// 1. PULL phase: Demands where demander has available drones dispatch from demander
     /// 2. PUSH phase: Remaining demands try to find push-enabled suppliers with drones
-    pub fn schedule_trips(&mut self) -> (DispatchNotificationBatch, CargoPickupBatch) {
+    pub fn schedule_trips(
+        &mut self,
+        cost_config: &TransportCostConfig,
+    ) -> (DispatchNotificationBatch, CargoPickupBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
 
         // Phase 1: PULL - demanders with available drones
-        let (pull_dispatches, pull_pickups) = self.schedule_pull_trips();
+        let (pull_dispatches, pull_pickups) = self.schedule_pull_trips(cost_config);
         dispatches.extend(pull_dispatches);
         pickups.extend(pull_pickups);
 
         // Phase 2: PUSH - suppliers with drones for remaining demands
-        let (push_dispatches, push_pickups) = self.schedule_push_trips();
+        let (push_dispatches, push_pickups) = self.schedule_push_trips(cost_config);
         dispatches.extend(push_dispatches);
         pickups.extend(push_pickups);
 
@@ -189,7 +205,10 @@ impl DroneNetwork {
     /// Considers both Regular and Warp transport modes. Regular is preferred for
     /// same-dimension trips (lower energy cost). Warp is required for cross-dimension
     /// trips or when no regular drone is available.
-    fn schedule_pull_trips(&mut self) -> (DispatchNotificationBatch, CargoPickupBatch) {
+    fn schedule_pull_trips(
+        &mut self,
+        cost_config: &TransportCostConfig,
+    ) -> (DispatchNotificationBatch, CargoPickupBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -214,20 +233,13 @@ impl DroneNetwork {
                 continue; // No supplier found, try again next tick
             };
 
-            // Build trip parameters for mode selection
-            let trip_params = TripParams::new(
-                request.demander_coords,
-                capacity.coordinates,
-                request.drone_speed,
-                request.energy_per_distance,
-                request.warp_drone_speed,
-                request.warp_energy_cost,
-                request.warp_travel_ticks,
-            );
+            // Calculate transport distance between demander and supplier
+            let distance =
+                TransportDistance::between(&request.demander_coords, &capacity.coordinates);
 
-            // Determine transport mode using the transport module
-            let Some(transport_mode) = determine_transport_mode(
-                &trip_params,
+            // Determine transport mode using per-network cost config
+            let Some(transport_mode) = cost_config.determine_transport_mode(
+                distance,
                 request.has_available_drone,
                 request.has_available_warp_drone,
                 request.available_energy,
@@ -236,7 +248,7 @@ impl DroneNetwork {
             };
 
             // Calculate actual trip cost for the selected mode
-            let trip_cost = trip_cost_for_mode(&trip_params, transport_mode).round_trip();
+            let trip_cost = cost_config.cost_for_distance(distance).round_trip();
             let energy_cost = trip_cost.energy_cost;
             let travel_ticks = trip_cost.travel_ticks / 2; // One-way travel time
             let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
@@ -246,12 +258,6 @@ impl DroneNetwork {
             if quantity < request.min_batch {
                 continue; // Not enough to meet min_batch threshold
             }
-
-            // Determine drone speed for this trip based on mode
-            let drone_speed = match transport_mode {
-                TransportMode::Regular => request.drone_speed,
-                TransportMode::Warp => request.warp_drone_speed,
-            };
 
             // Create flight record (drone owner = demander)
             let flight_id = self.flight_arrays.start_flight(FlightRequest {
@@ -283,7 +289,6 @@ impl DroneNetwork {
                     quantity,
                     arrival_tick,
                     flight_id,
-                    drone_speed,
                     drone_owner: request.demander, // Drone returns to demander
                     transport_mode,
                 },
@@ -329,14 +334,21 @@ impl DroneNetwork {
     /// - Sufficient energy for the round trip
     ///
     /// Considers both Regular and Warp transport modes for push deliveries.
-    fn schedule_push_trips(&mut self) -> (DispatchNotificationBatch, CargoPickupBatch) {
+    fn schedule_push_trips(
+        &mut self,
+        cost_config: &TransportCostConfig,
+    ) -> (DispatchNotificationBatch, CargoPickupBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Helper to calculate round-trip energy for regular transport
-        let round_trip_energy = |distance: f32, energy_per_distance: Energy| -> Energy {
-            (distance * 2.0 * energy_per_distance as f32).ceil() as Energy
+        // Closure to compute minimum energy needed for a trip.
+        // Local → regular cost, Warp → warp cost. No fallback.
+        let min_energy_needed = |distance: TransportDistance| -> Energy {
+            cost_config
+                .cost_for_distance(distance)
+                .round_trip()
+                .energy_cost
         };
 
         // Collect demands without demander drones
@@ -347,31 +359,24 @@ impl DroneNetwork {
                 continue; // Already tried in PULL phase
             }
 
-            // Find push-capable suppliers including cross-dimension with warp drones.
-            // Same-dimension suppliers are preferred and returned first.
+            // Find push-capable suppliers including cross-warp with warp drones.
+            // Same-warp-position suppliers are preferred and returned first.
             let push_suppliers = self.supplier_cache.find_push_suppliers_any_dimension(
                 request.item_type,
                 request.quantity.min(request.min_batch),
                 request.demander_coords,
-                round_trip_energy,
+                min_energy_needed,
             );
 
             // Try each supplier in order of distance
             for (supplier_id, supplier_slot, capacity, _distance) in push_suppliers {
-                // Build trip parameters for mode selection
-                let trip_params = TripParams::new(
-                    capacity.coordinates,
-                    request.demander_coords,
-                    capacity.drone_speed,
-                    capacity.energy_per_distance,
-                    capacity.warp_drone_speed,
-                    capacity.warp_energy_cost,
-                    capacity.warp_travel_ticks,
-                );
+                // Calculate transport distance between supplier and demander
+                let distance =
+                    TransportDistance::between(&capacity.coordinates, &request.demander_coords);
 
                 // Determine transport mode using supplier's drone availability
-                let Some(transport_mode) = determine_transport_mode(
-                    &trip_params,
+                let Some(transport_mode) = cost_config.determine_transport_mode(
+                    distance,
                     capacity.available_drones > 0,
                     capacity.available_warp_drones > 0,
                     capacity.available_energy,
@@ -380,7 +385,7 @@ impl DroneNetwork {
                 };
 
                 // Calculate actual trip cost for the selected mode
-                let trip_cost = trip_cost_for_mode(&trip_params, transport_mode).round_trip();
+                let trip_cost = cost_config.cost_for_distance(distance).round_trip();
                 let energy_cost = trip_cost.energy_cost;
                 let travel_ticks = trip_cost.travel_ticks / 2; // One-way travel time
                 let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
@@ -390,12 +395,6 @@ impl DroneNetwork {
                 if quantity < request.min_batch {
                     continue; // Not enough to meet min_batch threshold
                 }
-
-                // Determine drone speed for this trip based on mode
-                let drone_speed = match transport_mode {
-                    TransportMode::Regular => capacity.drone_speed,
-                    TransportMode::Warp => capacity.warp_drone_speed,
-                };
 
                 // Create flight record (drone owner = supplier in PUSH mode)
                 let flight_id = self.flight_arrays.start_flight(FlightRequest {
@@ -427,7 +426,6 @@ impl DroneNetwork {
                         quantity,
                         arrival_tick,
                         flight_id,
-                        drone_speed,
                         drone_owner: supplier_id, // Drone returns to supplier
                         transport_mode,
                     },
@@ -550,28 +548,6 @@ impl DroneNetwork {
 
         (cargo_deliveries, drone_returns)
     }
-
-    // === Cost Function Configuration ===
-
-    /// Sets the energy cost function for this network.
-    pub fn set_energy_cost_fn(&mut self, cost_fn: EnergyCostFn) {
-        self.energy_cost_fn = cost_fn;
-    }
-
-    /// Sets the time cost function for this network.
-    pub fn set_time_cost_fn(&mut self, time_fn: TimeCostFn) {
-        self.time_cost_fn = time_fn;
-    }
-
-    /// Gets the configured energy cost function.
-    pub fn energy_cost_fn(&self) -> EnergyCostFn {
-        self.energy_cost_fn
-    }
-
-    /// Gets the configured time cost function.
-    pub fn time_cost_fn(&self) -> TimeCostFn {
-        self.time_cost_fn
-    }
 }
 
 #[cfg(test)]
@@ -579,6 +555,10 @@ mod tests {
     use super::*;
     use crate::drone::messages::CapacityUpdate;
     use factory_types::{Coordinates, ItemType, RequestId, SegmentLocalStationId, StationRef};
+
+    fn test_cost_config() -> TransportCostConfig {
+        TransportCostConfig::default_config()
+    }
 
     /// Creates a CapacityUpdate for testing with default push-related fields.
     fn make_capacity_update(
@@ -601,11 +581,6 @@ mod tests {
             available_drones: 2,
             available_warp_drones: 0,
             available_energy: 1000,
-            drone_speed: 10.0,
-            warp_drone_speed: 5.0,
-            energy_per_distance: 1,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         }
     }
 
@@ -626,20 +601,16 @@ mod tests {
             tick: 0,
             has_available_drone: false,
             has_available_warp_drone: false,
-            drone_speed: 10.0,
-            warp_drone_speed: 5.0,
-            energy_per_distance: 1,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
             available_energy: 0,
         }
     }
 
     #[test]
     fn schedule_trips_pull_mode_demander_dispatches() {
-        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
-        // Set up a supplier with items
+        // Set up a supplier with items at distance 10 from demander
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
             local: SegmentLocalStationId(1),
@@ -667,7 +638,7 @@ mod tests {
             item_type: 42,
             quantity: 10,
             has_available_drone: true, // PULL mode
-            available_energy: 1000,
+            available_energy: 10000,
             ..base_demand_request()
         };
         network.ingest_demand_requests(&[demand]);
@@ -675,7 +646,7 @@ mod tests {
         assert_eq!(network.pending_demand_count(), 1);
 
         // Schedule trips
-        let (dispatches, pickups) = network.schedule_trips();
+        let (dispatches, pickups) = network.schedule_trips(&cost_config);
 
         // In PULL mode, demander should be the dispatcher
         assert_eq!(dispatches.len(), 1);
@@ -699,7 +670,8 @@ mod tests {
 
     #[test]
     fn schedule_trips_push_mode_supplier_dispatches() {
-        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         // Set up a push-enabled supplier with drones and energy
         let supplier = StationRef {
@@ -717,9 +689,7 @@ mod tests {
         );
         capacity_update.push_enabled = true;
         capacity_update.available_drones = 5;
-        capacity_update.available_energy = 1000;
-        capacity_update.drone_speed = 10.0;
-        capacity_update.energy_per_distance = 1;
+        capacity_update.available_energy = 10000;
 
         network.ingest_capacity_updates(&[capacity_update]);
 
@@ -739,7 +709,7 @@ mod tests {
         network.ingest_demand_requests(&[demand]);
 
         // Schedule trips - PULL phase will skip (no drone), PUSH phase should match
-        let (dispatches, pickups) = network.schedule_trips();
+        let (dispatches, pickups) = network.schedule_trips(&cost_config);
 
         // In PUSH mode, supplier should be the dispatcher
         assert_eq!(dispatches.len(), 1);
@@ -760,7 +730,8 @@ mod tests {
 
     #[test]
     fn schedule_trips_mixed_pull_and_push() {
-        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         // Set up a push-enabled supplier with drones
         let supplier = StationRef {
@@ -778,9 +749,7 @@ mod tests {
         );
         capacity_update.push_enabled = true;
         capacity_update.available_drones = 5;
-        capacity_update.available_energy = 2000;
-        capacity_update.drone_speed = 10.0;
-        capacity_update.energy_per_distance = 1;
+        capacity_update.available_energy = 20000;
         network.ingest_capacity_updates(&[capacity_update]);
 
         // Demander 1: HAS drones (PULL mode)
@@ -802,7 +771,7 @@ mod tests {
                 item_type: 42,
                 quantity: 10,
                 has_available_drone: true, // PULL
-                available_energy: 1000,
+                available_energy: 10000,
                 ..base_demand_request()
             },
             DemandRequest {
@@ -819,7 +788,7 @@ mod tests {
         assert_eq!(network.pending_demand_count(), 2);
 
         // Schedule trips
-        let (dispatches, pickups) = network.schedule_trips();
+        let (dispatches, pickups) = network.schedule_trips(&cost_config);
 
         // Should have 2 dispatches
         assert_eq!(dispatches.len(), 2);
@@ -851,7 +820,8 @@ mod tests {
 
     #[test]
     fn schedule_trips_no_push_without_push_enabled() {
-        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         // Set up a supplier WITHOUT push_enabled
         let supplier = StationRef {
@@ -885,7 +855,7 @@ mod tests {
         network.ingest_demand_requests(&[demand]);
 
         // Schedule trips - PULL phase skips (no drone), PUSH phase skips (not push_enabled)
-        let (dispatches, pickups) = network.schedule_trips();
+        let (dispatches, pickups) = network.schedule_trips(&cost_config);
 
         // No dispatches since PUSH is not enabled on supplier
         assert_eq!(dispatches.len(), 0);
@@ -897,7 +867,18 @@ mod tests {
 
     #[test]
     fn schedule_trips_exact_energy_cost() {
-        let mut network = DroneNetwork::new(DroneNetworkId(0));
+        // Custom config: 0 static + 2 energy/distance for regular
+        let cost_config = TransportCostConfig {
+            regular_static_energy: 0,
+            regular_energy_per_distance: 2,
+            regular_static_ticks: 0,
+            regular_ticks_per_distance: 0.1,
+            warp_static_energy: 100,
+            warp_energy_per_distance: 0,
+            warp_static_ticks: 10,
+            warp_ticks_per_distance: 0.0,
+        };
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         // Set up a supplier at distance 50 from demander
         let supplier = StationRef {
@@ -915,7 +896,6 @@ mod tests {
         )];
         network.ingest_capacity_updates(&updates);
 
-        // Demander with energy_per_distance = 2
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
             local: SegmentLocalStationId(0),
@@ -927,19 +907,18 @@ mod tests {
             item_type: 42,
             quantity: 10,
             has_available_drone: true,
-            available_energy: 1000,
-            energy_per_distance: 2, // 2 energy per unit distance
+            available_energy: 10000,
             ..base_demand_request()
         };
         network.ingest_demand_requests(&[demand]);
 
-        let (dispatches, _) = network.schedule_trips();
+        let (dispatches, _) = network.schedule_trips(&cost_config);
 
         assert_eq!(dispatches.len(), 1);
         let (_, dispatch) = &dispatches[0];
 
-        // Energy cost = distance * 2 (round trip) * energy_per_distance
-        // = 50 * 2 * 2 = 200
+        // One-way energy = 0 + ceil(50 * 2) = 100
+        // Round-trip energy = 100 * 2 = 200
         assert_eq!(dispatch.energy_cost, 200);
     }
 }

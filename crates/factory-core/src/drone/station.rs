@@ -3,6 +3,7 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
+use crate::drone::transport::TransportDistance;
 use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, PowerConsumerId, PowerNetworkId, SegmentId,
@@ -494,30 +495,25 @@ impl SlotStateArrays {
 /// Configuration for a drone mode (Regular or Warp).
 ///
 /// Each station can have separate drone fleets for regular (same-dimension)
-/// and warp (cross-dimension) transport.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// and warp (cross-dimension) transport. Cost parameters (energy per distance,
+/// speed, warp costs) are per-network via `TransportCostConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DroneModeConfig {
     /// Number of drones in this fleet.
     pub drone_count: u16,
-    /// Energy cost per unit distance for drone trips.
-    /// For warp drones, this is unused (warp uses fixed cost).
-    pub energy_per_distance: Energy,
-    /// Drone speed (distance units per tick).
-    pub drone_speed: f32,
 }
 
 impl DroneModeConfig {
     /// Creates a new drone mode configuration.
-    pub fn new(drone_count: u16, energy_per_distance: Energy, drone_speed: f32) -> Self {
-        Self {
-            drone_count,
-            energy_per_distance,
-            drone_speed,
-        }
+    pub fn new(drone_count: u16) -> Self {
+        Self { drone_count }
     }
 }
 
 /// Immutable configuration for a logistics station.
+///
+/// Cost parameters (energy per distance, drone speed, warp costs) are per-network
+/// via `TransportCostConfig`, not per-station.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StationConfig {
     /// Slot configurations for this station.
@@ -526,10 +522,6 @@ pub struct StationConfig {
     pub regular_drones: DroneModeConfig,
     /// Warp drone configuration (cross-dimension transport).
     pub warp_drones: DroneModeConfig,
-    /// Fixed energy cost for warp trips (regardless of distance).
-    pub warp_energy_cost: Energy,
-    /// Fixed travel time in ticks for warp trips.
-    pub warp_travel_ticks: Ticks,
     /// Energy buffer capacity (shared between regular and warp drones).
     pub energy_buffer_capacity: Energy,
 }
@@ -539,20 +531,13 @@ impl StationConfig {
     pub fn new(slots: Vec<StationSlotConfig>) -> Self {
         Self {
             slots,
-            regular_drones: DroneModeConfig {
-                drone_count: 0,
-                energy_per_distance: 1,
-                drone_speed: 1.0,
-            },
+            regular_drones: DroneModeConfig::default(),
             warp_drones: DroneModeConfig::default(),
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
             energy_buffer_capacity: 1000,
         }
     }
 
     /// Sets the number of regular drones.
-    /// For backwards compatibility, this sets the regular drone count.
     pub fn with_drones(mut self, count: u16) -> Self {
         self.regular_drones.drone_count = count;
         self
@@ -567,32 +552,6 @@ impl StationConfig {
     /// Sets the warp drone configuration.
     pub fn with_warp_drones(mut self, config: DroneModeConfig) -> Self {
         self.warp_drones = config;
-        self
-    }
-
-    /// Sets the fixed energy cost for warp trips.
-    pub fn with_warp_energy_cost(mut self, cost: Energy) -> Self {
-        self.warp_energy_cost = cost;
-        self
-    }
-
-    /// Sets the fixed travel time for warp trips.
-    pub fn with_warp_travel_ticks(mut self, ticks: Ticks) -> Self {
-        self.warp_travel_ticks = ticks;
-        self
-    }
-
-    /// Sets the energy cost per unit distance for regular drones.
-    /// For backwards compatibility.
-    pub fn with_energy_per_distance(mut self, cost: Energy) -> Self {
-        self.regular_drones.energy_per_distance = cost;
-        self
-    }
-
-    /// Sets the drone speed for regular drones.
-    /// For backwards compatibility.
-    pub fn with_drone_speed(mut self, speed: f32) -> Self {
-        self.regular_drones.drone_speed = speed;
         self
     }
 
@@ -1102,66 +1061,31 @@ impl StationArrays {
         self.power_network_ids.get(id.0).copied().flatten()
     }
 
-    /// Calculates distance between two stations.
+    /// Calculates local distance between two stations.
     ///
-    /// Returns `None` if the stations are in different dimensions.
+    /// Returns `None` if the stations are at different warp positions.
     pub fn distance(&self, from: StationId, to: StationId) -> Option<f32> {
         let from_coords = self.coordinates(from);
         let to_coords = self.coordinates(to);
         from_coords.distance_to(&to_coords)
     }
 
-    /// Calculates travel time in ticks between two stations.
+    /// Calculates warp-space distance between two stations.
     ///
-    /// Returns `Ticks::MAX` if the stations are in different dimensions
-    /// (use warp transport instead).
-    pub fn travel_ticks(&self, from: StationId, to: StationId) -> Ticks {
-        let Some(distance) = self.distance(from, to) else {
-            return Ticks::MAX; // Different dimensions
-        };
-        let speed = self.drone_speed(from);
-        if speed <= 0.0 {
-            return Ticks::MAX;
-        }
-        (distance / speed).ceil() as Ticks
+    /// Always returns a value — warp distance is defined between any two stations.
+    pub fn warp_distance(&self, from: StationId, to: StationId) -> f32 {
+        let from_coords = self.coordinates(from);
+        let to_coords = self.coordinates(to);
+        from_coords.warp_distance_to(&to_coords)
     }
 
-    /// Calculates round-trip energy cost for a regular trip from a station.
-    pub fn trip_energy_cost(&self, from: StationId, distance: f32) -> Energy {
-        let idx = from.0;
-        if idx >= self.configs.len() {
-            return Energy::MAX;
-        }
-        let cost_per_unit = self.configs[idx].regular_drones.energy_per_distance;
-        (distance * 2.0 * cost_per_unit as f32).ceil() as Energy
-    }
-
-    /// Calculates trip energy cost for a specific transport mode.
-    pub fn trip_energy_cost_for_mode(
-        &self,
-        from: StationId,
-        distance: f32,
-        mode: TransportMode,
-    ) -> Energy {
-        let idx = from.0;
-        let Some(config) = self.configs.get(idx) else {
-            return Energy::MAX;
-        };
-        match mode {
-            TransportMode::Regular => {
-                let cost_per_unit = config.regular_drones.energy_per_distance;
-                (distance * 2.0 * cost_per_unit as f32).ceil() as Energy
-            }
-            TransportMode::Warp => {
-                // Warp has fixed cost regardless of distance
-                config.warp_energy_cost * 2 // round-trip
-            }
-        }
-    }
-
-    /// Returns true if a station can afford a trip with the given energy cost.
-    pub fn can_afford_trip(&self, id: StationId, energy_cost: Energy) -> bool {
-        self.energy_buffer(id) >= energy_cost
+    /// Calculates the transport distance between two stations.
+    ///
+    /// Same warp position → `Local(euclidean)`, different → `Warp(warp_distance)`.
+    pub fn transport_distance(&self, from: StationId, to: StationId) -> TransportDistance {
+        let from_coords = self.coordinates(from);
+        let to_coords = self.coordinates(to);
+        TransportDistance::between(&from_coords, &to_coords)
     }
 
     // -------------------------------------------------------------------------
@@ -1171,34 +1095,6 @@ impl StationArrays {
     /// Returns the configuration for a station.
     pub fn config(&self, id: StationId) -> Option<&StationConfig> {
         self.configs.get(id.0)
-    }
-
-    /// Returns the regular drone speed for a station.
-    /// For backwards compatibility.
-    pub fn drone_speed(&self, id: StationId) -> f32 {
-        self.configs
-            .get(id.0)
-            .map(|c| c.regular_drones.drone_speed)
-            .unwrap_or(1.0)
-    }
-
-    /// Returns the drone speed for a specific transport mode.
-    pub fn drone_speed_for_mode(&self, id: StationId, mode: TransportMode) -> f32 {
-        let Some(config) = self.configs.get(id.0) else {
-            return 1.0;
-        };
-        match mode {
-            TransportMode::Regular => config.regular_drones.drone_speed,
-            TransportMode::Warp => config.warp_drones.drone_speed,
-        }
-    }
-
-    /// Returns the energy cost per distance for regular drones.
-    pub fn energy_per_distance(&self, id: StationId) -> Energy {
-        self.configs
-            .get(id.0)
-            .map(|c| c.regular_drones.energy_per_distance)
-            .unwrap_or(1)
     }
 
     /// Returns the drone mode configuration for a specific mode.
@@ -1212,22 +1108,6 @@ impl StationArrays {
             TransportMode::Regular => &config.regular_drones,
             TransportMode::Warp => &config.warp_drones,
         })
-    }
-
-    /// Returns the warp energy cost for a station.
-    pub fn warp_energy_cost(&self, id: StationId) -> Energy {
-        self.configs
-            .get(id.0)
-            .map(|c| c.warp_energy_cost)
-            .unwrap_or(100)
-    }
-
-    /// Returns the warp travel time in ticks for a station.
-    pub fn warp_travel_ticks(&self, id: StationId) -> Ticks {
-        self.configs
-            .get(id.0)
-            .map(|c| c.warp_travel_ticks)
-            .unwrap_or(10)
     }
 
     /// Returns the number of slots in a station.
@@ -1497,9 +1377,7 @@ mod tests {
     fn distance_calculation() {
         let mut arrays = StationArrays::new();
 
-        let config = StationConfig::new(vec![])
-            .with_drones(1)
-            .with_drone_speed(10.0);
+        let config = StationConfig::new(vec![]).with_drones(1);
 
         let a = arrays.add(
             config.clone(),
@@ -1511,9 +1389,6 @@ mod tests {
         // Distance should be 50 (3-4-5 triangle scaled by 10)
         let distance = arrays.distance(a, b).expect("same dimension");
         assert!((distance - 50.0).abs() < 0.001);
-
-        // Travel time: 50 distance / 10 speed = 5 ticks
-        assert_eq!(arrays.travel_ticks(a, b), 5);
     }
 
     // =========================================================================
@@ -2091,34 +1966,6 @@ impl SegmentStationArrays {
         target: Coordinates,
     ) -> Option<f32> {
         self.coordinates(station_id).distance_to(&target)
-    }
-
-    /// Calculates energy cost for a given distance (regular drones).
-    pub fn energy_for_distance(&self, station_id: SegmentLocalStationId, distance: f32) -> Energy {
-        let config = match self.config(station_id) {
-            Some(c) => c,
-            None => return 0,
-        };
-        (distance * config.regular_drones.energy_per_distance as f32) as Energy
-    }
-
-    /// Calculates energy cost for a specific transport mode.
-    pub fn energy_for_distance_for_mode(
-        &self,
-        station_id: SegmentLocalStationId,
-        distance: f32,
-        mode: TransportMode,
-    ) -> Energy {
-        let config = match self.config(station_id) {
-            Some(c) => c,
-            None => return 0,
-        };
-        match mode {
-            TransportMode::Regular => {
-                (distance * config.regular_drones.energy_per_distance as f32) as Energy
-            }
-            TransportMode::Warp => config.warp_energy_cost, // fixed cost regardless of distance
-        }
     }
 
     /// Returns an iterator over all awake station IDs.

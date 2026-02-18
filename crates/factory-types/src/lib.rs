@@ -487,6 +487,7 @@ define_simple_id!(RequestId, u64);
 define_simple_id!(DroneNetworkId, usize);
 define_simple_id!(FlightId, usize);
 define_simple_id!(StationSlotId, usize);
+define_simple_id!(TransportCostConfigId, usize);
 
 /// Globally unique identifier for a station slot.
 /// Combines station identity with slot index for self-contained slot references.
@@ -535,10 +536,14 @@ define_simple_id!(CrossSegmentEdgeId, usize);
 // Spatial Types
 // =============================================================================
 
-/// 3D coordinates within a specific dimension.
+/// Dual-space coordinates: local position + warp-space position.
 ///
-/// Regular drones can only travel within the same dimension, while Warp drones
-/// can cross dimensions via explicit warp links.
+/// Local coordinates `(x, y, z)` define a station's position within its warp location.
+/// Regular drones travel between stations at the same warp position using local distance.
+///
+/// Warp coordinates `(warp_x, warp_y, warp_z)` define position on the integer warp grid.
+/// Warp drones can travel between any two stations; trip cost uses warp distance.
+/// Stations at the same warp position are "same dimension" — regular drones can reach them.
 #[derive(
     Debug,
     Clone,
@@ -552,58 +557,80 @@ define_simple_id!(CrossSegmentEdgeId, usize);
     RkyvSerialize,
 )]
 pub struct Coordinates {
+    /// Local position (x).
     pub x: f32,
+    /// Local position (y).
     pub y: f32,
+    /// Local position (z).
     pub z: f32,
-    /// Dimension identifier. 0 = default/home dimension.
-    pub dimension: u16,
+    /// Warp-space position (x) on integer grid.
+    pub warp_x: i32,
+    /// Warp-space position (y) on integer grid.
+    pub warp_y: i32,
+    /// Warp-space position (z) on integer grid.
+    pub warp_z: i32,
 }
 
 impl Coordinates {
-    /// Creates new 2D coordinates at the given position in the default dimension (z=0).
+    /// Creates 2D local coordinates at the default warp position `(0,0,0)`.
     pub fn new(x: f32, y: f32) -> Self {
         Self {
             x,
             y,
             z: 0.0,
-            dimension: 0,
+            warp_x: 0,
+            warp_y: 0,
+            warp_z: 0,
         }
     }
 
-    /// Creates new 3D coordinates at the given position in the default dimension.
+    /// Creates 3D local coordinates at the default warp position `(0,0,0)`.
     pub fn new_3d(x: f32, y: f32, z: f32) -> Self {
         Self {
             x,
             y,
             z,
-            dimension: 0,
+            warp_x: 0,
+            warp_y: 0,
+            warp_z: 0,
         }
     }
 
-    /// Creates new 2D coordinates at the given position in a specific dimension (z=0).
-    pub fn with_dimension(x: f32, y: f32, dimension: u16) -> Self {
+    /// Creates 2D local coordinates at a specific warp position.
+    pub fn with_warp(x: f32, y: f32, warp_x: i32, warp_y: i32, warp_z: i32) -> Self {
         Self {
             x,
             y,
             z: 0.0,
-            dimension,
+            warp_x,
+            warp_y,
+            warp_z,
         }
     }
 
-    /// Creates new 3D coordinates at the given position in a specific dimension.
-    pub fn with_dimension_3d(x: f32, y: f32, z: f32, dimension: u16) -> Self {
-        Self { x, y, z, dimension }
+    /// Creates 3D local coordinates at a specific warp position.
+    pub fn with_warp_3d(x: f32, y: f32, z: f32, warp_x: i32, warp_y: i32, warp_z: i32) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            warp_x,
+            warp_y,
+            warp_z,
+        }
     }
 
-    /// Returns true if both coordinates are in the same dimension.
-    pub fn same_dimension(&self, other: &Coordinates) -> bool {
-        self.dimension == other.dimension
-    }
-
-    /// Calculates Euclidean distance to another point within the same dimension.
+    /// Returns true if both coordinates share the same warp position.
     ///
-    /// Returns `None` if the coordinates are in different dimensions,
-    /// since regular distance is undefined across dimensions.
+    /// Stations at the same warp position can use regular drones.
+    pub fn same_dimension(&self, other: &Coordinates) -> bool {
+        self.warp_x == other.warp_x && self.warp_y == other.warp_y && self.warp_z == other.warp_z
+    }
+
+    /// Calculates Euclidean local distance within the same warp position.
+    ///
+    /// Returns `None` if the coordinates have different warp positions,
+    /// since local distance is only meaningful within the same warp location.
     pub fn distance_to(&self, other: &Coordinates) -> Option<f32> {
         if !self.same_dimension(other) {
             return None;
@@ -614,10 +641,9 @@ impl Coordinates {
         Some((dx * dx + dy * dy + dz * dz).sqrt())
     }
 
-    /// Calculates linear (Manhattan) distance to another point within the same dimension.
+    /// Calculates Manhattan local distance within the same warp position.
     ///
-    /// Returns `None` if the coordinates are in different dimensions,
-    /// since regular distance is undefined across dimensions.
+    /// Returns `None` if the coordinates have different warp positions.
     pub fn linear_distance_to(&self, other: &Coordinates) -> Option<f32> {
         if !self.same_dimension(other) {
             return None;
@@ -627,55 +653,16 @@ impl Coordinates {
         let dz = (self.z - other.z).abs();
         Some(dx + dy + dz)
     }
-}
 
-// =============================================================================
-// Cost Functions
-// =============================================================================
-
-/// Energy cost calculation for drone flights.
-///
-/// Takes source and destination coordinates and whether the flight uses a warp link.
-/// Returns energy cost in joules.
-pub type EnergyCostFn = fn(from: &Coordinates, to: &Coordinates, is_warp: bool) -> Energy;
-
-/// Time cost calculation for drone flights (in ticks).
-///
-/// Takes source and destination coordinates and whether the flight uses a warp link.
-/// Returns flight duration in ticks.
-pub type TimeCostFn = fn(from: &Coordinates, to: &Coordinates, is_warp: bool) -> u32;
-
-/// Default energy cost function: linear distance-based.
-///
-/// - Warp flights: Fixed cost of 1000 energy
-/// - Regular flights: Linear distance * 100 energy per unit
-/// - Cross-dimension regular flights: Impossible (returns Energy::MAX)
-pub fn default_energy_cost(from: &Coordinates, to: &Coordinates, is_warp: bool) -> Energy {
-    if is_warp {
-        1000 // Fixed warp cost
-    } else if !from.same_dimension(to) {
-        Energy::MAX // Impossible without warp
-    } else {
-        // Use linear_distance_to, default to 0 if None (shouldn't happen in same dimension)
-        let distance = from.linear_distance_to(to).unwrap_or(0.0);
-        (distance * 100.0) as Energy
-    }
-}
-
-/// Default time cost function: euclidean distance-based.
-///
-/// - Warp flights: Fixed duration of 10 ticks (not instant)
-/// - Regular flights: Euclidean distance / 10 (10 units per tick drone speed)
-/// - Cross-dimension regular flights: Impossible (returns u32::MAX)
-pub fn default_time_cost(from: &Coordinates, to: &Coordinates, is_warp: bool) -> u32 {
-    if is_warp {
-        10 // Warp takes 10 ticks (not instant)
-    } else if !from.same_dimension(to) {
-        u32::MAX // Impossible without warp
-    } else {
-        // Use distance_to, default to 0 if None (shouldn't happen in same dimension)
-        let distance = from.distance_to(to).unwrap_or(0.0);
-        (distance / 10.0).ceil() as u32 // 10 units per tick speed
+    /// Calculates Euclidean distance between warp-space positions.
+    ///
+    /// Always returns a value — warp distance is defined between any two points.
+    /// Uses `f64` intermediates to avoid precision loss from squaring `i32` values.
+    pub fn warp_distance_to(&self, other: &Coordinates) -> f32 {
+        let dx = (self.warp_x - other.warp_x) as f64;
+        let dy = (self.warp_y - other.warp_y) as f64;
+        let dz = (self.warp_z - other.warp_z) as f64;
+        (dx * dx + dy * dy + dz * dz).sqrt() as f32
     }
 }
 

@@ -119,9 +119,9 @@ use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
-    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StorageRef, Ticks, TimeCostFn,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, ItemType, Power,
+    PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StorageRef, Ticks, TransportCostConfigId,
 };
 use tracing::info;
 
@@ -903,14 +903,21 @@ impl ClientSubsystem {
         self.world.add_drone_network()
     }
 
-    /// Sets the energy cost function for a drone network.
-    pub fn set_energy_cost_fn(&mut self, network: DroneNetworkId, cost_fn: EnergyCostFn) {
-        self.world.set_energy_cost_fn(network, cost_fn);
+    /// Registers a transport cost config and returns its ID.
+    pub fn add_transport_cost_config(
+        &mut self,
+        config: factory_core::drone::TransportCostConfig,
+    ) -> TransportCostConfigId {
+        self.world.add_transport_cost_config(config)
     }
 
-    /// Sets the time cost function for a drone network.
-    pub fn set_time_cost_fn(&mut self, network: DroneNetworkId, time_fn: TimeCostFn) {
-        self.world.set_time_cost_fn(network, time_fn);
+    /// Adds a drone network with a specific transport cost config.
+    pub fn add_drone_network_with_config(
+        &mut self,
+        transport_cost_config_id: TransportCostConfigId,
+    ) -> DroneNetworkId {
+        self.world
+            .add_drone_network_with_config(transport_cost_config_id)
     }
 
     /// Sets coordinates for a drone station.

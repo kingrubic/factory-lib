@@ -872,8 +872,6 @@ fn drone_logistics_end_to_end() {
     // Create supplier station at origin with items (using segment-local API)
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)])
         .with_drones(1)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     let supplier_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
         supplier_config,
@@ -895,8 +893,6 @@ fn drone_logistics_end_to_end() {
     // Create demander station at (30, 40) - distance 50
     let demander_config = StationConfig::new(vec![StationSlotConfig::demand(1, 100)])
         .with_drones(1)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     let demander_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
         demander_config,
@@ -920,12 +916,12 @@ fn drone_logistics_end_to_end() {
         0
     );
 
-    // Run world for several ticks to allow:
+    // Run world for enough ticks to allow:
     // - Power distribution to stations
     // - Capacity broadcast (every 10 ticks)
     // - Trip scheduling (demander pulls from supplier via network)
-    // - Flight there and back
-    run_checked(&mut world, segment, 30);
+    // - Flight there and back (distance 50: 30 + ceil(50*0.1) = 35 ticks one-way)
+    run_checked(&mut world, segment, 100);
 
     // Demander should have received items
     let demander_items = world

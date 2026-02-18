@@ -4,6 +4,7 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::DroneNetwork;
+use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::logistics::buffer::ConnectionBufferId;
 use crate::logistics::{
@@ -17,9 +18,9 @@ use crate::power::{
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, EnergyCostFn, FactoryId, FactoryRef, ItemType,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StorageRef, Ticks, TimeCostFn,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, ItemType, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -119,6 +120,14 @@ pub struct World {
     /// registry is instantly visible to all storages using that ID.
     slot_limit_registry: SlotLimitConfigRegistry,
 
+    /// Registry of transport cost configurations for drone networks.
+    ///
+    /// Drone networks reference configs by `TransportCostConfigId`. Multiple
+    /// networks can share the same config. Modifying a config in the registry
+    /// is immediately visible to all networks using that ID on their next
+    /// scheduling cycle.
+    transport_cost_registry: TransportCostConfigRegistry,
+
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     next_power_network_id: usize,
@@ -153,6 +162,7 @@ impl World {
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::new(),
+            transport_cost_registry: TransportCostConfigRegistry::new(),
             next_segment: 0,
             next_power_network_id: 0,
             next_drone_network_id: 0,
@@ -1127,13 +1137,29 @@ impl World {
     // Drone Logistics
     // -------------------------------------------------------------------------
 
-    /// Adds a drone network to the world and returns its ID.
-    pub fn add_drone_network(&mut self) -> DroneNetworkId {
+    /// Adds a drone network with the given transport cost config and returns its ID.
+    pub fn add_drone_network_with_config(
+        &mut self,
+        transport_cost_config_id: TransportCostConfigId,
+    ) -> DroneNetworkId {
         let id = DroneNetworkId(self.next_drone_network_id);
         self.next_drone_network_id += 1;
-        self.drone_networks
-            .insert(id, Arc::new(Mutex::new(DroneNetwork::new(id))));
+        self.drone_networks.insert(
+            id,
+            Arc::new(Mutex::new(DroneNetwork::new(id, transport_cost_config_id))),
+        );
         id
+    }
+
+    /// Adds a drone network with a default transport cost config.
+    ///
+    /// Registers a default `TransportCostConfig` in the registry and creates
+    /// a network referencing it. Convenient for tests and simple setups.
+    pub fn add_drone_network(&mut self) -> DroneNetworkId {
+        let config_id = self
+            .transport_cost_registry
+            .add(TransportCostConfig::default());
+        self.add_drone_network_with_config(config_id)
     }
 
     /// Returns the number of drone networks.
@@ -1141,68 +1167,30 @@ impl World {
         self.drone_networks.len()
     }
 
-    // === Cost Function Configuration ===
+    // === Transport Cost Configuration ===
 
-    /// Sets the energy cost function for a specific drone network.
-    pub fn set_energy_cost_fn(&mut self, network: DroneNetworkId, cost_fn: EnergyCostFn) {
-        if let Some(net) = self.drone_networks.get(&network) {
-            net.lock().unwrap().set_energy_cost_fn(cost_fn);
-        }
+    /// Registers a transport cost config and returns its ID.
+    pub fn add_transport_cost_config(
+        &mut self,
+        config: TransportCostConfig,
+    ) -> TransportCostConfigId {
+        self.transport_cost_registry.add(config)
     }
 
-    /// Sets the time cost function for a specific drone network.
-    pub fn set_time_cost_fn(&mut self, network: DroneNetworkId, time_fn: TimeCostFn) {
-        if let Some(net) = self.drone_networks.get(&network) {
-            net.lock().unwrap().set_time_cost_fn(time_fn);
-        }
-    }
-
-    /// Gets the energy cost function for a specific drone network.
-    pub fn energy_cost_fn(&self, network: DroneNetworkId) -> Option<EnergyCostFn> {
-        self.drone_networks
-            .get(&network)
-            .map(|net| net.lock().unwrap().energy_cost_fn())
-    }
-
-    /// Gets the time cost function for a specific drone network.
-    pub fn time_cost_fn(&self, network: DroneNetworkId) -> Option<TimeCostFn> {
-        self.drone_networks
-            .get(&network)
-            .map(|net| net.lock().unwrap().time_cost_fn())
-    }
-
-    /// Computes flight energy cost between two stations using configured cost function.
+    /// Replaces the transport cost config at the given ID.
     ///
-    /// Cross-dimension trips use warp mode, same-dimension trips use regular mode.
-    /// Returns None if the network is not found or station coordinates are missing.
-    pub fn flight_energy_cost(
-        &self,
-        network: DroneNetworkId,
-        from: StationRef,
-        to: StationRef,
-    ) -> Option<u64> {
-        let cost_fn = self.energy_cost_fn(network)?;
-        let from_coords = self.station_coords(from)?;
-        let to_coords = self.station_coords(to)?;
-        let is_warp = !from_coords.same_dimension(&to_coords);
-        Some(cost_fn(&from_coords, &to_coords, is_warp))
+    /// Returns `true` if the ID was valid, `false` otherwise.
+    pub fn set_transport_cost_config(
+        &mut self,
+        id: TransportCostConfigId,
+        config: TransportCostConfig,
+    ) -> bool {
+        self.transport_cost_registry.set(id, config)
     }
 
-    /// Computes flight time cost between two stations using configured time function.
-    ///
-    /// Cross-dimension trips use warp mode, same-dimension trips use regular mode.
-    /// Returns None if the network is not found or station coordinates are missing.
-    pub fn flight_time_cost(
-        &self,
-        network: DroneNetworkId,
-        from: StationRef,
-        to: StationRef,
-    ) -> Option<u32> {
-        let time_fn = self.time_cost_fn(network)?;
-        let from_coords = self.station_coords(from)?;
-        let to_coords = self.station_coords(to)?;
-        let is_warp = !from_coords.same_dimension(&to_coords);
-        Some(time_fn(&from_coords, &to_coords, is_warp))
+    /// Returns a reference to the transport cost config registry.
+    pub fn transport_cost_registry(&self) -> &TransportCostConfigRegistry {
+        &self.transport_cost_registry
     }
 
     // === Station Coordinates ===
@@ -1558,6 +1546,9 @@ impl World {
             .map(|(_, arc)| arc.clone())
             .collect();
 
+        // Clone transport cost registry for the drone network thread
+        let transport_cost_registry = self.transport_cost_registry.clone();
+
         // Run drone networks in parallel with segments using thread pool
         // We submit drone network work as a single batch job
         let drone_result = Arc::new(Mutex::new(None::<NetworkOutputs>));
@@ -1566,8 +1557,12 @@ impl World {
         // Start drone network processing
         let drone_network_span = info_span!("drone_networks_phase").entered();
         self.pool.execute_batch(std::iter::once(move || {
-            let result =
-                Self::run_drone_networks_with_pending(&drone_networks, collected, current_tick);
+            let result = Self::run_drone_networks_with_pending(
+                &drone_networks,
+                collected,
+                current_tick,
+                &transport_cost_registry,
+            );
             *drone_result_clone.lock().unwrap() = Some(result);
         }));
         drone_network_span.exit();

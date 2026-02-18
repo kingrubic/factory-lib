@@ -18,6 +18,8 @@ use factory_types::{
 /// The network aggregates these and broadcasts to all segment supplier caches.
 ///
 /// Includes station-level drone/energy info for PUSH scheduling.
+/// Cost parameters (energy per distance, warp costs) are per-network via
+/// `TransportCostConfig`, not per-station.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapacityUpdate {
     /// The supplier station broadcasting this capacity.
@@ -42,16 +44,6 @@ pub struct CapacityUpdate {
     pub available_warp_drones: u16,
     /// Energy available in this station's buffer (shared across all modes).
     pub available_energy: Energy,
-    /// Regular drone speed.
-    pub drone_speed: f32,
-    /// Warp drone speed.
-    pub warp_drone_speed: f32,
-    /// Energy cost per unit distance for regular drones.
-    pub energy_per_distance: Energy,
-    /// Fixed energy cost for warp trips.
-    pub warp_energy_cost: Energy,
-    /// Fixed travel time for warp trips.
-    pub warp_travel_ticks: Ticks,
 }
 
 // =============================================================================
@@ -63,6 +55,9 @@ pub struct CapacityUpdate {
 /// This does NOT imply drone dispatch - it's a declaration of need.
 /// The network decides who dispatches (demander for PULL, supplier for PUSH)
 /// and notifies the appropriate segment via `DispatchNotification`.
+///
+/// Cost parameters (energy per distance, warp costs) are per-network via
+/// `TransportCostConfig`, not per-station.
 ///
 /// Priority model:
 /// 1. PULL: If demander has available drones, demander dispatches
@@ -91,16 +86,6 @@ pub struct DemandRequest {
     pub has_available_drone: bool,
     /// Whether demander has available warp drones.
     pub has_available_warp_drone: bool,
-    /// Regular drone speed.
-    pub drone_speed: f32,
-    /// Warp drone speed.
-    pub warp_drone_speed: f32,
-    /// Energy cost per unit distance for regular drones.
-    pub energy_per_distance: Energy,
-    /// Fixed energy cost for warp trips.
-    pub warp_energy_cost: Energy,
-    /// Fixed travel time for warp trips.
-    pub warp_travel_ticks: Ticks,
     /// Available energy in demander's power buffer.
     pub available_energy: Energy,
 }
@@ -137,8 +122,6 @@ pub struct DispatchNotification {
     pub arrival_tick: Ticks,
     /// Flight identifier for tracking.
     pub flight_id: FlightId,
-    /// Drone speed for this trip.
-    pub drone_speed: f32,
     /// Where the drone returns after delivery.
     pub drone_owner: StationRef,
     /// Transport mode for this trip (Regular or Warp).
@@ -157,6 +140,8 @@ pub struct DispatchNotification {
 pub struct DispatchFailure {
     /// The request that failed to dispatch.
     pub request_id: RequestId,
+    /// Which drone network this failure belongs to.
+    pub network_id: DroneNetworkId,
     /// Why the dispatch failed.
     pub reason: DispatchFailureReason,
 }
@@ -249,11 +234,6 @@ mod tests {
             available_drones: 5,
             available_warp_drones: 2,
             available_energy: 1000,
-            drone_speed: 10.0,
-            warp_drone_speed: 5.0,
-            energy_per_distance: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         };
 
         assert_eq!(update.item_type, 42);

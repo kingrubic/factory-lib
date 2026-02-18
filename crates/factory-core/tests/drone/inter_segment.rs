@@ -20,7 +20,7 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, Energy, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId,
     PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId,
     Ticks,
 };
@@ -47,8 +47,6 @@ struct PowerSetup {
 struct WarpDroneConfig {
     regular_drones: u16,
     warp_drones: u16,
-    warp_energy_cost: Energy,
-    warp_travel_ticks: Ticks,
 }
 
 /// Creates a source factory with one output using FactoryBuilder.
@@ -249,8 +247,6 @@ fn build_producer_segment_with_supplier(
     // Add supplier station for the produced output
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(output, 100, false)])
         .with_drones(2)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     let supplier_id = segment.add_station(
         supplier_config,
@@ -292,8 +288,6 @@ fn build_demander_segment(
     for (item_type, coords) in demand_items {
         let demander_config = StationConfig::new(vec![StationSlotConfig::demand(*item_type, 100)])
             .with_drones(2)
-            .with_drone_speed(10.0)
-            .with_energy_per_distance(1)
             .with_energy_buffer_capacity(1000);
         segment.add_station(
             demander_config,
@@ -524,8 +518,6 @@ fn build_push_supplier_segment(
     // Add push-enabled supplier station
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)]) // push_enabled = true
         .with_drones(num_drones)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     let supplier_id = segment.add_station(
         supplier_config,
@@ -567,8 +559,6 @@ fn build_demander_segment_with_drones(
     for (item_type, coords) in demand_items {
         let demander_config = StationConfig::new(vec![StationSlotConfig::demand(*item_type, 100)])
             .with_drones(num_drones)
-            .with_drone_speed(10.0)
-            .with_energy_per_distance(1)
             .with_energy_buffer_capacity(1000);
         segment.add_station(demander_config, *coords, drone_network, Some(network_id));
     }
@@ -599,8 +589,6 @@ fn build_demander_segment_with_capacity(
     let demander_config =
         StationConfig::new(vec![StationSlotConfig::demand(item_type, slot_capacity)])
             .with_drones(num_drones)
-            .with_drone_speed(10.0)
-            .with_energy_per_distance(1)
             .with_energy_buffer_capacity(1000);
     segment.add_station(demander_config, coords, drone_network, Some(network_id));
 
@@ -795,8 +783,6 @@ fn bidirectional_transfers_between_segments() {
     // Add supplier station for ITEM_A (push enabled so it can send)
     let supplier_a_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
         .with_drones(2)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     let supplier_a_id = segment_0.add_station(
         supplier_a_config,
@@ -813,8 +799,6 @@ fn bidirectional_transfers_between_segments() {
     // Add demander station for ITEM_B
     let demander_b_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_B, 100)])
         .with_drones(2)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     segment_0.add_station(
         demander_b_config,
@@ -837,8 +821,6 @@ fn bidirectional_transfers_between_segments() {
     // Add supplier station for ITEM_B (push enabled)
     let supplier_b_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_B, 100, true)])
         .with_drones(2)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     let supplier_b_id = segment_1.add_station(
         supplier_b_config,
@@ -855,8 +837,6 @@ fn bidirectional_transfers_between_segments() {
     // Add demander station for ITEM_A
     let demander_a_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)])
         .with_drones(2)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(1)
         .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_a_config,
@@ -937,10 +917,12 @@ fn distance_based_routing_across_segments() {
     );
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
-    // Run only a few ticks - enough for ~1-2 trips to start
-    // Close supplier: distance 10, speed 10 = 1 tick one way, 2 round trip
-    // Far supplier: distance 150, speed 10 = 15 ticks one way, 30 round trip
-    for _ in 0..20 {
+    // Run enough ticks for at least one close trip to complete.
+    // Default config: regular_static_ticks=30, ticks_per_distance=0.1
+    // Close supplier (distance 10): 30 + ceil(10*0.1) = 31 ticks one-way, 62 round-trip
+    // Far supplier (distance 150): 30 + ceil(150*0.1) = 45 ticks one-way, 90 round-trip
+    // Need extra ticks for capacity broadcast + demand scheduling overhead.
+    for _ in 0..100 {
         world.run();
     }
 
@@ -1174,8 +1156,6 @@ fn energy_depletion_mid_operation() {
     // Station with limited energy buffer
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
         .with_drones(5) // lots of drones
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(10) // high energy cost per distance
         .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
@@ -1323,8 +1303,6 @@ fn min_batch_size_threshold() {
         StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(10), // min_batch = 10
     ])
     .with_drones(2)
-    .with_drone_speed(10.0)
-    .with_energy_per_distance(1)
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_config,
@@ -1400,8 +1378,6 @@ fn multi_slot_station_transfers() {
         StationSlotConfig::supply(ITEM_B, 100, true), // Slot 1: supply ITEM_B
     ])
     .with_drones(4)
-    .with_drone_speed(10.0)
-    .with_energy_per_distance(1)
     .with_energy_buffer_capacity(1000);
     let supplier_id = segment_0.add_station(
         multi_supply_config,
@@ -1436,8 +1412,6 @@ fn multi_slot_station_transfers() {
         StationSlotConfig::demand(ITEM_B, 100), // Slot 1: demand ITEM_B
     ])
     .with_drones(4)
-    .with_drone_speed(10.0)
-    .with_energy_per_distance(1)
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         multi_demand_config,
@@ -1609,8 +1583,6 @@ fn power_satisfaction_impact_on_drone_operations() {
     );
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
         .with_drones(3)
-        .with_drone_speed(10.0)
-        .with_energy_per_distance(2) // moderate energy cost
         .with_energy_buffer_capacity(500);
     let supplier_id = segment_0.add_station(
         supplier_config,
@@ -1685,10 +1657,8 @@ fn build_warp_supplier_segment(
     );
 
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)])
-        .with_regular_drones(DroneModeConfig::new(drones.regular_drones, 1, 10.0))
-        .with_warp_drones(DroneModeConfig::new(drones.warp_drones, 0, 5.0))
-        .with_warp_energy_cost(drones.warp_energy_cost)
-        .with_warp_travel_ticks(drones.warp_travel_ticks)
+        .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
+        .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
         .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
@@ -1728,10 +1698,8 @@ fn build_warp_demander_segment(
     );
 
     let demander_config = StationConfig::new(vec![StationSlotConfig::demand(item_type, 100)])
-        .with_regular_drones(DroneModeConfig::new(drones.regular_drones, 1, 10.0))
-        .with_warp_drones(DroneModeConfig::new(drones.warp_drones, 0, 5.0))
-        .with_warp_energy_cost(drones.warp_energy_cost)
-        .with_warp_travel_ticks(drones.warp_travel_ticks)
+        .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
+        .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
         .with_energy_buffer_capacity(2000);
     segment.add_station(
         demander_config,
@@ -1762,13 +1730,11 @@ fn cross_dimension_transfer_requires_warp() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
         50,
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -1779,12 +1745,10 @@ fn cross_dimension_transfer_requires_warp() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1
+        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -1830,13 +1794,11 @@ fn cross_dimension_transfer_fails_without_warp() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
         50,
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 0,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -1847,12 +1809,10 @@ fn cross_dimension_transfer_fails_without_warp() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1
+        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 0,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -1899,13 +1859,11 @@ fn same_dimension_prefers_regular_over_warp() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
         50,
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 2,
-            warp_energy_cost: 1000,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -1916,12 +1874,10 @@ fn same_dimension_prefers_regular_over_warp() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0 (same!)
+        Coordinates::with_warp(50.0, 0.0, 0, 0, 0), // dimension 0 (same!)
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 2,
-            warp_energy_cost: 1000,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -1963,11 +1919,11 @@ fn same_dimension_prefers_regular_over_warp() {
 // Test 16: Warp Fallback When Regular Energy Insufficient
 // ============================================================================
 
-/// Tests that warp is used as fallback when regular drones can't afford the trip.
-/// This happens when the distance-based cost exceeds available energy but warp's
-/// fixed cost is still affordable.
+/// Tests that local trips do NOT fall back to warp when regular energy is insufficient.
+/// Same-dimension trips can only use regular transport — warp is reserved for
+/// cross-dimension trips.
 #[test]
-fn warp_fallback_when_regular_energy_insufficient() {
+fn no_warp_fallback_for_local_trips() {
     let mut world = World::new();
 
     // Create a low-power network
@@ -1994,14 +1950,12 @@ fn warp_fallback_when_regular_energy_insufficient() {
         vec![],
     );
     let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
-        .with_regular_drones(DroneModeConfig::new(2, 10, 10.0)) // high energy per distance
-        .with_warp_drones(DroneModeConfig::new(2, 0, 5.0))
-        .with_warp_energy_cost(25) // low fixed cost (50 round trip)
-        .with_warp_travel_ticks(10)
+        .with_regular_drones(DroneModeConfig::new(2))
+        .with_warp_drones(DroneModeConfig::new(2))
         .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
-        Coordinates::with_dimension(0.0, 0.0, 0),
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -2023,14 +1977,12 @@ fn warp_fallback_when_regular_energy_insufficient() {
         vec![],
     );
     let demander_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)])
-        .with_regular_drones(DroneModeConfig::new(2, 10, 10.0))
-        .with_warp_drones(DroneModeConfig::new(2, 0, 5.0))
-        .with_warp_energy_cost(25)
-        .with_warp_travel_ticks(10)
+        .with_regular_drones(DroneModeConfig::new(2))
+        .with_warp_drones(DroneModeConfig::new(2))
         .with_energy_buffer_capacity(200);
     segment_1.add_station(
         demander_config,
-        Coordinates::with_dimension(100.0, 0.0, 0), // distance 100
+        Coordinates::with_warp(100.0, 0.0, 0, 0, 0), // distance 100
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -2041,11 +1993,11 @@ fn warp_fallback_when_regular_energy_insufficient() {
         world.run();
     }
 
-    // Transfer should occur via warp (regular too expensive)
+    // No transfer: regular is too expensive, and local trips don't fall back to warp
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
-    assert!(
-        demander_items > 0,
-        "Warp fallback should work when regular is too expensive, got {}",
+    assert_eq!(
+        demander_items, 0,
+        "Local trips should not fall back to warp transport, got {}",
         demander_items
     );
 }
@@ -2070,13 +2022,11 @@ fn mixed_fleet_cross_and_same_dimension() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0),
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
         100, // enough items for both demanders
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -2087,12 +2037,10 @@ fn mixed_fleet_cross_and_same_dimension() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 0), // dimension 0 (same)
+        Coordinates::with_warp(50.0, 0.0, 0, 0, 0), // dimension 0 (same)
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -2103,12 +2051,10 @@ fn mixed_fleet_cross_and_same_dimension() {
         SegmentId::new(2, 0),
         ITEM_A,
         power_net_2,
-        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different)
+        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1 (different)
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -2169,13 +2115,11 @@ fn warp_fixed_travel_time() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0),
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
         50,
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 2,
-            warp_energy_cost: 50,
-            warp_travel_ticks: 5,
         },
         DroneNetworkId(0),
     );
@@ -2187,12 +2131,10 @@ fn warp_fixed_travel_time() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(1000.0, 0.0, 1), // far away!
+        Coordinates::with_warp(1000.0, 0.0, 1, 0, 0), // far away!
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 2,
-            warp_energy_cost: 50,
-            warp_travel_ticks: 5,
         },
         DroneNetworkId(0),
     );
@@ -2240,13 +2182,11 @@ fn warp_drone_returns_to_warp_pool() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0),
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
         20,
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 1,
-            warp_energy_cost: 50,
-            warp_travel_ticks: 5,
         },
         DroneNetworkId(0),
     );
@@ -2257,12 +2197,10 @@ fn warp_drone_returns_to_warp_pool() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1
+        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 1,
-            warp_energy_cost: 50,
-            warp_travel_ticks: 5,
         },
         DroneNetworkId(0),
     );
@@ -2345,13 +2283,10 @@ fn build_warp_push_supplier_segment(
     );
 
     // Push-enabled supplier with warp drones
-    let supplier_config =
-        StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)]) // push_enabled
-            .with_regular_drones(DroneModeConfig::new(drones.regular_drones, 1, 10.0))
-            .with_warp_drones(DroneModeConfig::new(drones.warp_drones, 0, 5.0))
-            .with_warp_energy_cost(drones.warp_energy_cost)
-            .with_warp_travel_ticks(drones.warp_travel_ticks)
-            .with_energy_buffer_capacity(2000);
+    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)]) // push_enabled
+        .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
+        .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+        .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -2417,13 +2352,11 @@ fn cross_dimension_push_with_warp_drones() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
         50,
         WarpDroneConfig {
             regular_drones: 0,
             warp_drones: 2,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -2434,7 +2367,7 @@ fn cross_dimension_push_with_warp_drones() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different!)
+        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1 (different!)
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
@@ -2475,13 +2408,11 @@ fn cross_dimension_push_fails_without_warp_drones() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_dimension(0.0, 0.0, 0), // dimension 0
+        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
         50,
         WarpDroneConfig {
             regular_drones: 2,
             warp_drones: 0,
-            warp_energy_cost: 100,
-            warp_travel_ticks: 10,
         },
         DroneNetworkId(0),
     );
@@ -2492,7 +2423,7 @@ fn cross_dimension_push_fails_without_warp_drones() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_dimension(50.0, 0.0, 1), // dimension 1 (different!)
+        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1 (different!)
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();

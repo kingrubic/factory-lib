@@ -1,107 +1,82 @@
-//! Integration tests for drone coordinate system and cost functions.
+//! Integration tests for drone coordinate system and transport cost configuration.
 //!
-//! These tests verify the coordinate system and custom cost functions.
-//! Note: These tests focus on the coordinate/cost APIs rather than full station setup.
+//! These tests verify the coordinate system and `TransportCostConfig` behavior.
 
-use factory_core::world::World;
-use factory_types::{Coordinates, Energy, default_energy_cost, default_time_cost};
+use factory_core::drone::TransportCostConfig;
+use factory_types::Coordinates;
 
 // Note: Tests for set_station_coords/station_coords require actual stations
 // to be created via segment.add_station(). Those APIs are tested indirectly
 // through the inter_segment tests which create full station infrastructure.
 
 #[test]
-fn default_energy_cost_same_dimension() {
-    let coords_a = Coordinates::new(0.0, 0.0);
-    let coords_b = Coordinates::new(30.0, 40.0); // Distance 50
+fn transport_cost_config_regular_same_dimension() {
+    let config = TransportCostConfig::default_config();
+    let distance = Some(50.0);
 
-    // Regular flight: linear distance * 100
-    let cost = default_energy_cost(&coords_a, &coords_b, false);
-    let linear_distance = coords_a.linear_distance_to(&coords_b).unwrap();
-    assert_eq!(cost, (linear_distance * 100.0) as Energy);
+    let cost = config.regular_cost(distance);
 
-    // Warp flight: fixed 1000
-    let warp_cost = default_energy_cost(&coords_a, &coords_b, true);
-    assert_eq!(warp_cost, 1000);
+    // regular_static_energy=0, regular_energy_per_distance=2
+    // energy = 0 + ceil(50 * 2) = 100
+    assert_eq!(cost.energy_cost, 100);
+
+    // regular_static_ticks=30, regular_ticks_per_distance=0.1
+    // ticks = 30 + ceil(50 * 0.1) = 35
+    assert_eq!(cost.travel_ticks, 35);
 }
 
 #[test]
-fn default_energy_cost_cross_dimension() {
-    let coords_a = Coordinates::with_dimension(0.0, 0.0, 0);
-    let coords_b = Coordinates::with_dimension(10.0, 10.0, 1);
-
-    // Regular flight across dimensions: impossible (Energy::MAX)
-    let cost = default_energy_cost(&coords_a, &coords_b, false);
-    assert_eq!(cost, Energy::MAX);
-
-    // Warp flight across dimensions: fixed 1000
-    let warp_cost = default_energy_cost(&coords_a, &coords_b, true);
-    assert_eq!(warp_cost, 1000);
+fn transport_cost_config_regular_cross_dimension_impossible() {
+    let config = TransportCostConfig::default_config();
+    let cost = config.regular_cost(None);
+    assert!(cost.is_impossible());
 }
 
 #[test]
-fn default_time_cost_same_dimension() {
-    let coords_a = Coordinates::new(0.0, 0.0);
-    let coords_b = Coordinates::new(30.0, 40.0); // Euclidean distance 50
+fn transport_cost_config_warp_cross_warp() {
+    let config = TransportCostConfig::default_config();
+    // Cross-warp: warp_distance=5.0, default per-distance=0 so only static costs
+    let cost = config.warp_cost(5.0);
 
-    // Regular flight: euclidean distance / 10, ceil
-    let time = default_time_cost(&coords_a, &coords_b, false);
-    let distance = coords_a.distance_to(&coords_b).unwrap();
-    assert_eq!(time, (distance / 10.0).ceil() as u32);
-
-    // Warp flight: fixed 10 ticks
-    let warp_time = default_time_cost(&coords_a, &coords_b, true);
-    assert_eq!(warp_time, 10);
+    // warp_static_energy=100, warp_energy_per_distance=0
+    assert_eq!(cost.energy_cost, 100);
+    // warp_static_ticks=30, warp_ticks_per_distance=0
+    assert_eq!(cost.travel_ticks, 30);
 }
 
 #[test]
-fn default_time_cost_cross_dimension() {
-    let coords_a = Coordinates::with_dimension(0.0, 0.0, 0);
-    let coords_b = Coordinates::with_dimension(10.0, 10.0, 1);
+fn transport_cost_config_round_trip() {
+    let config = TransportCostConfig::default_config();
+    let one_way = config.regular_cost(Some(50.0));
+    let round_trip = one_way.round_trip();
 
-    // Regular flight across dimensions: impossible (u32::MAX)
-    let time = default_time_cost(&coords_a, &coords_b, false);
-    assert_eq!(time, u32::MAX);
-
-    // Warp flight across dimensions: fixed 10 ticks
-    let warp_time = default_time_cost(&coords_a, &coords_b, true);
-    assert_eq!(warp_time, 10);
+    assert_eq!(round_trip.energy_cost, one_way.energy_cost * 2);
+    assert_eq!(round_trip.travel_ticks, one_way.travel_ticks * 2);
 }
 
 #[test]
-fn custom_cost_functions() {
-    // Custom cost function that doubles the default cost
-    fn double_energy_cost(from: &Coordinates, to: &Coordinates, is_warp: bool) -> Energy {
-        default_energy_cost(from, to, is_warp) * 2
-    }
+fn transport_cost_config_registry_via_world() {
+    use factory_core::world::World;
 
-    // Custom time function that halves the default time
-    fn half_time_cost(from: &Coordinates, to: &Coordinates, is_warp: bool) -> u32 {
-        default_time_cost(from, to, is_warp) / 2
-    }
+    let mut world = World::new_sequential();
+    let config_id = world.add_transport_cost_config(TransportCostConfig {
+        regular_static_energy: 10,
+        regular_energy_per_distance: 5,
+        regular_static_ticks: 20,
+        regular_ticks_per_distance: 0.2,
+        warp_static_energy: 200,
+        warp_energy_per_distance: 0,
+        warp_static_ticks: 15,
+        warp_ticks_per_distance: 0.0,
+    });
 
-    let mut world = World::new();
-    let network_id = world.add_drone_network();
+    let config = world.transport_cost_registry().get(config_id);
+    assert_eq!(config.regular_static_energy, 10);
+    assert_eq!(config.warp_static_energy, 200);
 
-    // Set custom cost functions
-    world.set_energy_cost_fn(network_id, double_energy_cost);
-    world.set_time_cost_fn(network_id, half_time_cost);
-
-    // Verify functions were set
-    let energy_fn = world.energy_cost_fn(network_id).unwrap();
-    let time_fn = world.time_cost_fn(network_id).unwrap();
-
-    let coords_a = Coordinates::new(0.0, 0.0);
-    let coords_b = Coordinates::new(10.0, 0.0);
-
-    // Verify custom functions produce expected results
-    let energy = energy_fn(&coords_a, &coords_b, false);
-    let default_energy = default_energy_cost(&coords_a, &coords_b, false);
-    assert_eq!(energy, default_energy * 2);
-
-    let time = time_fn(&coords_a, &coords_b, false);
-    let default_time = default_time_cost(&coords_a, &coords_b, false);
-    assert_eq!(time, default_time / 2);
+    // Create a drone network using this config
+    let _network_id = world.add_drone_network_with_config(config_id);
+    assert_eq!(world.drone_network_count(), 1);
 }
 
 #[test]

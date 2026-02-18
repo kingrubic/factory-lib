@@ -119,7 +119,9 @@ pub use messages::{
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use station::{DroneModeConfig, SegmentStationArrays, SlotMode, StationSlotConfig};
-pub use transport::{TripCost, TripParams};
+pub use transport::{
+    TransportCostConfig, TransportCostConfigRegistry, TransportDistance, TripCost,
+};
 
 // =============================================================================
 // SegmentDroneState - Segment-local drone logistics state
@@ -332,11 +334,6 @@ impl SegmentDroneState {
             available_drones,
             available_warp_drones,
             available_energy,
-            drone_speed: config.regular_drones.drone_speed,
-            warp_drone_speed: config.warp_drones.drone_speed,
-            energy_per_distance: config.regular_drones.energy_per_distance,
-            warp_energy_cost: config.warp_energy_cost,
-            warp_travel_ticks: config.warp_travel_ticks,
         };
 
         self.drone_queues.push_capacity_update(update);
@@ -401,17 +398,6 @@ impl SegmentDroneState {
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
-        let Some(config) = self.station_arrays.config(station_id) else {
-            return;
-        };
-        // Regular drone config
-        let energy_per_distance = config.regular_drones.energy_per_distance;
-        let drone_speed = config.regular_drones.drone_speed;
-        // Warp drone config
-        let warp_drone_speed = config.warp_drones.drone_speed;
-        let warp_energy_cost = config.warp_energy_cost;
-        let warp_travel_ticks = config.warp_travel_ticks;
-
         let network_id = self.station_arrays.network_id(station_id);
         let demander_coords = self.station_arrays.coordinates(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
@@ -459,11 +445,6 @@ impl SegmentDroneState {
                 tick,
                 has_available_drone,
                 has_available_warp_drone,
-                drone_speed,
-                warp_drone_speed,
-                energy_per_distance,
-                warp_energy_cost,
-                warp_travel_ticks,
                 available_energy,
             };
 
@@ -535,6 +516,7 @@ impl SegmentDroneState {
 
             let station_id = dispatch.dispatcher.local;
             let consumer_id = self.station_arrays.power_consumer_id(station_id);
+            let network_id = self.station_arrays.network_id(station_id);
 
             // Try to dispatch drone - fail immediately if can't
             // Check availability for the specific transport mode requested
@@ -544,6 +526,7 @@ impl SegmentDroneState {
             if available == 0 {
                 self.drone_queues.push_dispatch_failure(DispatchFailure {
                     request_id: dispatch.request_id,
+                    network_id,
                     reason: DispatchFailureReason::NoDroneAvailable,
                 });
                 continue;
@@ -552,6 +535,7 @@ impl SegmentDroneState {
             if power_buffers.buffer_level(consumer_id) < dispatch.energy_cost {
                 self.drone_queues.push_dispatch_failure(DispatchFailure {
                     request_id: dispatch.request_id,
+                    network_id,
                     reason: DispatchFailureReason::InsufficientEnergy,
                 });
                 continue;
@@ -561,6 +545,7 @@ impl SegmentDroneState {
             if !power_buffers.consume_amount(consumer_id, dispatch.energy_cost) {
                 self.drone_queues.push_dispatch_failure(DispatchFailure {
                     request_id: dispatch.request_id,
+                    network_id,
                     reason: DispatchFailureReason::InsufficientEnergy,
                 });
                 continue;
@@ -575,6 +560,7 @@ impl SegmentDroneState {
                 power_buffers.add_energy(consumer_id, dispatch.energy_cost);
                 self.drone_queues.push_dispatch_failure(DispatchFailure {
                     request_id: dispatch.request_id,
+                    network_id,
                     reason: DispatchFailureReason::NoDroneAvailable,
                 });
                 continue;
@@ -636,12 +622,6 @@ impl SegmentDroneState {
             .available_drones_for_mode(station_id, TransportMode::Warp);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = power_buffers.buffer_level(consumer_id);
-        // Drone configs
-        let drone_speed = config.regular_drones.drone_speed;
-        let warp_drone_speed = config.warp_drones.drone_speed;
-        let energy_per_distance = config.regular_drones.energy_per_distance;
-        let warp_energy_cost = config.warp_energy_cost;
-        let warp_travel_ticks = config.warp_travel_ticks;
 
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
             // Skip unconfigured or non-supply slots
@@ -673,11 +653,6 @@ impl SegmentDroneState {
                 available_drones,
                 available_warp_drones,
                 available_energy,
-                drone_speed,
-                warp_drone_speed,
-                energy_per_distance,
-                warp_energy_cost,
-                warp_travel_ticks,
             };
 
             self.drone_queues.push_capacity_update(update);

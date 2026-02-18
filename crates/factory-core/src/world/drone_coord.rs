@@ -8,6 +8,7 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
+use crate::drone::transport::TransportCostConfigRegistry;
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
@@ -89,6 +90,7 @@ impl World {
         drone_networks: &[Arc<Mutex<DroneNetwork>>],
         collected: CollectedPending,
         current_tick: Ticks,
+        transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
         let mut outputs = NetworkOutputs {
             pending_capacity: collected.capacity,
@@ -113,7 +115,13 @@ impl World {
                 .filter(|r| r.network_id == network_id)
                 .cloned()
                 .collect();
-            let network_failures = outputs.pending_dispatch_failures.to_vec();
+            // Filter dispatch failures by network_id (was previously unfiltered)
+            let network_failures: Vec<_> = outputs
+                .pending_dispatch_failures
+                .iter()
+                .filter(|f| f.network_id == network_id)
+                .cloned()
+                .collect();
 
             let mut network = network_arc.lock().unwrap();
 
@@ -123,9 +131,12 @@ impl World {
             // Ingest capacity updates
             network.ingest_capacity_updates(&network_capacity);
 
+            // Look up this network's transport cost config
+            let cost_config = transport_cost_registry.get(network.transport_cost_config_id());
+
             // Ingest demand requests and run scheduling
             network.ingest_demand_requests(&network_demand_requests);
-            let (dispatches, new_pickups) = network.schedule_trips();
+            let (dispatches, new_pickups) = network.schedule_trips(cost_config);
             outputs.dispatches.extend(dispatches);
             outputs.pickups.extend(new_pickups);
 
