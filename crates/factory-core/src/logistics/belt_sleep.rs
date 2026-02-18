@@ -58,25 +58,52 @@ impl BeltSleepArrays {
 
     /// Adds a belt's sleep state (scheduled for tick 1).
     ///
-    /// Note: Unlike FactoryArrays/RouterArrays, this doesn't do slot reuse
-    /// because Belt storage is managed separately in Segment::belts.
-    pub fn add(&mut self) {
-        let idx = self.wake_at_tick.len();
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(1); // Schedule for tick 1
-        self.last_computed_tick.push(0);
+    /// Returns a `BeltId` for the new (or reused) slot. The caller must ensure
+    /// `Segment::belts` is updated to match: overwrite `belts[id.idx()]` when
+    /// reusing a slot, or push when appending.
+    pub fn add(&mut self) -> BeltId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.wake_at_tick[idx] = 1; // Schedule for tick 1
+            self.last_computed_tick[idx] = 0;
+            self.dead_count -= 1;
+            BeltId::from_parts(reuse_idx, generation)
+        } else {
+            let idx = self.wake_at_tick.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.wake_at_tick.push(1); // Schedule for tick 1
+            self.last_computed_tick.push(0);
+            BeltId::from_parts(idx as u32, 0)
+        }
     }
 
     /// Adds a belt with initial state (for deserialization).
-    pub fn add_with_state(&mut self, wake_at_tick: Ticks, last_computed_tick: Ticks) {
-        let idx = self.wake_at_tick.len();
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.wake_at_tick.push(wake_at_tick);
-        self.last_computed_tick.push(last_computed_tick);
+    ///
+    /// Returns a `BeltId` for the new (or reused) slot.
+    pub fn add_with_state(&mut self, wake_at_tick: Ticks, last_computed_tick: Ticks) -> BeltId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.wake_at_tick[idx] = wake_at_tick;
+            self.last_computed_tick[idx] = last_computed_tick;
+            self.dead_count -= 1;
+            BeltId::from_parts(reuse_idx, generation)
+        } else {
+            let idx = self.wake_at_tick.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.wake_at_tick.push(wake_at_tick);
+            self.last_computed_tick.push(last_computed_tick);
+            BeltId::from_parts(idx as u32, 0)
+        }
     }
 
     // === Tombstone Methods ===

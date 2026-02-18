@@ -54,6 +54,8 @@ pub struct Storage {
     slots: Vec<Option<Stack>>,
     /// Cached count of occupied (`Some`) slots for O(1) queries.
     occupied_count: u32,
+    /// Cached sum of all item counts across all slots for O(1) queries.
+    total_item_count: u32,
     /// FIFO: scan-start for finding the next empty slot on push.
     fill_cursor: u32,
     /// FIFO: scan-start for finding the next occupied slot on pull.
@@ -74,6 +76,7 @@ impl Storage {
             capacity,
             slots: vec![None; capacity as usize],
             occupied_count: 0,
+            total_item_count: 0,
             fill_cursor: 0,
             drain_cursor: 0,
             slot_limit_config_id,
@@ -95,6 +98,7 @@ impl Storage {
         let mut storage = Self::new(capacity, slot_limit_config_id);
         for (i, stack) in initial_contents.into_iter().enumerate() {
             if (i as u32) < capacity {
+                storage.total_item_count += stack.item_count as u32;
                 storage.slots[i] = Some(stack);
                 storage.occupied_count += 1;
             }
@@ -199,11 +203,7 @@ impl Storage {
     // =========================================================================
 
     pub fn total_item_count(&self) -> u32 {
-        self.slots
-            .iter()
-            .flatten()
-            .map(|stack| stack.item_count as u32)
-            .sum()
+        self.total_item_count
     }
 
     pub fn item_count(&self, item_type: ItemType) -> u32 {
@@ -415,6 +415,7 @@ impl Storage {
             }
         }
 
+        self.total_item_count += (item_count - remaining) as u32;
         remaining
     }
 
@@ -446,6 +447,7 @@ impl Storage {
 
         let mut result = Vec::new();
         let mut stacks_remaining = max_stacks;
+        let mut total_pulled: u32 = 0;
 
         match self.mode {
             StorageMode::Fifo => {
@@ -458,6 +460,7 @@ impl Storage {
                     let to_take = slot.item_count.min(effective_size);
                     let item_type = slot.item_type;
                     slot.item_count -= to_take;
+                    total_pulled += to_take as u32;
 
                     result.push(MultiStack {
                         item_type,
@@ -485,6 +488,7 @@ impl Storage {
                     let to_take = slot.item_count.min(effective_size);
                     let item_type = slot.item_type;
                     slot.item_count -= to_take;
+                    total_pulled += to_take as u32;
 
                     result.push(MultiStack {
                         item_type,
@@ -501,6 +505,7 @@ impl Storage {
             }
         }
 
+        self.total_item_count -= total_pulled;
         self.maybe_reset_cursors();
         result
     }
@@ -534,20 +539,25 @@ impl Storage {
                     let space = limit.saturating_sub(existing.item_count);
                     if space >= stack.item_count {
                         existing.item_count += stack.item_count;
+                        self.total_item_count += stack.item_count as u32;
                         None
                     } else {
                         existing.item_count = limit;
+                        self.total_item_count += space as u32;
                         Some(Stack::new(stack.item_type, stack.item_count - space))
                     }
                 } else {
                     let displaced = self.slots[index].unwrap();
                     self.slots[index] = Some(stack);
+                    self.total_item_count += stack.item_count as u32;
+                    self.total_item_count -= displaced.item_count as u32;
                     Some(displaced)
                 }
             }
             None => {
                 self.slots[index] = Some(stack);
                 self.occupied_count += 1;
+                self.total_item_count += stack.item_count as u32;
                 None
             }
         }
@@ -560,8 +570,9 @@ impl Storage {
             return None;
         }
         let taken = self.slots[index].take();
-        if taken.is_some() {
+        if let Some(ref stack) = taken {
             self.occupied_count -= 1;
+            self.total_item_count -= stack.item_count as u32;
             self.maybe_reset_cursors();
         }
         taken
@@ -732,7 +743,20 @@ impl Storage {
             self.occupied_count, actual_occupied
         );
 
-        // 3. Per-slot invariants
+        // 3. Total item count matches actual sum
+        let actual_total: u32 = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|s| s.item_count as u32)
+            .sum();
+        debug_assert_eq!(
+            self.total_item_count, actual_total,
+            "total_item_count={} != actual={}",
+            self.total_item_count, actual_total
+        );
+
+        // 4. Per-slot invariants
         let limit_config = config;
         for (i, slot) in self.slots.iter().enumerate() {
             if let Some(stack) = slot {
@@ -756,7 +780,7 @@ impl Storage {
             }
         }
 
-        // 4. Cursor bounds (when capacity > 0)
+        // 5. Cursor bounds (when capacity > 0)
         if self.capacity > 0 {
             debug_assert!(
                 self.fill_cursor < self.capacity,
@@ -772,7 +796,7 @@ impl Storage {
             );
         }
 
-        // 5. When empty, cursors should be 0
+        // 6. When empty, cursors should be 0
         if self.occupied_count == 0 {
             debug_assert_eq!(
                 self.fill_cursor, 0,
@@ -1245,6 +1269,7 @@ mod tests {
         storage.slots[2] = Some(s(1, 10));
         storage.slots[3] = Some(s(2, 20));
         storage.occupied_count = 2;
+        storage.total_item_count = 30;
         storage.drain_cursor = 2;
 
         let stacks = storage.pull(2, 64);

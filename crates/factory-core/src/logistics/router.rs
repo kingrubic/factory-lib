@@ -936,16 +936,22 @@ impl RouterArrays {
     /// connection buffers instead of borrowing belts. Items are moved from
     /// input buffers to output buffers following the same priority/RR logic.
     ///
+    /// Unlike [`execute_routing`](Self::execute_routing) which loops until no
+    /// progress (draining multiple items per call), this method processes at
+    /// most one item per phase. This is correct because single-stack buffers
+    /// have capacity 1 — each input buffer holds at most one item, so there
+    /// is nothing to loop over.
+    ///
     /// Returns `true` if any items were routed.
     pub fn execute_buffer_routing(
         &mut self,
         id: RouterId,
         pool: &mut ConnectionBufferArrays,
     ) -> bool {
-        let idx = id.idx();
-        if idx >= self.is_alive.len() || !self.is_alive.get(idx) {
+        if !self.is_valid(id) {
             return false;
         }
+        let idx = id.idx();
 
         let (mut input_rr_idx, mut output_rr_idx) = self.rr_indices(id);
 

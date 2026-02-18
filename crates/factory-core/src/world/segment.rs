@@ -710,9 +710,15 @@ impl Segment {
     /// Adds a standalone belt (for router use, without a connecting edge).
     /// Returns the belt ID.
     pub fn add_belt(&mut self, belt: Belt) -> BeltId {
-        let belt_id = BeltId::new(self.belts.len() as u32, 0);
-        self.belts.push(belt);
-        self.belt_sleep_arrays.add();
+        let belt_id = self.belt_sleep_arrays.add();
+        let idx = belt_id.idx();
+        if idx < self.belts.len() {
+            // Reusing a tombstoned slot
+            self.belts[idx] = belt;
+        } else {
+            // Appending a new slot
+            self.belts.push(belt);
+        }
         self.order_dirty = true;
         belt_id
     }
