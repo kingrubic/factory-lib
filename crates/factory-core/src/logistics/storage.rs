@@ -871,62 +871,33 @@ impl Storage {
 // =========================================================================
 
 impl Storage {
-    /// Returns how many copies of `stack` this storage can accept given the slot limit config.
+    /// Tries to accept a single stack into this storage given the slot limit config.
     ///
-    /// Accounts for merge space in all existing same-type partial slots, not just the
-    /// most recent one. The formula `floor(merge_space / item_count) + free_slots` is
-    /// a conservative lower bound.
-    pub(crate) fn max_acceptable_stacks_with_config(
-        &self,
-        stack: &MultiStack,
-        config: &SlotLimitConfig,
-    ) -> u32 {
-        let stack_limit = config.get(stack.item_type);
-        if stack.item_count > stack_limit || stack.item_count == 0 {
-            return 0;
-        }
-
-        let free = self.free_slots();
-
-        let merge_space: u32 = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|s| s.item_type == stack.item_type && s.item_count < stack_limit)
-            .map(|s| (stack_limit - s.item_count) as u32)
-            .sum();
-
-        let merge_stacks = merge_space / stack.item_count as u32;
-        free + merge_stacks
-    }
-
-    /// Accepts a multi-stack into this storage given the slot limit config.
-    pub(crate) fn accept_stack_with_config(
+    /// Pushes items in a single pass (merge + place), avoiding a separate capacity scan.
+    /// Tries to accept a single stack into this storage given the slot limit config.
+    ///
+    /// Returns the number of items that could **not** be stored (leftover).
+    /// `0` means the entire stack was accepted. A non-zero value means storage
+    /// merged what it could into existing slots but had no room for the rest.
+    pub(crate) fn try_accept_stack_with_config(
         &mut self,
-        stack: &MultiStack,
+        stack: &Stack,
         config: &SlotLimitConfig,
-    ) -> bool {
+    ) -> u16 {
         let stack_limit = config.get(stack.item_type);
         if stack.item_count > stack_limit {
-            return false;
+            return stack.item_count;
         }
 
         let was_empty = self.is_empty();
 
-        let mut remaining = stack.multiplicity;
-        while remaining > 0 {
-            let leftover = self.push_with_limit(stack.item_type, stack.item_count, stack_limit);
-            if leftover != 0 {
-                return false;
-            }
-            remaining -= 1;
-        }
+        let leftover = self.push_with_limit(stack.item_type, stack.item_count, stack_limit);
 
         if was_empty && !self.is_empty() {
             self.became_non_empty = true;
         }
 
-        true
+        leftover
     }
 }
 
@@ -947,15 +918,9 @@ impl<'a> StorageBeltSink<'a> {
 }
 
 impl BeltSink for StorageBeltSink<'_> {
-    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
+    fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
         let config = self.registry.get(self.storage.slot_limit_config_id());
-        self.storage
-            .max_acceptable_stacks_with_config(stack, config)
-    }
-
-    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
-        let config = self.registry.get(self.storage.slot_limit_config_id());
-        self.storage.accept_stack_with_config(stack, config)
+        self.storage.try_accept_stack_with_config(stack, config)
     }
 }
 
@@ -1807,55 +1772,58 @@ mod tests {
     }
 
     #[test]
-    fn max_acceptable_stacks_accounts_for_consolidation() {
+    fn try_accept_stack_merges_with_existing() {
         let config = cfg(100);
         let config_id = SlotLimitConfigId(0);
         // A(60) at slot 0, B(50) at slot 1, 3 free slots (capacity 5)
-        let storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50)]);
-        let stack = MultiStack {
-            item_type: 1,
-            item_count: 40,
-            multiplicity: 1,
-        };
-        // merge_space = 40, floor(40/40) = 1 merge stack. free = 3. total = 4.
-        assert_eq!(
-            storage.max_acceptable_stacks_with_config(&stack, &config),
-            4
-        );
+        let mut storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50)]);
+        let stack = Stack::new(1, 40);
+        // First push merges into slot 0 (60 + 40 = 100), no new slot used.
+        assert_eq!(storage.try_accept_stack_with_config(&stack, &config), 0);
+        assert_eq!(storage.free_slots(), 3);
     }
 
     #[test]
-    fn max_acceptable_stacks_no_consolidation_for_different_type() {
+    fn try_accept_stack_no_merge_for_different_type() {
         let config = cfg(100);
         let config_id = SlotLimitConfigId(0);
-        let storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50)]);
-        let stack = MultiStack {
-            item_type: 3,
-            item_count: 40,
-            multiplicity: 1,
-        };
-        // No merge candidates for type 3. free = 3.
-        assert_eq!(
-            storage.max_acceptable_stacks_with_config(&stack, &config),
-            3
-        );
+        let mut storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50)]);
+        let stack = Stack::new(3, 40);
+        // No merge candidates for type 3 — uses an empty slot.
+        assert_eq!(storage.try_accept_stack_with_config(&stack, &config), 0);
+        assert_eq!(storage.free_slots(), 2);
     }
 
     #[test]
-    fn max_acceptable_stacks_multiple_partial_slots() {
+    fn try_accept_stack_fills_to_capacity() {
         let config = cfg(100);
         let config_id = SlotLimitConfigId(0);
         // A(60), B(50), A(60) — 2 free slots (capacity 5)
-        let storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50), s(1, 60)]);
-        let stack = MultiStack {
-            item_type: 1,
-            item_count: 40,
-            multiplicity: 1,
-        };
-        // merge_space = 40 + 40 = 80. floor(80/40) = 2 merge stacks. free = 2. total = 4.
-        assert_eq!(
-            storage.max_acceptable_stacks_with_config(&stack, &config),
-            4
-        );
+        let mut storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50), s(1, 60)]);
+        let stack = Stack::new(1, 40);
+        // Keep accepting until full.
+        let mut count = 0;
+        while storage.try_accept_stack_with_config(&stack, &config) == 0 {
+            count += 1;
+            assert!(count < 100, "infinite loop");
+        }
+        // Should have accepted at least 2 (merge into partial slots) + more from free slots.
+        assert!(count >= 4);
+        assert_eq!(storage.free_slots(), 0);
+    }
+
+    #[test]
+    fn try_accept_stack_partial_merge() {
+        let config = cfg(100);
+        let config_id = SlotLimitConfigId(0);
+        // Full storage: A(80) in slot 0, B(100) in slot 1 (capacity 2, no free slots)
+        let mut storage = Storage::with_contents(2, config_id, vec![s(1, 80), s(2, 100)]);
+        assert_eq!(storage.free_slots(), 0);
+        let stack = Stack::new(1, 40);
+        // Can merge 20 items into slot 0 (80 + 20 = 100), but 20 remain (no free slots).
+        let leftover = storage.try_accept_stack_with_config(&stack, &config);
+        assert_eq!(leftover, 20);
+        // Slot 0 was topped up to 100.
+        assert_eq!(storage.total_item_count(), 80 + 20 + 100);
     }
 }

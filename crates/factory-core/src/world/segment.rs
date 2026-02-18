@@ -2818,13 +2818,10 @@ impl Segment {
                 if let Some(&buffer_id) = buffer_ids.get(to_input_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(input_buffer) = buffer.as_input_item_mut()
+                    && input_buffer.try_accept_stack(&stack) == 0
                 {
-                    // Convert Stack to MultiStack for the buffer
-                    let multi_stack = crate::logistics::MultiStack::from(stack);
-                    if input_buffer.accept_stack(&multi_stack) {
-                        // Wake the factory for next tick since it received input
-                        self.factory_arrays.wake(fid, self.current_tick + 1);
-                    }
+                    // Wake the factory for next tick since it received input
+                    self.factory_arrays.wake(fid, self.current_tick + 1);
                 }
             }
             BufferedNodeId::Storage(sid) => {

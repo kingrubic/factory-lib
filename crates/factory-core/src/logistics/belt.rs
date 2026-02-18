@@ -978,10 +978,9 @@ impl Belt {
             };
 
             let multiplicity = front_snapshot.stack.multiplicity;
-            let mut stack = MultiStack {
+            let stack = Stack {
                 item_type: front_snapshot.stack.item_type,
                 item_count: front_snapshot.stack.item_count,
-                multiplicity: 1,
             };
 
             let at_front = self.empty_space_front == 0;
@@ -1002,55 +1001,74 @@ impl Belt {
                 break;
             }
 
-            // Phase 2: ask the output connection how many stacks it can accept right now.
-            let max_by_connection = connection.max_acceptable_stacks(&stack);
-            if max_by_connection == 0 {
-                blocked = true;
+            // Phase 2: try to deliver stacks to the output connection one at a time.
+            let limit = max_by_distance.min(multiplicity);
+            let mut accepted_count = 0u32;
+            let mut partial_leftover = 0u16;
+            for _ in 0..limit {
+                let leftover = connection.try_accept_stack(&stack);
+                if leftover == 0 {
+                    accepted_count += 1;
+                } else {
+                    if leftover < stack.item_count {
+                        // Partial acceptance: storage merged some items but couldn't
+                        // place the remainder. The consumed portion is already in the
+                        // sink; the leftover stays on the belt.
+                        partial_leftover = leftover;
+                    }
+                    blocked = true;
+                    break;
+                }
+            }
+
+            if accepted_count == 0 && partial_leftover == 0 {
                 break;
             }
 
-            let removable = max_by_distance.min(multiplicity).min(max_by_connection);
+            self.total_items -= accepted_count;
+            self.last_run_front_consumed += accepted_count;
 
-            if removable == 0 {
-                blocked = true;
-                break;
-            }
-
-            stack.multiplicity = removable;
-            let accepted = connection.accept_stack(&stack);
-            debug_assert!(
-                accepted,
-                "connection rejected stack batch after capacity check"
-            );
-            if !accepted {
-                blocked = true;
-                break;
-            }
-            self.total_items -= removable;
-            self.last_run_front_consumed += removable;
-
-            let moved = removable * ITEM_SIZE;
-            // When the full entry is popped (below), pop_front_entry updates
-            // empty_space_front. When only part of a multi-stack is removed
-            // (removable < multiplicity), the partial removal frees back space.
+            let moved = accepted_count * ITEM_SIZE;
             consumed += moved;
             distance_to_move = distance_to_move.saturating_sub(moved);
 
-            if removable < multiplicity {
+            if partial_leftover > 0 {
+                // One stack was partially consumed. The front entry still has
+                // (multiplicity - accepted_count) stacks at the original item_count,
+                // but one of them now only has `partial_leftover` items.
+                let remaining = multiplicity - accepted_count;
+                if remaining == 1 {
+                    // Simple case: just shrink the single remaining stack.
+                    if let Some(front_item) = self.items.front_mut() {
+                        front_item.stack.multiplicity = 1;
+                        front_item.stack.item_count = partial_leftover;
+                    }
+                } else {
+                    // Split: the back (remaining - 1) stacks keep original item_count,
+                    // and one partial stack goes in front of them.
+                    if let Some(front_item) = self.items.front_mut() {
+                        front_item.stack.multiplicity = remaining - 1;
+                    }
+                    self.items.push_front(BeltItem {
+                        stack: MultiStack::with_multiplicity(stack.item_type, partial_leftover, 1),
+                        next_item_dist: Some(0),
+                        group_size: 1,
+                    });
+                }
+                self.empty_space_front += accepted_count * ITEM_SIZE;
+                break;
+            }
+
+            if accepted_count < multiplicity {
                 if let Some(front_item) = self.items.front_mut() {
-                    front_item.stack.multiplicity -= removable;
+                    front_item.stack.multiplicity -= accepted_count;
                 }
 
                 // The removed items free up space at the front of the belt.
                 // Items in a multi-stack are contiguous; when we remove from the front,
                 // the next item must travel ITEM_SIZE distance to reach position 0.
-                // This matches pop_front_entry behavior and ensures throughput is
-                // throttled by belt speed (the gap must close at `speed` per tick).
-                self.empty_space_front += removable * ITEM_SIZE;
+                self.empty_space_front += accepted_count * ITEM_SIZE;
 
-                // Any remaining distance will be handled by advance_without_connections.
-                // We do NOT create a front gap here - that would break the invariant
-                // by adding space without a corresponding decrease elsewhere.
                 break;
             }
 
