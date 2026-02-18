@@ -328,35 +328,74 @@ impl Storage {
         }
     }
 
-    /// Try to merge items into the most recently filled slot on push.
-    fn try_merge_on_push(&mut self, item_type: ItemType, remaining: u16, stack_limit: u16) -> u16 {
-        let merge_idx = match self.mode {
+    /// Returns the index of the most recently filled slot, if any.
+    fn most_recent_slot_index(&self) -> Option<u32> {
+        match self.mode {
             StorageMode::Fifo => {
-                if self.occupied_count == 0 {
-                    return remaining;
-                }
-                if self.fill_cursor == 0 {
-                    self.capacity - 1
+                if self.occupied_count == 0 || self.capacity == 0 {
+                    None
+                } else if self.fill_cursor == 0 {
+                    Some(self.capacity - 1)
                 } else {
-                    self.fill_cursor - 1
+                    Some(self.fill_cursor - 1)
                 }
             }
-            StorageMode::Lifo => match self.find_highest_occupied() {
-                Some(idx) => idx,
-                None => return remaining,
-            },
-        };
+            StorageMode::Lifo => self.find_highest_occupied(),
+        }
+    }
 
-        if let Some(ref mut slot) = self.slots[merge_idx as usize]
+    /// Try to merge items into existing slots of the same type.
+    ///
+    /// Fast path: checks the most recently filled slot (zero-overhead for consecutive
+    /// same-type pushes). Slow path: scans all slots for same-type partial stacks,
+    /// only triggered when the most recent slot is a different type.
+    fn try_merge_on_push(
+        &mut self,
+        item_type: ItemType,
+        mut remaining: u16,
+        stack_limit: u16,
+    ) -> u16 {
+        if remaining == 0 || self.occupied_count == 0 {
+            return remaining;
+        }
+
+        // Fast path: most recent slot
+        let recent_idx = self.most_recent_slot_index();
+        if let Some(idx) = recent_idx
+            && let Some(ref mut slot) = self.slots[idx as usize]
             && slot.item_type == item_type
         {
             let space = stack_limit.saturating_sub(slot.item_count);
             if space > 0 {
                 let to_add = remaining.min(space);
                 slot.item_count += to_add;
-                return remaining - to_add;
+                remaining -= to_add;
+                if remaining == 0 {
+                    return 0;
+                }
             }
         }
+
+        // Slow path: scan all slots for same-type partial stacks
+        for i in 0..self.capacity {
+            if Some(i) == recent_idx {
+                continue;
+            }
+            if let Some(ref mut slot) = self.slots[i as usize]
+                && slot.item_type == item_type
+            {
+                let space = stack_limit.saturating_sub(slot.item_count);
+                if space > 0 {
+                    let to_add = remaining.min(space);
+                    slot.item_count += to_add;
+                    remaining -= to_add;
+                    if remaining == 0 {
+                        return 0;
+                    }
+                }
+            }
+        }
+
         remaining
     }
 
@@ -823,41 +862,32 @@ impl Storage {
 
 impl Storage {
     /// Returns how many copies of `stack` this storage can accept given the slot limit config.
+    ///
+    /// Accounts for merge space in all existing same-type partial slots, not just the
+    /// most recent one. The formula `floor(merge_space / item_count) + free_slots` is
+    /// a conservative lower bound.
     pub(crate) fn max_acceptable_stacks_with_config(
         &self,
         stack: &MultiStack,
         config: &SlotLimitConfig,
     ) -> u32 {
         let stack_limit = config.get(stack.item_type);
-        if stack.item_count > stack_limit {
+        if stack.item_count > stack_limit || stack.item_count == 0 {
             return 0;
         }
 
-        let mut capacity = self.free_slots();
+        let free = self.free_slots();
 
-        // Check merge candidate (the slot we'd merge with on push)
-        let merge_idx = match self.mode {
-            StorageMode::Fifo => {
-                if self.occupied_count == 0 || self.capacity == 0 {
-                    None
-                } else if self.fill_cursor == 0 {
-                    Some((self.capacity - 1) as usize)
-                } else {
-                    Some((self.fill_cursor - 1) as usize)
-                }
-            }
-            StorageMode::Lifo => self.find_highest_occupied().map(|i| i as usize),
-        };
+        let merge_space: u32 = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|s| s.item_type == stack.item_type && s.item_count < stack_limit)
+            .map(|s| (stack_limit - s.item_count) as u32)
+            .sum();
 
-        if let Some(idx) = merge_idx
-            && let Some(existing) = &self.slots[idx]
-            && existing.item_type == stack.item_type
-            && existing.item_count < stack_limit
-        {
-            capacity = capacity.saturating_add(1);
-        }
-
-        capacity
+        let merge_stacks = merge_space / stack.item_count as u32;
+        free + merge_stacks
     }
 
     /// Accepts a multi-stack into this storage given the slot limit config.
@@ -1663,5 +1693,133 @@ mod tests {
         assert!(state.slots.iter().all(|s| s.is_none()));
         assert_eq!(state.next_drain, None);
         assert_eq!(state.next_fill, Some(0));
+    }
+
+    // =========================================================================
+    // Stack Consolidation Tests
+    // =========================================================================
+
+    #[test]
+    fn push_consolidates_across_type_gap_fifo() {
+        let c = cfg(100);
+        let mut storage = Storage::new(10, TEST_CFG);
+        storage.push(1, 50, &c);
+        storage.push(2, 50, &c);
+        storage.push(1, 50, &c);
+        assert_eq!(storage.used_slots(), 2);
+        assert_eq!(storage.item_count(1), 100);
+        assert_eq!(storage.item_count(2), 50);
+        assert_eq!(storage.slots()[0], Some(s(1, 100)));
+        assert_eq!(storage.slots()[1], Some(s(2, 50)));
+    }
+
+    #[test]
+    fn push_consolidates_across_type_gap_lifo() {
+        let c = cfg(100);
+        let mut storage = Storage::new(10, TEST_CFG);
+        storage.set_mode(StorageMode::Lifo);
+        storage.push(1, 50, &c);
+        storage.push(2, 50, &c);
+        storage.push(1, 50, &c);
+        assert_eq!(storage.used_slots(), 2);
+        assert_eq!(storage.item_count(1), 100);
+        assert_eq!(storage.item_count(2), 50);
+        assert_eq!(storage.slots()[0], Some(s(1, 100)));
+        assert_eq!(storage.slots()[1], Some(s(2, 50)));
+    }
+
+    #[test]
+    fn push_consolidation_partial_merge() {
+        let c = cfg(100);
+        let mut storage = Storage::new(10, TEST_CFG);
+        storage.push(1, 90, &c);
+        storage.push(2, 50, &c);
+        storage.push(1, 20, &c);
+        // A(90) absorbs 10, remaining 10 goes to new slot
+        assert_eq!(storage.used_slots(), 3);
+        assert_eq!(storage.item_count(1), 110);
+        assert_eq!(storage.slots()[0], Some(s(1, 100)));
+        assert_eq!(storage.slots()[1], Some(s(2, 50)));
+        assert_eq!(storage.slots()[2], Some(s(1, 10)));
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
+    fn push_consolidation_multiple_partial_slots() {
+        let c = cfg(100);
+        // Set up two partial A slots with a B gap via with_contents
+        let mut storage = Storage::with_contents(10, TEST_CFG, vec![s(1, 60), s(2, 50), s(1, 60)]);
+        // Push A(70): fast path fills slot 2 (most recent, 40 space), slow path fills slot 0 (30)
+        storage.push(1, 70, &c);
+        assert_eq!(storage.item_count(1), 190);
+        assert_eq!(storage.slots()[0], Some(s(1, 90)));
+        assert_eq!(storage.slots()[2], Some(s(1, 100)));
+        assert_eq!(storage.used_slots(), 3);
+    }
+
+    #[test]
+    fn push_consolidation_no_room() {
+        let c = cfg(100);
+        let mut storage = Storage::new(10, TEST_CFG);
+        storage.push(1, 100, &c); // slot 0: A(100) - full
+        storage.push(2, 50, &c); // slot 1: B(50)
+        storage.push(1, 10, &c); // no room in A slot, new slot
+        assert_eq!(storage.used_slots(), 3);
+        assert_eq!(storage.slots()[0], Some(s(1, 100)));
+        assert_eq!(storage.slots()[1], Some(s(2, 50)));
+        assert_eq!(storage.slots()[2], Some(s(1, 10)));
+    }
+
+    #[test]
+    fn max_acceptable_stacks_accounts_for_consolidation() {
+        let config = cfg(100);
+        let config_id = SlotLimitConfigId(0);
+        // A(60) at slot 0, B(50) at slot 1, 3 free slots (capacity 5)
+        let storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50)]);
+        let stack = MultiStack {
+            item_type: 1,
+            item_count: 40,
+            multiplicity: 1,
+        };
+        // merge_space = 40, floor(40/40) = 1 merge stack. free = 3. total = 4.
+        assert_eq!(
+            storage.max_acceptable_stacks_with_config(&stack, &config),
+            4
+        );
+    }
+
+    #[test]
+    fn max_acceptable_stacks_no_consolidation_for_different_type() {
+        let config = cfg(100);
+        let config_id = SlotLimitConfigId(0);
+        let storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50)]);
+        let stack = MultiStack {
+            item_type: 3,
+            item_count: 40,
+            multiplicity: 1,
+        };
+        // No merge candidates for type 3. free = 3.
+        assert_eq!(
+            storage.max_acceptable_stacks_with_config(&stack, &config),
+            3
+        );
+    }
+
+    #[test]
+    fn max_acceptable_stacks_multiple_partial_slots() {
+        let config = cfg(100);
+        let config_id = SlotLimitConfigId(0);
+        // A(60), B(50), A(60) — 2 free slots (capacity 5)
+        let storage = Storage::with_contents(5, config_id, vec![s(1, 60), s(2, 50), s(1, 60)]);
+        let stack = MultiStack {
+            item_type: 1,
+            item_count: 40,
+            multiplicity: 1,
+        };
+        // merge_space = 40 + 40 = 80. floor(80/40) = 2 merge stacks. free = 2. total = 4.
+        assert_eq!(
+            storage.max_acceptable_stacks_with_config(&stack, &config),
+            4
+        );
     }
 }

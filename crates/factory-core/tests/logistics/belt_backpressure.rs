@@ -7,7 +7,7 @@
 //! - Router input priority with starvation fallback
 
 use super::super::common::{count_items, run_segment_checked};
-use factory_core::logistics::config::SlotLimitConfigRegistry;
+use factory_core::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
@@ -75,30 +75,38 @@ fn test_merger_output_backup_propagates_upstream() {
     //
     // Setup:
     //   Storage0 (ITEM_A, 50) -> Belt0 \
-    //                                    -> Router (merger) -> Belt3 -> Storage3 (capacity 10)
+    //                                    -> Router (merger) -> Belt3 -> Storage3 (capacity 5, limit 2)
     //   Storage1 (ITEM_B, 50) -> Belt1 /
     //
     // Expected:
-    // 1. Storage3 fills up quickly (capacity 10)
+    // 1. Storage3 fills up quickly (5 slots * 2 items/slot = 10 items max)
     // 2. Belt3 (merger output) backs up
     // 3. Router stalls when output is blocked
     // 4. Belt0 and Belt1 (merger inputs) should retain items when router can't pull them
+    //
+    // Note: Uses a small stack limit so consolidation doesn't prevent the storage
+    // from filling (with unlimited stacks, two types would share 2 slots indefinitely).
 
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let unlimited = registry.add(SlotLimitConfig::unlimited());
+    let small_limit = registry.add(SlotLimitConfig::new(2));
+    let stack_config = StackSizeConfig::default();
     let mut segment = SegmentBuilder::new()
-        .storage_with_items(cfg, ITEM_A, 50) // Storage 0: Source A
-        .storage_with_items(cfg, ITEM_B, 50) // Storage 1: Source B
-        .storage(SMALL_STORAGE, cfg) // Storage 2: Small output (fills quickly)
+        .storage_with_items(unlimited, ITEM_A, 50) // Storage 0: Source A
+        .storage_with_items(unlimited, ITEM_B, 50) // Storage 1: Source B
+        .storage(SMALL_STORAGE, small_limit) // Storage 2: Small output (5 slots * 2/slot = 10 items max)
         // Router 0: Merger - Storage0, Storage1 -> Storage2
         .merger(
             [Endpoint::storage(0), Endpoint::storage(1)],
             0,
             Endpoint::storage(2),
         )
-        .build();
+        .build_with_registry(&registry);
 
-    // Run until output storage fills
-    run_segment_checked(&mut segment, &[], 100);
+    // Run until output storage fills (uses custom registry for stack limits)
+    for _ in 0..100 {
+        segment.run(&[], &stack_config, &registry);
+    }
 
     let output_count =
         count_items(&segment.storages()[2], ITEM_A) + count_items(&segment.storages()[2], ITEM_B);
@@ -113,7 +121,7 @@ fn test_merger_output_backup_propagates_upstream() {
     let source_a_remaining = count_items(&segment.storages()[0], ITEM_A);
     let source_b_remaining = count_items(&segment.storages()[1], ITEM_B);
 
-    // With output capacity of 5, most items should remain in sources.
+    // With output capacity of 5 and stack limit of 2, most items should remain in sources.
     // Round-robin may drain asymmetrically, but total remaining should be high.
     let total_remaining = source_a_remaining + source_b_remaining;
     assert!(
@@ -122,11 +130,11 @@ fn test_merger_output_backup_propagates_upstream() {
         total_remaining
     );
 
-    // The merger output belt should have items
-    // (In buffer model, check connection buffers or belt state)
     // System should be backed up but not deadlocked
     let tick_before = segment.current_tick();
-    run_segment_checked(&mut segment, &[], 10);
+    for _ in 0..10 {
+        segment.run(&[], &stack_config, &registry);
+    }
     assert!(
         segment.current_tick() > tick_before,
         "Segment should continue running"
