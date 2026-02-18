@@ -376,24 +376,34 @@ impl Storage {
             }
         }
 
-        // Slow path: scan all slots for same-type partial stacks
-        for i in 0..self.capacity {
-            if Some(i) == recent_idx {
-                continue;
-            }
-            if let Some(ref mut slot) = self.slots[i as usize]
-                && slot.item_type == item_type
-            {
-                let space = stack_limit.saturating_sub(slot.item_count);
-                if space > 0 {
-                    let to_add = remaining.min(space);
-                    slot.item_count += to_add;
-                    remaining -= to_add;
-                    if remaining == 0 {
-                        return 0;
+        // Slow path: scan all slots for same-type partial stacks.
+        // FIFO scans forward (consolidate near drain cursor first),
+        // LIFO scans backward (consolidate near top-of-stack first).
+        macro_rules! scan_merge {
+            ($range:expr) => {
+                for i in $range {
+                    if Some(i) == recent_idx {
+                        continue;
+                    }
+                    if let Some(ref mut slot) = self.slots[i as usize]
+                        && slot.item_type == item_type
+                    {
+                        let space = stack_limit.saturating_sub(slot.item_count);
+                        if space > 0 {
+                            let to_add = remaining.min(space);
+                            slot.item_count += to_add;
+                            remaining -= to_add;
+                            if remaining == 0 {
+                                return 0;
+                            }
+                        }
                     }
                 }
-            }
+            };
+        }
+        match self.mode {
+            StorageMode::Fifo => scan_merge!(0..self.capacity),
+            StorageMode::Lifo => scan_merge!((0..self.capacity).rev()),
         }
 
         remaining
@@ -1745,16 +1755,42 @@ mod tests {
 
     #[test]
     #[allow(clippy::cognitive_complexity)]
-    fn push_consolidation_multiple_partial_slots() {
+    fn push_consolidation_multiple_partial_slots_fifo() {
         let c = cfg(100);
         // Set up two partial A slots with a B gap via with_contents
         let mut storage = Storage::with_contents(10, TEST_CFG, vec![s(1, 60), s(2, 50), s(1, 60)]);
-        // Push A(70): fast path fills slot 2 (most recent, 40 space), slow path fills slot 0 (30)
+        // Push A(70): fast path fills slot 2 (most recent, 40 space),
+        // FIFO slow path scans forward → fills slot 0 (30)
         storage.push(1, 70, &c);
         assert_eq!(storage.item_count(1), 190);
         assert_eq!(storage.slots()[0], Some(s(1, 90)));
         assert_eq!(storage.slots()[2], Some(s(1, 100)));
         assert_eq!(storage.used_slots(), 3);
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
+    fn push_consolidation_multiple_partial_slots_lifo() {
+        let c = cfg(100);
+        // Same layout: [A(60), B(50), A(60)]
+        let mut storage = Storage::with_contents(10, TEST_CFG, vec![s(1, 60), s(2, 50), s(1, 60)]);
+        storage.set_mode(StorageMode::Lifo);
+        // Push A(10): fast path checks slot 2 (highest occupied, A(60)), merges → A(70).
+        // No slow path needed (remaining=0).
+        storage.push(1, 10, &c);
+        assert_eq!(storage.slots()[0], Some(s(1, 60))); // untouched
+        assert_eq!(storage.slots()[2], Some(s(1, 70)));
+
+        // Push B(10): fast path checks slot 2 (A(70)), type mismatch.
+        // LIFO slow path scans backward → finds slot 1 (B(50)) first, merges → B(60).
+        storage.push(2, 10, &c);
+        assert_eq!(storage.slots()[1], Some(s(2, 60)));
+
+        // Push A(50): fast path checks slot 2 (A(70)), merges 30 → A(100), remaining=20.
+        // LIFO slow path scans backward → skips slot 2 (recent), finds slot 0 (A(60)), merges 20.
+        storage.push(1, 50, &c);
+        assert_eq!(storage.slots()[2], Some(s(1, 100)));
+        assert_eq!(storage.slots()[0], Some(s(1, 80)));
     }
 
     #[test]
