@@ -4,8 +4,10 @@
 //! They are separate from the `Belt` data structure itself to keep concerns focused.
 
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::config::StackSizeConfig;
+use crate::logistics::storage::StorageBeltSink;
 use factory_types::{BeltId, TICK_NEVER, Ticks};
+use std::fmt;
 
 // ============================================================================
 // Belt Batch Classification
@@ -143,41 +145,78 @@ pub struct BeltRunResult {
 // Belt Endpoints
 // ============================================================================
 
+/// The output (sink) side of a belt endpoint.
+///
+/// Encodes the buffer-vs-storage distinction at the type level:
+/// - `Buffer` wraps a connection buffer (`InputStackBuffer`, `InputItemBuffer`)
+/// - `Storage` wraps a `StorageBeltSink` which pairs a `&mut Storage` with its
+///   required `SlotLimitConfigRegistry`
+///
+/// This makes it impossible to use a Storage sink without providing the registry.
+pub enum SinkEndpoint<'a> {
+    /// No output connection (dangling belt end or disconnected).
+    Disconnected,
+    /// Output goes to a connection buffer (factory input, router input).
+    Buffer(&'a mut dyn BeltSink),
+    /// Output goes to a storage container (requires registry for slot limits).
+    Storage(StorageBeltSink<'a>),
+}
+
+impl<'a> SinkEndpoint<'a> {
+    /// Returns the sink as a `&mut dyn BeltSink`, or `None` if disconnected.
+    pub fn as_sink_mut(&mut self) -> Option<&mut dyn BeltSink> {
+        match self {
+            SinkEndpoint::Disconnected => None,
+            SinkEndpoint::Buffer(b) => Some(&mut **b),
+            SinkEndpoint::Storage(s) => Some(s),
+        }
+    }
+
+    /// Returns `true` if this endpoint has no output connection.
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, SinkEndpoint::Disconnected)
+    }
+}
+
+impl fmt::Debug for SinkEndpoint<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SinkEndpoint::Disconnected => write!(f, "Disconnected"),
+            SinkEndpoint::Buffer(_) => write!(f, "Buffer(..)"),
+            SinkEndpoint::Storage(_) => write!(f, "Storage(..)"),
+        }
+    }
+}
+
 /// Endpoints used when running a belt. Endpoints are borrowed from upstream/downstream
 /// components rather than owned by the belt.
 pub struct BeltEndpoints<'a> {
     /// Source of items for the belt (where items come from).
     pub input: Option<&'a mut dyn BeltSource>,
     /// Sink for items from the belt (where items go to).
-    pub output: Option<&'a mut dyn BeltSink>,
+    pub output: SinkEndpoint<'a>,
     /// Global stack size configuration (for output stack sizes on belt sources).
     pub stack_size_config: &'a StackSizeConfig,
-    /// Slot limit config registry (for storage sinks that resolve config by ID).
-    /// `None` when the belt has no storage endpoints.
-    pub slot_limit_registry: Option<&'a SlotLimitConfigRegistry>,
 }
 
 impl<'a> BeltEndpoints<'a> {
     pub fn new(
         input: Option<&'a mut dyn BeltSource>,
-        output: Option<&'a mut dyn BeltSink>,
+        output: SinkEndpoint<'a>,
         stack_size_config: &'a StackSizeConfig,
-        slot_limit_registry: Option<&'a SlotLimitConfigRegistry>,
     ) -> Self {
         Self {
             input,
             output,
             stack_size_config,
-            slot_limit_registry,
         }
     }
 
     pub fn disconnected(stack_size_config: &'a StackSizeConfig) -> Self {
         Self {
             input: None,
-            output: None,
+            output: SinkEndpoint::Disconnected,
             stack_size_config,
-            slot_limit_registry: None,
         }
     }
 }

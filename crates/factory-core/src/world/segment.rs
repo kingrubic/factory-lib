@@ -4,10 +4,11 @@ use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
     BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
-use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::belt_endpoints::SinkEndpoint;
 use crate::logistics::buffer::{
-    BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
+    BeltSink, BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
 };
+use crate::logistics::storage::StorageBeltSink;
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
     ObservedStorageState, RouterArrays, RouterInfo, SlotLimitConfigRegistry, Stack,
@@ -2761,7 +2762,7 @@ impl Segment {
                 {
                     // Convert Stack to MultiStack for the buffer
                     let multi_stack = crate::logistics::MultiStack::from(stack);
-                    if input_buffer.accept_stack(&multi_stack, Some(slot_limit_registry)) {
+                    if input_buffer.accept_stack(&multi_stack) {
                         // Wake the factory for next tick since it received input
                         self.factory_arrays.wake(fid, self.current_tick + 1);
                     }
@@ -2835,28 +2836,35 @@ fn storage_pair_endpoints<'a>(
         // Same storage, can't borrow twice
         return BeltEndpoints {
             input: None,
-            output: None,
+            output: SinkEndpoint::Disconnected,
             stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
         };
     }
 
     let (from_idx, to_idx) = (from_id.idx(), to_id.idx());
     if from_idx < to_idx {
         let (left, right) = storages.split_at_mut(to_idx);
+        let input = left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource);
+        let output = match right.first_mut() {
+            Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+            None => SinkEndpoint::Disconnected,
+        };
         BeltEndpoints {
-            input: left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource),
-            output: right.first_mut().map(|s| s as &mut dyn BeltSink),
+            input,
+            output,
             stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
         }
     } else {
         let (left, right) = storages.split_at_mut(from_idx);
+        let input = right.first_mut().map(|s| s as &mut dyn BeltSource);
+        let output = match left.get_mut(to_idx) {
+            Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+            None => SinkEndpoint::Disconnected,
+        };
         BeltEndpoints {
-            input: right.first_mut().map(|s| s as &mut dyn BeltSource),
-            output: left.get_mut(to_idx).map(|s| s as &mut dyn BeltSink),
+            input,
+            output,
             stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
         }
     }
 }
@@ -2872,7 +2880,7 @@ fn storage_pair_endpoints<'a>(
 /// (except Storage which acts as direct source/sink) are looked up from the
 /// `ConnectionBufferArrays`.
 ///
-/// Storage nodes are special: they act as direct BeltSource/BeltSink without
+/// Storage nodes are special: they act as direct BeltSource/StorageBeltSink without
 /// a buffer wrapper, so they use `BufferRef::Storage(StorageId)`.
 ///
 /// If either endpoint is dangling (None), returns None for that endpoint.
@@ -2914,9 +2922,11 @@ fn endpoints_for_buffer_refs<'a>(
             let (source, sink) = buffers.get_pair_mut(from_id, to_id);
             BeltEndpoints {
                 input: source.map(|b| b as &mut dyn BeltSource),
-                output: sink.map(|b| b as &mut dyn BeltSink),
+                output: match sink {
+                    Some(b) => SinkEndpoint::Buffer(b),
+                    None => SinkEndpoint::Disconnected,
+                },
                 stack_size_config,
-                slot_limit_registry: Some(slot_limit_registry),
             }
         }
         // Both storage - need safe pair access
@@ -2930,52 +2940,68 @@ fn endpoints_for_buffer_refs<'a>(
             )
         }
         // Buffer -> Storage - disjoint borrows
-        (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Storage(to_id))) => BeltEndpoints {
-            input: buffers.source_mut(from_id),
-            output: storages
-                .get_mut(to_id.idx())
-                .map(|s| s as &mut dyn BeltSink),
-            stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
-        },
+        (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Storage(to_id))) => {
+            let input = buffers.source_mut(from_id);
+            let output = match storages.get_mut(to_id.idx()) {
+                Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+                None => SinkEndpoint::Disconnected,
+            };
+            BeltEndpoints {
+                input,
+                output,
+                stack_size_config,
+            }
+        }
         // Storage -> Buffer - disjoint borrows
-        (Some(BufferRef::Storage(from_id)), Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
-            input: storages
+        (Some(BufferRef::Storage(from_id)), Some(BufferRef::Buffer(to_id))) => {
+            let input = storages
                 .get_mut(from_id.idx())
-                .map(|s| s as &mut dyn BeltSource),
-            output: buffers.sink_mut(to_id),
-            stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
-        },
+                .map(|s| s as &mut dyn BeltSource);
+            let output = match buffers.sink_mut(to_id) {
+                Some(b) => SinkEndpoint::Buffer(b),
+                None => SinkEndpoint::Disconnected,
+            };
+            BeltEndpoints {
+                input,
+                output,
+                stack_size_config,
+            }
+        }
         // Dangling source (from is None)
-        (None, Some(BufferRef::Buffer(to_id))) => BeltEndpoints {
-            input: None,
-            output: buffers.sink_mut(to_id),
-            stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
-        },
-        (None, Some(BufferRef::Storage(to_id))) => BeltEndpoints {
-            input: None,
-            output: storages
-                .get_mut(to_id.idx())
-                .map(|s| s as &mut dyn BeltSink),
-            stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
-        },
+        (None, Some(BufferRef::Buffer(to_id))) => {
+            let output = match buffers.sink_mut(to_id) {
+                Some(b) => SinkEndpoint::Buffer(b),
+                None => SinkEndpoint::Disconnected,
+            };
+            BeltEndpoints {
+                input: None,
+                output,
+                stack_size_config,
+            }
+        }
+        (None, Some(BufferRef::Storage(to_id))) => {
+            let output = match storages.get_mut(to_id.idx()) {
+                Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+                None => SinkEndpoint::Disconnected,
+            };
+            BeltEndpoints {
+                input: None,
+                output,
+                stack_size_config,
+            }
+        }
         // Dangling sink (to is None)
         (Some(BufferRef::Buffer(from_id)), None) => BeltEndpoints {
             input: buffers.source_mut(from_id),
-            output: None,
+            output: SinkEndpoint::Disconnected,
             stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
         },
         (Some(BufferRef::Storage(from_id)), None) => BeltEndpoints {
             input: storages
                 .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource),
-            output: None,
+            output: SinkEndpoint::Disconnected,
             stack_size_config,
-            slot_limit_registry: Some(slot_limit_registry),
         },
         // Both dangling
         (None, None) => BeltEndpoints::disconnected(stack_size_config),
@@ -3018,7 +3044,10 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "from_buffer should resolve");
-        assert!(endpoints.output.is_some(), "to_buffer should resolve");
+        assert!(
+            !endpoints.output.is_disconnected(),
+            "to_buffer should resolve"
+        );
     }
 
     #[test]
@@ -3049,7 +3078,10 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "buffer should resolve");
-        assert!(endpoints.output.is_some(), "storage should resolve");
+        assert!(
+            !endpoints.output.is_disconnected(),
+            "storage should resolve"
+        );
     }
 
     #[test]
@@ -3080,7 +3112,7 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "storage should resolve");
-        assert!(endpoints.output.is_some(), "buffer should resolve");
+        assert!(!endpoints.output.is_disconnected(), "buffer should resolve");
     }
 
     #[test]
@@ -3112,7 +3144,10 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "from storage should resolve");
-        assert!(endpoints.output.is_some(), "to storage should resolve");
+        assert!(
+            !endpoints.output.is_disconnected(),
+            "to storage should resolve"
+        );
     }
 
     #[test]
@@ -3147,7 +3182,7 @@ mod buffer_endpoint_tests {
             "router output buffer should resolve"
         );
         assert!(
-            endpoints.output.is_some(),
+            !endpoints.output.is_disconnected(),
             "router input buffer should resolve"
         );
     }
@@ -3184,7 +3219,7 @@ mod buffer_endpoint_tests {
             "invalid buffer ID should return None"
         );
         assert!(
-            endpoints.output.is_none(),
+            endpoints.output.is_disconnected(),
             "invalid buffer ID should return None"
         );
     }
@@ -3214,7 +3249,10 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "source buffer should resolve");
-        assert!(endpoints.output.is_none(), "dangling sink should be None");
+        assert!(
+            endpoints.output.is_disconnected(),
+            "dangling sink should be None"
+        );
     }
 
     #[test]
@@ -3238,7 +3276,10 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_none(), "dangling source should be None");
-        assert!(endpoints.output.is_some(), "sink buffer should resolve");
+        assert!(
+            !endpoints.output.is_disconnected(),
+            "sink buffer should resolve"
+        );
     }
 
     #[test]
@@ -3257,7 +3298,7 @@ mod buffer_endpoint_tests {
             "disconnected source should be None"
         );
         assert!(
-            endpoints.output.is_none(),
+            endpoints.output.is_disconnected(),
             "disconnected sink should be None"
         );
     }
@@ -3284,7 +3325,10 @@ mod buffer_endpoint_tests {
             endpoints_for_graph_edge(&edge, &mut buffers, &mut storages, &config, &registry);
 
         assert!(endpoints.input.is_some(), "storage source should resolve");
-        assert!(endpoints.output.is_none(), "dangling sink should be None");
+        assert!(
+            endpoints.output.is_disconnected(),
+            "dangling sink should be None"
+        );
     }
 }
 

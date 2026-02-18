@@ -797,14 +797,13 @@ impl Storage {
 // Belt Integration
 // =========================================================================
 
-impl BeltSink for Storage {
-    fn max_acceptable_stacks(
+impl Storage {
+    /// Returns how many copies of `stack` this storage can accept given the slot limit config.
+    pub(crate) fn max_acceptable_stacks_with_config(
         &self,
         stack: &MultiStack,
-        registry: Option<&SlotLimitConfigRegistry>,
+        config: &SlotLimitConfig,
     ) -> u32 {
-        let registry = registry.expect("SlotLimitConfigRegistry required for Storage BeltSink");
-        let config = registry.get(self.slot_limit_config_id);
         let stack_limit = config.get(stack.item_type);
         if stack.item_count > stack_limit {
             return 0;
@@ -837,13 +836,12 @@ impl BeltSink for Storage {
         capacity
     }
 
-    fn accept_stack(
+    /// Accepts a multi-stack into this storage given the slot limit config.
+    pub(crate) fn accept_stack_with_config(
         &mut self,
         stack: &MultiStack,
-        registry: Option<&SlotLimitConfigRegistry>,
+        config: &SlotLimitConfig,
     ) -> bool {
-        let registry = registry.expect("SlotLimitConfigRegistry required for Storage BeltSink");
-        let config = registry.get(self.slot_limit_config_id);
         let stack_limit = config.get(stack.item_type);
         if stack.item_count > stack_limit {
             return false;
@@ -865,6 +863,35 @@ impl BeltSink for Storage {
         }
 
         true
+    }
+}
+
+/// Wraps a `&mut Storage` with the `SlotLimitConfigRegistry` it needs,
+/// implementing `BeltSink` so belts can drain items into storage.
+///
+/// This type exists so that `BeltSink` methods don't need a registry parameter —
+/// the registry is captured at construction time, making it impossible to forget.
+pub struct StorageBeltSink<'a> {
+    pub(crate) storage: &'a mut Storage,
+    pub(crate) registry: &'a SlotLimitConfigRegistry,
+}
+
+impl<'a> StorageBeltSink<'a> {
+    pub fn new(storage: &'a mut Storage, registry: &'a SlotLimitConfigRegistry) -> Self {
+        Self { storage, registry }
+    }
+}
+
+impl BeltSink for StorageBeltSink<'_> {
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
+        let config = self.registry.get(self.storage.slot_limit_config_id());
+        self.storage
+            .max_acceptable_stacks_with_config(stack, config)
+    }
+
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
+        let config = self.registry.get(self.storage.slot_limit_config_id());
+        self.storage.accept_stack_with_config(stack, config)
     }
 }
 

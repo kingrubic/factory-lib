@@ -3,9 +3,11 @@
 //! Tests belt behavior when connected to InputItemBuffer/OutputItemBuffer
 //! endpoints: item placement, draining, stalling, and backup.
 
-use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::buffer::BeltSource;
 use crate::logistics::config::StackSizeConfig;
-use crate::logistics::{Belt, BeltEndpoints, InputItemBuffer, MultiStack, OutputItemBuffer, Stack};
+use crate::logistics::{
+    Belt, BeltEndpoints, InputItemBuffer, MultiStack, OutputItemBuffer, SinkEndpoint, Stack,
+};
 use factory_types::ITEM_SIZE;
 
 /// Test helper: a `BeltSource` that returns pre-configured stacks of mixed types.
@@ -59,7 +61,7 @@ fn empty_belt_drain_preserves_invariants() {
     let mut output = InputItemBuffer::new(10, None);
     belt.run_with_endpoints(
         1, // 1 tick of movement
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
 
     // After running, empty belt should still have valid invariants
@@ -100,9 +102,8 @@ fn input_connection_places_items_at_back_not_front() {
         1,
         BeltEndpoints::new(
             Some(&mut connection as &mut dyn BeltSource),
-            None,
+            SinkEndpoint::Disconnected,
             &config,
-            None,
         ),
     );
 
@@ -153,9 +154,8 @@ fn input_connection_matches_add_item_placement() {
         1,
         BeltEndpoints::new(
             Some(&mut connection as &mut dyn BeltSource),
-            None,
+            SinkEndpoint::Disconnected,
             &config,
-            None,
         ),
     );
 
@@ -192,9 +192,8 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
         1,
         BeltEndpoints::new(
             Some(&mut connection as &mut dyn BeltSource),
-            None,
+            SinkEndpoint::Disconnected,
             &config,
-            None,
         ),
     );
 
@@ -237,9 +236,8 @@ fn empty_belt_multi_stack_input_updates_front_space() {
         1,
         BeltEndpoints::new(
             Some(&mut connection as &mut dyn BeltSource),
-            None,
+            SinkEndpoint::Disconnected,
             &config,
-            None,
         ),
     );
 
@@ -291,7 +289,7 @@ fn partial_drain_updates_front_space() {
     // Drain with 0 ticks of movement (item already at front, drains immediately)
     belt.run_with_endpoints(
         0, // No movement, just immediate drain
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
 
     // Output should have received 1 item
@@ -351,17 +349,13 @@ fn belt_stalls_when_output_full() {
     // Create a full output buffer (capacity 0 remaining)
     let mut output = InputItemBuffer::new(1, None);
     // Fill the buffer by accepting a stack directly
-    assert!(BeltSink::accept_stack(
-        &mut output,
-        &MultiStack::new(99, 1),
-        None
-    ));
+    assert!(output.accept_multistack(&MultiStack::new(99, 1)));
     assert_eq!(output.buffered_item_count(), 1);
 
     // Run belt with full output - item should not transfer
     let transferred = belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
 
     // Belt should be stalled (item still at front)
@@ -396,7 +390,11 @@ fn multiple_items_back_up_behind_stalled_front() {
     for _ in 0..50 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
     }
 
@@ -459,7 +457,7 @@ fn slow_belt_output_respects_speed() {
     // Tick 1: item at position 0 drains immediately via .max(1)
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
     assert_eq!(
         output.buffered_item_count(),
@@ -477,7 +475,7 @@ fn slow_belt_output_respects_speed() {
     for _ in 0..126 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
     }
     assert_eq!(
@@ -490,7 +488,7 @@ fn slow_belt_output_respects_speed() {
     for _ in 0..2 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
     }
     assert_eq!(
@@ -516,7 +514,11 @@ fn slow_belt_input_does_not_fill_instantly() {
     // Tick 1: 1 immediate slot (back >= ITEM_SIZE) + 0 from distance. 1 item enters.
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(
         belt.item_count(),
@@ -529,7 +531,11 @@ fn slow_belt_input_does_not_fill_instantly() {
     for _ in 0..127 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
     }
     assert_eq!(
@@ -540,7 +546,11 @@ fn slow_belt_input_does_not_fill_instantly() {
 
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(
         belt.item_count(),
@@ -570,7 +580,7 @@ fn half_speed_belt_output() {
     // Tick 1: item at front drains, gap opens
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
     assert_eq!(output.buffered_item_count(), 1);
     assert!(belt.empty_space_front() > 0, "gap should exist");
@@ -578,7 +588,7 @@ fn half_speed_belt_output() {
     // Tick 2: 64 more distance closes gap halfway
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
     assert_eq!(
         output.buffered_item_count(),
@@ -589,7 +599,7 @@ fn half_speed_belt_output() {
     // Tick 3: 64 more distance fully closes gap (64+64+64=192 > 128), drain occurs
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+        BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
     );
     assert_eq!(
         output.buffered_item_count(),
@@ -618,7 +628,7 @@ fn normal_speed_belt_unaffected() {
     for tick in 1..=4u32 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -636,7 +646,11 @@ fn normal_speed_belt_unaffected() {
 
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(
         belt.item_count(),
@@ -647,7 +661,11 @@ fn normal_speed_belt_unaffected() {
     for tick in 2..=3u32 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
         assert_eq!(
             belt.item_count(),
@@ -679,7 +697,11 @@ fn slow_belt_fractional_input_accumulates() {
     // Tick 1: immediate slot, first item enters
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(belt.item_count(), 1);
 
@@ -688,7 +710,11 @@ fn slow_belt_fractional_input_accumulates() {
     for _ in 0..127 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
     }
     assert_eq!(
@@ -700,7 +726,11 @@ fn slow_belt_fractional_input_accumulates() {
     // Tick 129: back reaches 128 = ITEM_SIZE → second item enters
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(
         belt.item_count(),
@@ -712,14 +742,22 @@ fn slow_belt_fractional_input_accumulates() {
     for _ in 0..127 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
     }
     assert_eq!(belt.item_count(), 2, "third item should not enter yet");
 
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(
         belt.item_count(),
@@ -743,7 +781,11 @@ fn slow_belt_lazy_wake_input() {
     // 1 immediate + 256/128 = 1 + 2 = 3 items
     belt.run_with_endpoints(
         256,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     assert_eq!(
         belt.item_count(),
@@ -776,9 +818,8 @@ fn slow_belt_end_to_end() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                Some(&mut output as &mut dyn BeltSink),
+                SinkEndpoint::Buffer(&mut output),
                 &config,
-                None,
             ),
         );
     }
@@ -830,9 +871,8 @@ fn steady_state_throughput_full_speed() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                Some(&mut output as &mut dyn BeltSink),
+                SinkEndpoint::Buffer(&mut output),
                 &config,
-                None,
             ),
         );
         assert_eq!(
@@ -859,9 +899,8 @@ fn steady_state_throughput_full_speed() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                Some(&mut output as &mut dyn BeltSink),
+                SinkEndpoint::Buffer(&mut output),
                 &config,
-                None,
             ),
         );
         let expected_drained = (tick - 8) as u16;
@@ -907,9 +946,8 @@ fn steady_state_throughput_slow_belt() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                Some(&mut output as &mut dyn BeltSink),
+                SinkEndpoint::Buffer(&mut output),
                 &config,
-                None,
             ),
         );
         total_ticks += 1;
@@ -926,9 +964,8 @@ fn steady_state_throughput_slow_belt() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            Some(&mut output as &mut dyn BeltSink),
+            SinkEndpoint::Buffer(&mut output),
             &config,
-            None,
         ),
     );
     total_ticks += 1;
@@ -946,9 +983,8 @@ fn steady_state_throughput_slow_belt() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                Some(&mut output as &mut dyn BeltSink),
+                SinkEndpoint::Buffer(&mut output),
                 &config,
-                None,
             ),
         );
         total_ticks += 1;
@@ -986,9 +1022,8 @@ fn one_slot_belt_passthrough() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            Some(&mut output as &mut dyn BeltSink),
+            SinkEndpoint::Buffer(&mut output),
             &config,
-            None,
         ),
     );
     // The drain phase runs before input phase. On tick 1 the belt starts empty,
@@ -1006,9 +1041,8 @@ fn one_slot_belt_passthrough() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            Some(&mut output as &mut dyn BeltSink),
+            SinkEndpoint::Buffer(&mut output),
             &config,
-            None,
         ),
     );
     assert_eq!(
@@ -1024,9 +1058,8 @@ fn one_slot_belt_passthrough() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                Some(&mut output as &mut dyn BeltSink),
+                SinkEndpoint::Buffer(&mut output),
                 &config,
-                None,
             ),
         );
         assert_eq!(
@@ -1071,9 +1104,8 @@ fn simultaneous_io_drains_and_fills() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            Some(&mut output as &mut dyn BeltSink),
+            SinkEndpoint::Buffer(&mut output),
             &config,
-            None,
         ),
     );
 
@@ -1119,7 +1151,11 @@ fn nearly_full_belt_accepts_exactly_one() {
 
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
 
     assert_eq!(
@@ -1168,9 +1204,8 @@ fn mixed_stacks_from_source_placed_correctly() {
         1,
         BeltEndpoints::new(
             Some(&mut source as &mut dyn BeltSource),
-            None,
+            SinkEndpoint::Disconnected,
             &config,
-            None,
         ),
     );
 

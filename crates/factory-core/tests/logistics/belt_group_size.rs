@@ -7,7 +7,7 @@
 //! always reflect the true group size as items are added.
 
 use factory_core::logistics::StackSizeConfig;
-use factory_core::logistics::{Belt, OutputItemBuffer, Stack};
+use factory_core::logistics::{Belt, OutputItemBuffer, SinkEndpoint, Stack};
 use factory_types::ITEM_SIZE;
 
 #[test]
@@ -111,7 +111,7 @@ fn test_potential_underflow_with_stale_group_size() {
     output_conn.inc_item_count(50, 5);
 
     // Try to pull items from connection into belt
-    let endpoints = BeltEndpoints::new(Some(&mut output_conn), None, &config, None);
+    let endpoints = BeltEndpoints::new(Some(&mut output_conn), SinkEndpoint::Disconnected, &config);
     belt.run_with_endpoints(10, endpoints);
 
     // Verify belt is still in a valid state

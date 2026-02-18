@@ -13,7 +13,7 @@ pub mod storage;
 pub use belt::{Belt, BeltItemPosition};
 pub use belt_endpoints::{
     BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltClassificationResult,
-    BeltEndpoints, BeltRunResult,
+    BeltEndpoints, BeltRunResult, SinkEndpoint,
 };
 pub use belt_sleep::BeltSleepArrays;
 pub use buffer::{
@@ -28,4 +28,4 @@ pub use router::{
     RouterInfo, RouterPortKind,
 };
 pub use stack::{MultiStack, Stack};
-pub use storage::{ObservedStorageState, Storage, StorageMode};
+pub use storage::{ObservedStorageState, Storage, StorageBeltSink, StorageMode};

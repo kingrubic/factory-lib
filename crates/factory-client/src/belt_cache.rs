@@ -1216,8 +1216,7 @@ mod tests {
     fn incremental_sync_removes_front() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::buffer::BeltSink;
-        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
+        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack, SinkEndpoint};
 
         // Belt with 3 items at front, connected to an output
         let mut belt = Belt::with_state(
@@ -1236,7 +1235,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
 
         let consumed = belt.last_run_front_consumed();
@@ -1253,7 +1252,7 @@ mod tests {
         let config = factory_core::logistics::StackSizeConfig::default();
 
         use factory_core::logistics::buffer::BeltSource;
-        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer};
+        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer, SinkEndpoint};
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 
@@ -1272,7 +1271,11 @@ mod tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
 
         assert!(belt.last_run_back_added() > 0);
@@ -1289,7 +1292,7 @@ mod tests {
         let config = factory_core::logistics::StackSizeConfig::default();
 
         use factory_core::logistics::buffer::BeltSource;
-        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer};
+        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer, SinkEndpoint};
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 
@@ -1308,7 +1311,11 @@ mod tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
         entry.sync(&belt, 102);
 
@@ -1390,8 +1397,7 @@ mod tests {
     fn compact_resets_start_idx() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::buffer::BeltSink;
-        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
+        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack, SinkEndpoint};
 
         // Belt with many items at front
         let mut belt = Belt::with_state(
@@ -1412,7 +1418,7 @@ mod tests {
         while entry.num_stacks() > 2 {
             belt.run_with_endpoints(
                 1,
-                BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+                BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
             );
             entry.sync(&belt, tick);
             tick += 1;
@@ -1433,8 +1439,7 @@ mod tests {
     fn display_correct_with_start_idx() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::buffer::BeltSink;
-        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack};
+        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack, SinkEndpoint};
 
         // Belt with items at front
         let mut belt = Belt::with_state(
@@ -1452,7 +1457,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         entry.sync(&belt, 101);
 

@@ -20,7 +20,7 @@
 //! - `ConnectionBufferId`: Generational ID for safe slot reuse
 //! - `BufferRef`: Reference enum pointing to buffer arrays or direct Storage
 
-use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
@@ -56,35 +56,22 @@ pub trait Buffer {
 
 /// A sink that receives stacks from a belt (belt output endpoint).
 ///
-/// Implementors include `InputStackBuffer`, `InputItemBuffer`, and `Storage`.
+/// Implementors include `InputStackBuffer`, `InputItemBuffer`, and
+/// [`StorageBeltSink`](crate::logistics::StorageBeltSink) (which wraps `Storage`
+/// with its required `SlotLimitConfigRegistry`).
+///
 /// This trait provides a unified interface for belt draining operations.
 pub trait BeltSink {
     /// Returns how many copies of this stack can be accepted.
     ///
     /// The stack should have `multiplicity=1` to query single-stack acceptance.
     /// The returned value indicates how many such stacks the sink can receive.
-    ///
-    /// The `registry` provides slot limit configs for sinks that use config IDs
-    /// (e.g. `Storage`). Buffer-based sinks ignore it. Callers that don't involve
-    /// storages may pass `None`.
-    fn max_acceptable_stacks(
-        &self,
-        stack: &MultiStack,
-        registry: Option<&SlotLimitConfigRegistry>,
-    ) -> u32;
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32;
 
     /// Accepts a multi-stack (possibly with `multiplicity > 1`).
     ///
     /// Returns `true` if the entire stack was accepted, `false` otherwise.
-    ///
-    /// The `registry` provides slot limit configs for sinks that use config IDs
-    /// (e.g. `Storage`). Buffer-based sinks ignore it. Callers that don't involve
-    /// storages may pass `None`.
-    fn accept_stack(
-        &mut self,
-        stack: &MultiStack,
-        registry: Option<&SlotLimitConfigRegistry>,
-    ) -> bool;
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool;
 }
 
 /// A source that provides stacks to a belt (belt input endpoint).
@@ -175,19 +162,11 @@ impl InputStackBuffer {
 }
 
 impl BeltSink for InputStackBuffer {
-    fn max_acceptable_stacks(
-        &self,
-        _stack: &MultiStack,
-        _registry: Option<&SlotLimitConfigRegistry>,
-    ) -> u32 {
+    fn max_acceptable_stacks(&self, _stack: &MultiStack) -> u32 {
         if self.is_empty() { 1 } else { 0 }
     }
 
-    fn accept_stack(
-        &mut self,
-        stack: &MultiStack,
-        _registry: Option<&SlotLimitConfigRegistry>,
-    ) -> bool {
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
         // Create a new stack with multiplicity=1 (stack buffers don't preserve multiplicity)
         let single_stack = Stack::new(stack.item_type, stack.item_count);
         self.put(single_stack)
@@ -691,19 +670,11 @@ impl Buffer for InputItemBuffer {
 }
 
 impl BeltSink for InputItemBuffer {
-    fn max_acceptable_stacks(
-        &self,
-        stack: &MultiStack,
-        _registry: Option<&SlotLimitConfigRegistry>,
-    ) -> u32 {
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
         self.state.max_acceptable_multistacks(stack)
     }
 
-    fn accept_stack(
-        &mut self,
-        stack: &MultiStack,
-        _registry: Option<&SlotLimitConfigRegistry>,
-    ) -> bool {
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
         self.state.accept_multistack(stack)
     }
 }
@@ -1319,27 +1290,19 @@ impl ConnectionBuffer {
 }
 
 impl BeltSink for ConnectionBuffer {
-    fn max_acceptable_stacks(
-        &self,
-        stack: &MultiStack,
-        registry: Option<&SlotLimitConfigRegistry>,
-    ) -> u32 {
+    fn max_acceptable_stacks(&self, stack: &MultiStack) -> u32 {
         match self {
-            Self::InputStack(b) => b.max_acceptable_stacks(stack, registry),
-            Self::InputItem(b) => b.max_acceptable_stacks(stack, registry),
+            Self::InputStack(b) => b.max_acceptable_stacks(stack),
+            Self::InputItem(b) => b.max_acceptable_stacks(stack),
             // Output buffers are not sinks
             Self::OutputStack(_) | Self::OutputItem(_) => 0,
         }
     }
 
-    fn accept_stack(
-        &mut self,
-        stack: &MultiStack,
-        registry: Option<&SlotLimitConfigRegistry>,
-    ) -> bool {
+    fn accept_stack(&mut self, stack: &MultiStack) -> bool {
         match self {
-            Self::InputStack(b) => b.accept_stack(stack, registry),
-            Self::InputItem(b) => b.accept_stack(stack, registry),
+            Self::InputStack(b) => b.accept_stack(stack),
+            Self::InputItem(b) => b.accept_stack(stack),
             // Output buffers are not sinks
             Self::OutputStack(_) | Self::OutputItem(_) => false,
         }
@@ -1919,8 +1882,8 @@ mod tests {
         {
             let buf = buffers.get_mut(input_stack_id).unwrap();
             let stack = MultiStack::new(1, 5);
-            assert_eq!(buf.max_acceptable_stacks(&stack, None), 1);
-            assert!(buf.accept_stack(&stack, None));
+            assert_eq!(buf.max_acceptable_stacks(&stack), 1);
+            assert!(buf.accept_stack(&stack));
             // has_items returns false for inputs (not a source)
             assert!(!buf.has_items());
         }
@@ -1931,7 +1894,7 @@ mod tests {
             let buf = buffers.get_mut(output_stack_id).unwrap();
             let stack = MultiStack::new(1, 5);
             // max_acceptable_stacks returns 0 for output (not a sink)
-            assert_eq!(buf.max_acceptable_stacks(&stack, None), 0);
+            assert_eq!(buf.max_acceptable_stacks(&stack), 0);
             // Put directly via the inner type (convert MultiStack to Stack)
             buf.as_output_stack_mut().unwrap().put(stack.to_stack());
             assert!(buf.has_items());
@@ -1942,8 +1905,8 @@ mod tests {
         {
             let buf = buffers.get_mut(input_item_id).unwrap();
             let stack = MultiStack::new(1, 5);
-            assert!(buf.max_acceptable_stacks(&stack, None) > 0);
-            assert!(buf.accept_stack(&stack, None));
+            assert!(buf.max_acceptable_stacks(&stack) > 0);
+            assert!(buf.accept_stack(&stack));
             // has_items returns false for inputs (not a source)
             assert!(!buf.has_items());
         }
@@ -1954,7 +1917,7 @@ mod tests {
             let buf = buffers.get_mut(output_item_id).unwrap();
             let stack = MultiStack::new(1, 5);
             // max_acceptable_stacks returns 0 for output (not a sink)
-            assert_eq!(buf.max_acceptable_stacks(&stack, None), 0);
+            assert_eq!(buf.max_acceptable_stacks(&stack), 0);
         }
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::logistics::buffer::BeltSource;
 use crate::logistics::config::StackSizeConfig;
-use crate::logistics::{Belt, BeltEndpoints, MultiStack, OutputItemBuffer};
+use crate::logistics::{Belt, BeltEndpoints, MultiStack, OutputItemBuffer, SinkEndpoint};
 use factory_types::ITEM_SIZE;
 
 // =========================================================================
@@ -42,7 +42,11 @@ fn shrink_back_preserves_group_size_for_append() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     belt.sanity_check();
 }
@@ -79,7 +83,11 @@ fn shrink_back_through_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     belt.sanity_check();
 }
@@ -116,7 +124,11 @@ fn shrink_back_multistack_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     belt.sanity_check();
 }
@@ -153,7 +165,11 @@ fn shrink_back_partial_multistack_in_group_then_append() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     belt.sanity_check();
 }
@@ -193,7 +209,11 @@ fn shrink_front_through_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     belt.sanity_check();
 }
@@ -228,7 +248,11 @@ fn shrink_front_multistack_group_preserves_group_size() {
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+        BeltEndpoints::new(
+            Some(&mut input as &mut dyn BeltSource),
+            SinkEndpoint::Disconnected,
+            &config,
+        ),
     );
     belt.sanity_check();
 }

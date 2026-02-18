@@ -196,7 +196,7 @@ use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltEndpoints, BeltRunResult,
 };
 use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::config::{SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
 use std::collections::VecDeque;
@@ -872,7 +872,7 @@ impl Belt {
     ///    there is `ITEM_SIZE` of room. For non-empty belts, that room was earned by
     ///    phases 1–2. For empty belts, one immediate placement is allowed plus
     ///    `total_distance / ITEM_SIZE` earned slots (see module docs).
-    pub fn run_with_endpoints(&mut self, ticks: Ticks, endpoints: BeltEndpoints<'_>) -> bool {
+    pub fn run_with_endpoints(&mut self, ticks: Ticks, mut endpoints: BeltEndpoints<'_>) -> bool {
         self.run_gen += 1;
         self.last_run_front_consumed = 0;
         self.last_run_back_added = 0;
@@ -883,12 +883,8 @@ impl Belt {
         let mut transferred = false;
         self.output_blocked = false;
 
-        if let Some(connection) = endpoints.output {
-            let (consumed, blocked) = self.drain_to_output(
-                distance_remaining,
-                connection,
-                endpoints.slot_limit_registry,
-            );
+        if let Some(connection) = endpoints.output.as_sink_mut() {
+            let (consumed, blocked) = self.drain_to_output(distance_remaining, connection);
             self.output_blocked = blocked;
             if consumed > 0 {
                 transferred = true;
@@ -949,7 +945,6 @@ impl Belt {
         &mut self,
         mut distance_to_move: u32,
         connection: &mut dyn BeltSink,
-        registry: Option<&SlotLimitConfigRegistry>,
     ) -> (u32, bool) {
         // Early exit for empty belts - no items to drain, no space changes needed.
         if self.items.is_empty() {
@@ -1008,7 +1003,7 @@ impl Belt {
             }
 
             // Phase 2: ask the output connection how many stacks it can accept right now.
-            let max_by_connection = connection.max_acceptable_stacks(&stack, registry);
+            let max_by_connection = connection.max_acceptable_stacks(&stack);
             if max_by_connection == 0 {
                 blocked = true;
                 break;
@@ -1022,7 +1017,7 @@ impl Belt {
             }
 
             stack.multiplicity = removable;
-            let accepted = connection.accept_stack(&stack, registry);
+            let accepted = connection.accept_stack(&stack);
             debug_assert!(
                 accepted,
                 "connection rejected stack batch after capacity check"
@@ -2137,7 +2132,7 @@ impl fmt::Display for Belt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::buffer::BeltSink;
+    use crate::logistics::belt_endpoints::SinkEndpoint;
     use crate::logistics::config::StackSizeConfig;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
@@ -2241,9 +2236,8 @@ mod tests {
             1,
             BeltEndpoints::new(
                 Some(&mut connection as &mut dyn BeltSource),
-                None,
+                SinkEndpoint::Disconnected,
                 &config,
-                None,
             ),
         );
 
@@ -2273,12 +2267,7 @@ mod tests {
 
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(
-                None,
-                Some(&mut connection as &mut dyn BeltSink),
-                &config,
-                None,
-            ),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut connection), &config),
         );
         assert_eq!(connection.buffered_item_count(), 2);
         assert_eq!(belt.item_count(), 1);
@@ -2306,7 +2295,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -2340,7 +2329,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -3037,7 +3026,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         assert_eq!(output.buffered_item_count(), 1);
         assert_eq!(belt.items.len(), 2);
@@ -3058,7 +3047,11 @@ mod tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
 
         belt.sanity_check();
@@ -3089,7 +3082,11 @@ mod tests {
             // Feed items
             belt.run_with_endpoints(
                 1,
-                BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+                BeltEndpoints::new(
+                    Some(&mut input as &mut dyn BeltSource),
+                    SinkEndpoint::Disconnected,
+                    &config,
+                ),
             );
 
             // Compact at front
@@ -3102,7 +3099,7 @@ mod tests {
             if belt.peek_front_stack().is_some() {
                 belt.run_with_endpoints(
                     0,
-                    BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+                    BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
                 );
             }
 
@@ -3167,7 +3164,7 @@ mod tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         check_invariant(&belt, "after draining 1 item");
 
@@ -3178,7 +3175,7 @@ mod tests {
         );
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
         // This is where the invariant may be violated!
         check_invariant(&belt, "after draining 2 items");
@@ -3188,7 +3185,11 @@ mod tests {
         assert!(input.accept_multistack(&MultiStack::new(99, 1)));
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
         check_invariant(&belt, "after adding from connection");
     }
@@ -4462,7 +4463,7 @@ mod extend_shrink_tests {
 #[cfg(test)]
 mod delta_tracking_tests {
     use super::*;
-    use crate::logistics::buffer::BeltSink;
+    use crate::logistics::belt_endpoints::SinkEndpoint;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
@@ -4605,7 +4606,7 @@ mod delta_tracking_tests {
         let mut output = InputItemBuffer::new(10, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, Some(&mut output as &mut dyn BeltSink), &config, None),
+            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
         );
 
         // Items should have been drained from the front
@@ -4626,7 +4627,11 @@ mod delta_tracking_tests {
 
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
 
         assert!(
@@ -4645,7 +4650,11 @@ mod delta_tracking_tests {
         // First run: items enter the belt
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(Some(&mut input as &mut dyn BeltSource), None, &config, None),
+            BeltEndpoints::new(
+                Some(&mut input as &mut dyn BeltSource),
+                SinkEndpoint::Disconnected,
+                &config,
+            ),
         );
         assert!(belt.last_run_back_added() > 0);
 
