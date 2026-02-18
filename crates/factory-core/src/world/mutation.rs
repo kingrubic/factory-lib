@@ -909,12 +909,6 @@ impl StorageSpec {
     }
 }
 
-impl Default for StorageSpec {
-    fn default() -> Self {
-        Self::new(0, SlotLimitConfigId(0))
-    }
-}
-
 /// Specification for creating a new router.
 ///
 /// Declares the number of ports per kind. Stack buffers are pre-allocated for each port

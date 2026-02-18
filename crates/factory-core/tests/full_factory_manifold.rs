@@ -44,7 +44,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{empty_segment, slot_cfg_unlimited};
+use common::{TEST_CFG, empty_segment};
 
 use factory_core::world::mutation::{BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec};
 use factory_core::world::validation::{FlowGraph, validate_compilation_eligibility};
@@ -91,7 +91,7 @@ fn test_simple_factory_chain_exact_saturation() {
     ));
 
     // Final storage
-    let storage = mutation.add_storage(StorageSpec::new(1000, slot_cfg_unlimited()));
+    let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
 
     // Connect source -> processor with exactly sufficient belt speed
     // 100 items / 60 ticks ≈ 1.67 items/tick
@@ -160,7 +160,7 @@ fn test_simple_chain_undersized_belt_fails() {
         1,
     ));
 
-    let storage = mutation.add_storage(StorageSpec::new(1000, slot_cfg_unlimited()));
+    let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
 
     // Intentionally use too slow a belt (32 speed gives 0.25 items/tick, but we need 1 item/tick)
     mutation.add_edge(PendingEdgeSpec {
@@ -226,7 +226,7 @@ fn test_simple_chain_oversized_belt_passes() {
         1,
     ));
 
-    let storage = mutation.add_storage(StorageSpec::new(1000, slot_cfg_unlimited()));
+    let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
 
     // Use oversized belts: 128 speed gives 1 item/tick, but we only need 0.5 item/tick
     // This demonstrates that oversized capacity is acceptable
@@ -311,7 +311,7 @@ fn test_multi_stage_processing_chain() {
         1,
     ));
 
-    let storage = mutation.add_storage(StorageSpec::new(1000, slot_cfg_unlimited()));
+    let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
 
     // Connect with appropriately sized belts (all at max speed 128)
     // source -> proc1: 60/60 = 1 item/tick, uses 128 speed

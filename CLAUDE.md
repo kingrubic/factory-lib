@@ -358,6 +358,9 @@ fn production_chain() {
     let network = world.network_for_node(power_node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
 
+    // Slot limit config for storages
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
     // Build segment with builder pattern
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 60)
@@ -367,10 +370,10 @@ fn production_chain() {
             vec![(ITEM_B, 1)],
             60,
         ).with_power_consumer(power_node, 100))
-        .storage(1000)
+        .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
         .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
-        .build();
+        .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
 
@@ -673,7 +676,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Query router topology | factory-client | `client.router_info(RouterRef)` |
 | Render belt items | factory-client | `client.belt_cache_mut(seg)` |
 | Render factories | factory-client | `client.factory_cache_mut(seg)` |
-| Build test segment | factory-core | `SegmentBuilder::new()...build()` |
+| Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&world)` |
 
 ## Future Work Notes
 

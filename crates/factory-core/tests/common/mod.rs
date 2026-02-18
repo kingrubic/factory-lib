@@ -26,10 +26,18 @@ pub fn slot_cfg(world: &mut World, limit: u16) -> SlotLimitConfigId {
     world.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
 
-/// Returns a `SlotLimitConfigId` that resolves to unlimited slot limits.
-pub fn slot_cfg_unlimited() -> SlotLimitConfigId {
-    let (_, id) = SlotLimitConfigRegistry::with_unlimited();
-    id
+/// Config ID for the test registry's u16::MAX slot limit.
+///
+/// Matches the ID at index 0 created by [`test_registry`].
+/// Also compatible with `SegmentBuilder::build()` and `SegmentMutation::commit()`,
+/// which internally create a registry with unlimited at index 0.
+pub const TEST_CFG: SlotLimitConfigId = SlotLimitConfigId(0);
+
+/// Creates a registry with a single u16::MAX slot limit config at [`TEST_CFG`].
+pub fn test_registry() -> SlotLimitConfigRegistry {
+    let mut registry = SlotLimitConfigRegistry::new();
+    registry.add(SlotLimitConfig::new(u16::MAX));
+    registry
 }
 
 // =============================================================================
