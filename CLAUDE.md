@@ -500,6 +500,7 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 
 ## Design Philosophy
 
+- **Memory bandwidth over compute**: Factory simulations are bottlenecked by memory bandwidth and cache pressure, not ALU throughput. Thousands of entities are ticked per frame, so the hot loop is "load state, do trivial math, store state" repeated across large arrays. Optimise for fewer cache misses and smaller working sets — not fewer instructions. This principle motivates SoA layout, sleep/wake skipping, and keeping hot fields narrow.
 - **SoA over AoS**: Hot execution data uses Structure-of-Arrays for cache efficiency (e.g., `FactoryArrays`, `RouterArrays`, `StationPowerBuffers`)
 - **Lazy evaluation**: Components sleep when idle and wake on events or scheduled ticks
 - **Segment-local data**: All mutable state lives in segments for future parallelism
