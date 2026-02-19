@@ -161,7 +161,7 @@ impl World {
             drone_networks: HashMap::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
-            slot_limit_registry: SlotLimitConfigRegistry::new(),
+            slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
             transport_cost_registry: TransportCostConfigRegistry::new(),
             next_segment: 0,
             next_power_network_id: 0,
@@ -804,7 +804,7 @@ impl World {
         self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_status(factory.local)
+            .factory_status(factory.local, &self.slot_limit_registry)
     }
 
     /// Returns network stats for a factory's power network.

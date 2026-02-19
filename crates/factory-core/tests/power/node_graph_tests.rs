@@ -5,7 +5,9 @@ use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::{factories_only_segment, powered_source_factory};
 use factory_core::world::World;
-use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId};
+use factory_types::{
+    FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId, SlotLimitConfigId,
+};
 
 /// Helper to create an unpowered factory with energy requirements.
 fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, watts: u64) -> FactoryId {
@@ -17,6 +19,7 @@ fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, watts: u64) -> Fact
             network_id: None,
         },
         1, // cycle_ticks
+        SlotLimitConfigId(0),
     )
 }
 
@@ -593,6 +596,7 @@ fn reject_power_independent_factory_attachment() {
             network_id: None,
         },
         1,
+        SlotLimitConfigId(0),
     );
 
     let segment = factories_only_segment(factory_arrays);

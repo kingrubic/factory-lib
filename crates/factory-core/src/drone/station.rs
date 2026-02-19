@@ -7,7 +7,8 @@ use crate::drone::transport::TransportDistance;
 use crate::logistics::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, PowerConsumerId, PowerNetworkId, SegmentId,
-    SegmentLocalStationId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
+    SegmentLocalStationId, SlotLimitConfigId, StationId, StationRef, StationSlotId, TICK_NEVER,
+    Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -524,16 +525,19 @@ pub struct StationConfig {
     pub warp_drones: DroneModeConfig,
     /// Energy buffer capacity (shared between regular and warp drones).
     pub energy_buffer_capacity: Energy,
+    /// Slot limit config ID for connection buffer item limits.
+    pub slot_limit_config_id: SlotLimitConfigId,
 }
 
 impl StationConfig {
     /// Creates a new station configuration with the given slots.
-    pub fn new(slots: Vec<StationSlotConfig>) -> Self {
+    pub fn new(slots: Vec<StationSlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             slots,
             regular_drones: DroneModeConfig::default(),
             warp_drones: DroneModeConfig::default(),
             energy_buffer_capacity: 1000,
+            slot_limit_config_id,
         }
     }
 
@@ -1357,10 +1361,13 @@ mod tests {
     fn station_arrays_add_and_dispatch() {
         let mut arrays = StationArrays::new();
 
-        let config = StationConfig::new(vec![
-            StationSlotConfig::supply(1, 100, false),
-            StationSlotConfig::demand(2, 100),
-        ])
+        let config = StationConfig::new(
+            vec![
+                StationSlotConfig::supply(1, 100, false),
+                StationSlotConfig::demand(2, 100),
+            ],
+            SlotLimitConfigId(0),
+        )
         .with_drones(5);
 
         let id = arrays.add(config, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
@@ -1377,7 +1384,7 @@ mod tests {
     fn distance_calculation() {
         let mut arrays = StationArrays::new();
 
-        let config = StationConfig::new(vec![]).with_drones(1);
+        let config = StationConfig::new(vec![], SlotLimitConfigId(0)).with_drones(1);
 
         let a = arrays.add(
             config.clone(),

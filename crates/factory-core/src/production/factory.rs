@@ -200,12 +200,14 @@
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
-use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::config::SlotLimitConfig;
+use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfigRegistry};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, TICK_NEVER, Ticks,
+    FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, SlotLimitConfigId,
+    TICK_NEVER, Ticks,
 };
 
 /// A factory's production recipe - what it consumes and produces per cycle.
@@ -426,22 +428,11 @@ impl std::fmt::Display for RecipeChangeError {
 impl std::error::Error for RecipeChangeError {}
 
 /// Parameters for creating new buffers when a recipe needs more slots.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct BufferParams {
-    /// Maximum item count for input buffers.
-    pub item_limit: u16,
     /// Output stack size override for output buffers.
     /// `Some(n)` = local override; `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u16>,
-}
-
-impl Default for BufferParams {
-    fn default() -> Self {
-        Self {
-            item_limit: 20,
-            output_stack_size: None,
-        }
-    }
 }
 
 /// Configuration for buffer allocation when creating a factory.
@@ -450,31 +441,18 @@ impl Default for BufferParams {
 /// Belts connect to these existing buffers rather than creating new ones.
 #[derive(Debug, Clone, Copy)]
 pub struct FactoryBufferConfig {
-    /// Maximum item count for each input buffer.
-    pub input_capacity: u16,
-    /// Maximum item count for each output buffer.
-    pub output_capacity: u16,
+    /// Slot limit config ID for buffer item limits.
+    pub slot_limit_config_id: SlotLimitConfigId,
     /// Stack size override for output buffers.
     /// `Some(n)` = local override; `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u16>,
 }
 
-impl Default for FactoryBufferConfig {
-    fn default() -> Self {
-        Self {
-            input_capacity: 100,
-            output_capacity: 100,
-            output_stack_size: None,
-        }
-    }
-}
-
 impl FactoryBufferConfig {
-    /// Creates buffer config with the given capacities.
-    pub fn new(input_capacity: u16, output_capacity: u16, output_stack_size: Option<u16>) -> Self {
+    /// Creates buffer config with the given slot limit config and optional output stack size.
+    pub fn new(slot_limit_config_id: SlotLimitConfigId, output_stack_size: Option<u16>) -> Self {
         Self {
-            input_capacity,
-            output_capacity,
+            slot_limit_config_id,
             output_stack_size,
         }
     }
@@ -646,6 +624,8 @@ pub struct FactoryArrays {
     // === COLD PATH (construction, rarely accessed) ===
     /// Factory configurations (input requirements, output production, energy config)
     configs: Vec<FactoryConfig>,
+    /// Slot limit config ID per factory (for buffer item limit resolution).
+    slot_limit_config_ids: Vec<SlotLimitConfigId>,
 
     // === POWER ACCOUNTING ===
     /// Power delivered by network when factory was last computed.
@@ -692,7 +672,12 @@ impl FactoryArrays {
     ///
     /// # Panics
     /// Panics if `ticks_per_cycle` is 0.
-    fn add(&mut self, config: FactoryConfig, ticks_per_cycle: Ticks) -> FactoryId {
+    fn add(
+        &mut self,
+        config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        slot_limit_config_id: SlotLimitConfigId,
+    ) -> FactoryId {
         assert!(
             ticks_per_cycle >= 1,
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
@@ -711,6 +696,7 @@ impl FactoryArrays {
             self.input_buffer_ids[idx] = Vec::new();
             self.output_buffer_ids[idx] = Vec::new();
             self.configs[idx] = config;
+            self.slot_limit_config_ids[idx] = slot_limit_config_id;
             self.last_observed_power[idx] = 0;
             self.is_online[idx] = false;
             self.dead_count -= 1;
@@ -730,6 +716,7 @@ impl FactoryArrays {
             self.input_buffer_ids.push(Vec::new());
             self.output_buffer_ids.push(Vec::new());
             self.configs.push(config);
+            self.slot_limit_config_ids.push(slot_limit_config_id);
             self.last_observed_power.push(0);
             self.is_online.push(false);
             id
@@ -840,6 +827,11 @@ impl FactoryArrays {
     /// Returns the configuration for a factory.
     pub fn config(&self, id: FactoryId) -> Option<&FactoryConfig> {
         self.configs.get(id.idx())
+    }
+
+    /// Returns the `SlotLimitConfigId` for this factory's buffers.
+    pub fn slot_limit_config_id(&self, id: FactoryId) -> SlotLimitConfigId {
+        self.slot_limit_config_ids[id.idx()]
     }
 
     /// Updates the power network assignment for all factories currently on the old network.
@@ -1115,6 +1107,7 @@ impl FactoryArrays {
     ///
     /// Note: This function handles internal factory state only. The caller (Segment)
     /// is responsible for waking downstream components when output is produced.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_lazy(
         &mut self,
         id: FactoryId,
@@ -1123,6 +1116,7 @@ impl FactoryArrays {
         network_power_delivered: u64,
         networks: &[&PowerNetwork],
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) -> bool {
         debug_assert!(
             !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty(),
@@ -1159,7 +1153,7 @@ impl FactoryArrays {
 
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
-            self.emit_outputs(id, config.output_products(), buffers);
+            self.emit_outputs(id, config.output_products(), buffers, slot_limit_config);
             self.remaining_ticks_in_cycle[id.idx()] = 0;
             // drain_due_factories already cleared the one-shot wake
             if self.wake_at_tick[id.idx()] > current_tick + 1 {
@@ -1175,7 +1169,7 @@ impl FactoryArrays {
 
             if remaining == 0 {
                 // Cycle completes; push products to outputs
-                self.emit_outputs(id, config.output_products(), buffers);
+                self.emit_outputs(id, config.output_products(), buffers, slot_limit_config);
                 self.remaining_ticks_in_cycle[id.idx()] = 0;
                 // drain_due_factories already cleared the one-shot wake
                 if self.wake_at_tick[id.idx()] > current_tick + 1 {
@@ -1201,6 +1195,7 @@ impl FactoryArrays {
             config.input_requirements(),
             config.output_products(),
             buffers,
+            slot_limit_config,
         ) {
             // Going IDLE - report offline if powered factory was online
             let idx = id.idx();
@@ -1246,7 +1241,7 @@ impl FactoryArrays {
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
-            self.emit_outputs(id, config.output_products(), buffers);
+            self.emit_outputs(id, config.output_products(), buffers, slot_limit_config);
             if self.wake_at_tick[id.idx()] > current_tick + 1 {
                 self.wake_at_tick[id.idx()] = current_tick + 1;
             }
@@ -1276,6 +1271,7 @@ impl FactoryArrays {
         input_requirements: &[ItemBatch],
         output_products: &[ItemBatch],
         buffers: &ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) -> bool {
         // Get buffer IDs
         let input_ids = self.input_buffer_ids(id);
@@ -1327,14 +1323,14 @@ impl FactoryArrays {
             }
         }
 
-        // Check output space
+        // Check output space (resolves limit from config when buffer is empty)
         for &(item_type, quantity) in &produced_by_type[..produced_count] {
             let capacity: u32 = output_ids
                 .iter()
                 .filter_map(|&id| buffers.get(id))
                 .filter_map(|buf| buf.as_output_item())
                 .filter(|c| c.can_take_item_type(item_type))
-                .map(|c| c.max_acceptable_item_count() as u32)
+                .map(|c| c.max_acceptable_for_item(item_type, slot_limit_config) as u32)
                 .sum();
             if capacity < quantity {
                 return false;
@@ -1405,6 +1401,7 @@ impl FactoryArrays {
         id: FactoryId,
         output_products: &[ItemBatch],
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) {
         let output_ids = self.output_buffer_ids(id);
 
@@ -1431,6 +1428,8 @@ impl FactoryArrays {
                 if !connection.can_take_item_type(product.item_type) {
                     continue;
                 }
+
+                connection.ensure_limit_for_item(product.item_type, slot_limit_config);
 
                 // Skip full buffers (normal condition)
                 let capacity = connection.max_acceptable_item_count() as u32;
@@ -1487,8 +1486,13 @@ impl FactoryArrays {
     /// factory_arrays.set_input_buffer_ids(id, vec![input_buf]);
     /// factory_arrays.set_output_buffer_ids(id, vec![output_buf]);
     /// ```
-    pub fn add_from_config(&mut self, config: FactoryConfig, ticks_per_cycle: Ticks) -> FactoryId {
-        self.add(config, ticks_per_cycle)
+    pub fn add_from_config(
+        &mut self,
+        config: FactoryConfig,
+        ticks_per_cycle: Ticks,
+        slot_limit_config_id: SlotLimitConfigId,
+    ) -> FactoryId {
+        self.add(config, ticks_per_cycle, slot_limit_config_id)
     }
 
     /// Creates a factory without a recipe (idle state).
@@ -1499,6 +1503,7 @@ impl FactoryArrays {
     /// # Arguments
     /// * `power_role` - How this factory will interact with the power network
     /// * `power_node_id` - Power node this factory attaches to (if any)
+    /// * `slot_limit_config_id` - Config ID for buffer item limits
     ///
     /// # Returns
     /// The `FactoryId` of the newly created factory.
@@ -1506,6 +1511,7 @@ impl FactoryArrays {
         &mut self,
         power_role: PowerRole,
         power_node_id: Option<PowerNodeId>,
+        slot_limit_config_id: SlotLimitConfigId,
     ) -> FactoryId {
         let config = FactoryConfig {
             recipe: None,
@@ -1513,7 +1519,7 @@ impl FactoryArrays {
             power_node_id,
             network_id: None,
         };
-        let id = self.add(config, 1); // ticks_per_cycle=1 (unused until recipe set)
+        let id = self.add(config, 1, slot_limit_config_id); // ticks_per_cycle=1 (unused until recipe set)
         self.wake_at_tick[id.idx()] = TICK_NEVER;
         id
     }
@@ -1558,8 +1564,11 @@ impl FactoryArrays {
         config: FactoryConfig,
         ticks_per_cycle: Ticks,
         buffer_config: FactoryBufferConfig,
+        slot_limit_config: &SlotLimitConfig,
         buffers: &mut ConnectionBufferArrays,
     ) -> FactoryId {
+        let config_id = buffer_config.slot_limit_config_id;
+
         // Extract recipe-based filter info before consuming config
         let input_filters: Vec<Option<Vec<ItemType>>> = config
             .recipe
@@ -1586,13 +1595,13 @@ impl FactoryArrays {
         let num_outputs = output_filters.len();
 
         // Create the factory first (adds to arrays with empty buffer ID lists)
-        let id = self.add(config, ticks_per_cycle);
+        let id = self.add(config, ticks_per_cycle, config_id);
 
         // Allocate input buffers with recipe-based filters (or reject-all if no recipe)
         if num_inputs > 0 {
             let input_ids: Vec<ConnectionBufferId> = input_filters
                 .into_iter()
-                .map(|filter| buffers.allocate_input_item(buffer_config.input_capacity, filter))
+                .map(|filter| buffers.allocate_input_item(config_id, slot_limit_config, filter))
                 .collect();
             self.set_input_buffer_ids(id, input_ids);
         }
@@ -1603,7 +1612,8 @@ impl FactoryArrays {
                 .into_iter()
                 .map(|filter| {
                     buffers.allocate_output_item(
-                        buffer_config.output_capacity,
+                        config_id,
+                        slot_limit_config,
                         buffer_config.output_stack_size,
                         filter,
                     )
@@ -1637,12 +1647,14 @@ impl FactoryArrays {
         target_inputs: usize,
         target_outputs: usize,
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
         buffer_params: BufferParams,
     ) -> Result<BufferResizeResult, RecipeChangeError> {
         if !self.is_valid(id) {
             return Err(RecipeChangeError::InvalidFactory);
         }
         let idx = id.idx();
+        let config_id = self.slot_limit_config_ids[idx];
         let mut result = BufferResizeResult::default();
 
         // Shrink input buffers (remove from end)
@@ -1667,7 +1679,7 @@ impl FactoryArrays {
 
         // Grow input buffers (append new with reject-all filter)
         while self.input_buffer_ids[idx].len() < target_inputs {
-            let new_id = buffers.allocate_input_item(buffer_params.item_limit, Some(vec![]));
+            let new_id = buffers.allocate_input_item(config_id, slot_limit_config, Some(vec![]));
             self.input_buffer_ids[idx].push(new_id);
             result.new_input_buffers.push(new_id);
         }
@@ -1693,7 +1705,8 @@ impl FactoryArrays {
         // Grow output buffers (append new with reject-all filter)
         while self.output_buffer_ids[idx].len() < target_outputs {
             let new_id = buffers.allocate_output_item(
-                buffer_params.item_limit,
+                config_id,
+                slot_limit_config,
                 buffer_params.output_stack_size,
                 Some(vec![]),
             );
@@ -2061,6 +2074,7 @@ impl FactoryArrays {
         &self,
         fid: FactoryId,
         buffers: &ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
@@ -2071,6 +2085,7 @@ impl FactoryArrays {
             config.input_requirements(),
             config.output_products(),
             buffers,
+            slot_limit_config,
         )
     }
 
@@ -2078,7 +2093,12 @@ impl FactoryArrays {
     ///
     /// Returns false for factories with no recipe configured.
     /// Used by the streaming pipeline to gate emission independently of input checks.
-    pub fn has_output_space(&self, fid: FactoryId, buffers: &ConnectionBufferArrays) -> bool {
+    pub fn has_output_space(
+        &self,
+        fid: FactoryId,
+        buffers: &ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
+    ) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
             None => return false,
@@ -2086,14 +2106,25 @@ impl FactoryArrays {
         if config.is_no_recipe() {
             return false;
         }
-        self.can_start_cycle(fid, &[], config.output_products(), buffers)
+        self.can_start_cycle(
+            fid,
+            &[],
+            config.output_products(),
+            buffers,
+            slot_limit_config,
+        )
     }
 
     /// Check if input buffers have sufficient items for this factory's recipe.
     ///
     /// Returns false for factories with no recipe configured.
     /// Used by the streaming pipeline to gate consumption independently of output checks.
-    pub fn has_inputs_available(&self, fid: FactoryId, buffers: &ConnectionBufferArrays) -> bool {
+    pub fn has_inputs_available(
+        &self,
+        fid: FactoryId,
+        buffers: &ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
+    ) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
             None => return false,
@@ -2101,7 +2132,13 @@ impl FactoryArrays {
         if config.is_no_recipe() {
             return false;
         }
-        self.can_start_cycle(fid, config.input_requirements(), &[], buffers)
+        self.can_start_cycle(
+            fid,
+            config.input_requirements(),
+            &[],
+            buffers,
+            slot_limit_config,
+        )
     }
 
     // === Batch Execution API ===
@@ -2376,6 +2413,7 @@ impl FactoryArrays {
         factories: &[FactoryId],
         current_tick: Ticks,
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Vec<FactoryId> {
         let _span = tracing::trace_span!("emit_outputs_batch").entered();
         let mut produced = Vec::with_capacity(factories.len());
@@ -2385,7 +2423,8 @@ impl FactoryArrays {
             let _scalar_span = tracing::trace_span!("scalar_emit_outputs").entered();
             for &fid in factories {
                 if let Some(config) = self.config(fid) {
-                    self.emit_outputs(fid, config.output_products(), buffers);
+                    let slot_limit_config = slot_limit_registry.get(self.slot_limit_config_id(fid));
+                    self.emit_outputs(fid, config.output_products(), buffers, slot_limit_config);
                     produced.push(fid);
                 }
             }
@@ -2509,6 +2548,7 @@ impl FactoryArrays {
         debug_assert_eq!(self.input_buffer_ids.len(), len);
         debug_assert_eq!(self.output_buffer_ids.len(), len);
         debug_assert_eq!(self.configs.len(), len);
+        debug_assert_eq!(self.slot_limit_config_ids.len(), len);
         debug_assert_eq!(self.last_observed_power.len(), len);
         debug_assert_eq!(self.is_online.len(), len);
         debug_assert_eq!(self.generations.len(), len);
@@ -2653,11 +2693,17 @@ impl WakeableArrays for FactoryArrays {
 pub(crate) mod tests {
     use super::*;
     use crate::logistics::ConnectionBufferArrays;
+    use crate::logistics::config::SlotLimitConfig;
     use crate::utils::WakeableArrays;
-    use factory_types::ItemType;
+    use factory_types::{ItemType, SlotLimitConfigId};
 
     const INPUT_TYPE: ItemType = 1;
     const OUTPUT_TYPE: ItemType = 2;
+    const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
+
+    fn test_slot_limit_config() -> SlotLimitConfig {
+        SlotLimitConfig::unlimited()
+    }
 
     // === Helper for tests that don't need buffer I/O ===
     // Uses add_from_config for tests that only exercise non-I/O behavior
@@ -2684,6 +2730,7 @@ pub(crate) mod tests {
                 network_id: None,
             },
             ticks_per_cycle,
+            TEST_CONFIG_ID,
         )
     }
 
@@ -2811,7 +2858,7 @@ pub(crate) mod tests {
             power_node_id: None,
             network_id: None,
         };
-        let fid = arrays.add(config, 10);
+        let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         // Set up mid-cycle state: remaining=5, wake at tick 100, last computed at 95
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 95);
@@ -2839,7 +2886,7 @@ pub(crate) mod tests {
             power_node_id: None,
             network_id: None,
         };
-        let fid = arrays.add(config, 10);
+        let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 95);
         arrays.clear_scheduled_wake(fid);
@@ -3138,14 +3185,16 @@ pub(crate) mod tests {
                 network_id: None,
             },
             10,
+            TEST_CONFIG_ID,
         );
 
-        // Allocate output buffer with capacity 1
-        let output_buf = buffers.allocate_output_item(1, Some(1), None);
+        let config = SlotLimitConfig::new(1);
+        // Allocate output buffer with capacity 1 (from config)
+        let output_buf = buffers.allocate_output_item(TEST_CONFIG_ID, &config, Some(1), None);
         arrays.set_output_buffer_ids(fid, vec![output_buf]);
 
         // Empty buffer → has space
-        assert!(arrays.has_output_space(fid, &buffers));
+        assert!(arrays.has_output_space(fid, &buffers, &config));
 
         // Fill buffer → no space
         buffers
@@ -3154,7 +3203,7 @@ pub(crate) mod tests {
             .as_output_item_mut()
             .unwrap()
             .inc_item_count(1, 1);
-        assert!(!arrays.has_output_space(fid, &buffers));
+        assert!(!arrays.has_output_space(fid, &buffers, &config));
     }
 
     #[test]
@@ -3176,13 +3225,15 @@ pub(crate) mod tests {
                 network_id: None,
             },
             10,
+            TEST_CONFIG_ID,
         );
 
-        let input_buf = buffers.allocate_input_item(20, Some(vec![1]));
+        let config = test_slot_limit_config();
+        let input_buf = buffers.allocate_input_item(TEST_CONFIG_ID, &config, Some(vec![1]));
         arrays.set_input_buffer_ids(fid, vec![input_buf]);
 
         // No inputs → false
-        assert!(!arrays.has_inputs_available(fid, &buffers));
+        assert!(!arrays.has_inputs_available(fid, &buffers, &config));
 
         // Add inputs → true
         buffers
@@ -3191,7 +3242,7 @@ pub(crate) mod tests {
             .as_input_item_mut()
             .unwrap()
             .inc_item_count(1, 2);
-        assert!(arrays.has_inputs_available(fid, &buffers));
+        assert!(arrays.has_inputs_available(fid, &buffers, &config));
     }
 
     #[test]

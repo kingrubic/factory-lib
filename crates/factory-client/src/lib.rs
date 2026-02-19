@@ -811,6 +811,7 @@ impl ClientSubsystem {
                         segment_id,
                         &segment,
                         segment.current_tick(),
+                        self.world.slot_limit_registry(),
                     );
                 }
             }
@@ -977,7 +978,7 @@ impl ClientSubsystem {
 
         if let Some(cache) = self.services.factory_cache_mut(segment_id) {
             let entry = cache.get_or_create(factory_id);
-            entry.sync(factory_id, &segment, tick);
+            entry.sync(factory_id, &segment, tick, self.world.slot_limit_registry());
         }
 
         self.services
@@ -1001,7 +1002,7 @@ impl ClientSubsystem {
         if let Some(cache) = self.services.factory_cache_mut(segment_id) {
             for &id in &observed {
                 let entry = cache.get_or_create(id);
-                entry.sync(id, &segment, tick);
+                entry.sync(id, &segment, tick, self.world.slot_limit_registry());
             }
         }
 
@@ -1099,8 +1100,12 @@ impl ClientSubsystem {
         for (segment_id, entities) in &all_entities_to_sync {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
-                self.services
-                    .sync_entities(entities, &segment, segment.current_tick());
+                self.services.sync_entities(
+                    entities,
+                    &segment,
+                    segment.current_tick(),
+                    self.world.slot_limit_registry(),
+                );
             }
         }
         sync_span.exit();
@@ -1312,6 +1317,7 @@ mod tests {
         use factory_core::utils::{factories_only_segment, powered_source_factory};
 
         let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Create power node with a generator
         let power_node = client.add_power_node();
@@ -1362,6 +1368,7 @@ mod tests {
         use factory_core::utils::factories_only_segment;
 
         let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Create power node with a generator
         let power_node = client.add_power_node();
@@ -1378,6 +1385,7 @@ mod tests {
                 network_id: None,
             },
             1,
+            SlotLimitConfigId(0),
         );
 
         let segment = factories_only_segment(factory_arrays);
@@ -1416,6 +1424,7 @@ mod tests {
         use factory_core::utils::factories_only_segment;
 
         let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Network A: has a generator (powered)
         let node_a = client.add_power_node();
@@ -1436,6 +1445,7 @@ mod tests {
                 network_id: Some(network_b),
             },
             1,
+            SlotLimitConfigId(0),
         );
 
         let segment = factories_only_segment(factory_arrays);
@@ -1469,6 +1479,7 @@ mod tests {
         use factory_core::utils::factories_only_segment;
 
         let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Two connected nodes forming one network
         let node_a = client.add_power_node();
@@ -1490,6 +1501,7 @@ mod tests {
                 network_id: None,
             },
             1,
+            SlotLimitConfigId(0),
         );
 
         let segment = factories_only_segment(factory_arrays);

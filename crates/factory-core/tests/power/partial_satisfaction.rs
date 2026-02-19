@@ -6,7 +6,7 @@
 //! 3. Power accumulation works correctly over time
 
 use super::super::common::{BeltOrderChecker, run_segment_checked};
-use factory_core::logistics::SlotLimitConfig;
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry};
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -360,10 +360,11 @@ fn fuel_generator_increases_capacity_headroom() {
 /// This differs from `PowerRole::None` which runs at full speed.
 #[test]
 fn consumer_without_network_is_no_power() {
-    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
+    use factory_core::production::factory::FactoryBufferConfig;
     use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus, Recipe};
     use factory_core::world::Segment;
-    use factory_types::{ItemBatch, PowerRole};
+    use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
     // Create a segment directly with a consumer factory that has no network_id
     let mut segment = Segment::new(
@@ -388,10 +389,12 @@ fn consumer_without_network_is_no_power() {
         network_id: None,                     // And no network
     };
 
+    let unlimited = SlotLimitConfig::unlimited();
     let factory_id = segment.add_factory_with_buffers(
         config,
         5, // 5 ticks per cycle
-        Default::default(),
+        FactoryBufferConfig::new(SlotLimitConfigId(0), None),
+        &unlimited,
     );
 
     // Run some ticks
@@ -399,7 +402,12 @@ fn consumer_without_network_is_no_power() {
     run_segment_checked(&mut segment, &networks, 20);
 
     // Factory should have NoPower status
-    let status = segment.factory_status(factory_id);
+    let slot_limit_registry = {
+        let mut r = SlotLimitConfigRegistry::new();
+        r.add(SlotLimitConfig::unlimited());
+        r
+    };
+    let status = segment.factory_status(factory_id, &slot_limit_registry);
     assert_eq!(
         status,
         Some(FactoryStatus::NoPower),
@@ -430,10 +438,11 @@ fn consumer_without_network_is_no_power() {
 /// run at 100% satisfaction, even if they have no network_id.
 #[test]
 fn power_role_none_runs_at_full_speed() {
-    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
+    use factory_core::production::factory::FactoryBufferConfig;
     use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus, Recipe};
     use factory_core::world::Segment;
-    use factory_types::{ItemBatch, PowerRole};
+    use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
     // Create a segment directly with a factory that has PowerRole::None
     let mut segment = Segment::new(
@@ -458,10 +467,12 @@ fn power_role_none_runs_at_full_speed() {
         network_id: None,
     };
 
+    let unlimited = SlotLimitConfig::unlimited();
     let factory_id = segment.add_factory_with_buffers(
         config,
         5, // 5 ticks per cycle
-        Default::default(),
+        FactoryBufferConfig::new(SlotLimitConfigId(0), None),
+        &unlimited,
     );
 
     // Factory satisfaction should be 100% (POWER_SCALE)
@@ -476,7 +487,12 @@ fn power_role_none_runs_at_full_speed() {
     run_segment_checked(&mut segment, &networks, 10);
 
     // Factory should NOT be NoPower (it should be producing or waiting for output space)
-    let status = segment.factory_status(factory_id);
+    let slot_limit_registry = {
+        let mut r = SlotLimitConfigRegistry::new();
+        r.add(SlotLimitConfig::unlimited());
+        r
+    };
+    let status = segment.factory_status(factory_id, &slot_limit_registry);
     assert_ne!(
         status,
         Some(FactoryStatus::NoPower),

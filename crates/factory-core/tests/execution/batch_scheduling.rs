@@ -17,6 +17,7 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
+use factory_types::SlotLimitConfigId;
 use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SegmentId, StorageId};
 
 fn dummy_buffer_ref(idx: u32) -> BufferRef {
@@ -42,6 +43,7 @@ fn create_linear_chain() -> Segment {
             network_id: None,
         },
         10, // ticks_per_cycle
+        SlotLimitConfigId(0),
     );
 
     // Processor factory (consumes type 1, produces type 2)
@@ -62,6 +64,7 @@ fn create_linear_chain() -> Segment {
             network_id: None,
         },
         10, // ticks_per_cycle
+        SlotLimitConfigId(0),
     );
 
     let belts = vec![
@@ -144,6 +147,7 @@ fn create_parallel_chains() -> Segment {
             network_id: None,
         },
         10,
+        SlotLimitConfigId(0),
     );
 
     // Chain 2: Factory1 -> Belt1 -> Storage1
@@ -161,6 +165,7 @@ fn create_parallel_chains() -> Segment {
             network_id: None,
         },
         10,
+        SlotLimitConfigId(0),
     );
 
     let belts = vec![
@@ -242,6 +247,7 @@ fn create_independent_belts() -> Segment {
             network_id: None,
         },
         10,
+        SlotLimitConfigId(0),
     );
 
     // Factory1 -> Belt1 -> Storage1
@@ -259,6 +265,7 @@ fn create_independent_belts() -> Segment {
             network_id: None,
         },
         10,
+        SlotLimitConfigId(0),
     );
 
     let belts = vec![

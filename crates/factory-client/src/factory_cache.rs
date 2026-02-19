@@ -10,6 +10,7 @@
 //! - **Lazy interpolation**: Progress computed on query using [`RenderTick`]
 //! - **No allocation**: All values stored in the entry, no per-query allocation
 
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::production::FactoryStatus;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
@@ -56,7 +57,13 @@ impl FactoryCacheEntry {
     ///
     /// Call this when the factory has executed to update cached values.
     /// The `factory_id` parameter should match the ID this entry was created for.
-    pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
+    pub fn sync(
+        &mut self,
+        factory_id: FactoryId,
+        segment: &Segment,
+        tick: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) {
         // Guard against invalid/stale factory IDs (e.g. from observation sets
         // that outlive the factory). Without this, direct SoA indexing panics.
         if !segment.factory_arrays().is_valid(factory_id) {
@@ -71,7 +78,7 @@ impl FactoryCacheEntry {
             .remaining_ticks_in_cycle(factory_id);
         self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(factory_id);
 
-        let status_from_segment = segment.factory_status(factory_id);
+        let status_from_segment = segment.factory_status(factory_id, slot_limit_registry);
         self.status = status_from_segment.unwrap_or(FactoryStatus::Ready);
 
         // Use segment's authoritative power satisfaction logic.

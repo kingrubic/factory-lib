@@ -135,25 +135,35 @@ pub fn find_closest_demander(
 mod tests {
     use super::*;
     use crate::drone::station::{StationConfig, StationSlotConfig};
-    use factory_types::Coordinates;
+    use factory_types::{Coordinates, SlotLimitConfigId};
 
     fn setup_test_stations() -> StationArrays {
         let mut stations = StationArrays::new();
 
         // Station 0 at origin - demander for item type 1
-        let config0 = StationConfig::new(vec![StationSlotConfig::demand(1, 100)]).with_drones(5);
+        let config0 = StationConfig::new(
+            vec![StationSlotConfig::demand(1, 100)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(5);
         stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
 
         // Station 1 at (30, 40) - supplier for item type 1 (distance 50 from origin)
-        let config1 =
-            StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)]).with_drones(5);
+        let config1 = StationConfig::new(
+            vec![StationSlotConfig::supply(1, 100, false)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(5);
         let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
         // Add some items to supply
         stations.slot_states_mut().set_item_count(id1.0, 0, 50);
 
         // Station 2 at (10, 0) - supplier for item type 1 (distance 10 from origin, closer!)
-        let config2 =
-            StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)]).with_drones(5);
+        let config2 = StationConfig::new(
+            vec![StationSlotConfig::supply(1, 100, false)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(5);
         let id2 = stations.add(config2, Coordinates::new(10.0, 0.0), DroneNetworkId(0));
         // Add some items to supply
         stations.slot_states_mut().set_item_count(id2.0, 0, 30);
@@ -206,17 +216,28 @@ mod tests {
         let mut stations = StationArrays::new();
 
         // Station 0 - supplier
-        let config0 =
-            StationConfig::new(vec![StationSlotConfig::supply(1, 100, true)]).with_drones(5);
+        let config0 = StationConfig::new(
+            vec![StationSlotConfig::supply(1, 100, true)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(5);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
         stations.slot_states_mut().set_item_count(id0.0, 0, 50);
 
         // Station 1 - demander far away
-        let config1 = StationConfig::new(vec![StationSlotConfig::demand(1, 100)]).with_drones(5);
+        let config1 = StationConfig::new(
+            vec![StationSlotConfig::demand(1, 100)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(5);
         stations.add(config1, Coordinates::new(100.0, 0.0), DroneNetworkId(0));
 
         // Station 2 - demander closer
-        let config2 = StationConfig::new(vec![StationSlotConfig::demand(1, 100)]).with_drones(5);
+        let config2 = StationConfig::new(
+            vec![StationSlotConfig::demand(1, 100)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(5);
         stations.add(config2, Coordinates::new(20.0, 0.0), DroneNetworkId(0));
 
         let result = find_closest_demander(StationId(0), 1, DroneNetworkId(0), &stations);

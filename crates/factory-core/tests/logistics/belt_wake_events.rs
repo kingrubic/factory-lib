@@ -531,7 +531,9 @@ fn recipe_change_wakes_blocked_belt() {
 #[test]
 fn belt_delivers_at_belt_speed_after_stall_wake() {
     let config = StackSizeConfig::default();
-    let (registry, _) = factory_core::logistics::SlotLimitConfigRegistry::with_unlimited();
+    // Use limit 10, matching SegmentBuilder::build() default.
+    let mut registry = factory_core::logistics::SlotLimitConfigRegistry::new();
+    registry.add(factory_core::logistics::SlotLimitConfig::new(10));
     let belt_speed = 64u32;
 
     let mut segment = SegmentBuilder::new()
@@ -547,7 +549,14 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Phase 1: Run until items pile up on belt and belt sleeps.
-    run_segment_checked(&mut segment, &[], 200);
+    // Must use the limited registry so the source factory stalls when its output buffer fills.
+    {
+        let mut checker = BeltOrderChecker::from_segment(&segment);
+        for _ in 0..200 {
+            segment.run(&[], &config, &registry);
+            checker.verify_segment(&segment);
+        }
+    }
 
     let belt_id = factory_types::BeltId::new(0, 0);
     let belt_items_before = segment.belts()[0].item_count();

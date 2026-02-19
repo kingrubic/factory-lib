@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use factory_types::{BeltId, FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
 
+use crate::logistics::SlotLimitConfigRegistry;
 use crate::utils::TombstonedArrays;
 
 use super::graph::GraphNode;
@@ -1056,7 +1057,10 @@ impl CompilationEligibility {
 /// 3. Factory readiness - executed factories must be able to start/continue cycles
 ///
 /// Returns eligibility result with source/exit/executed factory classifications.
-pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibility {
+pub fn validate_compilation_eligibility(
+    segment: &Segment,
+    slot_limit_registry: &SlotLimitConfigRegistry,
+) -> CompilationEligibility {
     let mut errors = Vec::new();
 
     // Build flow graph for analysis
@@ -1118,7 +1122,11 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
         .collect();
 
     // 4. Check factory readiness (executed factories must be able to run)
-    errors.extend(validate_factory_readiness(segment, &executed_factories));
+    errors.extend(validate_factory_readiness(
+        segment,
+        &executed_factories,
+        slot_limit_registry,
+    ));
 
     if !errors.is_empty() {
         return CompilationEligibility::ineligible(errors);
@@ -1235,6 +1243,7 @@ fn validate_single_power_network(
 fn validate_factory_readiness(
     segment: &Segment,
     executed_factories: &[FactoryId],
+    slot_limit_registry: &SlotLimitConfigRegistry,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
@@ -1248,12 +1257,15 @@ fn validate_factory_readiness(
 
         // Otherwise, check if factory can start a cycle
         if let Some(config) = segment.factory_arrays().config(fid) {
+            let config_id = segment.factory_arrays().slot_limit_config_id(fid);
+            let slot_limit_config = slot_limit_registry.get(config_id);
             // can_start_cycle returns true if all inputs are satisfied
             let can_start = segment.factory_arrays().can_start_cycle(
                 fid,
                 config.input_requirements(),
                 config.output_products(),
                 segment.connection_buffers(),
+                slot_limit_config,
             );
 
             if !can_start {

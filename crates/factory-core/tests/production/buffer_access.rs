@@ -5,7 +5,7 @@
 //! and take completed items from output buffers.
 
 use super::super::common::run_checked;
-use factory_core::logistics::Stack;
+use factory_core::logistics::{SlotLimitConfig, Stack};
 use factory_core::production::FactoryBufferPort;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -17,15 +17,16 @@ const CYCLE_TICKS: u64 = 5;
 
 /// Helper: creates a world with a processor factory (ITEM_A → ITEM_B)
 /// and returns (world, segment_id, factory_ref).
+/// Uses a buffer capacity of 100 (via SlotLimitConfig).
 fn setup_processor() -> (World, factory_types::SegmentId, FactoryRef) {
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::new(100));
     let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::processor(
-            vec![(ITEM_A, 2)],
-            vec![(ITEM_B, 1)],
-            CYCLE_TICKS,
-        ))
-        .build();
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_A, 2)], vec![(ITEM_B, 1)], CYCLE_TICKS)
+                .with_slot_limit_config(cfg),
+        )
+        .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
     (world, segment_id, factory_ref)

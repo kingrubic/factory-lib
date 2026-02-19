@@ -23,7 +23,7 @@ use factory_core::world::mutation::FactorySpec;
 use factory_core::world::segment::Segment;
 use factory_types::{
     Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, PowerRole,
-    SegmentId, StationSlotId, StorageId, TICK_NEVER,
+    SegmentId, SlotLimitConfigId, StationSlotId, StorageId, TICK_NEVER,
 };
 
 // =========================================================================
@@ -159,7 +159,9 @@ fn factory_wakes_when_power_becomes_available() {
     let mut buffers = ConnectionBufferArrays::new();
 
     // Allocate buffer for factory output
-    let output_buffer_id = buffers.allocate_output_item(10, Some(1), None);
+    let unlimited = SlotLimitConfig::unlimited();
+    let output_buffer_id =
+        buffers.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
 
     factory_arrays.add_from_config(
         FactoryConfig {
@@ -175,6 +177,7 @@ fn factory_wakes_when_power_becomes_available() {
             network_id: Some(power_network_id),
         },
         1,
+        SlotLimitConfigId(0),
     );
 
     // Set output buffer ID on factory
@@ -288,6 +291,7 @@ fn independent_segments_run_in_same_wave() {
             network_id: None,
         },
         1,
+        SlotLimitConfigId(0),
     );
 
     let mut factory_arrays_1 = FactoryArrays::new();
@@ -305,6 +309,7 @@ fn independent_segments_run_in_same_wave() {
             network_id: None,
         },
         1,
+        SlotLimitConfigId(0),
     );
 
     let segment_0 = Segment::new(
@@ -345,7 +350,9 @@ fn cross_segment_item_transfer() {
     let mut buffers_0 = ConnectionBufferArrays::new();
 
     // Allocate connection buffers for factory
-    let output_buffer_id = buffers_0.allocate_output_item(10, Some(1), None);
+    let unlimited = SlotLimitConfig::unlimited();
+    let output_buffer_id =
+        buffers_0.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
 
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -361,6 +368,7 @@ fn cross_segment_item_transfer() {
             network_id: None,
         },
         1,
+        SlotLimitConfigId(0),
     );
     factory_arrays_0.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
@@ -498,6 +506,7 @@ fn mutate_segment_adds_factory() {
             1,
             1,
             1,
+            SlotLimitConfigId(0),
         ));
     });
 
@@ -578,7 +587,9 @@ fn remove_segment_removes_cross_segment_edges() {
     // Segment 0: Factory that produces items
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
-    let output_buf = buffers_0.allocate_output_item(10, Some(1), None);
+    let unlimited = SlotLimitConfig::unlimited();
+    let output_buf =
+        buffers_0.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -593,6 +604,7 @@ fn remove_segment_removes_cross_segment_edges() {
             network_id: None,
         },
         1,
+        SlotLimitConfigId(0),
     );
     factory_arrays_0.set_output_buffer_ids(fid, vec![output_buf]);
 
@@ -870,9 +882,12 @@ fn drone_logistics_end_to_end() {
     let segment = world.add_segment(segment).unwrap();
 
     // Create supplier station at origin with items (using segment-local API)
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)])
-        .with_drones(1)
-        .with_energy_buffer_capacity(1000);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(1, 100, false)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(1)
+    .with_energy_buffer_capacity(1000);
     let supplier_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -891,9 +906,12 @@ fn drone_logistics_end_to_end() {
         .add_items(supplier_global_id.local, StationSlotId(0), 50);
 
     // Create demander station at (30, 40) - distance 50
-    let demander_config = StationConfig::new(vec![StationSlotConfig::demand(1, 100)])
-        .with_drones(1)
-        .with_energy_buffer_capacity(1000);
+    let demander_config = StationConfig::new(
+        vec![StationSlotConfig::demand(1, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(1)
+    .with_energy_buffer_capacity(1000);
     let demander_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
         demander_config,
         Coordinates::new(30.0, 40.0),
@@ -995,10 +1013,12 @@ fn segment_local_capacity_broadcasting() {
 
     // Add a supplier station to segment 0 using segment-local API
     let item_type = 42;
-    let supplier_config =
-        StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, false)])
-            .with_drones(2)
-            .with_energy_buffer_capacity(1000);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(item_type, 100, false)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
 
     // Get mutable segment and add station
     let supplier_global_id = world

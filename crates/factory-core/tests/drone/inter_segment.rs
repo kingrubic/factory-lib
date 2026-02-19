@@ -61,7 +61,7 @@ fn add_source_factory(
     let config = FactoryBuilder::source(output_type, quantity, cycle_ticks)
         .with_power_consumer(power_node_id, energy_per_tick)
         .to_config();
-    arrays.add_from_config(config, cycle_ticks)
+    arrays.add_from_config(config, cycle_ticks, SlotLimitConfigId(0))
 }
 
 /// Creates a dual-input processor factory using FactoryBuilder.
@@ -81,7 +81,7 @@ fn add_processor_factory(
     )
     .with_power_consumer(power_node_id, energy_per_tick)
     .to_config();
-    arrays.add_from_config(config, cycle_ticks)
+    arrays.add_from_config(config, cycle_ticks, SlotLimitConfigId(0))
 }
 
 /// Creates a power node and network for a single segment's factories and drones.
@@ -152,17 +152,18 @@ fn build_producer_segment_with_supplier(
 
     // Allocate real buffers in the pool
     let mut pool = ConnectionBufferArrays::new();
+    let unlimited = SlotLimitConfig::unlimited();
 
     // Source 1 output → Processor input 0
-    let src1_out = pool.allocate_output_item(20, Some(1), None);
-    let proc_in0 = pool.allocate_input_item(20, None);
+    let src1_out = pool.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
+    let proc_in0 = pool.allocate_input_item(SlotLimitConfigId(0), &unlimited, None);
 
     // Source 2 output → Processor input 1
-    let src2_out = pool.allocate_output_item(20, Some(1), None);
-    let proc_in1 = pool.allocate_input_item(20, None);
+    let src2_out = pool.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
+    let proc_in1 = pool.allocate_input_item(SlotLimitConfigId(0), &unlimited, None);
 
     // Processor output → Storage
-    let proc_out = pool.allocate_output_item(20, Some(1), None);
+    let proc_out = pool.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(factory_0, vec![src1_out]);
@@ -245,9 +246,12 @@ fn build_producer_segment_with_supplier(
     );
 
     // Add supplier station for the produced output
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(output, 100, false)])
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(output, 100, false)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -286,9 +290,12 @@ fn build_demander_segment(
 
     // Add demander stations for each item type
     for (item_type, coords) in demand_items {
-        let demander_config = StationConfig::new(vec![StationSlotConfig::demand(*item_type, 100)])
-            .with_drones(2)
-            .with_energy_buffer_capacity(1000);
+        let demander_config = StationConfig::new(
+            vec![StationSlotConfig::demand(*item_type, 100)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(2)
+        .with_energy_buffer_capacity(1000);
         segment.add_station(
             demander_config,
             *coords,
@@ -516,9 +523,12 @@ fn build_push_supplier_segment(
     );
 
     // Add push-enabled supplier station
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)]) // push_enabled = true
-        .with_drones(num_drones)
-        .with_energy_buffer_capacity(1000);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(item_type, 100, true)],
+        SlotLimitConfigId(0),
+    ) // push_enabled = true
+    .with_drones(num_drones)
+    .with_energy_buffer_capacity(1000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -557,9 +567,12 @@ fn build_demander_segment_with_drones(
     );
 
     for (item_type, coords) in demand_items {
-        let demander_config = StationConfig::new(vec![StationSlotConfig::demand(*item_type, 100)])
-            .with_drones(num_drones)
-            .with_energy_buffer_capacity(1000);
+        let demander_config = StationConfig::new(
+            vec![StationSlotConfig::demand(*item_type, 100)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(num_drones)
+        .with_energy_buffer_capacity(1000);
         segment.add_station(demander_config, *coords, drone_network, Some(network_id));
     }
 
@@ -586,10 +599,12 @@ fn build_demander_segment_with_capacity(
         vec![],
     );
 
-    let demander_config =
-        StationConfig::new(vec![StationSlotConfig::demand(item_type, slot_capacity)])
-            .with_drones(num_drones)
-            .with_energy_buffer_capacity(1000);
+    let demander_config = StationConfig::new(
+        vec![StationSlotConfig::demand(item_type, slot_capacity)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(num_drones)
+    .with_energy_buffer_capacity(1000);
     segment.add_station(demander_config, coords, drone_network, Some(network_id));
 
     segment
@@ -781,9 +796,12 @@ fn bidirectional_transfers_between_segments() {
         vec![],
     );
     // Add supplier station for ITEM_A (push enabled so it can send)
-    let supplier_a_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000);
+    let supplier_a_config = StationConfig::new(
+        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
     let supplier_a_id = segment_0.add_station(
         supplier_a_config,
         Coordinates::new(0.0, 0.0),
@@ -797,9 +815,12 @@ fn bidirectional_transfers_between_segments() {
     );
 
     // Add demander station for ITEM_B
-    let demander_b_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_B, 100)])
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000);
+    let demander_b_config = StationConfig::new(
+        vec![StationSlotConfig::demand(ITEM_B, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
     segment_0.add_station(
         demander_b_config,
         Coordinates::new(0.0, 10.0),
@@ -819,9 +840,12 @@ fn bidirectional_transfers_between_segments() {
         vec![],
     );
     // Add supplier station for ITEM_B (push enabled)
-    let supplier_b_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_B, 100, true)])
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000);
+    let supplier_b_config = StationConfig::new(
+        vec![StationSlotConfig::supply(ITEM_B, 100, true)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
     let supplier_b_id = segment_1.add_station(
         supplier_b_config,
         Coordinates::new(100.0, 0.0),
@@ -835,9 +859,12 @@ fn bidirectional_transfers_between_segments() {
     );
 
     // Add demander station for ITEM_A
-    let demander_a_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)])
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000);
+    let demander_a_config = StationConfig::new(
+        vec![StationSlotConfig::demand(ITEM_A, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_a_config,
         Coordinates::new(100.0, 10.0),
@@ -1154,9 +1181,12 @@ fn energy_depletion_mid_operation() {
     );
 
     // Station with limited energy buffer
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
-        .with_drones(5) // lots of drones
-        .with_energy_buffer_capacity(200);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(5) // lots of drones
+    .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -1299,9 +1329,12 @@ fn min_batch_size_threshold() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let demander_config = StationConfig::new(vec![
-        StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(10), // min_batch = 10
-    ])
+    let demander_config = StationConfig::new(
+        vec![
+            StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(10), // min_batch = 10
+        ],
+        SlotLimitConfigId(0),
+    )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
@@ -1373,10 +1406,13 @@ fn multi_slot_station_transfers() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let multi_supply_config = StationConfig::new(vec![
-        StationSlotConfig::supply(ITEM_A, 100, true), // Slot 0: supply ITEM_A
-        StationSlotConfig::supply(ITEM_B, 100, true), // Slot 1: supply ITEM_B
-    ])
+    let multi_supply_config = StationConfig::new(
+        vec![
+            StationSlotConfig::supply(ITEM_A, 100, true), // Slot 0: supply ITEM_A
+            StationSlotConfig::supply(ITEM_B, 100, true), // Slot 1: supply ITEM_B
+        ],
+        SlotLimitConfigId(0),
+    )
     .with_drones(4)
     .with_energy_buffer_capacity(1000);
     let supplier_id = segment_0.add_station(
@@ -1407,10 +1443,13 @@ fn multi_slot_station_transfers() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let multi_demand_config = StationConfig::new(vec![
-        StationSlotConfig::demand(ITEM_A, 100), // Slot 0: demand ITEM_A
-        StationSlotConfig::demand(ITEM_B, 100), // Slot 1: demand ITEM_B
-    ])
+    let multi_demand_config = StationConfig::new(
+        vec![
+            StationSlotConfig::demand(ITEM_A, 100), // Slot 0: demand ITEM_A
+            StationSlotConfig::demand(ITEM_B, 100), // Slot 1: demand ITEM_B
+        ],
+        SlotLimitConfigId(0),
+    )
     .with_drones(4)
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
@@ -1581,9 +1620,12 @@ fn power_satisfaction_impact_on_drone_operations() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
-        .with_drones(3)
-        .with_energy_buffer_capacity(500);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(3)
+    .with_energy_buffer_capacity(500);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -1656,10 +1698,13 @@ fn build_warp_supplier_segment(
         vec![],
     );
 
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)])
-        .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
-        .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
-        .with_energy_buffer_capacity(2000);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(item_type, 100, true)],
+        SlotLimitConfigId(0),
+    )
+    .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
+    .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+    .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -1697,10 +1742,13 @@ fn build_warp_demander_segment(
         vec![],
     );
 
-    let demander_config = StationConfig::new(vec![StationSlotConfig::demand(item_type, 100)])
-        .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
-        .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
-        .with_energy_buffer_capacity(2000);
+    let demander_config = StationConfig::new(
+        vec![StationSlotConfig::demand(item_type, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
+    .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+    .with_energy_buffer_capacity(2000);
     segment.add_station(
         demander_config,
         station_coords,
@@ -1949,10 +1997,13 @@ fn no_warp_fallback_for_local_trips() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)])
-        .with_regular_drones(DroneModeConfig::new(2))
-        .with_warp_drones(DroneModeConfig::new(2))
-        .with_energy_buffer_capacity(200);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+        SlotLimitConfigId(0),
+    )
+    .with_regular_drones(DroneModeConfig::new(2))
+    .with_warp_drones(DroneModeConfig::new(2))
+    .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
@@ -1976,10 +2027,13 @@ fn no_warp_fallback_for_local_trips() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let demander_config = StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)])
-        .with_regular_drones(DroneModeConfig::new(2))
-        .with_warp_drones(DroneModeConfig::new(2))
-        .with_energy_buffer_capacity(200);
+    let demander_config = StationConfig::new(
+        vec![StationSlotConfig::demand(ITEM_A, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_regular_drones(DroneModeConfig::new(2))
+    .with_warp_drones(DroneModeConfig::new(2))
+    .with_energy_buffer_capacity(200);
     segment_1.add_station(
         demander_config,
         Coordinates::with_warp(100.0, 0.0, 0, 0, 0), // distance 100
@@ -2283,10 +2337,13 @@ fn build_warp_push_supplier_segment(
     );
 
     // Push-enabled supplier with warp drones
-    let supplier_config = StationConfig::new(vec![StationSlotConfig::supply(item_type, 100, true)]) // push_enabled
-        .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
-        .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
-        .with_energy_buffer_capacity(2000);
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(item_type, 100, true)],
+        SlotLimitConfigId(0),
+    ) // push_enabled
+    .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
+    .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+    .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -2324,9 +2381,12 @@ fn build_no_drone_demander_segment(
     );
 
     // Demander with NO drones - must rely on PUSH from supplier
-    let demander_config = StationConfig::new(vec![StationSlotConfig::demand(item_type, 100)])
-        .with_drones(0) // NO drones!
-        .with_energy_buffer_capacity(100);
+    let demander_config = StationConfig::new(
+        vec![StationSlotConfig::demand(item_type, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(0) // NO drones!
+    .with_energy_buffer_capacity(100);
     segment.add_station(
         demander_config,
         station_coords,

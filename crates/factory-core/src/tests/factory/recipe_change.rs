@@ -1,15 +1,17 @@
 use crate::logistics::ConnectionBufferArrays;
-use crate::production::{BufferParams, FactoryArrays, Recipe};
-use factory_types::{ItemBatch, ItemType, PowerRole};
+use crate::logistics::config::SlotLimitConfig;
+use crate::production::{FactoryArrays, Recipe};
+use factory_types::{ItemBatch, ItemType, PowerRole, SlotLimitConfigId};
 
 const INPUT_TYPE: ItemType = 1;
 const OUTPUT_TYPE: ItemType = 2;
+const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
 #[test]
 fn mid_cycle_resets_progress_on_recipe_change() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
-    let buffer_params = BufferParams::default();
+    let slot_limit = SlotLimitConfig::unlimited();
 
     let recipe = Recipe::new(
         vec![ItemBatch {
@@ -30,13 +32,11 @@ fn mid_cycle_resets_progress_on_recipe_change() {
     };
 
     // Allocate buffers manually
-    let factory_id = factory_arrays.add_from_config(config, 100);
-    let input_buf = buffers.allocate_input_item(buffer_params.item_limit, Some(vec![INPUT_TYPE]));
-    let output_buf = buffers.allocate_output_item(
-        buffer_params.item_limit,
-        buffer_params.output_stack_size,
-        Some(vec![OUTPUT_TYPE]),
-    );
+    let factory_id = factory_arrays.add_from_config(config, 100, TEST_CONFIG_ID);
+    let input_buf =
+        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, Some(vec![INPUT_TYPE]));
+    let output_buf =
+        buffers.allocate_output_item(TEST_CONFIG_ID, &slot_limit, None, Some(vec![OUTPUT_TYPE]));
     factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf]);
     factory_arrays.set_output_buffer_ids(factory_id, vec![output_buf]);
 

@@ -24,34 +24,26 @@ use factory_types::{FactoryId, RouterId, StorageId};
 // =============================================================================
 
 #[test]
-fn test_factory_spec_with_input_buffer_capacity() {
-    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_input_buffer_capacity(500);
-    assert_eq!(spec.input_buffer_capacity, 500);
-}
-
-#[test]
-fn test_factory_spec_with_output_buffer_capacity() {
-    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_output_buffer_capacity(250);
-    assert_eq!(spec.output_buffer_capacity, 250);
-}
-
-#[test]
 fn test_factory_spec_with_output_stack_size() {
-    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1).with_output_stack_size(5);
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let spec = FactorySpec::simple(vec![], vec![], 10, 1, 1, cfg).with_output_stack_size(5);
     assert_eq!(spec.output_stack_size, Some(5));
 }
 
 #[test]
 fn test_factory_spec_with_input_filters() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let filters = vec![Some(vec![1, 2, 3]), None];
-    let spec = FactorySpec::simple(vec![], vec![], 10, 2, 1).with_input_filters(filters.clone());
+    let spec =
+        FactorySpec::simple(vec![], vec![], 10, 2, 1, cfg).with_input_filters(filters.clone());
     assert_eq!(spec.input_filters, Some(filters));
 }
 
 #[test]
 fn test_factory_spec_with_power_producer() {
     use factory_types::PowerRole;
-    let spec = FactorySpec::simple(vec![], vec![], 10, 0, 1).with_power_producer(1000);
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let spec = FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg).with_power_producer(1000);
     assert_eq!(spec.power_role, PowerRole::producer(1000));
 }
 
@@ -284,7 +276,8 @@ fn test_invalid_edge_endpoint_pending_storage() {
 
     let mut mutation = segment.begin_mutation();
 
-    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
     let invalid_storage = factory_core::world::mutation::PendingStorageId(999);
 
     mutation.add_edge(PendingEdgeSpec {
@@ -313,7 +306,8 @@ fn test_storage_not_found_error() {
 
     let mut mutation = segment.begin_mutation();
 
-    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
     let nonexistent_storage = StorageId::new(999, 0);
 
     mutation.add_edge(PendingEdgeSpec {
@@ -455,7 +449,7 @@ fn test_remove_storage_only() {
     let (storage_id, _factory_id) = {
         let mut mutation = segment.begin_mutation();
         let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0));
+        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0, cfg));
 
         mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_storage(storage),
@@ -493,7 +487,7 @@ fn test_remove_factory_only() {
 
     let factory_id = {
         let mut mutation = segment.begin_mutation();
-        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
         let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
         mutation.add_edge(PendingEdgeSpec {
@@ -580,8 +574,10 @@ fn test_compaction_result_has_remaps() {
 fn test_factory_spec_without_recipe() {
     use factory_types::PowerRole;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
     // Create a no-recipe factory spec with power consumer role
-    let spec = FactorySpec::without_recipe(PowerRole::consumer(1000), 1, 1);
+    let spec = FactorySpec::without_recipe(PowerRole::consumer(1000), 1, 1, cfg);
 
     assert!(spec.is_no_recipe());
     assert_eq!(spec.power_role, PowerRole::consumer(1000));
@@ -592,12 +588,13 @@ fn test_create_no_recipe_factory() {
     use factory_core::production::FactoryStatus;
     use factory_types::PowerRole;
 
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory without a recipe
     let factory_id = {
         let mut mutation = segment.begin_mutation();
-        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
+        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
     };
@@ -614,7 +611,7 @@ fn test_create_no_recipe_factory() {
 
     // Factory should report NoRecipe status
     assert_eq!(
-        segment.factory_status(factory_id),
+        segment.factory_status(factory_id, &registry),
         Some(FactoryStatus::NoRecipe)
     );
 }
@@ -625,12 +622,13 @@ fn test_set_factory_recipe_via_mutation() {
     use factory_core::world::mutation::RecipeChangeInfo;
     use factory_types::{ItemBatch, PowerRole};
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory without a recipe (but with 1 input + 1 output buffer slot)
     let factory_id = {
         let mut mutation = segment.begin_mutation();
-        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1));
+        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1, cfg));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
     };
@@ -693,6 +691,7 @@ fn test_clear_factory_recipe_via_mutation() {
     use factory_core::world::mutation::RecipeChangeInfo;
     use factory_types::ItemBatch;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory with a recipe
@@ -710,6 +709,7 @@ fn test_clear_factory_recipe_via_mutation() {
             10,
             1,
             1,
+            cfg,
         ));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
@@ -766,6 +766,7 @@ fn test_change_factory_recipe_via_mutation() {
     use factory_core::world::mutation::RecipeChangeInfo;
     use factory_types::ItemBatch;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory with a recipe
@@ -783,6 +784,7 @@ fn test_change_factory_recipe_via_mutation() {
             10,
             1,
             1,
+            cfg,
         ));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
@@ -880,11 +882,12 @@ fn add_dangling_belt_fully_disconnected() {
 
 #[test]
 fn add_dangling_belt_from_factory() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // First add a factory
     let mut mutation = segment.begin_mutation();
-    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
+    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg));
     let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
@@ -903,10 +906,11 @@ fn add_dangling_belt_from_factory() {
 
 #[test]
 fn add_dangling_belt_to_factory() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let mut mutation = segment.begin_mutation();
-    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 0));
+    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 0, cfg));
     let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
@@ -953,11 +957,12 @@ fn extend_dangling_belt_back() {
 
 #[test]
 fn extend_connected_end_errors() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a belt connected to a factory on the source side
     let mut mutation = segment.begin_mutation();
-    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1));
+    let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg));
     let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
@@ -1081,6 +1086,7 @@ fn dangling_belt_from_factory_receives_items() {
     use factory_core::world::World;
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = empty_segment();
     let segment_id = world.add_segment(segment).unwrap();
@@ -1097,6 +1103,7 @@ fn dangling_belt_from_factory_receives_items() {
                 1, // 1 tick per cycle
                 0,
                 1,
+                cfg,
             ));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
@@ -1131,6 +1138,7 @@ fn dangling_belt_to_factory_delivers_items() {
     use factory_core::world::World;
 
     let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = empty_segment();
     let segment_id = world.add_segment(segment).unwrap();
@@ -1150,6 +1158,7 @@ fn dangling_belt_to_factory_delivers_items() {
                 60, // long cycle so we can observe input consumption
                 1,
                 1,
+                cfg,
             ));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
@@ -1622,6 +1631,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
                 5,
                 0,
                 1,
+                cfg,
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
             mutation.add_edge(PendingEdgeSpec {
@@ -1660,6 +1670,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
                 5,
                 0,
                 1,
+                cfg,
             ));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source2, 0),
@@ -1719,6 +1730,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
                 5,
                 0,
                 1,
+                cfg,
             ));
             let storage_a = mutation.add_storage(StorageSpec::new(10_000, cfg));
             let _storage_b = mutation.add_storage(StorageSpec::new(10_000, cfg));
@@ -1903,6 +1915,7 @@ fn lifecycle_add_run_remove_run() {
                 5,
                 0,
                 1,
+                cfg,
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
             mutation.add_edge(PendingEdgeSpec {
@@ -1964,6 +1977,7 @@ fn lifecycle_add_run_remove_run() {
                 5,
                 0,
                 1,
+                cfg,
             ));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source2, 0),
@@ -1998,6 +2012,7 @@ fn lifecycle_add_run_remove_run() {
 fn test_remove_factory_reports_buffer_item_loss() {
     use factory_types::ItemBatch;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory with 1 input and 1 output buffer
@@ -2015,6 +2030,7 @@ fn test_remove_factory_reports_buffer_item_loss() {
             60,
             1,
             1,
+            cfg,
         ));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
@@ -2170,6 +2186,7 @@ fn test_remove_router_reports_buffer_item_loss() {
 fn test_remove_factory_deallocates_connection_buffers() {
     use factory_types::ItemBatch;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     let factory_id = {
@@ -2186,6 +2203,7 @@ fn test_remove_factory_deallocates_connection_buffers() {
             60,
             1,
             1,
+            cfg,
         ));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
@@ -2302,6 +2320,7 @@ fn test_remove_router_deallocates_connection_buffers() {
 fn test_factory_create_remove_create_reuses_slots() {
     use factory_types::ItemBatch;
 
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create first factory
@@ -2316,6 +2335,7 @@ fn test_factory_create_remove_create_reuses_slots() {
             10,
             1,
             0,
+            cfg,
         ));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
@@ -2336,7 +2356,7 @@ fn test_factory_create_remove_create_reuses_slots() {
     // Create a second factory — should reuse the slot
     let factory_id_2 = {
         let mut mutation = segment.begin_mutation();
-        let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
+        let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
     };

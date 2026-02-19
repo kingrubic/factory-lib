@@ -5,7 +5,7 @@
 //! segment internals.
 
 use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
-use crate::logistics::config::SlotLimitConfigRegistry;
+use crate::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry};
 use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
 use crate::power::PowerNetwork;
 use crate::production::FactoryArrays;
@@ -34,10 +34,6 @@ pub struct FactoryBuilder {
     pub outputs: Vec<(ItemType, u32)>,
     /// Ticks per production cycle
     pub cycle_ticks: Ticks,
-    /// Buffer capacity for input connections (default: 10)
-    pub input_buffer: u16,
-    /// Buffer capacity for output connections (default: 10)
-    pub output_buffer: u16,
     /// Output stack size override. `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u16>,
     /// Number of output connections (default: 1 if has outputs, 0 otherwise)
@@ -48,6 +44,8 @@ pub struct FactoryBuilder {
     pub power_role: PowerRole,
     /// Power network ID (normally set by World, but can be set explicitly for tests)
     pub network_id: Option<PowerNetworkId>,
+    /// Slot limit config for connection buffers
+    pub slot_limit_config_id: Option<SlotLimitConfigId>,
 }
 
 impl FactoryBuilder {
@@ -57,13 +55,12 @@ impl FactoryBuilder {
             inputs: vec![],
             outputs: vec![(output_type, quantity)],
             cycle_ticks,
-            input_buffer: 10,
-            output_buffer: 10,
             output_stack_size: None,
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
             network_id: None,
+            slot_limit_config_id: None,
         }
     }
 
@@ -77,13 +74,12 @@ impl FactoryBuilder {
             inputs,
             outputs,
             cycle_ticks,
-            input_buffer: 10,
-            output_buffer: 10,
             output_stack_size: None,
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
             network_id: None,
+            slot_limit_config_id: None,
         }
     }
 
@@ -93,13 +89,12 @@ impl FactoryBuilder {
             inputs,
             outputs: vec![],
             cycle_ticks,
-            input_buffer: 10,
-            output_buffer: 10,
             output_stack_size: None,
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
             network_id: None,
+            slot_limit_config_id: None,
         }
     }
 
@@ -126,10 +121,9 @@ impl FactoryBuilder {
         self
     }
 
-    /// Sets buffer capacities for connections.
-    pub fn with_buffers(mut self, input_buffer: u16, output_buffer: u16) -> Self {
-        self.input_buffer = input_buffer;
-        self.output_buffer = output_buffer;
+    /// Sets the slot limit config ID for connection buffers.
+    pub fn with_slot_limit_config(mut self, config_id: SlotLimitConfigId) -> Self {
+        self.slot_limit_config_id = Some(config_id);
         self
     }
 
@@ -185,8 +179,12 @@ impl FactoryBuilder {
     }
 
     /// Adds this factory to a `FactoryArrays` and returns the ID.
-    pub fn add_to(&self, arrays: &mut FactoryArrays) -> FactoryId {
-        arrays.add_from_config(self.to_config(), self.cycle_ticks)
+    pub fn add_to(
+        &self,
+        arrays: &mut FactoryArrays,
+        slot_limit_config_id: SlotLimitConfigId,
+    ) -> FactoryId {
+        arrays.add_from_config(self.to_config(), self.cycle_ticks, slot_limit_config_id)
     }
 
     /// Converts to `mutation::FactorySpec` for use with `SegmentMutation`.
@@ -235,8 +233,7 @@ impl FactoryBuilder {
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
             num_outputs,
-            input_buffer_capacity: self.input_buffer as u32,
-            output_buffer_capacity: self.output_buffer as u32,
+            slot_limit_config_id: self.slot_limit_config_id.unwrap_or(SlotLimitConfigId(0)),
             output_stack_size: self.output_stack_size.map(|s| s as u32),
             input_filters,
         }
@@ -1094,6 +1091,10 @@ fn dummy_buffer_ref(idx: u32) -> BufferRef {
 // Factory Creation Shortcuts
 // -----------------------------------------------------------------------------
 
+/// Default config ID used by test helper functions.
+/// Tests that need specific configs should use `FactoryBuilder` instead.
+const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
+
 /// Creates a source factory (no inputs, produces items).
 pub fn source_factory(
     arrays: &mut FactoryArrays,
@@ -1115,6 +1116,7 @@ pub fn source_factory(
             network_id: None,
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1139,6 +1141,7 @@ pub fn sink_factory(
             network_id: None,
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1168,6 +1171,7 @@ pub fn processor_factory(
             network_id: None,
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1194,6 +1198,7 @@ pub fn powered_source_factory(
             network_id: Some(network_id),
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1220,6 +1225,7 @@ pub fn powered_sink_factory(
             network_id: Some(network_id),
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1248,6 +1254,7 @@ pub fn source_factory_dual_output(
             network_id: Some(network_id),
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1286,6 +1293,7 @@ pub fn processor_factory_dual_input(
             network_id: Some(network_id),
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1317,6 +1325,7 @@ pub fn fuel_generator(
             network_id: Some(network_id),
         },
         cycle_ticks,
+        TEST_CONFIG_ID,
     )
 }
 
@@ -1461,6 +1470,7 @@ pub fn empty_segment() -> Segment {
 /// Creates a segment with just factories (no belts or edges).
 /// Allocates pool buffers based on factory config (one buffer per input/output requirement).
 pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
+    let buffer_config = SlotLimitConfig::unlimited();
     let mut pool = ConnectionBufferArrays::new();
 
     // First pass: collect counts for each factory (to avoid borrow issues)
@@ -1490,14 +1500,14 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
     for (fid, input_count, output_count) in counts {
         if output_count > 0 {
             let output_buffer_ids: Vec<_> = (0..output_count)
-                .map(|_| pool.allocate_output_item(10, Some(1), None))
+                .map(|_| pool.allocate_output_item(TEST_CONFIG_ID, &buffer_config, Some(1), None))
                 .collect();
             factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
         }
 
         if input_count > 0 {
             let input_buffer_ids: Vec<_> = (0..input_count)
-                .map(|_| pool.allocate_input_item(10, None))
+                .map(|_| pool.allocate_input_item(TEST_CONFIG_ID, &buffer_config, None))
                 .collect();
             factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
         }

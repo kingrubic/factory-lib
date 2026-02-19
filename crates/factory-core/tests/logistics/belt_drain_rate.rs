@@ -4,7 +4,7 @@
 //! draining into a downstream storage, exercised through the full segment
 //! execution path (mutation API → segment.run → batch schedule).
 
-use super::super::common::{empty_segment, run_checked, slot_cfg};
+use super::super::common::{TEST_CFG, empty_segment, run_checked, slot_cfg};
 use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
@@ -33,6 +33,7 @@ fn setup_source_belt_storage(
                 1, // 1 tick per cycle
                 0,
                 1,
+                TEST_CFG,
             ));
 
             let storage = mutation.add_storage(StorageSpec::new(10_000, cfg_id));

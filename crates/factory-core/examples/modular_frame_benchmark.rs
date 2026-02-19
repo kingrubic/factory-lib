@@ -146,13 +146,11 @@ fn print_help() {
 fn miner_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::source(IRON_ORE, 1, CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-        .with_buffers(50, 50)
 }
 
 fn smelter_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_ORE, 1)], vec![(IRON_INGOT, 1)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-        .with_buffers(50, 50)
 }
 
 fn plate_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
@@ -164,19 +162,16 @@ fn plate_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
         CYCLE_TICKS,
     )
     .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-    .with_buffers(50, 50)
 }
 
 fn rod_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_INGOT, 1)], vec![(IRON_ROD, 1)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-        .with_buffers(50, 50)
 }
 
 fn screw_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_ROD, 1)], vec![(SCREW, 4)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-        .with_buffers(50, 50)
 }
 
 fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
@@ -196,7 +191,6 @@ fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
         CYCLE_TICKS,
     )
     .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
-    .with_buffers(50, 50)
 }
 
 fn mf_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
@@ -208,7 +202,6 @@ fn mf_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
 
     FactoryBuilder::processor(inputs, vec![(MODULAR_FRAME, 2)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
-        .with_buffers(50, 50)
 }
 
 // === Segment Building ===

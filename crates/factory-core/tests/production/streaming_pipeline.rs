@@ -38,8 +38,7 @@ fn factory_does_not_consume_when_output_blocked() {
         // Factory 1: slow processor (cycle=10, output buffer=1)
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], 10)
-                .with_power_consumer(power_node, 100)
-                .with_buffers(10, 1),
+                .with_power_consumer(power_node, 100),
         )
         // Storage collects output
         .storage(1000, cfg)

@@ -5,7 +5,7 @@
 //!
 //! Note: Comparison helpers are available in `tests/common/assertions.rs` if needed.
 
-use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
+use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId};
@@ -114,10 +114,9 @@ fn build_complex_segment(
 #[test]
 fn segment_determinism_with_power_and_routers() {
     let config = StackSizeConfig::default();
-    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     // Create a world with a power node
     let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
@@ -191,9 +190,8 @@ fn segment_determinism_with_power_and_routers() {
 #[test]
 fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
-    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)
@@ -267,9 +265,8 @@ fn segment_determinism_simple_fuel_bootstrap() {
 #[test]
 fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
-    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node_id = world.add_power_node();
     let network_id = world
         .network_for_node(power_node_id)

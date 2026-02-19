@@ -7,11 +7,12 @@
 //! - Validates buffer sufficiency when setting a recipe
 //! - Resets factory cycle state
 
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
 };
-use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, SlotLimitConfigId, Ticks};
 
 // Item type constants
 const IRON: ItemType = 1;
@@ -57,10 +58,19 @@ fn create_factory(
     ticks_per_cycle: Ticks,
     buffer_params: BufferParams,
 ) -> FactoryId {
+    let slot_limit_config_id = SlotLimitConfigId(0);
+    let slot_limit_config = SlotLimitConfig::new(10);
+
     let input_ids: Vec<_> = config
         .input_requirements()
         .iter()
-        .map(|req| buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type])))
+        .map(|req| {
+            buffers.allocate_input_item(
+                slot_limit_config_id,
+                &slot_limit_config,
+                Some(vec![req.item_type]),
+            )
+        })
         .collect();
 
     let output_ids: Vec<_> = config
@@ -68,14 +78,15 @@ fn create_factory(
         .iter()
         .map(|prod| {
             buffers.allocate_output_item(
-                buffer_params.item_limit,
+                slot_limit_config_id,
+                &slot_limit_config,
                 buffer_params.output_stack_size,
                 Some(vec![prod.item_type]),
             )
         })
         .collect();
 
-    let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle);
+    let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle, slot_limit_config_id);
     factory_arrays.set_input_buffer_ids(factory_id, input_ids);
     factory_arrays.set_output_buffer_ids(factory_id, output_ids);
     factory_id
@@ -185,7 +196,14 @@ fn shrinking_removes_buffers() {
 
     // Resize: shrink from 2 inputs to 1
     let resize_result = factory_arrays
-        .resize_buffers(factory_id, 1, 1, &mut buffers, buffer_params)
+        .resize_buffers(
+            factory_id,
+            1,
+            1,
+            &mut buffers,
+            &SlotLimitConfig::new(10),
+            buffer_params,
+        )
         .unwrap();
 
     // Coal buffer removed with displaced items
@@ -229,7 +247,14 @@ fn expanding_recipe_adds_buffers() {
 
     // Resize: grow from 1 input to 2
     let resize_result = factory_arrays
-        .resize_buffers(factory_id, 2, 1, &mut buffers, buffer_params)
+        .resize_buffers(
+            factory_id,
+            2,
+            1,
+            &mut buffers,
+            &SlotLimitConfig::new(10),
+            buffer_params,
+        )
         .unwrap();
 
     // New buffer allocated
@@ -265,7 +290,14 @@ fn invalid_factory_returns_error() {
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
 
     // resize_buffers with invalid ID
-    let result = factory_arrays.resize_buffers(invalid_id, 1, 1, &mut buffers, buffer_params);
+    let result = factory_arrays.resize_buffers(
+        invalid_id,
+        1,
+        1,
+        &mut buffers,
+        &SlotLimitConfig::new(10),
+        buffer_params,
+    );
     assert!(matches!(result, Err(RecipeChangeError::InvalidFactory)));
 
     // set_recipe with invalid ID
@@ -440,7 +472,7 @@ fn clear_recipe_on_no_recipe_factory_errors() {
         power_node_id: None,
         network_id: None,
     };
-    let factory_id = factory_arrays.add_from_config(config, 1);
+    let factory_id = factory_arrays.add_from_config(config, 1, SlotLimitConfigId(0));
 
     let result = factory_arrays.clear_recipe(factory_id);
     assert!(matches!(result, Err(RecipeChangeError::NoRecipeToChange)));
@@ -462,16 +494,24 @@ fn create_factory_with_extra_buffers(
 ) -> FactoryId {
     let recipe_inputs = config.input_requirements().len();
     let recipe_outputs = config.output_products().len();
+    let slot_limit_config_id = SlotLimitConfigId(0);
+    let slot_limit_config = SlotLimitConfig::new(10);
 
     // Allocate recipe-matched buffers with correct filters
     let mut input_ids: Vec<ConnectionBufferId> = config
         .input_requirements()
         .iter()
-        .map(|req| buffers.allocate_input_item(buffer_params.item_limit, Some(vec![req.item_type])))
+        .map(|req| {
+            buffers.allocate_input_item(
+                slot_limit_config_id,
+                &slot_limit_config,
+                Some(vec![req.item_type]),
+            )
+        })
         .collect();
     // Allocate extra input buffers with None filter (unfiltered)
     for _ in recipe_inputs..total_inputs {
-        input_ids.push(buffers.allocate_input_item(buffer_params.item_limit, None));
+        input_ids.push(buffers.allocate_input_item(slot_limit_config_id, &slot_limit_config, None));
     }
 
     let mut output_ids: Vec<ConnectionBufferId> = config
@@ -479,7 +519,8 @@ fn create_factory_with_extra_buffers(
         .iter()
         .map(|prod| {
             buffers.allocate_output_item(
-                buffer_params.item_limit,
+                slot_limit_config_id,
+                &slot_limit_config,
                 buffer_params.output_stack_size,
                 Some(vec![prod.item_type]),
             )
@@ -488,13 +529,14 @@ fn create_factory_with_extra_buffers(
     // Allocate extra output buffers with None filter (unfiltered)
     for _ in recipe_outputs..total_outputs {
         output_ids.push(buffers.allocate_output_item(
-            buffer_params.item_limit,
+            slot_limit_config_id,
+            &slot_limit_config,
             buffer_params.output_stack_size,
             None,
         ));
     }
 
-    let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle);
+    let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle, slot_limit_config_id);
     factory_arrays.set_input_buffer_ids(factory_id, input_ids);
     factory_arrays.set_output_buffer_ids(factory_id, output_ids);
     factory_id
@@ -621,8 +663,10 @@ fn set_recipe_displaces_items_from_unused_buffers() {
 fn set_buffer_filters_updates_filters() {
     let mut buffers = ConnectionBufferArrays::new();
 
-    let id1 = buffers.allocate_input_item(10, Some(vec![]));
-    let id2 = buffers.allocate_output_item(10, Some(1), Some(vec![]));
+    let cfg_id = SlotLimitConfigId(0);
+    let cfg = SlotLimitConfig::new(10);
+    let id1 = buffers.allocate_input_item(cfg_id, &cfg, Some(vec![]));
+    let id2 = buffers.allocate_output_item(cfg_id, &cfg, Some(1), Some(vec![]));
 
     // Set filters
     let updated =
@@ -641,7 +685,9 @@ fn set_buffer_filters_updates_filters() {
 fn set_buffer_filters_can_clear_to_unfiltered() {
     let mut buffers = ConnectionBufferArrays::new();
 
-    let id = buffers.allocate_input_item(10, Some(vec![IRON]));
+    let cfg_id = SlotLimitConfigId(0);
+    let cfg = SlotLimitConfig::new(10);
+    let id = buffers.allocate_input_item(cfg_id, &cfg, Some(vec![IRON]));
 
     // Clear filter to unfiltered (None)
     let updated = buffers.set_buffer_filters(&[id], &[None]);
@@ -655,7 +701,9 @@ fn set_buffer_filters_can_clear_to_unfiltered() {
 fn set_buffer_filters_skips_invalid_ids() {
     let mut buffers = ConnectionBufferArrays::new();
 
-    let valid_id = buffers.allocate_input_item(10, Some(vec![]));
+    let cfg_id = SlotLimitConfigId(0);
+    let cfg = SlotLimitConfig::new(10);
+    let valid_id = buffers.allocate_input_item(cfg_id, &cfg, Some(vec![]));
     let invalid_id = ConnectionBufferId::new(999, 0);
 
     let updated = buffers.set_buffer_filters(
@@ -672,7 +720,9 @@ fn set_buffer_filters_skips_invalid_ids() {
 #[should_panic(expected = "ids and filters must have the same length")]
 fn set_buffer_filters_panics_on_length_mismatch() {
     let mut buffers = ConnectionBufferArrays::new();
-    let id = buffers.allocate_input_item(10, None);
+    let cfg_id = SlotLimitConfigId(0);
+    let cfg = SlotLimitConfig::new(10);
+    let id = buffers.allocate_input_item(cfg_id, &cfg, None);
 
     buffers.set_buffer_filters(&[id], &[Some(vec![IRON]), Some(vec![COPPER])]);
 }

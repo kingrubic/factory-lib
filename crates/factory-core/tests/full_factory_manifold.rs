@@ -44,7 +44,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{TEST_CFG, empty_segment};
+use common::{TEST_CFG, empty_segment, test_registry};
 
 use factory_core::world::mutation::{BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec};
 use factory_core::world::validation::{FlowGraph, validate_compilation_eligibility};
@@ -73,6 +73,7 @@ fn test_simple_factory_chain_exact_saturation() {
         60,
         0,
         1,
+        TEST_CFG,
     ));
 
     // Processor factory: consumes 60 RAW, produces 30 INTERMEDIATE per 60 ticks
@@ -88,6 +89,7 @@ fn test_simple_factory_chain_exact_saturation() {
         60,
         1,
         1,
+        TEST_CFG,
     ));
 
     // Final storage
@@ -144,6 +146,7 @@ fn test_simple_chain_undersized_belt_fails() {
         60,
         0,
         1,
+        TEST_CFG,
     ));
 
     let processor = mutation.add_factory(FactorySpec::simple(
@@ -158,6 +161,7 @@ fn test_simple_chain_undersized_belt_fails() {
         60,
         1,
         1,
+        TEST_CFG,
     ));
 
     let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
@@ -210,6 +214,7 @@ fn test_simple_chain_oversized_belt_passes() {
         60,
         0,
         1,
+        TEST_CFG,
     ));
 
     let processor = mutation.add_factory(FactorySpec::simple(
@@ -224,6 +229,7 @@ fn test_simple_chain_oversized_belt_passes() {
         60,
         1,
         1,
+        TEST_CFG,
     ));
 
     let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
@@ -279,6 +285,7 @@ fn test_multi_stage_processing_chain() {
         60,
         0,
         1,
+        TEST_CFG,
     ));
 
     // Stage 2: Processor consuming 60 RAW, producing 30 INTERMEDIATE
@@ -294,6 +301,7 @@ fn test_multi_stage_processing_chain() {
         60,
         1,
         1,
+        TEST_CFG,
     ));
 
     // Stage 3: Processor consuming 30 INTERMEDIATE, producing 15 FINAL
@@ -309,6 +317,7 @@ fn test_multi_stage_processing_chain() {
         60,
         1,
         1,
+        TEST_CFG,
     ));
 
     let storage = mutation.add_storage(StorageSpec::new(1000, TEST_CFG));
@@ -348,7 +357,8 @@ fn test_multi_stage_processing_chain() {
     }
 
     // Check compilation eligibility
-    let eligibility = validate_compilation_eligibility(&segment);
+    let registry = test_registry();
+    let eligibility = validate_compilation_eligibility(&segment, &registry);
 
     if !eligibility.is_eligible {}
 

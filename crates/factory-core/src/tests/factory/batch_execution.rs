@@ -1,9 +1,12 @@
-use crate::logistics::ConnectionBufferArrays;
+use crate::logistics::config::SlotLimitConfig;
+use crate::logistics::{ConnectionBufferArrays, SlotLimitConfigRegistry};
 use crate::power::POWER_SCALE;
 use crate::production::FactoryArrays;
 use crate::production::factory::tests::sample_factory_legacy;
 use crate::utils::WakeableArrays;
-use factory_types::{FactoryId, ItemType, Ticks};
+use factory_types::{FactoryId, ItemType, SlotLimitConfigId, Ticks};
+
+const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
 const INPUT_TYPE: ItemType = 1;
 
@@ -13,8 +16,9 @@ fn sample_factory_with_buffers(
     ticks_per_cycle: Ticks,
 ) -> FactoryId {
     let fid = sample_factory_legacy(arrays, ticks_per_cycle);
-    let input_buf = buffers.allocate_input_item(10, None);
-    let output_buf = buffers.allocate_output_item(10, Some(3), None);
+    let input_buf = buffers.allocate_input_item(TEST_CONFIG_ID, &SlotLimitConfig::new(10), None);
+    let output_buf =
+        buffers.allocate_output_item(TEST_CONFIG_ID, &SlotLimitConfig::new(10), Some(3), None);
     arrays.set_input_buffer_ids(fid, vec![input_buf]);
     arrays.set_output_buffer_ids(fid, vec![output_buf]);
     fid
@@ -58,13 +62,16 @@ fn emit_outputs_batch_emits_outputs() {
     let mut buffers = ConnectionBufferArrays::new();
     let fid = sample_factory_legacy(&mut arrays, 10);
 
-    let output_buffer_id = buffers.allocate_output_item(20, Some(1), None);
+    let output_buffer_id =
+        buffers.allocate_output_item(TEST_CONFIG_ID, &SlotLimitConfig::new(20), Some(1), None);
     arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 1);
     arrays.wake(fid, 100);
 
-    let produced = arrays.emit_outputs_batch(&[fid], 100, &mut buffers);
+    let mut registry = SlotLimitConfigRegistry::new();
+    registry.add(SlotLimitConfig::unlimited());
+    let produced = arrays.emit_outputs_batch(&[fid], 100, &mut buffers, &registry);
 
     assert_eq!(produced.len(), 1);
     assert_eq!(produced[0], fid);
@@ -84,8 +91,13 @@ fn consume_start_batch_consumes_inputs() {
     let mut buffers = ConnectionBufferArrays::new();
     let fid = sample_factory_legacy(&mut arrays, 5);
 
-    let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
-    let output_buffer_id = buffers.allocate_output_item(20, Some(1), None);
+    let input_buffer_id = buffers.allocate_input_item(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(20),
+        Some(vec![INPUT_TYPE]),
+    );
+    let output_buffer_id =
+        buffers.allocate_output_item(TEST_CONFIG_ID, &SlotLimitConfig::new(20), Some(1), None);
     arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
     arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 
@@ -119,8 +131,13 @@ fn consume_start_batch_one_tick_cycle() {
     let mut buffers = ConnectionBufferArrays::new();
     let fid = sample_factory_legacy(&mut arrays, 1);
 
-    let input_buffer_id = buffers.allocate_input_item(20, Some(vec![INPUT_TYPE]));
-    let output_buffer_id = buffers.allocate_output_item(20, Some(1), None);
+    let input_buffer_id = buffers.allocate_input_item(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(20),
+        Some(vec![INPUT_TYPE]),
+    );
+    let output_buffer_id =
+        buffers.allocate_output_item(TEST_CONFIG_ID, &SlotLimitConfig::new(20), Some(1), None);
     arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
     arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
 

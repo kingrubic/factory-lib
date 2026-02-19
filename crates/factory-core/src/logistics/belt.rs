@@ -2151,8 +2151,10 @@ impl fmt::Display for Belt {
 mod tests {
     use super::*;
     use crate::logistics::belt_endpoints::SinkEndpoint;
-    use crate::logistics::config::StackSizeConfig;
+    use crate::logistics::buffer::ItemBufferBeltSink;
+    use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
+    use factory_types::SlotLimitConfigId;
 
     fn sample_stack(id: u16) -> Stack {
         Stack::new(id, 1)
@@ -2244,7 +2246,8 @@ mod tests {
     fn input_connection_feeds_belt() {
         let config = StackSizeConfig::default();
         let mut belt = belt_with_slots(5, ITEM_SIZE);
-        let mut connection = OutputItemBuffer::new(10, 3, None);
+        let mut connection =
+            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), 3, None);
 
         assert!(connection.accept_multistack(&MultiStack::new(42, 6)));
 
@@ -2281,11 +2284,16 @@ mod tests {
         run_distance(&mut belt, to_front);
         assert_eq!(belt.empty_space_front, 0);
 
-        let mut connection = InputItemBuffer::new(3, None);
+        let slot_limit = SlotLimitConfig::new(3);
+        let mut connection = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
 
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut connection), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut connection, &slot_limit)),
+                &config,
+            ),
         );
         assert_eq!(connection.buffered_item_count(), 2);
         assert_eq!(belt.item_count(), 1);
@@ -2310,10 +2318,15 @@ mod tests {
         assert_eq!(belt.empty_space_front, 0);
 
         // Now run 1 tick with an output connection — item should drain.
-        let mut output = InputItemBuffer::new(10, None);
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                &config,
+            ),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -2344,10 +2357,15 @@ mod tests {
         assert_eq!(belt.empty_space_front, 0);
 
         // Run 1 tick (distance = 10, ITEM_SIZE = 128). Should drain exactly 1 item.
-        let mut output = InputItemBuffer::new(10, None);
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                &config,
+            ),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -3041,10 +3059,15 @@ mod tests {
         assert_eq!(belt.items[2].group_size, 3);
 
         // Drain one item via output connection
-        let mut output = InputItemBuffer::new(10, None);
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                &config,
+            ),
         );
         assert_eq!(output.buffered_item_count(), 1);
         assert_eq!(belt.items.len(), 2);
@@ -3060,7 +3083,8 @@ mod tests {
         );
 
         // Feed items from an input connection — must not panic
-        let mut input = OutputItemBuffer::new(10, 1, None);
+        let mut input =
+            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), 1, None);
         assert!(input.accept_multistack(&MultiStack::new(99, 1)));
 
         belt.run_with_endpoints(
@@ -3083,8 +3107,9 @@ mod tests {
         use crate::logistics::buffer::Buffer;
 
         let mut belt = belt_with_slots(8, ITEM_SIZE);
-        let mut output = InputItemBuffer::new(100, None);
-        let mut input = OutputItemBuffer::new(100, 1, None);
+        let slot_limit = SlotLimitConfig::new(100);
+        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
+        let mut input = OutputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, 1, None);
 
         // Fill input with items to feed (use buffer_push for OutputItemBuffer)
         for i in 0..20u16 {
@@ -3117,7 +3142,11 @@ mod tests {
             if belt.peek_front_stack().is_some() {
                 belt.run_with_endpoints(
                     0,
-                    BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+                    BeltEndpoints::new(
+                        None,
+                        SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                        &config,
+                    ),
                 );
             }
 
@@ -3179,10 +3208,15 @@ mod tests {
         check_invariant(&belt, "after compaction");
 
         // Drain one item
-        let mut output = InputItemBuffer::new(10, None);
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                &config,
+            ),
         );
         check_invariant(&belt, "after draining 1 item");
 
@@ -3193,13 +3227,18 @@ mod tests {
         );
         belt.run_with_endpoints(
             0,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                &config,
+            ),
         );
         // This is where the invariant may be violated!
         check_invariant(&belt, "after draining 2 items");
 
         // Add item from connection (this would trigger the underflow if invariant broken)
-        let mut input = OutputItemBuffer::new(10, 1, None);
+        let mut input =
+            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), 1, None);
         assert!(input.accept_multistack(&MultiStack::new(99, 1)));
         belt.run_with_endpoints(
             1,
@@ -4482,7 +4521,10 @@ mod extend_shrink_tests {
 mod delta_tracking_tests {
     use super::*;
     use crate::logistics::belt_endpoints::SinkEndpoint;
+    use crate::logistics::buffer::ItemBufferBeltSink;
+    use crate::logistics::config::SlotLimitConfig;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
+    use factory_types::SlotLimitConfigId;
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {
         Belt::new(slots * ITEM_SIZE, speed)
@@ -4621,10 +4663,15 @@ mod delta_tracking_tests {
         assert_eq!(belt.empty_space_front(), 0);
 
         // Now connect an output and drain
-        let mut output = InputItemBuffer::new(10, None);
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, SinkEndpoint::Buffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                &config,
+            ),
         );
 
         // Items should have been drained from the front
@@ -4640,7 +4687,8 @@ mod delta_tracking_tests {
         let mut belt = belt_with_slots(10, ITEM_SIZE);
 
         // Set up an output buffer with items to feed into the belt
-        let mut input = OutputItemBuffer::new(10, 1, None);
+        let mut input =
+            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), 1, None);
         assert!(input.accept_multistack(&MultiStack::new(42, 3)));
 
         belt.run_with_endpoints(
@@ -4662,7 +4710,8 @@ mod delta_tracking_tests {
     fn deltas_reset_each_execution() {
         let config = StackSizeConfig::default();
         let mut belt = belt_with_slots(10, ITEM_SIZE);
-        let mut input = OutputItemBuffer::new(10, 1, None);
+        let mut input =
+            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), 1, None);
         assert!(input.accept_multistack(&MultiStack::new(1, 3)));
 
         // First run: items enter the belt

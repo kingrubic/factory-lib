@@ -147,6 +147,7 @@ impl Segment {
                         batch,
                         ctx.current_tick,
                         ctx.networks,
+                        ctx.slot_limit_registry,
                         ctx.due_factory_set,
                     );
                 }
@@ -197,6 +198,7 @@ impl Segment {
                             batch,
                             ctx.current_tick,
                             ctx.networks,
+                            ctx.slot_limit_registry,
                             ctx.due_factory_set,
                         );
                     }
@@ -565,6 +567,7 @@ impl Segment {
         batch: &BatchGroup<FactoryId>,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        slot_limit_registry: &SlotLimitConfigRegistry,
         due_factory_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
@@ -695,10 +698,15 @@ impl Segment {
         self.batch_metrics.factories_no_power += no_power.len() as u64;
 
         // === Phase 2: Process completing factories (emit → try consume) ===
-        let mut result = self.process_completing_factories(&completing_this_tick, current_tick);
+        let mut result = self.process_completing_factories(
+            &completing_this_tick,
+            current_tick,
+            slot_limit_registry,
+        );
 
         // === Phase 2b: Process already-idle factories (skip emit → try consume) ===
-        let idle_result = self.process_idle_factories(&already_idle, current_tick);
+        let idle_result =
+            self.process_idle_factories(&already_idle, current_tick, slot_limit_registry);
         result.merge(idle_result);
 
         self.batch_metrics.factories_emitted += result.emitted.len() as u64;
@@ -833,6 +841,7 @@ impl Segment {
         &mut self,
         completing: &[FactoryId],
         current_tick: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> CompletedFactoriesResult {
         let _span = tracing::trace_span!("process_completing_factories").entered();
 
@@ -845,11 +854,14 @@ impl Segment {
         let mut output_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in completing {
+            let config_id = self.factory_arrays.slot_limit_config_id(fid);
+            let slot_limit_config = slot_limit_registry.get(config_id);
             // has_output_space returns false for NoRecipe, so they land in output_blocked
-            if self
-                .factory_arrays
-                .has_output_space(fid, &self.connection_buffers)
-            {
+            if self.factory_arrays.has_output_space(
+                fid,
+                &self.connection_buffers,
+                slot_limit_config,
+            ) {
                 can_emit.push(fid);
             } else {
                 output_blocked.push(fid);
@@ -862,6 +874,7 @@ impl Segment {
                 &can_emit,
                 current_tick,
                 &mut self.connection_buffers,
+                slot_limit_registry,
             )
         } else {
             Vec::new()
@@ -872,10 +885,13 @@ impl Segment {
         let mut input_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in &emitted {
-            if self
-                .factory_arrays
-                .has_inputs_available(fid, &self.connection_buffers)
-            {
+            let config_id = self.factory_arrays.slot_limit_config_id(fid);
+            let slot_limit_config = slot_limit_registry.get(config_id);
+            if self.factory_arrays.has_inputs_available(
+                fid,
+                &self.connection_buffers,
+                slot_limit_config,
+            ) {
                 can_start.push(fid);
             } else {
                 input_blocked.push(fid);
@@ -913,6 +929,7 @@ impl Segment {
         &mut self,
         idle_factories: &[FactoryId],
         current_tick: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> CompletedFactoriesResult {
         let _span = tracing::trace_span!("process_idle_factories").entered();
 
@@ -925,10 +942,13 @@ impl Segment {
         let mut still_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in idle_factories {
-            if self
-                .factory_arrays
-                .can_start_cycle_from_config(fid, &self.connection_buffers)
-            {
+            let config_id = self.factory_arrays.slot_limit_config_id(fid);
+            let slot_limit_config = slot_limit_registry.get(config_id);
+            if self.factory_arrays.can_start_cycle_from_config(
+                fid,
+                &self.connection_buffers,
+                slot_limit_config,
+            ) {
                 can_start.push(fid);
             } else {
                 still_blocked.push(fid);

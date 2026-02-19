@@ -35,7 +35,7 @@
 //! ```ignore
 //! // Create factory without recipe (idle until recipe is set)
 //! let mut mutation = segment.begin_mutation();
-//! let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1));
+//! let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1, config_id));
 //! let result = mutation.commit()?;
 //! let factory_id = result.factory(pending).unwrap();
 //!
@@ -77,8 +77,6 @@ use factory_types::{
 };
 use std::collections::HashMap;
 
-/// Default buffer limit for factory inputs/outputs when created via mutation API.
-const DEFAULT_BUFFER_LIMIT: u16 = 100;
 /// Default output stack size for factory outputs when created via mutation API.
 const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
 
@@ -709,6 +707,9 @@ impl CompactionResult {
 // =============================================================================
 
 /// Specification for creating a new factory.
+///
+/// All fields must be set explicitly — there is no `Default` impl because
+/// `slot_limit_config_id` must reference a valid config in the registry.
 #[derive(Debug, Clone)]
 pub struct FactorySpec {
     /// Items consumed per production cycle. None means no recipe (idle factory).
@@ -731,34 +732,13 @@ pub struct FactorySpec {
     pub num_inputs: usize,
     /// Number of output connection slots.
     pub num_outputs: usize,
-    /// Input buffer capacity per connection (default: 100).
-    pub input_buffer_capacity: u32,
-    /// Output buffer capacity per connection (default: 100).
-    pub output_buffer_capacity: u32,
+    /// Slot limit config ID for buffer limits (references a config in the registry).
+    pub slot_limit_config_id: SlotLimitConfigId,
     /// Output stack size override.
     /// `Some(n)` = local override per buffer; `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u32>,
     /// Per-input filters. If None, no filter. If Some, length must match num_inputs.
     pub input_filters: Option<Vec<Option<Vec<ItemType>>>>,
-}
-
-impl Default for FactorySpec {
-    fn default() -> Self {
-        Self {
-            input_requirements: Some(vec![]),
-            output_products: Some(vec![]),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-            ticks_per_cycle: 1,
-            num_inputs: 0,
-            num_outputs: 0,
-            input_buffer_capacity: 100,
-            output_buffer_capacity: 100,
-            output_stack_size: None,
-            input_filters: None,
-        }
-    }
 }
 
 impl FactorySpec {
@@ -769,14 +749,20 @@ impl FactorySpec {
         ticks_per_cycle: Ticks,
         num_inputs: usize,
         num_outputs: usize,
+        slot_limit_config_id: SlotLimitConfigId,
     ) -> Self {
         Self {
             input_requirements: Some(input_requirements),
             output_products: Some(output_products),
+            power_role: PowerRole::None,
+            power_node_id: None,
+            network_id: None,
             ticks_per_cycle,
             num_inputs,
             num_outputs,
-            ..Default::default()
+            slot_limit_config_id,
+            output_stack_size: None,
+            input_filters: None,
         }
     }
 
@@ -784,32 +770,30 @@ impl FactorySpec {
     ///
     /// The factory will not execute until a recipe is set via mutation API.
     /// Power role and connections are preserved for when recipe is set.
-    pub fn without_recipe(power_role: PowerRole, num_inputs: usize, num_outputs: usize) -> Self {
+    pub fn without_recipe(
+        power_role: PowerRole,
+        num_inputs: usize,
+        num_outputs: usize,
+        slot_limit_config_id: SlotLimitConfigId,
+    ) -> Self {
         Self {
             input_requirements: None,
             output_products: None,
             power_role,
+            power_node_id: None,
+            network_id: None,
+            ticks_per_cycle: 1,
             num_inputs,
             num_outputs,
-            ..Default::default()
+            slot_limit_config_id,
+            output_stack_size: None,
+            input_filters: None,
         }
     }
 
     /// Returns true if this spec creates a factory without a recipe.
     pub fn is_no_recipe(&self) -> bool {
         self.input_requirements.is_none() || self.output_products.is_none()
-    }
-
-    /// Sets input buffer capacity for all input connections.
-    pub fn with_input_buffer_capacity(mut self, capacity: u32) -> Self {
-        self.input_buffer_capacity = capacity;
-        self
-    }
-
-    /// Sets output buffer capacity for all output connections.
-    pub fn with_output_buffer_capacity(mut self, capacity: u32) -> Self {
-        self.output_buffer_capacity = capacity;
-        self
     }
 
     /// Sets output stack size override for all output connections.
@@ -1413,15 +1397,20 @@ impl<'a> SegmentMutation<'a> {
         // - Recipe slots (input_requirements.len() / output_products.len())
         // - Declared connection count (num_inputs / num_outputs)
         for (pending_id, spec) in factory_adds {
+            let slot_limit_config = registry.try_get(spec.slot_limit_config_id).ok_or(
+                MutationError::InvalidSlotLimitConfigId {
+                    config_id: spec.slot_limit_config_id,
+                },
+            )?;
             let buffer_config = FactoryBufferConfig {
-                input_capacity: spec.input_buffer_capacity as u16,
-                output_capacity: spec.output_buffer_capacity as u16,
+                slot_limit_config_id: spec.slot_limit_config_id,
                 output_stack_size: spec.output_stack_size.map(|s| s as u16),
             };
             let factory_id = segment.add_factory_with_buffers(
                 spec.to_config(),
                 spec.ticks_per_cycle,
                 buffer_config,
+                slot_limit_config,
             );
 
             // Allocate additional buffers if num_inputs/num_outputs exceeds recipe slot count
@@ -1431,9 +1420,11 @@ impl<'a> SegmentMutation<'a> {
                 let extra_count = spec.num_inputs - recipe_inputs;
                 let mut extra_ids: Vec<_> = (0..extra_count)
                     .map(|_| {
-                        segment
-                            .connection_buffers_mut()
-                            .allocate_input_item(spec.input_buffer_capacity as u16, Some(vec![]))
+                        segment.connection_buffers_mut().allocate_input_item(
+                            spec.slot_limit_config_id,
+                            slot_limit_config,
+                            Some(vec![]),
+                        )
                     })
                     .collect();
                 // Append to existing buffer IDs
@@ -1451,7 +1442,8 @@ impl<'a> SegmentMutation<'a> {
                 let mut extra_ids: Vec<_> = (0..extra_count)
                     .map(|_| {
                         segment.connection_buffers_mut().allocate_output_item(
-                            spec.output_buffer_capacity as u16,
+                            spec.slot_limit_config_id,
+                            slot_limit_config,
                             spec.output_stack_size.map(|s| s as u16),
                             Some(vec![]),
                         )
@@ -1547,8 +1539,9 @@ impl<'a> SegmentMutation<'a> {
             }
 
             // Resolve each endpoint
-            let from_resolved = resolve_belt_endpoint(segment, &spec.from, &result, false)?;
-            let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true)?;
+            let from_resolved =
+                resolve_belt_endpoint(segment, &spec.from, &result, false, registry)?;
+            let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true, registry)?;
 
             let graph_edge = match (from_resolved, to_resolved) {
                 (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => GraphEdge::new(
@@ -1578,11 +1571,14 @@ impl<'a> SegmentMutation<'a> {
                     if !segment.factory_arrays().is_valid(id) {
                         continue;
                     }
+                    let config_id = segment.factory_arrays().slot_limit_config_id(id);
+                    let slot_limit_config = registry.get(config_id);
                     let r = segment
                         .resize_factory_buffers(
                             id,
                             target_inputs,
                             target_outputs,
+                            slot_limit_config,
                             BufferParams::default(),
                         )
                         .map_err(|source| MutationError::RecipeOperationFailed {
@@ -2176,7 +2172,7 @@ impl<'a> SegmentMutation<'a> {
                 }
                 ResolvedEndpoint::ConnectBuffered { node_id, index } => {
                     let graph_node: GraphNode = node_id.into();
-                    let buffer = allocate_buffer_for_node(segment, node_id, index, false);
+                    let buffer = allocate_buffer_for_node(segment, node_id, index, false, registry);
                     let handle =
                         GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
                     segment
@@ -2218,7 +2214,7 @@ impl<'a> SegmentMutation<'a> {
                 }
                 ResolvedEndpoint::ConnectBuffered { node_id, index } => {
                     let graph_node: GraphNode = node_id.into();
-                    let buffer = allocate_buffer_for_node(segment, node_id, index, true);
+                    let buffer = allocate_buffer_for_node(segment, node_id, index, true, registry);
                     let handle =
                         GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
                     segment
@@ -2481,6 +2477,7 @@ fn allocate_buffer_for_node(
     node_id: NodeId,
     index: usize,
     is_sink: bool,
+    registry: &SlotLimitConfigRegistry,
 ) -> BufferRef {
     if is_sink {
         match node_id {
@@ -2493,10 +2490,17 @@ fn allocate_buffer_for_node(
                     .expect("factory input buffer at index should exist");
                 BufferRef::Buffer(id)
             }
-            NodeId::StationSlot(_, _) => {
+            NodeId::StationSlot(station_id, _) => {
+                let config_id = segment
+                    .drone_state()
+                    .station_arrays()
+                    .config(station_id)
+                    .map(|c| c.slot_limit_config_id)
+                    .unwrap_or(SlotLimitConfigId(0));
+                let config = registry.get(config_id);
                 let id = segment
                     .connection_buffers_mut()
-                    .allocate_input_item(DEFAULT_BUFFER_LIMIT, None);
+                    .allocate_input_item(config_id, config, None);
                 BufferRef::Buffer(id)
             }
             NodeId::Router(_) => {
@@ -2515,9 +2519,17 @@ fn allocate_buffer_for_node(
                     .expect("factory output buffer at index should exist");
                 BufferRef::Buffer(id)
             }
-            NodeId::StationSlot(_, _) => {
+            NodeId::StationSlot(station_id, _) => {
+                let config_id = segment
+                    .drone_state()
+                    .station_arrays()
+                    .config(station_id)
+                    .map(|c| c.slot_limit_config_id)
+                    .unwrap_or(SlotLimitConfigId(0));
+                let config = registry.get(config_id);
                 let id = segment.connection_buffers_mut().allocate_output_item(
-                    DEFAULT_BUFFER_LIMIT,
+                    config_id,
+                    config,
                     Some(DEFAULT_OUTPUT_STACK_SIZE),
                     None,
                 );
@@ -2543,6 +2555,7 @@ fn resolve_belt_endpoint(
     endpoint: &BeltEndpointRef,
     result: &CommitResult,
     is_sink: bool,
+    registry: &SlotLimitConfigRegistry,
 ) -> Result<Option<(GraphConnectionHandle, BufferRef)>, MutationError> {
     let target = match endpoint {
         BeltEndpointRef::Dangling => return Ok(None),
@@ -2583,7 +2596,7 @@ fn resolve_belt_endpoint(
         ConnectionTarget::Buffered { node, index } => {
             let node_id = resolve_buffered_node_ref(segment, *node, result)?;
             let graph_node: GraphNode = node_id.into();
-            let buffer = allocate_buffer_for_node(segment, node_id, *index, is_sink);
+            let buffer = allocate_buffer_for_node(segment, node_id, *index, is_sink, registry);
 
             let kind = if is_sink {
                 GraphConnectionKind::Input
@@ -2640,6 +2653,8 @@ struct ResolvedReconnect {
 mod tests {
     use super::*;
     use factory_types::StorageRef;
+
+    const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
     #[test]
     fn test_pending_id_creation() {
@@ -2785,7 +2800,14 @@ mod tests {
         let mut segment = empty_segment();
 
         let mut mutation = segment.begin_mutation();
-        let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1));
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![],
+            vec![],
+            10,
+            1,
+            1,
+            TEST_CONFIG_ID,
+        ));
         assert_eq!(pending.0, 0);
         assert_eq!(mutation.pending_count(), 1);
 
@@ -2816,7 +2838,14 @@ mod tests {
         let mut mutation = segment.begin_mutation();
 
         // Add a factory with one output
-        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+        let factory = mutation.add_factory(FactorySpec::simple(
+            vec![],
+            vec![],
+            10,
+            0,
+            1,
+            TEST_CONFIG_ID,
+        ));
 
         // Add a storage
         let storage = mutation.add_storage(StorageSpec::new(100, cfg));
@@ -2851,7 +2880,14 @@ mod tests {
         // First add a factory and storage with an edge
         {
             let mut mutation = segment.begin_mutation();
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
@@ -2891,8 +2927,22 @@ mod tests {
         // Add two factories
         let (factory1, factory2) = {
             let mut mutation = segment.begin_mutation();
-            let f1 = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
-            let f2 = mutation.add_factory(FactorySpec::simple(vec![], vec![], 20, 0, 0));
+            let f1 = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                0,
+                TEST_CONFIG_ID,
+            ));
+            let f2 = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                20,
+                0,
+                0,
+                TEST_CONFIG_ID,
+            ));
             let result = mutation.commit().unwrap();
             (result.factory(f1).unwrap(), result.factory(f2).unwrap())
         };
@@ -2915,7 +2965,14 @@ mod tests {
         // Add a new factory - should reuse slot 0 with incremented generation
         let factory3 = {
             let mut mutation = segment.begin_mutation();
-            let f3 = mutation.add_factory(FactorySpec::simple(vec![], vec![], 30, 0, 0));
+            let f3 = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                30,
+                0,
+                0,
+                TEST_CONFIG_ID,
+            ));
             let result = mutation.commit().unwrap();
             result.factory(f3).unwrap()
         };
@@ -2936,7 +2993,14 @@ mod tests {
 
         {
             let mut mutation = segment.begin_mutation();
-            mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0));
+            mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                0,
+                TEST_CONFIG_ID,
+            ));
             mutation.add_storage(StorageSpec::new(100, cfg));
             // Discard without committing
             mutation.discard();
@@ -2971,7 +3035,14 @@ mod tests {
         // Create a factory with dangling belt (no sink)
         let (_factory_id, belt_id, storage_id) = {
             let mut mutation = segment.begin_mutation();
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
@@ -3028,7 +3099,14 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let result = mutation.commit().unwrap();
             (
                 result.factory(factory).unwrap(),
@@ -3071,7 +3149,14 @@ mod tests {
         // Create fully-connected factory -> storage belt
         let (belt_id, _storage_id) = {
             let mut mutation = segment.begin_mutation();
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
@@ -3111,7 +3196,14 @@ mod tests {
         // Create fully-connected belt
         let belt_id = {
             let mut mutation = segment.begin_mutation();
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
@@ -3187,7 +3279,14 @@ mod tests {
         // Create factory -> storage with belt
         let (factory_id, belt_id, storage_id) = {
             let mut mutation = segment.begin_mutation();
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
@@ -3213,7 +3312,14 @@ mod tests {
         // Add a new factory and reconnect the dangling back end
         let new_factory_id = {
             let mut mutation = segment.begin_mutation();
-            let new_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 20, 0, 1));
+            let new_factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                20,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Back,
@@ -3251,7 +3357,14 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
             let result = mutation.commit().unwrap();
             (
@@ -3382,7 +3495,14 @@ mod tests {
         // Create factory -> storage
         let (factory_id, belt_id) = {
             let mut mutation = segment.begin_mutation();
-            let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1));
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
             let belt = mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(factory, 0),
@@ -3398,7 +3518,14 @@ mod tests {
         let new_factory_id = {
             let mut mutation = segment.begin_mutation();
             mutation.remove_factory_only(factory_id);
-            let new_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 20, 0, 1));
+            let new_factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                20,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
             // The non-cascade removal disconnects the source, then we reconnect it
             mutation.connect_dangling_end(
                 belt_id,
@@ -3421,11 +3548,9 @@ mod tests {
 
     #[test]
     fn round_trip_item_flow_after_reconnection() {
-        use crate::logistics::SlotLimitConfig;
         use crate::world::World;
 
         let mut world = World::new_sequential();
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         // Power setup
         let power_node = world.add_power_node();
@@ -3447,9 +3572,12 @@ mod tests {
                 ticks_per_cycle: 10,
                 num_inputs: 0,
                 num_outputs: 1,
+                slot_limit_config_id: TEST_CONFIG_ID,
                 power_role: PowerRole::consumer(100),
                 power_node_id: Some(power_node),
-                ..Default::default()
+                network_id: None,
+                output_stack_size: None,
+                input_filters: None,
             });
 
             // Belt from source, dangling at front
@@ -3460,7 +3588,7 @@ mod tests {
                 belt_speed: 128,
             });
 
-            let storage = mutation.add_storage(StorageSpec::new(100, cfg));
+            let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
 
             let result = mutation.commit().unwrap();
             (

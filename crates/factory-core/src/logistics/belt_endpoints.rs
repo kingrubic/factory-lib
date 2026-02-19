@@ -3,7 +3,7 @@
 //! These types define the interface between belts and the segment execution system.
 //! They are separate from the `Belt` data structure itself to keep concerns focused.
 
-use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::buffer::{BeltSink, BeltSource, ItemBufferBeltSink};
 use crate::logistics::config::StackSizeConfig;
 use crate::logistics::storage::StorageBeltSink;
 use factory_types::{BeltId, TICK_NEVER, Ticks};
@@ -156,8 +156,10 @@ pub struct BeltRunResult {
 pub enum SinkEndpoint<'a> {
     /// No output connection (dangling belt end or disconnected).
     Disconnected,
-    /// Output goes to a connection buffer (factory input, router input).
+    /// Output goes to a connection buffer (router input or stack buffer).
     Buffer(&'a mut dyn BeltSink),
+    /// Output goes to an item buffer (factory/station input, config-aware).
+    ItemBuffer(ItemBufferBeltSink<'a>),
     /// Output goes to a storage container (requires registry for slot limits).
     Storage(StorageBeltSink<'a>),
 }
@@ -168,6 +170,7 @@ impl<'a> SinkEndpoint<'a> {
         match self {
             SinkEndpoint::Disconnected => None,
             SinkEndpoint::Buffer(b) => Some(&mut **b),
+            SinkEndpoint::ItemBuffer(b) => Some(b),
             SinkEndpoint::Storage(s) => Some(s),
         }
     }
@@ -183,6 +186,7 @@ impl fmt::Debug for SinkEndpoint<'_> {
         match self {
             SinkEndpoint::Disconnected => write!(f, "Disconnected"),
             SinkEndpoint::Buffer(_) => write!(f, "Buffer(..)"),
+            SinkEndpoint::ItemBuffer(_) => write!(f, "ItemBuffer(..)"),
             SinkEndpoint::Storage(_) => write!(f, "Storage(..)"),
         }
     }

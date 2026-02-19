@@ -66,6 +66,8 @@ fn storage_to_factory_flow() {
 fn storage_buffers_between_factories() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    // Limited buffer config for factories — small buffers force items to flow through storage.
+    let buf_cfg = world.add_slot_limit_config(SlotLimitConfig::new(10));
 
     // Add power node and network
     let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
@@ -74,11 +76,13 @@ fn storage_buffers_between_factories() {
     let segment = SegmentBuilder::new()
         .factory(
             FactoryBuilder::source(ITEM_A, 2, 5) // Produces 2 items every 5 ticks
-                .with_power_consumer(power_node_id, 100),
+                .with_power_consumer(power_node_id, 100)
+                .with_slot_limit_config(buf_cfg),
         )
         .factory(
             FactoryBuilder::sink(vec![(ITEM_A, 1)], 10) // Consumes 1 item every 10 ticks
-                .with_power_consumer(power_node_id, 100),
+                .with_power_consumer(power_node_id, 100)
+                .with_slot_limit_config(buf_cfg),
         )
         .storage(1000, cfg) // Large buffer
         .connect_factory_to_storage(0, 0)

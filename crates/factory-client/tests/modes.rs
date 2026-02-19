@@ -1001,12 +1001,14 @@ fn factory_status_outputs_full() {
 
     // Source factory with a 2-tick cycle and very small output buffer (capacity 1)
     // After first cycle completes, output buffer fills, then factory can't start new cycle
-    let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::source(1, 1, 2).with_buffers(10, 1))
-        // No edge - output has nowhere to go, will fill up
-        .build();
-
     let mut client = ClientSubsystem::new_offline();
+    let limited_cfg = client.add_slot_limit_config(SlotLimitConfig::new(1));
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 2).with_slot_limit_config(limited_cfg))
+        // No edge - output has nowhere to go, will fill up
+        .build_with_world(client.world());
+
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1050,13 +1052,15 @@ fn factory_status_transitions_to_outputs_full() {
     use factory_core::production::FactoryStatus;
     use factory_types::FactoryId;
 
-    // Source with 3-tick cycle and small output buffer
-    let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::source(1, 1, 3).with_buffers(10, 1))
-        // No edge - output has nowhere to go
-        .build();
-
+    // Source with 3-tick cycle and small output buffer (capacity 1)
     let mut client = ClientSubsystem::new_offline();
+    let limited_cfg = client.add_slot_limit_config(SlotLimitConfig::new(1));
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3).with_slot_limit_config(limited_cfg))
+        // No edge - output has nowhere to go
+        .build_with_world(client.world());
+
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1483,7 +1487,12 @@ fn no_recipe_factory_syncs_on_observation() {
     let mut segment = empty_segment();
     let factory_id = {
         let mut mutation = segment.begin_mutation();
-        let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
+        let pending = mutation.add_factory(FactorySpec::without_recipe(
+            PowerRole::None,
+            0,
+            0,
+            SlotLimitConfigId(0),
+        ));
         let result = mutation.commit().unwrap();
         result.factory(pending).unwrap()
     };
@@ -1548,6 +1557,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
                 1, // 1 item/tick
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -1669,6 +1679,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
                 1, // 1 item/tick
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -1775,6 +1786,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
                 10,
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(1000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -1865,6 +1877,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
                 1,
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -1974,6 +1987,7 @@ fn belt_cache_after_belt_removal() {
                 1,
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -2049,6 +2063,7 @@ fn factory_cache_after_factory_removal() {
                 5,
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -2132,6 +2147,7 @@ fn belt_cache_after_reconnect_edge() {
                 5,
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage_a = mutation.add_storage(StorageSpec::new(10_000, config_id));
             let _storage_b = mutation.add_storage(StorageSpec::new(10_000, config_id));
@@ -2223,7 +2239,12 @@ fn factory_cache_after_set_recipe_with_buffers() {
     // Create a no-recipe factory
     let commit = client
         .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0));
+            mutation.add_factory(FactorySpec::without_recipe(
+                PowerRole::None,
+                0,
+                0,
+                SlotLimitConfigId(0),
+            ));
         })
         .unwrap()
         .unwrap();
@@ -2315,6 +2336,7 @@ fn add_factory_then_observe_cache_syncs() {
                 5,
                 0,
                 0, // no outputs needed for this test
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2375,6 +2397,7 @@ fn belt_cache_after_shrink_belt() {
                 1, // fast: 1 item per tick
                 0,
                 1,
+                SlotLimitConfigId(0),
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
             mutation.add_edge(PendingEdgeSpec {
@@ -2475,6 +2498,7 @@ fn factory_buffer_push_pull_via_port() {
                 5,
                 1,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2552,6 +2576,7 @@ fn factory_buffer_push_out_of_range_port() {
                 5,
                 1,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2594,6 +2619,7 @@ fn set_factory_buffer_filters_via_client() {
                 5,
                 1,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2655,6 +2681,7 @@ fn observe_factory_enables_buffer_port_count() {
                 5,
                 1,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2706,6 +2733,7 @@ fn factory_slot_reuse_buffer_correctness() {
                 5,
                 1,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2755,6 +2783,7 @@ fn factory_slot_reuse_buffer_correctness() {
                 3,
                 1,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()
@@ -2827,7 +2856,12 @@ fn recipe_change_buffer_correctness() {
     // Start with a no-recipe factory (2 input buffers, 1 output buffer)
     let commit = client
         .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 2, 1));
+            mutation.add_factory(FactorySpec::without_recipe(
+                PowerRole::None,
+                2,
+                1,
+                SlotLimitConfigId(0),
+            ));
         })
         .unwrap()
         .unwrap();
@@ -2928,6 +2962,7 @@ fn factory_buffer_slot_info_returns_correct_port() {
                 5,
                 2,
                 1,
+                SlotLimitConfigId(0),
             ));
         })
         .unwrap()

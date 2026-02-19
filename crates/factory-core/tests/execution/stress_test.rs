@@ -7,7 +7,8 @@
 
 use super::super::common::run_checked;
 use factory_core::logistics::{
-    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
+    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
+    SlotLimitConfigRegistry, Storage,
 };
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
@@ -90,6 +91,8 @@ fn dense_connection_various_belt_speeds() {
 /// Builds a segment with NUM_PRODUCERS source factories and 1 processor
 /// No power requirements - factories run freely.
 fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
+    let (_registry, _) = SlotLimitConfigRegistry::with_unlimited();
+    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -102,11 +105,12 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // No power requirements
     for item_type in 1..=NUM_PRODUCERS as u16 {
         // Allocate output buffer for this producer (for belt endpoints)
-        let output_buffer = pool.allocate_output_item(20, Some(1), None);
+        let output_buffer = pool.allocate_output_item(slot_limit_cfg, &unlimited, Some(1), None);
         producer_output_buffers.push(output_buffer);
 
         // Allocate input buffer for processor (for belt endpoints)
-        let input_buffer = pool.allocate_input_item(20, Some(vec![item_type]));
+        let input_buffer =
+            pool.allocate_input_item(slot_limit_cfg, &unlimited, Some(vec![item_type]));
         processor_input_buffers.push(input_buffer);
 
         factory_arrays.add_from_config(
@@ -123,11 +127,13 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
                 network_id: None,
             },
             CYCLE_TICKS,
+            slot_limit_cfg,
         );
     }
 
     // Allocate output buffer for processor (for belt endpoints)
-    let processor_output_buffer = pool.allocate_output_item(20, Some(1), None);
+    let processor_output_buffer =
+        pool.allocate_output_item(slot_limit_cfg, &unlimited, Some(1), None);
 
     // Create 1 processor factory that needs all 50 inputs
     let input_requirements: Vec<ItemBatch> = (1..=NUM_PRODUCERS as u16)
@@ -151,6 +157,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
             network_id: None,
         },
         CYCLE_TICKS,
+        slot_limit_cfg,
     );
 
     // Set factory buffer IDs (for pool-based execution path)
@@ -231,6 +238,8 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
 /// Builds a segment with various belt speeds to test different conditions
 /// No power requirements - factories run freely.
 fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment {
+    let (_registry, _) = SlotLimitConfigRegistry::with_unlimited();
+    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -242,11 +251,12 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Create NUM_PRODUCERS source factories (item types 1..=50)
     for item_type in 1..=NUM_PRODUCERS as u16 {
         // Allocate output buffer for this producer (for belt endpoints)
-        let output_buffer = pool.allocate_output_item(20, Some(1), None);
+        let output_buffer = pool.allocate_output_item(slot_limit_cfg, &unlimited, Some(1), None);
         producer_output_buffers.push(output_buffer);
 
         // Allocate input buffer for processor (for belt endpoints)
-        let input_buffer = pool.allocate_input_item(20, Some(vec![item_type]));
+        let input_buffer =
+            pool.allocate_input_item(slot_limit_cfg, &unlimited, Some(vec![item_type]));
         processor_input_buffers.push(input_buffer);
 
         factory_arrays.add_from_config(
@@ -263,11 +273,13 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
                 network_id: None,
             },
             CYCLE_TICKS,
+            slot_limit_cfg,
         );
     }
 
     // Allocate output buffer for processor (for belt endpoints)
-    let processor_output_buffer = pool.allocate_output_item(20, Some(1), None);
+    let processor_output_buffer =
+        pool.allocate_output_item(slot_limit_cfg, &unlimited, Some(1), None);
 
     // Create 1 processor factory that needs all 50 inputs
     let input_requirements: Vec<ItemBatch> = (1..=NUM_PRODUCERS as u16)
@@ -291,6 +303,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
             network_id: None,
         },
         CYCLE_TICKS,
+        slot_limit_cfg,
     );
 
     // Set factory buffer IDs (for pool-based execution path)

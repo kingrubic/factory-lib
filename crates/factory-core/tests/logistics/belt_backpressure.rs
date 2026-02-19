@@ -32,6 +32,13 @@ fn test_factory_to_factory_belt_backup() {
     //
     // Setup: Source -> Fast Producer (1 item/5 ticks) -> Belt -> Slow Consumer (1 item/10 ticks)
     // Expected: Belt should fill up, then source should stall when belt is full
+    //
+    // Uses a limited buffer config (10 items) so the consumer's input buffer fills
+    // before all surplus items are absorbed.
+
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _cfg = registry.add(SlotLimitConfig::new(10));
+    let stack_config = StackSizeConfig::default();
 
     let mut segment = SegmentBuilder::new()
         // Factory 0: Fast producer (1 ITEM_A every 5 ticks)
@@ -39,12 +46,14 @@ fn test_factory_to_factory_belt_backup() {
         // Factory 1: Slow consumer (1 ITEM_A every 10 ticks)
         .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], CYCLE_TICKS * 2))
         .connect_factories(0, 0, 1, 0)
-        .build();
+        .build_with_registry(&registry);
 
     // Run for enough ticks to fill the belt and input buffer
     // With fast producer (5 tick cycle) and slow consumer (10 tick cycle),
     // the producer will eventually get blocked
-    run_segment_checked(&mut segment, &[], 200);
+    for _ in 0..200 {
+        segment.run(&[], &stack_config, &registry);
+    }
 
     // Verify that the belt has items (backed up)
     let belt = &segment.belts()[0];
@@ -58,7 +67,9 @@ fn test_factory_to_factory_belt_backup() {
 
     // Run more ticks - the system should be in steady state now
     let tick_before = segment.current_tick();
-    run_segment_checked(&mut segment, &[], 100);
+    for _ in 0..100 {
+        segment.run(&[], &stack_config, &registry);
+    }
     let tick_after = segment.current_tick();
 
     // Verify the system continues to run (not deadlocked)

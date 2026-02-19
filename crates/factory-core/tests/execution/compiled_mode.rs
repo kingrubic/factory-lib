@@ -23,11 +23,12 @@ const PROCESSOR_CYCLE_TICKS: u64 = 5;
 /// Tests that an empty segment can be compiled (no factories to execute).
 #[test]
 fn empty_segment_can_compile() {
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
 
     // Empty segment should be compilable (no constraints to violate)
     assert!(!segment.is_compiled());
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(result.is_ok(), "Empty segment should compile: {:?}", result);
     assert!(segment.is_compiled());
 }
@@ -35,7 +36,7 @@ fn empty_segment_can_compile() {
 /// Tests that a single source factory can compile.
 #[test]
 fn single_source_factory_can_compile() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let _network_id = world
@@ -54,7 +55,7 @@ fn single_source_factory_can_compile() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(
         result.is_ok(),
         "Single source factory should compile: {:?}",
@@ -73,7 +74,7 @@ fn single_source_factory_can_compile() {
 /// Tests that compilation fails when factories are on multiple power networks.
 #[test]
 fn multiple_networks_prevents_compilation() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_a = world.add_power_node();
     let _network_a = world
@@ -107,7 +108,7 @@ fn multiple_networks_prevents_compilation() {
     let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(
         result.is_err(),
         "Multiple networks should prevent compilation"
@@ -173,7 +174,7 @@ fn decompile_on_no_power() {
     }
 
     // Compile the segment
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(result.is_ok(), "Should compile: {:?}", result);
     assert!(segment.is_compiled());
 
@@ -236,7 +237,7 @@ fn decompile_restores_state() {
     }
 
     // Compile
-    assert!(segment.compile().is_ok(), "Should compile");
+    assert!(segment.compile(&registry).is_ok(), "Should compile");
     assert!(segment.is_compiled());
 
     // Run a few ticks in compiled mode
@@ -301,7 +302,7 @@ fn compiled_advances_tick_counter() {
     let tick_after_interpreted = segment.current_tick();
 
     // Compile
-    assert!(segment.compile().is_ok());
+    assert!(segment.compile(&registry).is_ok());
 
     // Run 10 ticks in compiled mode
     for _ in 0..10 {
@@ -372,7 +373,7 @@ fn factory_classification() {
     }
 
     // Compile
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(
         result.is_ok(),
         "Balanced chain should compile: {:?}",
@@ -433,7 +434,7 @@ fn compilation_captures_factory_state() {
     }
 
     // Compile
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(result.is_ok(), "Should compile: {:?}", result);
 
     // Verify compiled state exists
@@ -454,7 +455,7 @@ fn compilation_captures_factory_state() {
 /// Tests can_compile returns appropriate validation errors.
 #[test]
 fn can_compile_reports_errors() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_a = world.add_power_node();
     let _network_a = world
@@ -487,7 +488,7 @@ fn can_compile_reports_errors() {
     let segment = segment_arc.lock().unwrap();
 
     // can_compile should report the same errors as compile
-    let result = segment.can_compile();
+    let result = segment.can_compile(&registry);
     assert!(
         result.is_err(),
         "can_compile should report errors for invalid segment"
@@ -500,7 +501,7 @@ fn can_compile_reports_errors() {
 /// Tests that already-compiled segment returns Ok from compile().
 #[test]
 fn compile_idempotent() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let _network_id = world
@@ -518,18 +519,18 @@ fn compile_idempotent() {
         .build();
 
     // First compile
-    assert!(segment.compile().is_ok());
+    assert!(segment.compile(&registry).is_ok());
     assert!(segment.is_compiled());
 
     // Second compile should also succeed (idempotent)
-    assert!(segment.compile().is_ok());
+    assert!(segment.compile(&registry).is_ok());
     assert!(segment.is_compiled());
 }
 
 /// Tests TopologyChanged decompile reason.
 #[test]
 fn decompile_reason_topology_changed() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
     let _network_id = world
@@ -546,7 +547,7 @@ fn decompile_reason_topology_changed() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    assert!(segment.compile().is_ok());
+    assert!(segment.compile(&registry).is_ok());
     assert!(segment.is_compiled());
 
     // Decompile with TopologyChanged reason
@@ -643,7 +644,7 @@ fn balanced_chain_compiles() {
     }
 
     // Compile
-    let result = segment.compile();
+    let result = segment.compile(&registry);
     assert!(
         result.is_ok(),
         "Balanced chain should compile: {:?}",
@@ -725,7 +726,10 @@ fn compiled_vs_interpreted_output_equivalence() {
     );
 
     // Now compile one segment
-    assert!(compiled.compile().is_ok(), "Should compile successfully");
+    assert!(
+        compiled.compile(&registry).is_ok(),
+        "Should compile successfully"
+    );
     assert!(compiled.is_compiled());
     assert!(!interpreted.is_compiled());
 
@@ -825,7 +829,7 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     }
 
     // Compile one
-    assert!(compiled.compile().is_ok());
+    assert!(compiled.compile(&registry).is_ok());
 
     // Run for more ticks
     let test_ticks = 100;

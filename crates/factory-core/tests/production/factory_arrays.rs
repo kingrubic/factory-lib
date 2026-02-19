@@ -3,14 +3,14 @@
 //! These tests verify factory behavior when interacting with input/output buffers,
 //! including cycle completion, I/O blocking, and batch operations.
 
-use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId};
+use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfig};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryBatchClassification, FactoryBufferInfo, FactoryConfig,
     Recipe,
 };
 use factory_core::utils::WakeableArrays;
-use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, Ticks};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, SlotLimitConfigId, Ticks};
 
 // =========================================================================
 // Test Fixtures and Helpers
@@ -56,11 +56,19 @@ fn sample_factory(
         network_id: None,
     };
 
-    let fid = fixture.arrays.add_from_config(config, ticks_per_cycle);
+    let fid = fixture
+        .arrays
+        .add_from_config(config, ticks_per_cycle, SlotLimitConfigId(0));
 
     // Allocate connection buffers
-    let input_buf = fixture.buffers.allocate_input_item(10, None);
-    let output_buf = fixture.buffers.allocate_output_item(10, Some(3), None);
+    let slot_config = SlotLimitConfig::new(10);
+    let input_buf = fixture
+        .buffers
+        .allocate_input_item(SlotLimitConfigId(0), &slot_config, None);
+    let output_buf =
+        fixture
+            .buffers
+            .allocate_output_item(SlotLimitConfigId(0), &slot_config, Some(3), None);
 
     // Set buffer IDs on factory
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
@@ -73,6 +81,7 @@ fn sample_factory(
 fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
     // Cumulative power at 100% = tick * POWER_SCALE
     let power_delivered = tick * POWER_SCALE;
+    let config = SlotLimitConfig::unlimited();
     fixture.arrays.run_lazy(
         id,
         tick,
@@ -80,6 +89,7 @@ fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
         power_delivered,
         &[], // networks - empty for tests without power generation
         &mut fixture.buffers,
+        &config,
     );
 }
 
@@ -232,8 +242,14 @@ fn has_output_space_with_fixture() {
     let mut fixture = TestFixture::new();
     let (fid, _, output_buf) = sample_factory(&mut fixture, 10);
 
+    let config = SlotLimitConfig::unlimited();
+
     // Output buffer starts empty → has space
-    assert!(fixture.arrays.has_output_space(fid, &fixture.buffers));
+    assert!(
+        fixture
+            .arrays
+            .has_output_space(fid, &fixture.buffers, &config)
+    );
 
     // Fill the output buffer → no space
     // OUTPUT_TYPE and capacity depend on the fixture setup
@@ -244,16 +260,25 @@ fn has_output_space_with_fixture() {
         .as_output_item_mut()
         .unwrap()
         .inc_item_count(OUTPUT_TYPE, 20); // Fill to capacity
-    assert!(!fixture.arrays.has_output_space(fid, &fixture.buffers));
+    assert!(
+        !fixture
+            .arrays
+            .has_output_space(fid, &fixture.buffers, &config)
+    );
 }
 
 #[test]
 fn has_inputs_available_with_fixture() {
     let mut fixture = TestFixture::new();
     let (fid, input_buf, _) = sample_factory(&mut fixture, 10);
+    let config = SlotLimitConfig::unlimited();
 
     // No inputs → false
-    assert!(!fixture.arrays.has_inputs_available(fid, &fixture.buffers));
+    assert!(
+        !fixture
+            .arrays
+            .has_inputs_available(fid, &fixture.buffers, &config)
+    );
 
     // Add inputs → true
     fixture
@@ -263,7 +288,11 @@ fn has_inputs_available_with_fixture() {
         .as_input_item_mut()
         .unwrap()
         .inc_item_count(INPUT_TYPE, 2);
-    assert!(fixture.arrays.has_inputs_available(fid, &fixture.buffers));
+    assert!(
+        fixture
+            .arrays
+            .has_inputs_available(fid, &fixture.buffers, &config)
+    );
 }
 
 // =========================================================================
@@ -278,7 +307,7 @@ fn factory_without_recipe_never_wakes() {
     let mut arrays = FactoryArrays::new();
 
     // Create factory without recipe
-    let fid = arrays.add_without_recipe(PowerRole::None, None);
+    let fid = arrays.add_without_recipe(PowerRole::None, None, SlotLimitConfigId(0));
 
     // Verify it has no recipe
     assert!(arrays.config(fid).unwrap().is_no_recipe());
@@ -292,7 +321,9 @@ fn factory_without_recipe_classifies_as_no_recipe() {
     let mut fixture = TestFixture::new();
 
     // Create factory without recipe
-    let fid = fixture.arrays.add_without_recipe(PowerRole::None, None);
+    let fid = fixture
+        .arrays
+        .add_without_recipe(PowerRole::None, None, SlotLimitConfigId(0));
 
     // Classify it
     let classification = fixture.arrays.classify_single(
@@ -309,15 +340,18 @@ fn set_recipe_activates_factory() {
     let mut fixture = TestFixture::new();
 
     // Create factory without recipe
-    let fid = fixture.arrays.add_without_recipe(PowerRole::None, None);
+    let fid = fixture
+        .arrays
+        .add_without_recipe(PowerRole::None, None, SlotLimitConfigId(0));
     assert!(fixture.arrays.config(fid).unwrap().is_no_recipe());
     assert_eq!(fixture.arrays.get_wake_at_tick(fid), TICK_NEVER);
 
     // Allocate buffers first (set_recipe requires pre-existing buffers)
+    let slot_config = SlotLimitConfig::unlimited();
     let buffer_params = BufferParams::default();
     fixture
         .arrays
-        .resize_buffers(fid, 1, 1, &mut fixture.buffers, buffer_params)
+        .resize_buffers(fid, 1, 1, &mut fixture.buffers, &slot_config, buffer_params)
         .unwrap();
 
     // Set a recipe
@@ -407,7 +441,9 @@ fn clear_recipe_on_factory_without_recipe_fails() {
     let mut fixture = TestFixture::new();
 
     // Create factory without recipe
-    let fid = fixture.arrays.add_without_recipe(PowerRole::None, None);
+    let fid = fixture
+        .arrays
+        .add_without_recipe(PowerRole::None, None, SlotLimitConfigId(0));
 
     // Try to clear recipe
     let result = fixture.arrays.clear_recipe(fid);
@@ -420,9 +456,11 @@ fn power_role_preserved_through_recipe_lifecycle() {
     let mut fixture = TestFixture::new();
 
     // Create factory without recipe but with power role
-    let fid = fixture
-        .arrays
-        .add_without_recipe(PowerRole::Consumer { watts: 100 }, None);
+    let fid = fixture.arrays.add_without_recipe(
+        PowerRole::Consumer { watts: 100 },
+        None,
+        SlotLimitConfigId(0),
+    );
 
     // Verify power role is set
     assert_eq!(
@@ -431,10 +469,11 @@ fn power_role_preserved_through_recipe_lifecycle() {
     );
 
     // Allocate buffers first
+    let slot_config = SlotLimitConfig::unlimited();
     let buffer_params = BufferParams::default();
     fixture
         .arrays
-        .resize_buffers(fid, 1, 1, &mut fixture.buffers, buffer_params)
+        .resize_buffers(fid, 1, 1, &mut fixture.buffers, &slot_config, buffer_params)
         .unwrap();
 
     // Set a recipe
@@ -505,15 +544,24 @@ fn buffer_info_returns_filter_and_contents() {
         network_id: None,
     };
 
-    let fid = fixture.arrays.add_from_config(config, 10);
+    let fid = fixture
+        .arrays
+        .add_from_config(config, 10, SlotLimitConfigId(0));
 
     // Allocate buffers WITH filters
-    let input_buf = fixture
-        .buffers
-        .allocate_input_item(20, Some(vec![INPUT_TYPE]));
-    let output_buf = fixture
-        .buffers
-        .allocate_output_item(30, Some(5), Some(vec![OUTPUT_TYPE]));
+    let input_slot_config = SlotLimitConfig::new(20);
+    let input_buf = fixture.buffers.allocate_input_item(
+        SlotLimitConfigId(0),
+        &input_slot_config,
+        Some(vec![INPUT_TYPE]),
+    );
+    let output_slot_config = SlotLimitConfig::new(30);
+    let output_buf = fixture.buffers.allocate_output_item(
+        SlotLimitConfigId(0),
+        &output_slot_config,
+        Some(5),
+        Some(vec![OUTPUT_TYPE]),
+    );
 
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
@@ -567,9 +615,17 @@ fn buffer_info_empty_after_resize_to_zero() {
     let (fid, _, _) = sample_factory(&mut fixture, 10);
 
     // Resize to zero buffers
+    let slot_config = SlotLimitConfig::unlimited();
     fixture
         .arrays
-        .resize_buffers(fid, 0, 0, &mut fixture.buffers, BufferParams::default())
+        .resize_buffers(
+            fid,
+            0,
+            0,
+            &mut fixture.buffers,
+            &slot_config,
+            BufferParams::default(),
+        )
         .unwrap();
 
     let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
@@ -596,13 +652,21 @@ fn buffer_info_reflects_recipe_filter_change() {
         network_id: None,
     };
 
-    let fid = fixture.arrays.add_from_config(config, 10);
-    let input_buf = fixture
-        .buffers
-        .allocate_input_item(10, Some(vec![INPUT_TYPE]));
-    let output_buf = fixture
-        .buffers
-        .allocate_output_item(10, Some(3), Some(vec![OUTPUT_TYPE]));
+    let fid = fixture
+        .arrays
+        .add_from_config(config, 10, SlotLimitConfigId(0));
+    let slot_config = SlotLimitConfig::new(10);
+    let input_buf = fixture.buffers.allocate_input_item(
+        SlotLimitConfigId(0),
+        &slot_config,
+        Some(vec![INPUT_TYPE]),
+    );
+    let output_buf = fixture.buffers.allocate_output_item(
+        SlotLimitConfigId(0),
+        &slot_config,
+        Some(3),
+        Some(vec![OUTPUT_TYPE]),
+    );
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
 

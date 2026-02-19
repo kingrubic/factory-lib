@@ -7,6 +7,7 @@
 //! - Compilation eligibility checks
 //! - Factory readiness validation
 
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::Segment;
 use factory_core::world::graph::GraphNode;
 use factory_core::world::validation::{
@@ -648,7 +649,8 @@ fn minimal_segment() -> Segment {
 #[test]
 fn test_validate_compilation_eligibility_empty_segment() {
     let segment = minimal_segment();
-    let result = validate_compilation_eligibility(&segment);
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+    let result = validate_compilation_eligibility(&segment, &registry);
 
     // Empty segment should be eligible
     assert!(result.is_eligible);

@@ -64,7 +64,7 @@ fn add_producer(
     let config = FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
         .to_config();
-    arrays.add_from_config(config, PRODUCER_CYCLE_TICKS)
+    arrays.add_from_config(config, PRODUCER_CYCLE_TICKS, SlotLimitConfigId(0))
 }
 
 /// Creates a processor factory with one input and one output (linear pipeline).
@@ -79,7 +79,7 @@ fn add_linear_processor(
         FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
             .with_power_consumer(power_node_id, ENERGY_PER_TICK)
             .to_config();
-    arrays.add_from_config(config, cycle_ticks)
+    arrays.add_from_config(config, cycle_ticks, SlotLimitConfigId(0))
 }
 
 /// Creates a multi-input processor factory.
@@ -101,7 +101,7 @@ fn add_multi_input_processor(
         FactoryBuilder::processor(inputs, vec![(output_type, output_quantity)], cycle_ticks)
             .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
             .to_config();
-    arrays.add_from_config(config, cycle_ticks)
+    arrays.add_from_config(config, cycle_ticks, SlotLimitConfigId(0))
 }
 
 /// Builds a segment with parallel linear pipelines (one per item type).
@@ -115,6 +115,7 @@ fn build_linear_pipeline_segment(
     power_node_id: PowerNodeId,
     slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
+    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -129,7 +130,8 @@ fn build_linear_pipeline_segment(
         // Layer 0: Producer (no input, one output)
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
         let _producer_id = add_producer(&mut factory_arrays, layer0_item, power_node_id);
-        let producer_output = pool.allocate_output_item(50, Some(1), None);
+        let producer_output =
+            pool.allocate_output_item(slot_limit_config, &unlimited, Some(1), None);
         factory_output_buffers.push(producer_output);
         factory_input_buffers.push(None); // Producers have no inputs
 
@@ -144,8 +146,9 @@ fn build_linear_pipeline_segment(
                 PROCESSOR_CYCLE_TICKS,
                 power_node_id,
             );
-            let processor_input = pool.allocate_input_item(50, None);
-            let processor_output = pool.allocate_output_item(50, Some(1), None);
+            let processor_input = pool.allocate_input_item(slot_limit_config, &unlimited, None);
+            let processor_output =
+                pool.allocate_output_item(slot_limit_config, &unlimited, Some(1), None);
             factory_input_buffers.push(Some(processor_input));
             factory_output_buffers.push(processor_output);
         }
@@ -257,6 +260,7 @@ fn build_merging_segment(
     power_node_id: PowerNodeId,
     slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
+    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -284,9 +288,9 @@ fn build_merging_segment(
             power_node_id,
         );
         // Allocate 2 input buffers (cross-segment inputs) and 1 output buffer
-        let input0 = pool.allocate_input_item(100, None);
-        let input1 = pool.allocate_input_item(100, None);
-        let output = pool.allocate_output_item(50, Some(1), None);
+        let input0 = pool.allocate_input_item(slot_limit_config, &unlimited, None);
+        let input1 = pool.allocate_input_item(slot_limit_config, &unlimited, None);
+        let output = pool.allocate_output_item(slot_limit_config, &unlimited, Some(1), None);
         factory_input_buffers.push(vec![input0, input1]);
         factory_output_buffers.push(output);
     }
@@ -309,9 +313,9 @@ fn build_merging_segment(
         );
         // Allocate 10 input buffers and 1 output buffer
         let input_bufs: Vec<_> = (0..10)
-            .map(|_| pool.allocate_input_item(100, None))
+            .map(|_| pool.allocate_input_item(slot_limit_config, &unlimited, None))
             .collect();
-        let output = pool.allocate_output_item(50, Some(1), None);
+        let output = pool.allocate_output_item(slot_limit_config, &unlimited, Some(1), None);
         factory_input_buffers.push(input_bufs);
         factory_output_buffers.push(output);
     }
@@ -332,9 +336,9 @@ fn build_merging_segment(
     );
     // Allocate 5 input buffers and 1 output buffer
     let final_input_bufs: Vec<_> = (0..5)
-        .map(|_| pool.allocate_input_item(100, None))
+        .map(|_| pool.allocate_input_item(slot_limit_config, &unlimited, None))
         .collect();
-    let final_output_buf = pool.allocate_output_item(50, Some(1), None);
+    let final_output_buf = pool.allocate_output_item(slot_limit_config, &unlimited, Some(1), None);
     factory_input_buffers.push(final_input_bufs);
     factory_output_buffers.push(final_output_buf);
 
@@ -707,8 +711,7 @@ fn stress_test_large_factory_count() {
         // Stage 0: Source (no input, produces item 0)
         builder = builder.factory(
             FactoryBuilder::source(base_item, 1, PRODUCER_CYCLE_TICKS)
-                .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-                .with_buffers(20, 20),
+                .with_power_consumer(power_node_id, ENERGY_PER_TICK),
         );
 
         // Stages 1-10: Processors (item N -> item N+1)
@@ -721,8 +724,7 @@ fn stress_test_large_factory_count() {
                     vec![(output_item, 1)],
                     PROCESSOR_CYCLE_TICKS,
                 )
-                .with_power_consumer(power_node_id, ENERGY_PER_TICK)
-                .with_buffers(20, 20),
+                .with_power_consumer(power_node_id, ENERGY_PER_TICK),
             );
         }
     }

@@ -3,7 +3,9 @@
 //! These tests verify that a belt with a dangling front end (no output)
 //! correctly fills up from its input source until completely full, then stalls.
 
-use super::super::common::{BeltOrderChecker, ITEM_A, run_checked, slot_cfg, with_segment};
+use super::super::common::{
+    BeltOrderChecker, ITEM_A, TEST_CFG, run_checked, slot_cfg, with_segment,
+};
 use factory_core::logistics::Stack;
 use factory_core::utils::WakeableArrays;
 use factory_core::world::World;
@@ -163,6 +165,7 @@ fn dangling_belt_fills_from_factory() {
                 cycle_ticks, // 1 item every 4 ticks — slower than belt speed
                 0,
                 1,
+                TEST_CFG,
             ));
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),

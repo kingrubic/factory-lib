@@ -203,11 +203,12 @@ impl World {
             // Allocate input buffers up to and including the required index
             if to_input_idx >= current_input_count {
                 let buffers_needed = to_input_idx - current_input_count + 1;
+                let config_id = segment.factory_arrays().slot_limit_config_id(fid);
+                let config = self.slot_limit_registry().get(config_id);
                 for _ in 0..buffers_needed {
-                    // Allocate input buffer with default capacity (100 items, no filter)
                     let buffer_id = segment
                         .connection_buffers_mut()
-                        .allocate_input_item(100, None);
+                        .allocate_input_item(config_id, config, None);
                     segment
                         .factory_arrays_mut()
                         .add_input_buffer_id(fid, buffer_id);
