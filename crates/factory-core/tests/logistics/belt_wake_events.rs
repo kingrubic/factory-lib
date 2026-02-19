@@ -409,11 +409,7 @@ fn filter_mutation_wakes_blocked_belt() {
     // Verify buffer is empty before filter change
     let buffer_count_before = segment
         .connection_buffers()
-        .get(input_buffer_id)
-        .unwrap()
-        .as_input_item()
-        .unwrap()
-        .buffered_item_count();
+        .buffered_item_count(input_buffer_id);
     assert_eq!(
         buffer_count_before, 0,
         "Sink input buffer should be empty before filter change"
@@ -435,11 +431,7 @@ fn filter_mutation_wakes_blocked_belt() {
     // The buffer should now have items (belt pushed them after filter opened)
     let buffer_count_after = segment
         .connection_buffers()
-        .get(input_buffer_id)
-        .unwrap()
-        .as_input_item()
-        .unwrap()
-        .buffered_item_count();
+        .buffered_item_count(input_buffer_id);
     assert!(
         buffer_count_after > 0,
         "Sink input buffer should have items after filter opened and belt woke. \

@@ -731,7 +731,8 @@ fn stalled_belt_interpolation_no_jitter() {
 /// 4. Stalled items maintain their positions (no piling at distance 0)
 #[test]
 fn belt_with_source_no_sink_fills_and_stalls() {
-    use factory_core::logistics::{Belt, BeltEndpoints, StackSizeConfig};
+    use factory_core::logistics::testing::BeltEndpoints;
+    use factory_core::logistics::{Belt, StackSizeConfig};
     use factory_types::ITEM_SIZE;
 
     let config = StackSizeConfig::default();

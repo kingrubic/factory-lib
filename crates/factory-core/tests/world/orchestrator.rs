@@ -51,13 +51,12 @@ fn world_runs_segment_without_power() {
     let segment = segment_lock.lock().unwrap();
     let fid = FactoryId::new(0, 0);
     let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-    let output_buffer = segment
-        .connection_buffers()
-        .get(output_buffer_id)
-        .unwrap()
-        .as_output_item()
-        .unwrap();
-    assert_eq!(output_buffer.buffered_item_count(), 2);
+    assert_eq!(
+        segment
+            .connection_buffers()
+            .buffered_item_count(output_buffer_id),
+        2
+    );
 }
 
 #[test]
@@ -90,13 +89,12 @@ fn world_runs_segment_with_power() {
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-        let output_buffer = segment
-            .connection_buffers()
-            .get(output_buffer_id)
-            .unwrap()
-            .as_output_item()
-            .unwrap();
-        assert_eq!(output_buffer.buffered_item_count(), 2);
+        assert_eq!(
+            segment
+                .connection_buffers()
+                .buffered_item_count(output_buffer_id),
+            2
+        );
     }
 
     // Verify network satisfaction is 100% (production >= consumption)
@@ -136,13 +134,12 @@ fn factory_stalls_without_power() {
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-        let output_buffer = segment
-            .connection_buffers()
-            .get(output_buffer_id)
-            .unwrap()
-            .as_output_item()
-            .unwrap();
-        assert_eq!(output_buffer.buffered_item_count(), 0);
+        assert_eq!(
+            segment
+                .connection_buffers()
+                .buffered_item_count(output_buffer_id),
+            0
+        );
     }
 }
 
@@ -204,12 +201,7 @@ fn factory_wakes_when_power_becomes_available() {
         let guard = seg.lock().unwrap();
         let buffer_ids = guard.factory_arrays().output_buffer_ids(fid);
         if let Some(&buf_id) = buffer_ids.first() {
-            guard
-                .connection_buffers()
-                .get(buf_id)
-                .and_then(|b| b.as_output_item())
-                .map(|o| o.buffered_item_count())
-                .unwrap_or(0)
+            guard.connection_buffers().buffered_item_count(buf_id)
         } else {
             0
         }
@@ -421,14 +413,10 @@ fn cross_segment_item_transfer() {
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-        let output_buffer = segment
-            .connection_buffers()
-            .get(output_buffer_id)
-            .unwrap()
-            .as_output_item()
-            .unwrap();
         assert_eq!(
-            output_buffer.buffered_item_count(),
+            segment
+                .connection_buffers()
+                .buffered_item_count(output_buffer_id),
             4,
             "Factory output should have 4 items (5 produced, 1 transferred)"
         );
@@ -685,13 +673,12 @@ fn remove_segment_unregisters_power_consumers() {
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-        let output_buffer = segment
-            .connection_buffers()
-            .get(output_buffer_id)
-            .unwrap()
-            .as_output_item()
-            .unwrap();
-        assert_eq!(output_buffer.buffered_item_count(), 2);
+        assert_eq!(
+            segment
+                .connection_buffers()
+                .buffered_item_count(output_buffer_id),
+            2
+        );
     }
 
     // Remove segment

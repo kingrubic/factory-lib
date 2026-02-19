@@ -107,23 +107,13 @@ fn stalls_without_inputs_or_outputs() {
         run_tick(&mut fixture, fid, tick);
     }
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
-    assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
+    assert!(fixture.buffers.is_empty_buffer(output_buf));
 
     // Add inputs but limit output capacity so we cannot start.
+    fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 2);
     fixture
         .buffers
-        .get_mut(input_buf)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(INPUT_TYPE, 2);
-    fixture
-        .buffers
-        .get_mut(output_buf)
-        .unwrap()
-        .as_output_item_mut()
-        .unwrap()
-        .set_item_filter(Some(vec![99])); // disallow output type
+        .set_buffer_filters(&[output_buf], &[Some(vec![99])]); // disallow output type
 
     // Wake factory to process
     fixture.arrays.wake(fid, 1);
@@ -132,17 +122,8 @@ fn stalls_without_inputs_or_outputs() {
         run_tick(&mut fixture, fid, tick);
     }
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
-    assert_eq!(
-        fixture
-            .buffers
-            .get(input_buf)
-            .unwrap()
-            .as_input_item()
-            .unwrap()
-            .buffered_item_count(),
-        2
-    );
-    assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
+    assert_eq!(fixture.buffers.buffered_item_count(input_buf), 2);
+    assert!(fixture.buffers.is_empty_buffer(output_buf));
 }
 
 #[test]
@@ -159,47 +140,23 @@ fn completes_cycle_and_emits_products() {
     //           emit outputs
     let mut fixture = TestFixture::new();
     let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 3);
-    fixture
-        .buffers
-        .get_mut(input_buf)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(INPUT_TYPE, 2);
+    fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 2);
 
     // Tick 0: Start cycle, consume inputs, remaining = ticks_per_cycle = 3
     run_tick(&mut fixture, fid, 0);
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 3);
-    assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
-    assert_eq!(
-        fixture
-            .buffers
-            .get(input_buf)
-            .unwrap()
-            .as_input_item()
-            .unwrap()
-            .buffered_item_count(),
-        0
-    );
+    assert!(fixture.buffers.is_empty_buffer(output_buf));
+    assert_eq!(fixture.buffers.buffered_item_count(input_buf), 0);
 
     // Tick 1: Fast-forward (1 tick) + tick progress (1), remaining = 3-1-1 = 1
     run_tick(&mut fixture, fid, 1);
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 1);
-    assert!(fixture.buffers.get(output_buf).unwrap().is_empty());
+    assert!(fixture.buffers.is_empty_buffer(output_buf));
 
     // Tick 2: Fast-forward completes cycle, emit outputs
     run_tick(&mut fixture, fid, 2);
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
-    assert_eq!(
-        fixture
-            .buffers
-            .get(output_buf)
-            .unwrap()
-            .as_output_item()
-            .unwrap()
-            .buffered_item_count(),
-        3
-    );
+    assert_eq!(fixture.buffers.buffered_item_count(output_buf), 3);
 }
 
 #[test]
@@ -207,30 +164,15 @@ fn runs_multiple_cycles_when_resources_allow() {
     let mut fixture = TestFixture::new();
     let (fid, input_buf, output_buf) = sample_factory(&mut fixture, 2);
     // Enough inputs for two cycles.
-    fixture
-        .buffers
-        .get_mut(input_buf)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(INPUT_TYPE, 4);
+    fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 4);
 
     for tick in 0..4 {
         run_tick(&mut fixture, fid, tick);
     }
 
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
-    assert_eq!(
-        fixture
-            .buffers
-            .get(output_buf)
-            .unwrap()
-            .as_output_item()
-            .unwrap()
-            .buffered_item_count(),
-        6
-    );
-    assert!(fixture.buffers.get(input_buf).unwrap().is_empty());
+    assert_eq!(fixture.buffers.buffered_item_count(output_buf), 6);
+    assert!(fixture.buffers.is_empty_buffer(input_buf));
 }
 
 // =========================================================================
@@ -253,13 +195,7 @@ fn has_output_space_with_fixture() {
 
     // Fill the output buffer → no space
     // OUTPUT_TYPE and capacity depend on the fixture setup
-    fixture
-        .buffers
-        .get_mut(output_buf)
-        .unwrap()
-        .as_output_item_mut()
-        .unwrap()
-        .inc_item_count(OUTPUT_TYPE, 20); // Fill to capacity
+    fixture.buffers.inc_item_count(output_buf, OUTPUT_TYPE, 20); // Fill to capacity
     assert!(
         !fixture
             .arrays
@@ -281,13 +217,7 @@ fn has_inputs_available_with_fixture() {
     );
 
     // Add inputs → true
-    fixture
-        .buffers
-        .get_mut(input_buf)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(INPUT_TYPE, 2);
+    fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 2);
     assert!(
         fixture
             .arrays
@@ -411,13 +341,7 @@ fn clear_recipe_stops_factory() {
     let (fid, input_buf, _output_buf) = sample_factory(&mut fixture, 10);
 
     // Add some items to input buffer
-    let input_buffer = fixture
-        .buffers
-        .get_mut(input_buf)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap();
-    input_buffer.inc_item_count(INPUT_TYPE, 5);
+    fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 5);
 
     // Clear the recipe (preserves buffers and items)
     let result = fixture.arrays.clear_recipe(fid);
@@ -432,8 +356,7 @@ fn clear_recipe_stops_factory() {
     // Buffers and items are preserved
     assert_eq!(fixture.arrays.input_buffer_ids(fid).len(), 1);
     assert_eq!(fixture.arrays.output_buffer_ids(fid).len(), 1);
-    let buf = fixture.buffers.get(input_buf).unwrap();
-    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
+    assert_eq!(fixture.buffers.buffered_item_count(input_buf), 5);
 }
 
 #[test]
@@ -567,13 +490,7 @@ fn buffer_info_returns_filter_and_contents() {
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
 
     // Add some items to the input buffer
-    fixture
-        .buffers
-        .get_mut(input_buf)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(INPUT_TYPE, 7);
+    fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 7);
 
     let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
 

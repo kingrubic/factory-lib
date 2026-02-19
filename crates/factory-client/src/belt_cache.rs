@@ -1135,7 +1135,7 @@ mod tests {
     fn sync_idempotent() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::BeltEndpoints;
+        use factory_core::logistics::testing::BeltEndpoints;
 
         let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
@@ -1163,7 +1163,7 @@ mod tests {
     fn sync_skips_on_advance_only() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::BeltEndpoints;
+        use factory_core::logistics::testing::BeltEndpoints;
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
@@ -1192,7 +1192,7 @@ mod tests {
     fn stalled_flag_updates_on_skip_path() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::BeltEndpoints;
+        use factory_core::logistics::testing::BeltEndpoints;
 
         // Belt with a single item NOT at front (not stalled)
         let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
@@ -1217,7 +1217,8 @@ mod tests {
     fn incremental_sync_removes_front() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack, SinkEndpoint};
+        use factory_core::logistics::MultiStack;
+        use factory_core::logistics::testing::{BeltEndpoints, InputItemBuffer, SinkEndpoint};
 
         // Belt with 3 items at front, connected to an output
         let mut belt = Belt::with_state(
@@ -1260,8 +1261,9 @@ mod tests {
     fn incremental_sync_adds_back() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
+        use factory_core::logistics::MultiStack;
         use factory_core::logistics::buffer::BeltSource;
-        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer, SinkEndpoint};
+        use factory_core::logistics::testing::{BeltEndpoints, OutputItemBuffer, SinkEndpoint};
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 
@@ -1301,8 +1303,9 @@ mod tests {
     fn incremental_sync_interpolation_correct() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
+        use factory_core::logistics::MultiStack;
         use factory_core::logistics::buffer::BeltSource;
-        use factory_core::logistics::{BeltEndpoints, MultiStack, OutputItemBuffer, SinkEndpoint};
+        use factory_core::logistics::testing::{BeltEndpoints, OutputItemBuffer, SinkEndpoint};
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
 
@@ -1352,7 +1355,7 @@ mod tests {
     fn full_sync_on_direct_access() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::BeltEndpoints;
+        use factory_core::logistics::testing::BeltEndpoints;
 
         let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
@@ -1408,7 +1411,8 @@ mod tests {
     fn compact_resets_start_idx() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack, SinkEndpoint};
+        use factory_core::logistics::MultiStack;
+        use factory_core::logistics::testing::{BeltEndpoints, InputItemBuffer, SinkEndpoint};
 
         // Belt with many items at front
         let mut belt = Belt::with_state(
@@ -1458,7 +1462,8 @@ mod tests {
     fn display_correct_with_start_idx() {
         let config = factory_core::logistics::StackSizeConfig::default();
 
-        use factory_core::logistics::{BeltEndpoints, InputItemBuffer, MultiStack, SinkEndpoint};
+        use factory_core::logistics::MultiStack;
+        use factory_core::logistics::testing::{BeltEndpoints, InputItemBuffer, SinkEndpoint};
 
         // Belt with items at front
         let mut belt = Belt::with_state(

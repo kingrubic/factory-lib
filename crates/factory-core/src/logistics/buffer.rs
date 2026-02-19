@@ -1102,7 +1102,7 @@ pub enum BufferRef {
 /// - `InputItem`: Batching input with item limit (BeltSink only)
 /// - `OutputItem`: Batching output with output stack size (BeltSource only)
 #[derive(Debug, Clone, PartialEq)]
-pub enum ConnectionBuffer {
+pub(crate) enum ConnectionBuffer {
     /// Router input buffer: single-stack passthrough, BeltSink only.
     InputStack(InputStackBuffer),
     /// Router output buffer: single-stack passthrough, BeltSource only.
@@ -1381,7 +1381,7 @@ impl ConnectionBufferArrays {
     }
 
     /// Allocates a new buffer and returns its ID.
-    pub fn allocate(&mut self, buffer: ConnectionBuffer) -> ConnectionBufferId {
+    pub(crate) fn allocate(&mut self, buffer: ConnectionBuffer) -> ConnectionBufferId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
             let generation = self.generations[idx].wrapping_add(1);
@@ -1470,7 +1470,7 @@ impl ConnectionBufferArrays {
     // Note: is_valid() is provided by TombstonedArrays trait
 
     /// Gets an immutable reference to a buffer by ID.
-    pub fn get(&self, id: ConnectionBufferId) -> Option<&ConnectionBuffer> {
+    pub(crate) fn get(&self, id: ConnectionBufferId) -> Option<&ConnectionBuffer> {
         if !self.is_valid(id) {
             return None;
         }
@@ -1478,7 +1478,7 @@ impl ConnectionBufferArrays {
     }
 
     /// Gets a mutable reference to a buffer by ID.
-    pub fn get_mut(&mut self, id: ConnectionBufferId) -> Option<&mut ConnectionBuffer> {
+    pub(crate) fn get_mut(&mut self, id: ConnectionBufferId) -> Option<&mut ConnectionBuffer> {
         if !self.is_valid(id) {
             return None;
         }
@@ -1494,7 +1494,7 @@ impl ConnectionBufferArrays {
     ///
     /// Returns (None, None) if the IDs are the same or either is invalid.
     /// This is safe because we verify the indices are distinct before borrowing.
-    pub fn get_pair_mut(
+    pub(crate) fn get_pair_mut(
         &mut self,
         id1: ConnectionBufferId,
         id2: ConnectionBufferId,
@@ -1528,6 +1528,135 @@ impl ConnectionBufferArrays {
             (Some(&mut right[0]), Some(&mut left[idx2]))
         }
     }
+
+    // =========================================================================
+    // Query methods (encapsulate ConnectionBuffer dispatch)
+    // =========================================================================
+
+    /// Returns the buffered item count for any buffer variant.
+    ///
+    /// - Item buffers: returns the accumulated item count
+    /// - Stack buffers: returns the stack's item count (0 if empty)
+    ///
+    /// Returns 0 if the ID is invalid.
+    pub fn buffered_item_count(&self, id: ConnectionBufferId) -> u16 {
+        let Some(buf) = self.get(id) else { return 0 };
+        match buf {
+            ConnectionBuffer::InputItem(b) => b.buffered_item_count(),
+            ConnectionBuffer::OutputItem(b) => b.buffered_item_count(),
+            ConnectionBuffer::InputStack(b) => b.item_count(),
+            ConnectionBuffer::OutputStack(b) => b.item_count(),
+        }
+    }
+
+    /// Returns the current item type stored in the buffer, if any.
+    ///
+    /// Returns `None` if the buffer is empty or the ID is invalid.
+    pub fn current_item_type(&self, id: ConnectionBufferId) -> Option<ItemType> {
+        let buf = self.get(id)?;
+        match buf {
+            ConnectionBuffer::InputItem(b) => b.current_item_type(),
+            ConnectionBuffer::OutputItem(b) => b.current_item_type(),
+            ConnectionBuffer::InputStack(b) => b.item_type(),
+            ConnectionBuffer::OutputStack(b) => b.item_type(),
+        }
+    }
+
+    /// Returns the item filter for item buffers.
+    ///
+    /// Returns `None` in three cases: invalid ID, stack buffer (no filter concept),
+    /// or unfiltered item buffer (`None` = accepts any type). Use [`is_input_item`] /
+    /// [`is_output_item`] to distinguish buffer variants when the distinction matters.
+    pub fn item_filter(&self, id: ConnectionBufferId) -> Option<&[ItemType]> {
+        let buf = self.get(id)?;
+        match buf {
+            ConnectionBuffer::InputItem(b) => b.item_filter(),
+            ConnectionBuffer::OutputItem(b) => b.item_filter(),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => None,
+        }
+    }
+
+    /// Returns true if the buffer is empty.
+    ///
+    /// Returns true if the ID is invalid.
+    pub fn is_empty_buffer(&self, id: ConnectionBufferId) -> bool {
+        let Some(buf) = self.get(id) else { return true };
+        buf.is_empty()
+    }
+
+    /// Returns the buffered stack for stack buffers, or the equivalent for item buffers.
+    ///
+    /// - Stack buffers: returns the inner `Option<&Stack>`
+    /// - Item buffers: returns the inner buffer stack
+    ///
+    /// Returns `None` if the buffer is empty or the ID is invalid.
+    pub fn buffer_stack(&self, id: ConnectionBufferId) -> Option<&Stack> {
+        let buf = self.get(id)?;
+        match buf {
+            ConnectionBuffer::InputItem(b) => b.buffer(),
+            ConnectionBuffer::OutputItem(b) => b.buffer(),
+            ConnectionBuffer::InputStack(b) => b.peek(),
+            ConnectionBuffer::OutputStack(b) => b.peek(),
+        }
+    }
+
+    /// Returns true if this buffer is an `InputItem` variant.
+    pub fn is_input_item(&self, id: ConnectionBufferId) -> bool {
+        matches!(self.get(id), Some(ConnectionBuffer::InputItem(_)))
+    }
+
+    /// Returns true if this buffer is an `OutputItem` variant.
+    pub fn is_output_item(&self, id: ConnectionBufferId) -> bool {
+        matches!(self.get(id), Some(ConnectionBuffer::OutputItem(_)))
+    }
+
+    /// Returns true if this buffer is an `InputStack` variant.
+    pub fn is_input_stack(&self, id: ConnectionBufferId) -> bool {
+        matches!(self.get(id), Some(ConnectionBuffer::InputStack(_)))
+    }
+
+    /// Returns true if this buffer is an `OutputStack` variant.
+    pub fn is_output_stack(&self, id: ConnectionBufferId) -> bool {
+        matches!(self.get(id), Some(ConnectionBuffer::OutputStack(_)))
+    }
+
+    /// Increments the item count in an item buffer (InputItem or OutputItem).
+    ///
+    /// Returns the number of items that could not be accepted (leftover).
+    /// Returns `item_count` unchanged if the ID is invalid or points to a stack buffer.
+    pub fn inc_item_count(
+        &mut self,
+        id: ConnectionBufferId,
+        item_type: ItemType,
+        item_count: u16,
+    ) -> u16 {
+        let Some(buf) = self.get_mut(id) else {
+            return item_count;
+        };
+        match buf {
+            ConnectionBuffer::InputItem(b) => b.inc_item_count(item_type, item_count),
+            ConnectionBuffer::OutputItem(b) => b.inc_item_count(item_type, item_count),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => item_count,
+        }
+    }
+
+    /// Puts a stack into a stack buffer (InputStack or OutputStack).
+    ///
+    /// Returns true if accepted, false if the buffer is full, wrong variant, or invalid ID.
+    pub fn stack_buffer_put(&mut self, id: ConnectionBufferId, stack: Stack) -> bool {
+        let Some(buf) = self.get_mut(id) else {
+            return false;
+        };
+        match buf {
+            ConnectionBuffer::InputStack(b) => b.put(stack),
+            ConnectionBuffer::OutputStack(b) => b.put(stack),
+            ConnectionBuffer::InputItem(_) | ConnectionBuffer::OutputItem(_) => false,
+        }
+    }
+
+    // =========================================================================
+    // Iteration and bulk operations
+    // =========================================================================
 
     /// Iterates over all live buffer IDs.
     pub fn iter_ids(&self) -> impl Iterator<Item = ConnectionBufferId> + '_ {

@@ -4,7 +4,7 @@
 //! Each station has multiple storage slots, each locked to a specific item type.
 
 use crate::drone::transport::TransportDistance;
-use crate::logistics::{InputItemBuffer, OutputItemBuffer};
+use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, PowerConsumerId, PowerNetworkId, SegmentId,
     SegmentLocalStationId, SlotLimitConfigId, StationId, StationRef, StationSlotId, TICK_NEVER,
@@ -91,9 +91,9 @@ pub struct StationSlotConfig {
     /// Minimum batch size before shipping (wait until this many items available).
     pub min_batch_size: u32,
     /// Belt input connection (items entering slot from belt).
-    pub input_connection: Option<InputItemBuffer>,
+    pub(crate) input_connection: Option<InputItemBuffer>,
     /// Belt output connection (items leaving slot to belt).
-    pub output_connection: Option<OutputItemBuffer>,
+    pub(crate) output_connection: Option<OutputItemBuffer>,
 }
 
 impl StationSlotConfig {
@@ -164,18 +164,6 @@ impl StationSlotConfig {
     /// Returns true if push is enabled (only meaningful for supply slots).
     pub fn is_push_enabled(&self) -> bool {
         matches!(self.mode, SlotMode::Supply { push_enabled: true })
-    }
-
-    /// Sets the belt input connection for this slot.
-    pub fn with_input_connection(mut self, connection: InputItemBuffer) -> Self {
-        self.input_connection = Some(connection);
-        self
-    }
-
-    /// Sets the belt output connection for this slot.
-    pub fn with_output_connection(mut self, connection: OutputItemBuffer) -> Self {
-        self.output_connection = Some(connection);
-        self
     }
 }
 

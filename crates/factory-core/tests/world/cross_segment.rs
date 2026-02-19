@@ -134,16 +134,12 @@ fn cross_segment_factory_to_factory() {
     let segment = segment_lock.lock().unwrap();
     let fid = FactoryId::new(0, 0);
     let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-    let output_buffer = segment
-        .connection_buffers()
-        .get(output_buffer_id)
-        .unwrap()
-        .as_output_item()
-        .unwrap();
-
     // Processor should have produced at least some type 2 items
     assert!(
-        output_buffer.buffered_item_count() > 0,
+        segment
+            .connection_buffers()
+            .buffered_item_count(output_buffer_id)
+            > 0,
         "Processor should have produced output"
     );
 }
@@ -478,16 +474,12 @@ fn cross_segment_multi_input_factory() {
     let segment = segment_lock.lock().unwrap();
     let processor_fid = FactoryId::new(1, 0);
     let input_buffer_id = segment.factory_arrays().input_buffer_ids(processor_fid)[0];
-    let input_buffer = segment
-        .connection_buffers()
-        .get(input_buffer_id)
-        .unwrap()
-        .as_input_item()
-        .unwrap();
-
     // Processor should have received type 1 items from cross-segment
     assert!(
-        input_buffer.buffered_item_count() > 0,
+        segment
+            .connection_buffers()
+            .buffered_item_count(input_buffer_id)
+            > 0,
         "Processor should have received cross-segment input"
     );
 }
@@ -1124,13 +1116,12 @@ fn cross_segment_wake_propagation() {
         let segment = segment_lock.lock().unwrap();
         let fid = FactoryId::new(0, 0);
         let input_buffer_id = segment.factory_arrays().input_buffer_ids(fid)[0];
-        let input_buffer = segment
-            .connection_buffers()
-            .get(input_buffer_id)
-            .unwrap()
-            .as_input_item()
-            .unwrap();
-        assert_eq!(input_buffer.buffered_item_count(), 0);
+        assert_eq!(
+            segment
+                .connection_buffers()
+                .buffered_item_count(input_buffer_id),
+            0
+        );
     }
 
     // Run enough ticks for source to complete cycle and transfer
@@ -1144,23 +1135,16 @@ fn cross_segment_wake_propagation() {
 
     // Check either input has items OR output has items (meaning processor consumed + produced)
     let input_buffer_id = segment.factory_arrays().input_buffer_ids(fid)[0];
-    let input_buffer = segment
-        .connection_buffers()
-        .get(input_buffer_id)
-        .unwrap()
-        .as_input_item()
-        .unwrap();
-
     let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-    let output_buffer = segment
-        .connection_buffers()
-        .get(output_buffer_id)
-        .unwrap()
-        .as_output_item()
-        .unwrap();
 
-    let has_activity =
-        input_buffer.buffered_item_count() > 0 || output_buffer.buffered_item_count() > 0;
+    let has_activity = segment
+        .connection_buffers()
+        .buffered_item_count(input_buffer_id)
+        > 0
+        || segment
+            .connection_buffers()
+            .buffered_item_count(output_buffer_id)
+            > 0;
     assert!(
         has_activity,
         "Processor should have woken and processed cross-segment input"

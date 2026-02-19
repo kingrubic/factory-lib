@@ -3,9 +3,11 @@
 //! These tests verify that shrinking a belt and then appending via a connection
 //! endpoint doesn't corrupt group_size metadata (which would cause underflows).
 
+use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::BeltSource;
+use crate::logistics::buffer::OutputItemBuffer;
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
-use crate::logistics::{Belt, BeltEndpoints, MultiStack, OutputItemBuffer, SinkEndpoint};
+use crate::logistics::{Belt, MultiStack};
 use factory_types::{ITEM_SIZE, SlotLimitConfigId};
 
 const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);

@@ -2154,8 +2154,8 @@ mod tests {
     use super::*;
     use crate::logistics::belt_endpoints::SinkEndpoint;
 
+    use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
     use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
-    use crate::logistics::{InputItemBuffer, OutputItemBuffer};
     use factory_types::SlotLimitConfigId;
 
     fn sample_stack(id: u16) -> Stack {
@@ -4545,8 +4545,8 @@ mod delta_tracking_tests {
     use super::*;
     use crate::logistics::belt_endpoints::SinkEndpoint;
 
+    use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
     use crate::logistics::config::SlotLimitConfig;
-    use crate::logistics::{InputItemBuffer, OutputItemBuffer};
     use factory_types::SlotLimitConfigId;
 
     fn belt_with_slots(slots: u32, speed: u32) -> Belt {

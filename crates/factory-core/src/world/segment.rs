@@ -4,13 +4,13 @@ use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
     BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
-use crate::logistics::belt_endpoints::SinkEndpoint;
+use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{
     BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
 };
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{
-    Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
+    Belt, BeltClassificationResult, BeltRunResult, BeltSleepArrays, MultiStack,
     ObservedStorageState, RouterArrays, RouterInfo, SlotLimitConfigRegistry, Stack,
     StackSizeConfig, Storage, StorageMode,
 };

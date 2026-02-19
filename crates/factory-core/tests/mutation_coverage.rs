@@ -2043,17 +2043,14 @@ fn test_remove_factory_reports_buffer_item_loss() {
             .input_buffer_ids(factory_id)
             .to_vec();
         assert!(!input_ids.is_empty(), "factory should have input buffers");
-        let buf = segment
+        assert!(
+            segment.connection_buffers().is_input_item(input_ids[0]),
+            "expected InputItem buffer for factory input"
+        );
+        let leftover = segment
             .connection_buffers_mut()
-            .get_mut(input_ids[0])
-            .unwrap();
-        match buf {
-            factory_core::logistics::ConnectionBuffer::InputItem(b) => {
-                let leftover = b.inc_item_count(1, 5);
-                assert_eq!(leftover, 0, "should accept all items");
-            }
-            _ => panic!("expected InputItem buffer for factory input"),
-        }
+            .inc_item_count(input_ids[0], 1, 5);
+        assert_eq!(leftover, 0, "should accept all items");
     }
 
     // Push items into the output buffer
@@ -2063,17 +2060,14 @@ fn test_remove_factory_reports_buffer_item_loss() {
             .output_buffer_ids(factory_id)
             .to_vec();
         assert!(!output_ids.is_empty(), "factory should have output buffers");
-        let buf = segment
+        assert!(
+            segment.connection_buffers().is_output_item(output_ids[0]),
+            "expected OutputItem buffer for factory output"
+        );
+        let leftover = segment
             .connection_buffers_mut()
-            .get_mut(output_ids[0])
-            .unwrap();
-        match buf {
-            factory_core::logistics::ConnectionBuffer::OutputItem(b) => {
-                let leftover = b.inc_item_count(2, 3);
-                assert_eq!(leftover, 0, "should accept all items");
-            }
-            _ => panic!("expected OutputItem buffer for factory output"),
-        }
+            .inc_item_count(output_ids[0], 2, 3);
+        assert_eq!(leftover, 0, "should accept all items");
     }
 
     // Remove the factory (cascade)
@@ -2144,16 +2138,18 @@ fn test_remove_router_reports_buffer_item_loss() {
             !input_buffers.is_empty(),
             "router should have input connections"
         );
-        let buf = segment
-            .connection_buffers_mut()
-            .get_mut(input_buffers[0])
-            .unwrap();
-        match buf {
-            factory_core::logistics::ConnectionBuffer::InputStack(b) => {
-                assert!(b.put(Stack::new(1, 7)), "should accept stack");
-            }
-            _ => panic!("expected InputStack buffer for router input"),
-        }
+        assert!(
+            segment
+                .connection_buffers()
+                .is_input_stack(input_buffers[0]),
+            "expected InputStack buffer for router input"
+        );
+        assert!(
+            segment
+                .connection_buffers_mut()
+                .stack_buffer_put(input_buffers[0], Stack::new(1, 7)),
+            "should accept stack"
+        );
     }
 
     // Remove the router (cascade)
@@ -2238,7 +2234,7 @@ fn test_remove_factory_deallocates_connection_buffers() {
     // Old buffer IDs should no longer be valid
     for buf_id in input_ids.iter().chain(output_ids.iter()) {
         assert!(
-            segment.connection_buffers().get(*buf_id).is_none(),
+            !segment.connection_buffers().is_valid(*buf_id),
             "old buffer ID should be invalid after removal"
         );
     }

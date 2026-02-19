@@ -1,7 +1,7 @@
 //! Core logistics primitives and data structures for moving item stacks.
 
 pub mod belt;
-pub mod belt_endpoints;
+pub(crate) mod belt_endpoints;
 pub mod belt_sleep;
 pub mod buffer;
 pub mod config;
@@ -13,13 +13,12 @@ pub mod storage;
 pub use belt::{Belt, BeltItemPosition};
 pub use belt_endpoints::{
     BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltClassificationResult,
-    BeltEndpoints, BeltRunResult, SinkEndpoint,
+    BeltRunResult,
 };
 pub use belt_sleep::BeltSleepArrays;
 pub use buffer::{
-    BeltSink, BeltSource, Buffer, BufferRef, ConnectionBuffer, ConnectionBufferArrays,
-    ConnectionBufferId, InputItemBuffer, InputStackBuffer, OutputBatch, OutputItemBuffer,
-    OutputStackBuffer,
+    BeltSink, BeltSource, Buffer, BufferRef, ConnectionBufferArrays, ConnectionBufferId,
+    InputStackBuffer, OutputBatch, OutputStackBuffer,
 };
 pub use config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 pub(crate) use router::RouterPort;
@@ -29,3 +28,13 @@ pub use router::{
 };
 pub use stack::{MultiStack, Stack};
 pub use storage::{ObservedStorageState, Storage, StorageMode};
+
+/// Re-exports of internal types for cross-crate testing.
+///
+/// These types are implementation details and not part of the stable public API.
+/// Enabled via the `testing` feature or in `#[cfg(test)]` builds.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    pub use super::belt_endpoints::{BeltEndpoints, SinkEndpoint};
+    pub use super::buffer::{InputItemBuffer, OutputItemBuffer};
+}

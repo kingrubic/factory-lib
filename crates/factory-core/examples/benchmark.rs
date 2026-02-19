@@ -322,9 +322,7 @@ fn collect_stats(
                 .factory_arrays()
                 .output_buffer_ids(fid)
                 .iter()
-                .filter_map(|&buf_id| seg1_guard.connection_buffers().get(buf_id))
-                .filter_map(|buf| buf.as_output_item())
-                .map(|c| c.buffered_item_count() as u32)
+                .map(|&buf_id| seg1_guard.connection_buffers().buffered_item_count(buf_id) as u32)
                 .sum::<u32>()
         })
         .sum();
@@ -349,9 +347,7 @@ fn collect_stats(
                 .factory_arrays()
                 .output_buffer_ids(fid)
                 .iter()
-                .filter_map(|&buf_id| seg2_guard.connection_buffers().get(buf_id))
-                .filter_map(|buf| buf.as_output_item())
-                .map(|c| c.buffered_item_count() as u32)
+                .map(|&buf_id| seg2_guard.connection_buffers().buffered_item_count(buf_id) as u32)
                 .sum::<u32>()
         })
         .sum();
@@ -378,9 +374,7 @@ fn collect_stats(
                 .factory_arrays()
                 .input_buffer_ids(fid)
                 .iter()
-                .filter_map(|&buf_id| seg3_guard.connection_buffers().get(buf_id))
-                .filter_map(|buf| buf.as_input_item())
-                .map(|c| c.buffered_item_count() as u32)
+                .map(|&buf_id| seg3_guard.connection_buffers().buffered_item_count(buf_id) as u32)
                 .sum::<u32>()
         })
         .sum();
@@ -391,9 +385,7 @@ fn collect_stats(
                 .factory_arrays()
                 .output_buffer_ids(fid)
                 .iter()
-                .filter_map(|&buf_id| seg3_guard.connection_buffers().get(buf_id))
-                .filter_map(|buf| buf.as_output_item())
-                .map(|c| c.buffered_item_count() as u32)
+                .map(|&buf_id| seg3_guard.connection_buffers().buffered_item_count(buf_id) as u32)
                 .sum::<u32>()
         })
         .sum();

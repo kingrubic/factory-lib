@@ -105,10 +105,7 @@ fn same_types_preserves_items() {
 
     // Add some items to the input buffer
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    {
-        let buf = buffers.get_mut(input_buffer_id).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
-    }
+    buffers.inc_item_count(input_buffer_id, IRON, 5);
 
     // Set same recipe (same buffer count, no resize needed)
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -121,8 +118,7 @@ fn same_types_preserves_items() {
     assert!(result.displaced_outputs.is_empty());
 
     // Items still in buffer
-    let buf = buffers.get(input_buffer_id).unwrap();
-    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
+    assert_eq!(buffers.buffered_item_count(input_buffer_id), 5);
 }
 
 #[test]
@@ -138,17 +134,11 @@ fn type_change_displaces_items() {
 
     // Add items to input buffer
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    {
-        let buf = buffers.get_mut(input_buffer_id).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
-    }
+    buffers.inc_item_count(input_buffer_id, IRON, 5);
 
     // Add items to output buffer
     let output_buffer_id = factory_arrays.output_buffer_ids(factory_id)[0];
-    {
-        let buf = buffers.get_mut(output_buffer_id).unwrap();
-        buf.as_output_item_mut().unwrap().inc_item_count(PLATE, 3);
-    }
+    buffers.inc_item_count(output_buffer_id, PLATE, 3);
 
     // Change to different recipe (same buffer count, no resize needed)
     let new_recipe = make_recipe(&[(COPPER, 1)], &[(WIRE, 1)]);
@@ -168,8 +158,7 @@ fn type_change_displaces_items() {
     assert_eq!(result.displaced_outputs[0].buffer_id, output_buffer_id);
 
     // Buffers now empty with new filter
-    let buf = buffers.get(input_buffer_id).unwrap();
-    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 0);
+    assert_eq!(buffers.buffered_item_count(input_buffer_id), 0);
 }
 
 #[test]
@@ -185,14 +174,8 @@ fn shrinking_removes_buffers() {
 
     // Add items to both input buffers
     let input_ids: Vec<_> = factory_arrays.input_buffer_ids(factory_id).to_vec();
-    {
-        let buf = buffers.get_mut(input_ids[0]).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
-    }
-    {
-        let buf = buffers.get_mut(input_ids[1]).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(COAL, 3);
-    }
+    buffers.inc_item_count(input_ids[0], IRON, 5);
+    buffers.inc_item_count(input_ids[1], COAL, 3);
 
     // Resize: shrink from 2 inputs to 1
     let resize_result = factory_arrays
@@ -240,10 +223,7 @@ fn expanding_recipe_adds_buffers() {
 
     // Add items to input buffer
     let original_input_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    {
-        let buf = buffers.get_mut(original_input_id).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(COPPER, 5);
-    }
+    buffers.inc_item_count(original_input_id, COPPER, 5);
 
     // Resize: grow from 1 input to 2
     let resize_result = factory_arrays
@@ -341,14 +321,8 @@ fn position_stable_partial_match() {
 
     // Add items to both input buffers
     let input_ids: Vec<_> = factory_arrays.input_buffer_ids(factory_id).to_vec();
-    {
-        let buf = buffers.get_mut(input_ids[0]).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
-    }
-    {
-        let buf = buffers.get_mut(input_ids[1]).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(COAL, 3);
-    }
+    buffers.inc_item_count(input_ids[0], IRON, 5);
+    buffers.inc_item_count(input_ids[1], COAL, 3);
 
     // Change to recipe where slot 0 stays iron, slot 1 changes to copper (same buffer count)
     let new_recipe = make_recipe(&[(IRON, 1), (COPPER, 1)], &[(PLATE, 1)]);
@@ -363,8 +337,7 @@ fn position_stable_partial_match() {
     assert_eq!(result.displaced_inputs[0].buffer_id, input_ids[1]);
 
     // Iron still in slot 0
-    let buf = buffers.get(input_ids[0]).unwrap();
-    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
+    assert_eq!(buffers.buffered_item_count(input_ids[0]), 5);
 }
 
 // =========================================================================
@@ -445,10 +418,7 @@ fn clear_recipe_preserves_buffers() {
 
     // Add items
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    {
-        let buf = buffers.get_mut(input_buffer_id).unwrap();
-        buf.as_input_item_mut().unwrap().inc_item_count(IRON, 5);
-    }
+    buffers.inc_item_count(input_buffer_id, IRON, 5);
 
     // Clear recipe
     factory_arrays.clear_recipe(factory_id).unwrap();
@@ -459,8 +429,7 @@ fn clear_recipe_preserves_buffers() {
     // But buffers and items are preserved
     assert_eq!(factory_arrays.input_buffer_ids(factory_id).len(), 1);
     assert_eq!(factory_arrays.output_buffer_ids(factory_id).len(), 1);
-    let buf = buffers.get(input_buffer_id).unwrap();
-    assert_eq!(buf.as_input_item().unwrap().buffered_item_count(), 5);
+    assert_eq!(buffers.buffered_item_count(input_buffer_id), 5);
 }
 
 #[test]
@@ -572,14 +541,12 @@ fn set_recipe_locks_unused_buffers() {
 
     // Verify: used input buffer has correct filter
     let input_ids = factory_arrays.input_buffer_ids(factory_id);
-    let used_input = buffers.get(input_ids[0]).unwrap().as_input_item().unwrap();
-    assert_eq!(used_input.item_filter(), Some(&vec![IRON][..]));
+    assert_eq!(buffers.item_filter(input_ids[0]), Some(&vec![IRON][..]));
 
     // Verify: unused input buffers have empty filter (reject all)
     for &buf_id in &input_ids[1..] {
-        let buf = buffers.get(buf_id).unwrap().as_input_item().unwrap();
         assert_eq!(
-            buf.item_filter(),
+            buffers.item_filter(buf_id),
             Some(&vec![][..]),
             "unused input buffer should have empty filter"
         );
@@ -587,18 +554,12 @@ fn set_recipe_locks_unused_buffers() {
 
     // Verify: used output buffer has correct filter
     let output_ids = factory_arrays.output_buffer_ids(factory_id);
-    let used_output = buffers
-        .get(output_ids[0])
-        .unwrap()
-        .as_output_item()
-        .unwrap();
-    assert_eq!(used_output.item_filter(), Some(&vec![PLATE][..]));
+    assert_eq!(buffers.item_filter(output_ids[0]), Some(&vec![PLATE][..]));
 
     // Verify: unused output buffers have empty filter (reject all)
     for &buf_id in &output_ids[1..] {
-        let buf = buffers.get(buf_id).unwrap().as_output_item().unwrap();
         assert_eq!(
-            buf.item_filter(),
+            buffers.item_filter(buf_id),
             Some(&vec![][..]),
             "unused output buffer should have empty filter"
         );
@@ -626,12 +587,7 @@ fn set_recipe_displaces_items_from_unused_buffers() {
 
     // Put items in the unused input buffer (index 1)
     let unused_input_id = factory_arrays.input_buffer_ids(factory_id)[1];
-    buffers
-        .get_mut(unused_input_id)
-        .unwrap()
-        .as_input_item_mut()
-        .unwrap()
-        .inc_item_count(COPPER, 3);
+    buffers.inc_item_count(unused_input_id, COPPER, 3);
 
     // Set recipe (uses only 1 input)
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -646,13 +602,8 @@ fn set_recipe_displaces_items_from_unused_buffers() {
     assert_eq!(result.displaced_inputs[0].buffer_id, unused_input_id);
 
     // Unused buffer should now be empty with reject-all filter
-    let buf = buffers
-        .get(unused_input_id)
-        .unwrap()
-        .as_input_item()
-        .unwrap();
-    assert_eq!(buf.buffered_item_count(), 0);
-    assert_eq!(buf.item_filter(), Some(&vec![][..]));
+    assert_eq!(buffers.buffered_item_count(unused_input_id), 0);
+    assert_eq!(buffers.item_filter(unused_input_id), Some(&vec![][..]));
 }
 
 // =========================================================================
@@ -674,11 +625,8 @@ fn set_buffer_filters_updates_filters() {
     assert_eq!(updated, 2);
 
     // Verify filters were set
-    let buf1 = buffers.get(id1).unwrap().as_input_item().unwrap();
-    assert_eq!(buf1.item_filter(), Some(&vec![IRON, COPPER][..]));
-
-    let buf2 = buffers.get(id2).unwrap().as_output_item().unwrap();
-    assert_eq!(buf2.item_filter(), Some(&vec![PLATE][..]));
+    assert_eq!(buffers.item_filter(id1), Some(&vec![IRON, COPPER][..]));
+    assert_eq!(buffers.item_filter(id2), Some(&vec![PLATE][..]));
 }
 
 #[test]
@@ -693,8 +641,7 @@ fn set_buffer_filters_can_clear_to_unfiltered() {
     let updated = buffers.set_buffer_filters(&[id], &[None]);
     assert_eq!(updated, 1);
 
-    let buf = buffers.get(id).unwrap().as_input_item().unwrap();
-    assert_eq!(buf.item_filter(), None);
+    assert_eq!(buffers.item_filter(id), None);
 }
 
 #[test]
@@ -712,8 +659,7 @@ fn set_buffer_filters_skips_invalid_ids() {
     );
     assert_eq!(updated, 1, "only valid buffer should be updated");
 
-    let buf = buffers.get(valid_id).unwrap().as_input_item().unwrap();
-    assert_eq!(buf.item_filter(), Some(&vec![IRON][..]));
+    assert_eq!(buffers.item_filter(valid_id), Some(&vec![IRON][..]));
 }
 
 #[test]

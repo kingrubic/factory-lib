@@ -574,20 +574,12 @@ fn stress_test_dense_world() {
 
             // Count output buffer items
             for &buf_id in segment.factory_arrays().output_buffer_ids(fid) {
-                if let Some(buffer) = segment.connection_buffers().get(buf_id)
-                    && let Some(output_buf) = buffer.as_output_item()
-                {
-                    output_items += output_buf.buffered_item_count() as u32;
-                }
+                output_items += segment.connection_buffers().buffered_item_count(buf_id) as u32;
             }
 
             // Count input buffer items
             for &buf_id in segment.factory_arrays().input_buffer_ids(fid) {
-                if let Some(buffer) = segment.connection_buffers().get(buf_id)
-                    && let Some(input_buf) = buffer.as_input_item()
-                {
-                    input_items += input_buf.buffered_item_count() as u32;
-                }
+                input_items += segment.connection_buffers().buffered_item_count(buf_id) as u32;
             }
         }
 

@@ -265,11 +265,13 @@ fn disconnect_belt_from_router_reports_buffered_item() {
             Some(BufferRef::Buffer(id)) => id,
             _ => panic!("expected a connection buffer on the belt's sink"),
         };
-        let buf = segment.connection_buffers_mut().get_mut(buffer_id).unwrap();
-        assert!(buf.as_input_stack_mut().unwrap().put(Stack {
-            item_type: ITEM_A,
-            item_count: 5,
-        }));
+        assert!(segment.connection_buffers_mut().stack_buffer_put(
+            buffer_id,
+            Stack {
+                item_type: ITEM_A,
+                item_count: 5,
+            },
+        ));
     }
 
     // Disconnect the belt from the router

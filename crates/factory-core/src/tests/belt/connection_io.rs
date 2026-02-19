@@ -3,11 +3,11 @@
 //! Tests belt behavior when connected to InputItemBuffer/OutputItemBuffer
 //! endpoints: item placement, draining, stalling, and backup.
 
+use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::BeltSource;
+use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
-use crate::logistics::{
-    Belt, BeltEndpoints, InputItemBuffer, MultiStack, OutputItemBuffer, SinkEndpoint, Stack,
-};
+use crate::logistics::{Belt, MultiStack, Stack};
 use factory_types::{ITEM_SIZE, SlotLimitConfigId};
 
 const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);

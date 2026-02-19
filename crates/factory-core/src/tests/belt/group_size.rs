@@ -6,8 +6,10 @@
 //! uninitialized memory is meaningless). These tests verify that HEAD and TAIL
 //! always reflect the true group size as items are added.
 
-use factory_core::logistics::StackSizeConfig;
-use factory_core::logistics::{Belt, OutputItemBuffer, SinkEndpoint, SlotLimitConfig, Stack};
+use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
+use crate::logistics::buffer::OutputItemBuffer;
+use crate::logistics::config::StackSizeConfig;
+use crate::logistics::{Belt, SlotLimitConfig, Stack};
 use factory_types::ITEM_SIZE;
 use factory_types::SlotLimitConfigId;
 
@@ -22,20 +24,14 @@ fn test_group_size_intermediate_items() {
     assert!(belt.add_item(stack1));
 
     // Move belt one slot - now empty_space_back = ITEM_SIZE (spacing = 0)
-    belt.run_with_endpoints(
-        1,
-        factory_core::logistics::BeltEndpoints::disconnected(&config),
-    );
+    belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
 
     // Add second item (different type) - should create a group of 2
     let stack2 = Stack::new(2, 1);
     assert!(belt.add_item(stack2));
 
     // Move belt again
-    belt.run_with_endpoints(
-        1,
-        factory_core::logistics::BeltEndpoints::disconnected(&config),
-    );
+    belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
 
     // Add third item (different type) - should create a group of 3
     let stack3 = Stack::new(3, 1);
@@ -61,10 +57,7 @@ fn test_group_size_after_many_additions() {
         assert!(belt.add_item(stack));
 
         // Move belt one slot to make empty_space_back = ITEM_SIZE (spacing = 0 for next item)
-        belt.run_with_endpoints(
-            1,
-            factory_core::logistics::BeltEndpoints::disconnected(&config),
-        );
+        belt.run_with_endpoints(1, BeltEndpoints::disconnected(&config));
 
         // Only HEAD and TAIL are maintained; intermediate values are stale
         let group_sizes: Vec<u32> = belt.items_iter().map(|(_, _, gs)| gs).collect();
@@ -90,8 +83,6 @@ fn test_potential_underflow_with_stale_group_size() {
     let config = StackSizeConfig::default();
 
     // Verify that stale intermediate group_size values don't cause issues during belt operations
-    use factory_core::logistics::BeltEndpoints;
-
     let mut belt = Belt::new(ITEM_SIZE * 50, ITEM_SIZE);
 
     // Build up a large group with different item types
