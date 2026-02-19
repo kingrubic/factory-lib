@@ -18,8 +18,8 @@ pub use belt_endpoints::{
 pub use belt_sleep::BeltSleepArrays;
 pub use buffer::{
     BeltSink, BeltSource, Buffer, BufferRef, ConnectionBuffer, ConnectionBufferArrays,
-    ConnectionBufferId, InputItemBuffer, InputStackBuffer, ItemBufferBeltSink, OutputBatch,
-    OutputItemBuffer, OutputStackBuffer,
+    ConnectionBufferId, InputItemBuffer, InputStackBuffer, OutputBatch, OutputItemBuffer,
+    OutputStackBuffer,
 };
 pub use config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 pub(crate) use router::RouterPort;
@@ -28,4 +28,4 @@ pub use router::{
     RouterInfo, RouterPortKind,
 };
 pub use stack::{MultiStack, Stack};
-pub use storage::{ObservedStorageState, Storage, StorageBeltSink, StorageMode};
+pub use storage::{ObservedStorageState, Storage, StorageMode};

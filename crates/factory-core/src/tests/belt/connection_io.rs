@@ -3,7 +3,7 @@
 //! Tests belt behavior when connected to InputItemBuffer/OutputItemBuffer
 //! endpoints: item placement, draining, stalling, and backup.
 
-use crate::logistics::buffer::{BeltSource, ItemBufferBeltSink};
+use crate::logistics::buffer::BeltSource;
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{
     Belt, BeltEndpoints, InputItemBuffer, MultiStack, OutputItemBuffer, SinkEndpoint, Stack,
@@ -66,7 +66,10 @@ fn empty_belt_drain_preserves_invariants() {
         1, // 1 tick of movement
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -299,7 +302,10 @@ fn partial_drain_updates_front_space() {
         0, // No movement, just immediate drain
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -370,7 +376,10 @@ fn belt_stalls_when_output_full() {
         1,
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -477,7 +486,10 @@ fn slow_belt_output_respects_speed() {
         1,
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -499,7 +511,10 @@ fn slow_belt_output_respects_speed() {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -516,7 +531,10 @@ fn slow_belt_output_respects_speed() {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -613,7 +631,10 @@ fn half_speed_belt_output() {
         1,
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -625,7 +646,10 @@ fn half_speed_belt_output() {
         1,
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -640,7 +664,10 @@ fn half_speed_belt_output() {
         1,
         BeltEndpoints::new(
             None,
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -674,7 +701,10 @@ fn normal_speed_belt_unaffected() {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -867,7 +897,10 @@ fn slow_belt_end_to_end() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -921,7 +954,10 @@ fn steady_state_throughput_full_speed() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -949,7 +985,10 @@ fn steady_state_throughput_full_speed() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -997,7 +1036,10 @@ fn steady_state_throughput_slow_belt() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1015,7 +1057,10 @@ fn steady_state_throughput_slow_belt() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1034,7 +1079,10 @@ fn steady_state_throughput_slow_belt() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1074,7 +1122,10 @@ fn one_slot_belt_passthrough() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1093,7 +1144,10 @@ fn one_slot_belt_passthrough() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1110,7 +1164,10 @@ fn one_slot_belt_passthrough() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1157,7 +1214,10 @@ fn simultaneous_io_drains_and_fills() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );

@@ -12,8 +12,10 @@
 //! **LIFO**: Uses positional scanning. Items are pushed after the highest occupied slot and
 //! pulled from the highest occupied slot.
 
-use crate::logistics::buffer::{BeltSink, BeltSource};
-use crate::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::buffer::BeltSource;
+#[cfg(test)]
+use crate::logistics::config::SlotLimitConfigRegistry;
+use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, SlotLimitConfigId, StorageId};
 
@@ -898,29 +900,6 @@ impl Storage {
         }
 
         leftover
-    }
-}
-
-/// Wraps a `&mut Storage` with the `SlotLimitConfigRegistry` it needs,
-/// implementing `BeltSink` so belts can drain items into storage.
-///
-/// This type exists so that `BeltSink` methods don't need a registry parameter —
-/// the registry is captured at construction time, making it impossible to forget.
-pub struct StorageBeltSink<'a> {
-    pub(crate) storage: &'a mut Storage,
-    pub(crate) registry: &'a SlotLimitConfigRegistry,
-}
-
-impl<'a> StorageBeltSink<'a> {
-    pub fn new(storage: &'a mut Storage, registry: &'a SlotLimitConfigRegistry) -> Self {
-        Self { storage, registry }
-    }
-}
-
-impl BeltSink for StorageBeltSink<'_> {
-    fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
-        let config = self.registry.get(self.storage.slot_limit_config_id());
-        self.storage.try_accept_stack_with_config(stack, config)
     }
 }
 

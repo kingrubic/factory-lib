@@ -56,11 +56,10 @@ pub trait Buffer {
 
 /// A sink that receives stacks from a belt (belt output endpoint).
 ///
-/// Implementors include `InputStackBuffer`, `InputItemBuffer`, and
-/// [`StorageBeltSink`](crate::logistics::StorageBeltSink) (which wraps `Storage`
-/// with its required `SlotLimitConfigRegistry`).
-///
-/// This trait provides a unified interface for belt draining operations.
+/// Currently only implemented by `InputStackBuffer` (for router inputs).
+/// For factory input buffers and storage, use
+/// [`SinkEndpoint`](crate::logistics::SinkEndpoint) which handles
+/// per-item-type limit resolution automatically.
 pub trait BeltSink {
     /// Tries to accept a single stack into the sink.
     ///
@@ -251,22 +250,25 @@ impl BeltSource for OutputStackBuffer {
 // Item Buffers (Batching accumulators for factories/stations)
 // =============================================================================
 
-/// Internal shared state for item buffers.
+/// Shared state for item buffers.
 /// Both input and output buffers use the same buffering logic.
 ///
 /// The `cached_item_limit` is resolved from `SlotLimitConfig` based on the item type
 /// currently in the buffer. When the buffer is empty, the cached limit reflects the
 /// filter type (for single-type filters) or the config's default limit.
+///
+/// This type is `pub` because `InputItemBuffer` and `OutputItemBuffer` implement
+/// `Deref<Target = ItemBufferState>`, but all fields and methods are crate-private.
 #[derive(Debug, Clone, PartialEq)]
-struct ItemBufferState {
-    slot_limit_config_id: SlotLimitConfigId,
-    cached_item_limit: u16,
-    item_filter: Option<Vec<ItemType>>,
-    buffer: Option<Stack>,
+pub struct ItemBufferState {
+    pub(crate) slot_limit_config_id: SlotLimitConfigId,
+    pub(crate) cached_item_limit: u16,
+    pub(crate) item_filter: Option<Vec<ItemType>>,
+    pub(crate) buffer: Option<Stack>,
 }
 
 impl ItemBufferState {
-    fn new(
+    pub(crate) fn new(
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
         item_filter: Option<Vec<ItemType>>,
@@ -280,13 +282,12 @@ impl ItemBufferState {
         }
     }
 
-    fn slot_limit_config_id(&self) -> SlotLimitConfigId {
-        self.slot_limit_config_id
-    }
-
     /// Resolves the item limit from the filter and config.
     /// Single-type filter → config.get(type); otherwise → config.default_limit().
-    fn resolve_limit_from_filter(filter: &Option<Vec<ItemType>>, config: &SlotLimitConfig) -> u16 {
+    pub(crate) fn resolve_limit_from_filter(
+        filter: &Option<Vec<ItemType>>,
+        config: &SlotLimitConfig,
+    ) -> u16 {
         if let Some(f) = filter
             && f.len() == 1
         {
@@ -297,7 +298,7 @@ impl ItemBufferState {
     }
 
     /// Refreshes the cached item limit from the config, based on current buffer/filter state.
-    fn refresh_cached_limit(&mut self, config: &SlotLimitConfig) {
+    pub(crate) fn refresh_cached_limit(&mut self, config: &SlotLimitConfig) {
         self.cached_item_limit = if let Some(stack) = &self.buffer {
             config.get(stack.item_type)
         } else {
@@ -305,16 +306,10 @@ impl ItemBufferState {
         };
     }
 
-    /// Sets the cached item limit directly. Used when the caller knows the correct
-    /// limit for the item type about to enter the buffer.
-    fn set_cached_item_limit(&mut self, limit: u16) {
-        self.cached_item_limit = limit;
-    }
-
     /// Ensures the cached item limit is correct for the given item type.
     /// When the buffer is empty, resolves the limit from config; when non-empty,
     /// the cached limit already reflects the stored item type.
-    fn ensure_limit_for_item(&mut self, item_type: ItemType, config: &SlotLimitConfig) {
+    pub(crate) fn ensure_limit_for_item(&mut self, item_type: ItemType, config: &SlotLimitConfig) {
         if self.buffer.is_none() {
             self.cached_item_limit = config.get(item_type);
         }
@@ -322,7 +317,11 @@ impl ItemBufferState {
 
     /// Returns the acceptable item count for a specific item type, resolving the
     /// limit from config when the buffer is empty (cached limit may not match this type).
-    fn max_acceptable_for_item(&self, item_type: ItemType, config: &SlotLimitConfig) -> u16 {
+    pub(crate) fn max_acceptable_for_item(
+        &self,
+        item_type: ItemType,
+        config: &SlotLimitConfig,
+    ) -> u16 {
         if let Some(buffer) = &self.buffer {
             if buffer.item_type != item_type {
                 return 0;
@@ -333,26 +332,26 @@ impl ItemBufferState {
         }
     }
 
-    fn item_filter(&self) -> Option<&[ItemType]> {
+    pub(crate) fn item_filter(&self) -> Option<&[ItemType]> {
         self.item_filter.as_deref()
     }
 
-    fn buffered_item_count(&self) -> u16 {
+    pub(crate) fn buffered_item_count(&self) -> u16 {
         self.buffer
             .as_ref()
             .map(|stack| stack.item_count)
             .unwrap_or(0)
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.buffer.is_none()
     }
 
-    fn current_item_type(&self) -> Option<ItemType> {
+    pub(crate) fn current_item_type(&self) -> Option<ItemType> {
         self.buffer.as_ref().map(|stack| stack.item_type)
     }
 
-    fn can_take_item_type(&self, item_type: ItemType) -> bool {
+    pub(crate) fn can_take_item_type(&self, item_type: ItemType) -> bool {
         if let Some(filter) = &self.item_filter
             && !filter.contains(&item_type)
         {
@@ -366,15 +365,7 @@ impl ItemBufferState {
         true
     }
 
-    fn can_take_item_count(&self, item_count: u16) -> bool {
-        if let Some(buffer) = &self.buffer {
-            return (buffer.item_count + item_count) <= self.cached_item_limit;
-        }
-
-        item_count <= self.cached_item_limit
-    }
-
-    fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
+    pub(crate) fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
         if let Some(filter) = &self.item_filter
             && !filter.contains(&stack.item_type)
         {
@@ -399,7 +390,7 @@ impl ItemBufferState {
         }
     }
 
-    fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
+    pub(crate) fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
         if !self.can_accept_multistack(stack) {
             return false;
         }
@@ -420,7 +411,7 @@ impl ItemBufferState {
         true
     }
 
-    fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
+    pub(crate) fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
         if let Some(filter) = &self.item_filter
             && !filter.contains(&stack.item_type)
         {
@@ -449,7 +440,7 @@ impl ItemBufferState {
         }
     }
 
-    fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+    pub(crate) fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
         if let Some(filter) = &self.item_filter
             && !filter.contains(&item_type)
         {
@@ -476,7 +467,7 @@ impl ItemBufferState {
         item_count - amount_to_add
     }
 
-    fn dec_item_count(&mut self, item_count: u16) -> u16 {
+    pub(crate) fn dec_item_count(&mut self, item_count: u16) -> u16 {
         let buffer = if let Some(buffer) = self.buffer.as_mut() {
             buffer
         } else {
@@ -494,7 +485,7 @@ impl ItemBufferState {
         item_count - amount_to_remove
     }
 
-    fn max_acceptable_item_count(&self) -> u16 {
+    pub(crate) fn max_acceptable_item_count(&self) -> u16 {
         if let Some(buffer) = &self.buffer {
             self.cached_item_limit - buffer.item_count
         } else {
@@ -502,49 +493,8 @@ impl ItemBufferState {
         }
     }
 
-    fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
-        if stack.multiplicity != 1 {
-            return 0;
-        }
-
-        if let Some(filter) = &self.item_filter
-            && !filter.contains(&stack.item_type)
-        {
-            return 0;
-        }
-
-        let per_stack_items = stack.item_count as u32;
-        if per_stack_items == 0 {
-            return u32::MAX;
-        }
-
-        match &self.buffer {
-            None => {
-                let limit = self.cached_item_limit as u32;
-                if per_stack_items > limit {
-                    0
-                } else {
-                    limit / per_stack_items
-                }
-            }
-            Some(existing) => {
-                if existing.item_type != stack.item_type {
-                    return 0;
-                }
-
-                let limit = self.cached_item_limit as u32;
-                if existing.item_count as u32 >= limit {
-                    return 0;
-                }
-
-                let remaining = limit - existing.item_count as u32;
-                remaining / per_stack_items
-            }
-        }
-    }
-
     #[cfg(feature = "sanity-check")]
-    fn sanity_check(&self) {
+    pub(crate) fn sanity_check(&self) {
         // 1. Capacity invariant
         debug_assert!(
             self.buffered_item_count() <= self.cached_item_limit,
@@ -628,43 +578,16 @@ impl InputItemBuffer {
         self.state.cached_item_limit
     }
 
-    /// Returns the `SlotLimitConfigId` this buffer was created with.
-    pub fn slot_limit_config_id(&self) -> SlotLimitConfigId {
-        self.state.slot_limit_config_id()
+    /// Sets the item filter.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+        self.state.item_filter = filter;
     }
 
-    /// Refreshes the cached item limit from the given config.
-    pub fn refresh_cached_limit(&mut self, config: &SlotLimitConfig) {
-        self.state.refresh_cached_limit(config);
-    }
-
-    /// Sets the cached item limit directly.
-    pub fn set_cached_item_limit(&mut self, limit: u16) {
-        self.state.set_cached_item_limit(limit);
-    }
-
-    /// Ensures the cached limit matches the given item type.
-    /// Call before accepting items into an empty buffer.
-    ///
-    /// See also: `ItemBufferBeltSink` which calls this automatically for belt → buffer flow.
-    pub fn ensure_limit_for_item(&mut self, item_type: ItemType, config: &SlotLimitConfig) {
-        self.state.ensure_limit_for_item(item_type, config);
-    }
-
-    /// Returns the acceptable item count for a specific item type, resolving
-    /// from config when the buffer is empty.
-    pub fn max_acceptable_for_item(&self, item_type: ItemType, config: &SlotLimitConfig) -> u16 {
-        self.state.max_acceptable_for_item(item_type, config)
-    }
+    // --- Pub wrappers for methods on ItemBufferState needed by external crates ---
 
     /// Returns the item filter, if any.
     pub fn item_filter(&self) -> Option<&[ItemType]> {
         self.state.item_filter()
-    }
-
-    /// Sets the item filter.
-    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
-        self.state.item_filter = filter;
     }
 
     /// Returns the number of items currently buffered.
@@ -682,63 +605,28 @@ impl InputItemBuffer {
         self.state.current_item_type()
     }
 
-    /// Returns true if this buffer can accept items of the given type.
-    pub fn can_take_item_type(&self, item_type: ItemType) -> bool {
-        self.state.can_take_item_type(item_type)
-    }
-
-    /// Returns true if this buffer can accept the given number of items.
-    pub fn can_take_item_count(&self, item_count: u16) -> bool {
-        self.state.can_take_item_count(item_count)
-    }
-
-    /// Returns true if this buffer can accept the entire multi-stack.
-    pub fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
-        self.state.can_accept_multistack(stack)
-    }
-
-    /// Accepts a multi-stack into the buffer. Returns true if successful.
-    pub fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
-        self.state.accept_multistack(stack)
-    }
-
     /// Adds items to the buffer. Returns the number of items that couldn't fit.
     pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
         self.state.inc_item_count(item_type, item_count)
     }
+}
 
-    /// Removes items from the buffer. Returns the number of items that couldn't be removed.
-    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
-        self.state.dec_item_count(item_count)
+impl std::ops::Deref for InputItemBuffer {
+    type Target = ItemBufferState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
     }
+}
 
-    /// Returns the maximum number of items that can be added.
-    pub fn max_acceptable_item_count(&self) -> u16 {
-        self.state.max_acceptable_item_count()
+impl std::ops::DerefMut for InputItemBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
     }
-
-    /// Returns the maximum number of multi-stacks that can be accepted.
-    pub fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
-        self.state.max_acceptable_multistacks(stack)
-    }
-
-    /// Verifies the internal invariants of this buffer, panicking when something is inconsistent.
-    ///
-    /// This is only compiled when the `sanity-check` feature is enabled.
-    #[cfg(feature = "sanity-check")]
-    pub fn sanity_check(&self) {
-        self.state.sanity_check();
-    }
-
-    /// No-op when sanity-check feature is disabled.
-    #[cfg(not(feature = "sanity-check"))]
-    #[inline]
-    pub fn sanity_check(&self) {}
 }
 
 impl Buffer for InputItemBuffer {
     fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
-        self.state.inc_item_count(item_type, item_count)
+        self.inc_item_count(item_type, item_count)
     }
 
     fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
@@ -750,18 +638,18 @@ impl Buffer for InputItemBuffer {
         let mut stacks_remaining = max_stacks;
 
         while stacks_remaining > 0 {
-            let available = self.state.buffered_item_count();
+            let available = self.buffered_item_count();
             if available == 0 {
                 break;
             }
 
-            let item_type = match self.state.current_item_type() {
+            let item_type = match self.current_item_type() {
                 Some(t) => t,
                 None => break,
             };
 
             let to_take = available.min(stack_size);
-            let leftover = self.state.dec_item_count(to_take);
+            let leftover = self.dec_item_count(to_take);
             let taken = to_take - leftover;
 
             if taken > 0 {
@@ -780,8 +668,14 @@ impl Buffer for InputItemBuffer {
     }
 }
 
-impl BeltSink for InputItemBuffer {
-    fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
+impl InputItemBuffer {
+    /// Accepts a stack using the cached item limit.
+    ///
+    /// **Important**: When the buffer is empty with a multi-type filter, the cached
+    /// limit may not match the incoming item type. Callers must call
+    /// [`ensure_limit_for_item`](Self::ensure_limit_for_item) first, or use
+    /// [`SinkEndpoint`](crate::logistics::SinkEndpoint) which handles this automatically.
+    pub fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
         self.state.try_accept_stack(stack)
     }
 }
@@ -997,43 +891,24 @@ impl OutputItemBuffer {
         self.state.cached_item_limit
     }
 
-    /// Returns the `SlotLimitConfigId` this buffer was created with.
-    pub fn slot_limit_config_id(&self) -> SlotLimitConfigId {
-        self.state.slot_limit_config_id()
+    /// Sets the item filter.
+    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+        self.state.item_filter = filter;
     }
 
-    /// Refreshes the cached item limit from the given config.
-    pub fn refresh_cached_limit(&mut self, config: &SlotLimitConfig) {
-        self.state.refresh_cached_limit(config);
+    /// Accepts a multi-stack into the buffer. Returns true if successful.
+    pub fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
+        self.state.accept_multistack(stack)
     }
 
-    /// Sets the cached item limit directly.
-    pub fn set_cached_item_limit(&mut self, limit: u16) {
-        self.state.set_cached_item_limit(limit);
-    }
-
-    /// Ensures the cached limit matches the given item type.
-    /// Call before accepting items into an empty buffer.
-    ///
-    /// See also: `ItemBufferBeltSink` which does the same for `InputItemBuffer` in belt → buffer flow.
-    pub fn ensure_limit_for_item(&mut self, item_type: ItemType, config: &SlotLimitConfig) {
-        self.state.ensure_limit_for_item(item_type, config);
-    }
-
-    /// Returns the acceptable item count for a specific item type, resolving
-    /// from config when the buffer is empty.
-    pub fn max_acceptable_for_item(&self, item_type: ItemType, config: &SlotLimitConfig) -> u16 {
-        self.state.max_acceptable_for_item(item_type, config)
+    /// Adds items to the buffer. Returns the number of items that couldn't fit.
+    pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
+        self.state.inc_item_count(item_type, item_count)
     }
 
     /// Returns the item filter, if any.
     pub fn item_filter(&self) -> Option<&[ItemType]> {
         self.state.item_filter()
-    }
-
-    /// Sets the item filter.
-    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
-        self.state.item_filter = filter;
     }
 
     /// Returns the number of items currently buffered.
@@ -1051,55 +926,12 @@ impl OutputItemBuffer {
         self.state.current_item_type()
     }
 
-    /// Returns true if this buffer can accept items of the given type.
-    pub fn can_take_item_type(&self, item_type: ItemType) -> bool {
-        self.state.can_take_item_type(item_type)
-    }
-
-    /// Returns true if this buffer can accept the given number of items.
-    pub fn can_take_item_count(&self, item_count: u16) -> bool {
-        self.state.can_take_item_count(item_count)
-    }
-
-    /// Returns true if this buffer can accept the entire multi-stack.
-    pub fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
-        self.state.can_accept_multistack(stack)
-    }
-
-    /// Accepts a multi-stack into the buffer. Returns true if successful.
-    pub fn accept_multistack(&mut self, stack: &MultiStack) -> bool {
-        self.state.accept_multistack(stack)
-    }
-
-    /// Adds items to the buffer. Returns the number of items that couldn't fit.
-    pub fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
-        self.state.inc_item_count(item_type, item_count)
-    }
-
-    /// Removes items from the buffer. Returns the number of items that couldn't be removed.
-    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
-        self.state.dec_item_count(item_count)
-    }
-
-    /// Returns the maximum number of items that can be added.
-    pub fn max_acceptable_item_count(&self) -> u16 {
-        self.state.max_acceptable_item_count()
-    }
-
-    /// Returns the maximum number of multi-stacks that can be accepted.
-    pub fn max_acceptable_multistacks(&self, stack: &MultiStack) -> u32 {
-        self.state.max_acceptable_multistacks(stack)
-    }
-
     /// Resizes the output stack size override. Buffer must be empty.
     ///
     /// # Panics
     /// Debug-asserts if the buffer contains items.
     pub fn resize(&mut self, new_stack_size: Option<u16>) {
-        debug_assert!(
-            self.state.buffer.is_none(),
-            "Cannot resize non-empty buffer"
-        );
+        debug_assert!(self.buffer.is_none(), "Cannot resize non-empty buffer");
         self.output_stack_size_override = new_stack_size;
     }
 
@@ -1120,9 +952,22 @@ impl OutputItemBuffer {
     pub fn sanity_check(&self) {}
 }
 
+impl std::ops::Deref for OutputItemBuffer {
+    type Target = ItemBufferState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for OutputItemBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
 impl Buffer for OutputItemBuffer {
     fn buffer_push(&mut self, item_type: ItemType, item_count: u16) -> u16 {
-        self.state.inc_item_count(item_type, item_count)
+        self.inc_item_count(item_type, item_count)
     }
 
     fn buffer_pull(&mut self, max_stacks: u32, stack_size: u16) -> Vec<MultiStack> {
@@ -1138,18 +983,18 @@ impl Buffer for OutputItemBuffer {
         let effective_stack_size = base.min(stack_size);
 
         while stacks_remaining > 0 {
-            let available = self.state.buffered_item_count();
+            let available = self.buffered_item_count();
             if available == 0 {
                 break;
             }
 
-            let item_type = match self.state.current_item_type() {
+            let item_type = match self.current_item_type() {
                 Some(t) => t,
                 None => break,
             };
 
             let to_take = available.min(effective_stack_size);
-            let leftover = self.state.dec_item_count(to_take);
+            let leftover = self.dec_item_count(to_take);
             let taken = to_take - leftover;
 
             if taken > 0 {
@@ -1441,8 +1286,8 @@ impl ConnectionBuffer {
     /// Returns the `SlotLimitConfigId` for item buffers, or `None` for stack buffers.
     pub fn slot_limit_config_id(&self) -> Option<SlotLimitConfigId> {
         match self {
-            Self::InputItem(b) => Some(b.slot_limit_config_id()),
-            Self::OutputItem(b) => Some(b.slot_limit_config_id()),
+            Self::InputItem(b) => Some(b.slot_limit_config_id),
+            Self::OutputItem(b) => Some(b.slot_limit_config_id),
             Self::InputStack(_) | Self::OutputStack(_) => None,
         }
     }
@@ -1454,60 +1299,6 @@ impl ConnectionBuffer {
             Self::InputItem(b) => b.refresh_cached_limit(config),
             Self::OutputItem(b) => b.refresh_cached_limit(config),
             Self::InputStack(_) | Self::OutputStack(_) => {}
-        }
-    }
-}
-
-// =============================================================================
-// ItemBufferBeltSink — config-aware wrapper for empty-buffer limit resolution
-// =============================================================================
-
-/// Wraps an `InputItemBuffer` with a `&SlotLimitConfig` so that the correct
-/// per-item-type limit is resolved when items enter an empty buffer.
-///
-/// This follows the same pattern as `StorageBeltSink`: the config is borrowed
-/// at endpoint resolution time and released after belt execution.
-pub struct ItemBufferBeltSink<'a> {
-    buffer: &'a mut InputItemBuffer,
-    config: &'a SlotLimitConfig,
-}
-
-impl<'a> ItemBufferBeltSink<'a> {
-    pub fn new(buffer: &'a mut InputItemBuffer, config: &'a SlotLimitConfig) -> Self {
-        Self { buffer, config }
-    }
-}
-
-impl BeltSink for ItemBufferBeltSink<'_> {
-    fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
-        self.buffer
-            .ensure_limit_for_item(stack.item_type, self.config);
-        self.buffer.try_accept_stack(stack)
-    }
-}
-
-impl std::fmt::Debug for ItemBufferBeltSink<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ItemBufferBeltSink(..)")
-    }
-}
-
-/// Generic `BeltSink` impl for router stack buffers (`InputStack`).
-///
-/// For `InputItem` buffers, prefer [`ItemBufferBeltSink`] which resolves
-/// per-item-type limits from `SlotLimitConfig` when the buffer is empty.
-/// This impl uses the cached limit directly, which is only correct for
-/// stack buffers that don't need config-driven resolution.
-///
-/// Production code routes `InputItem` through [`ItemBufferBeltSink`] via
-/// `make_sink_endpoint` in `segment.rs`.
-impl BeltSink for ConnectionBuffer {
-    fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
-        match self {
-            Self::InputStack(b) => b.try_accept_stack(stack),
-            Self::InputItem(b) => b.try_accept_stack(stack),
-            // Output buffers are not sinks
-            Self::OutputStack(_) | Self::OutputItem(_) => stack.item_count,
         }
     }
 }
@@ -1692,11 +1483,6 @@ impl ConnectionBufferArrays {
             return None;
         }
         self.buffers.get_mut(id.idx())
-    }
-
-    /// Gets a mutable reference to a buffer as a BeltSink.
-    pub fn sink_mut(&mut self, id: ConnectionBufferId) -> Option<&mut dyn BeltSink> {
-        self.get_mut(id).map(|b| b as &mut dyn BeltSink)
     }
 
     /// Gets a mutable reference to a buffer as a BeltSource.
@@ -2121,12 +1907,13 @@ mod tests {
     fn belt_sink_source_dispatch() {
         let mut buffers = ConnectionBufferArrays::new();
 
-        // InputStack works as sink only
+        // InputStack works as sink (via BeltSink trait)
         let input_stack_id = buffers.allocate_input_stack();
         {
             let buf = buffers.get_mut(input_stack_id).unwrap();
             let stack = Stack::new(1, 5);
-            assert_eq!(buf.try_accept_stack(&stack), 0);
+            let input_stack = buf.as_input_stack_mut().unwrap();
+            assert_eq!(input_stack.try_accept_stack(&stack), 0);
             // has_items returns false for inputs (not a source)
             assert!(!buf.has_items());
         }
@@ -2136,20 +1923,19 @@ mod tests {
         {
             let buf = buffers.get_mut(output_stack_id).unwrap();
             let stack = Stack::new(1, 5);
-            // try_accept_stack returns item_count for output (not a sink)
-            assert_ne!(buf.try_accept_stack(&stack), 0);
             // Put directly via the inner type
             buf.as_output_stack_mut().unwrap().put(stack);
             assert!(buf.has_items());
         }
 
-        // InputItem works as sink only
+        // InputItem works as sink (via inherent method)
         let input_item_id =
             buffers.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
         {
             let buf = buffers.get_mut(input_item_id).unwrap();
             let stack = Stack::new(1, 5);
-            assert_eq!(buf.try_accept_stack(&stack), 0);
+            let input_item = buf.as_input_item_mut().unwrap();
+            assert_eq!(input_item.try_accept_stack(&stack), 0);
             // has_items returns false for inputs (not a source)
             assert!(!buf.has_items());
         }
@@ -2163,9 +1949,7 @@ mod tests {
         );
         {
             let buf = buffers.get_mut(output_item_id).unwrap();
-            let stack = Stack::new(1, 5);
-            // try_accept_stack returns item_count for output (not a sink)
-            assert_ne!(buf.try_accept_stack(&stack), 0);
+            assert!(buf.as_output_item().is_some());
         }
     }
 }

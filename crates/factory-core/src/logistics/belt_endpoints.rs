@@ -3,9 +3,9 @@
 //! These types define the interface between belts and the segment execution system.
 //! They are separate from the `Belt` data structure itself to keep concerns focused.
 
-use crate::logistics::buffer::{BeltSink, BeltSource, ItemBufferBeltSink};
-use crate::logistics::config::StackSizeConfig;
-use crate::logistics::storage::StorageBeltSink;
+use crate::logistics::buffer::{BeltSink, BeltSource, InputItemBuffer, InputStackBuffer};
+use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
+use crate::logistics::{Stack, Storage};
 use factory_types::{BeltId, TICK_NEVER, Ticks};
 use std::fmt;
 
@@ -147,31 +147,47 @@ pub struct BeltRunResult {
 
 /// The output (sink) side of a belt endpoint.
 ///
-/// Encodes the buffer-vs-storage distinction at the type level:
-/// - `Buffer` wraps a connection buffer (`InputStackBuffer`, `InputItemBuffer`)
-/// - `Storage` wraps a `StorageBeltSink` which pairs a `&mut Storage` with its
-///   required `SlotLimitConfigRegistry`
-///
-/// This makes it impossible to use a Storage sink without providing the registry.
+/// Each variant captures the concrete type plus any config needed for correct
+/// item acceptance. Config resolution happens at construction time (in
+/// `make_sink_endpoint` / `endpoints_for_buffer_refs`), so callers of
+/// `try_accept_stack` never need to worry about limit resolution.
 pub enum SinkEndpoint<'a> {
     /// No output connection (dangling belt end or disconnected).
     Disconnected,
-    /// Output goes to a connection buffer (router input or stack buffer).
-    Buffer(&'a mut dyn BeltSink),
-    /// Output goes to an item buffer (factory/station input, config-aware).
-    ItemBuffer(ItemBufferBeltSink<'a>),
-    /// Output goes to a storage container (requires registry for slot limits).
-    Storage(StorageBeltSink<'a>),
+    /// Output goes to a router input (single-stack passthrough, no config needed).
+    StackBuffer(&'a mut InputStackBuffer),
+    /// Output goes to a factory/station input buffer (config-aware batching).
+    ItemBuffer {
+        buffer: &'a mut InputItemBuffer,
+        config: &'a SlotLimitConfig,
+    },
+    /// Output goes to a storage container (config-aware slot limits).
+    Storage {
+        storage: &'a mut Storage,
+        config: &'a SlotLimitConfig,
+    },
 }
 
-impl<'a> SinkEndpoint<'a> {
-    /// Returns the sink as a `&mut dyn BeltSink`, or `None` if disconnected.
-    pub fn as_sink_mut(&mut self) -> Option<&mut dyn BeltSink> {
+impl SinkEndpoint<'_> {
+    /// Tries to accept a stack into this endpoint.
+    ///
+    /// Returns `None` if disconnected, otherwise the leftover item count
+    /// (0 = fully accepted, `stack.item_count` = fully rejected).
+    ///
+    /// Per-item-type slot limits are resolved automatically for `ItemBuffer`
+    /// and `Storage` variants.
+    #[inline]
+    pub fn try_accept_stack(&mut self, stack: &Stack) -> Option<u16> {
         match self {
-            SinkEndpoint::Disconnected => None,
-            SinkEndpoint::Buffer(b) => Some(&mut **b),
-            SinkEndpoint::ItemBuffer(b) => Some(b),
-            SinkEndpoint::Storage(s) => Some(s),
+            Self::Disconnected => None,
+            Self::StackBuffer(b) => Some(b.try_accept_stack(stack)),
+            Self::ItemBuffer { buffer, config } => {
+                buffer.ensure_limit_for_item(stack.item_type, config);
+                Some(buffer.try_accept_stack(stack))
+            }
+            Self::Storage { storage, config } => {
+                Some(storage.try_accept_stack_with_config(stack, config))
+            }
         }
     }
 
@@ -185,9 +201,9 @@ impl fmt::Debug for SinkEndpoint<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SinkEndpoint::Disconnected => write!(f, "Disconnected"),
-            SinkEndpoint::Buffer(_) => write!(f, "Buffer(..)"),
-            SinkEndpoint::ItemBuffer(_) => write!(f, "ItemBuffer(..)"),
-            SinkEndpoint::Storage(_) => write!(f, "Storage(..)"),
+            SinkEndpoint::StackBuffer(_) => write!(f, "StackBuffer(..)"),
+            SinkEndpoint::ItemBuffer { .. } => write!(f, "ItemBuffer(..)"),
+            SinkEndpoint::Storage { .. } => write!(f, "Storage(..)"),
         }
     }
 }

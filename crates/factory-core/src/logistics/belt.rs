@@ -194,8 +194,9 @@
 
 use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltEndpoints, BeltRunResult,
+    SinkEndpoint,
 };
-use crate::logistics::buffer::{BeltSink, BeltSource};
+use crate::logistics::buffer::BeltSource;
 use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
@@ -883,8 +884,9 @@ impl Belt {
         let mut transferred = false;
         self.output_blocked = false;
 
-        if let Some(connection) = endpoints.output.as_sink_mut() {
-            let (consumed, blocked) = self.drain_to_output(distance_remaining, connection);
+        if !endpoints.output.is_disconnected() {
+            let (consumed, blocked) =
+                self.drain_to_output(distance_remaining, &mut endpoints.output);
             self.output_blocked = blocked;
             if consumed > 0 {
                 transferred = true;
@@ -944,7 +946,7 @@ impl Belt {
     fn drain_to_output(
         &mut self,
         mut distance_to_move: u32,
-        connection: &mut dyn BeltSink,
+        output: &mut SinkEndpoint<'_>,
     ) -> (u32, bool) {
         // Early exit for empty belts - no items to drain, no space changes needed.
         if self.items.is_empty() {
@@ -1006,7 +1008,7 @@ impl Belt {
             let mut accepted_count = 0u32;
             let mut partial_leftover = 0u16;
             for _ in 0..limit {
-                let leftover = connection.try_accept_stack(&stack);
+                let leftover = output.try_accept_stack(&stack).unwrap();
                 if leftover == 0 {
                     accepted_count += 1;
                 } else {
@@ -2151,7 +2153,7 @@ impl fmt::Display for Belt {
 mod tests {
     use super::*;
     use crate::logistics::belt_endpoints::SinkEndpoint;
-    use crate::logistics::buffer::ItemBufferBeltSink;
+
     use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
     use factory_types::SlotLimitConfigId;
@@ -2291,7 +2293,10 @@ mod tests {
             0,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut connection, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut connection,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -2324,7 +2329,10 @@ mod tests {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -2363,7 +2371,10 @@ mod tests {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -3065,7 +3076,10 @@ mod tests {
             0,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -3144,7 +3158,10 @@ mod tests {
                     0,
                     BeltEndpoints::new(
                         None,
-                        SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                        SinkEndpoint::ItemBuffer {
+                            buffer: &mut output,
+                            config: &slot_limit,
+                        },
                         &config,
                     ),
                 );
@@ -3214,7 +3231,10 @@ mod tests {
             0,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -3229,7 +3249,10 @@ mod tests {
             0,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -4521,7 +4544,7 @@ mod extend_shrink_tests {
 mod delta_tracking_tests {
     use super::*;
     use crate::logistics::belt_endpoints::SinkEndpoint;
-    use crate::logistics::buffer::ItemBufferBeltSink;
+
     use crate::logistics::config::SlotLimitConfig;
     use crate::logistics::{InputItemBuffer, OutputItemBuffer};
     use factory_types::SlotLimitConfigId;
@@ -4669,7 +4692,10 @@ mod delta_tracking_tests {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );

@@ -509,7 +509,7 @@ impl LocalBeltCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_core::logistics::{ItemBufferBeltSink, SlotLimitConfig};
+    use factory_core::logistics::SlotLimitConfig;
     use factory_types::{ITEM_SIZE, SlotLimitConfigId};
 
     fn make_test_belt() -> Belt {
@@ -1239,7 +1239,10 @@ mod tests {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1429,7 +1432,10 @@ mod tests {
                 1,
                 BeltEndpoints::new(
                     None,
-                    SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                    SinkEndpoint::ItemBuffer {
+                        buffer: &mut output,
+                        config: &slot_limit,
+                    },
                     &config,
                 ),
             );
@@ -1473,7 +1479,10 @@ mod tests {
             1,
             BeltEndpoints::new(
                 None,
-                SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(&mut output, &slot_limit)),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );

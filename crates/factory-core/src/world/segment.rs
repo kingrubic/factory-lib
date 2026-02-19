@@ -6,11 +6,9 @@ use crate::execution::{
 };
 use crate::logistics::belt_endpoints::SinkEndpoint;
 use crate::logistics::buffer::{
-    BeltSink, BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
-    ItemBufferBeltSink,
+    BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
 };
 use crate::logistics::config::SlotLimitConfig;
-use crate::logistics::storage::StorageBeltSink;
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltEndpoints, BeltRunResult, BeltSleepArrays, MultiStack,
     ObservedStorageState, RouterArrays, RouterInfo, SlotLimitConfigRegistry, Stack,
@@ -2839,10 +2837,14 @@ impl Segment {
                 if let Some(&buffer_id) = buffer_ids.get(to_input_idx)
                     && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
                     && let Some(input_buffer) = buffer.as_input_item_mut()
-                    && input_buffer.try_accept_stack(&stack) == 0
                 {
-                    // Wake the factory for next tick since it received input
-                    self.factory_arrays.wake(fid, self.current_tick + 1);
+                    // Resolve per-item-type limit before accepting into the buffer
+                    let config = slot_limit_registry.get(input_buffer.slot_limit_config_id);
+                    input_buffer.ensure_limit_for_item(stack.item_type, config);
+                    if input_buffer.try_accept_stack(&stack) == 0 {
+                        // Wake the factory for next tick since it received input
+                        self.factory_arrays.wake(fid, self.current_tick + 1);
+                    }
                 }
             }
             BufferedNodeId::Storage(sid) => {
@@ -2923,7 +2925,10 @@ fn storage_pair_endpoints<'a>(
         let (left, right) = storages.split_at_mut(to_idx);
         let input = left.get_mut(from_idx).map(|s| s as &mut dyn BeltSource);
         let output = match right.first_mut() {
-            Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+            Some(s) => {
+                let config = slot_limit_registry.get(s.slot_limit_config_id());
+                SinkEndpoint::Storage { storage: s, config }
+            }
             None => SinkEndpoint::Disconnected,
         };
         BeltEndpoints {
@@ -2935,7 +2940,10 @@ fn storage_pair_endpoints<'a>(
         let (left, right) = storages.split_at_mut(from_idx);
         let input = right.first_mut().map(|s| s as &mut dyn BeltSource);
         let output = match left.get_mut(to_idx) {
-            Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+            Some(s) => {
+                let config = slot_limit_registry.get(s.slot_limit_config_id());
+                SinkEndpoint::Storage { storage: s, config }
+            }
             None => SinkEndpoint::Disconnected,
         };
         BeltEndpoints {
@@ -2957,7 +2965,7 @@ fn storage_pair_endpoints<'a>(
 /// (except Storage which acts as direct source/sink) are looked up from the
 /// `ConnectionBufferArrays`.
 ///
-/// Storage nodes are special: they act as direct BeltSource/StorageBeltSink without
+/// Storage nodes are special: they act as direct BeltSource/SinkEndpoint::Storage without
 /// a buffer wrapper, so they use `BufferRef::Storage(StorageId)`.
 ///
 /// If either endpoint is dangling (None), returns None for that endpoint.
@@ -2980,18 +2988,24 @@ fn endpoints_for_graph_edge<'a>(
     )
 }
 
-/// Resolves a connection buffer to a `SinkEndpoint`, using config-aware wrapping
-/// for `InputItemBuffer` (via `ItemBufferBeltSink`) and generic `BeltSink` for stack buffers.
+/// Resolves a connection buffer to a `SinkEndpoint`.
+///
+/// `InputItem` buffers get the config-aware `ItemBuffer` variant which resolves
+/// per-item-type slot limits automatically. `InputStack` buffers get the simpler
+/// `StackBuffer` variant. Output buffers are never sinks.
 #[inline]
 fn make_sink_endpoint<'a>(
     buf: &'a mut ConnectionBuffer,
     registry: &'a SlotLimitConfigRegistry,
 ) -> SinkEndpoint<'a> {
-    if let ConnectionBuffer::InputItem(input_buf) = buf {
-        let config = registry.get(input_buf.slot_limit_config_id());
-        SinkEndpoint::ItemBuffer(ItemBufferBeltSink::new(input_buf, config))
-    } else {
-        SinkEndpoint::Buffer(buf)
+    match buf {
+        ConnectionBuffer::InputStack(b) => SinkEndpoint::StackBuffer(b),
+        ConnectionBuffer::InputItem(b) => {
+            let config = registry.get(b.slot_limit_config_id);
+            SinkEndpoint::ItemBuffer { buffer: b, config }
+        }
+        // Output buffers are never sinks
+        _ => SinkEndpoint::Disconnected,
     }
 }
 
@@ -3035,7 +3049,10 @@ fn endpoints_for_buffer_refs<'a>(
         (Some(BufferRef::Buffer(from_id)), Some(BufferRef::Storage(to_id))) => {
             let input = buffers.source_mut(from_id);
             let output = match storages.get_mut(to_id.idx()) {
-                Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+                Some(s) => {
+                    let config = slot_limit_registry.get(s.slot_limit_config_id());
+                    SinkEndpoint::Storage { storage: s, config }
+                }
                 None => SinkEndpoint::Disconnected,
             };
             BeltEndpoints {
@@ -3073,7 +3090,10 @@ fn endpoints_for_buffer_refs<'a>(
         }
         (None, Some(BufferRef::Storage(to_id))) => {
             let output = match storages.get_mut(to_id.idx()) {
-                Some(s) => SinkEndpoint::Storage(StorageBeltSink::new(s, slot_limit_registry)),
+                Some(s) => {
+                    let config = slot_limit_registry.get(s.slot_limit_config_id());
+                    SinkEndpoint::Storage { storage: s, config }
+                }
                 None => SinkEndpoint::Disconnected,
             };
             BeltEndpoints {
