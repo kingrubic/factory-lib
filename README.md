@@ -7,6 +7,7 @@ Rust libraries for simulating factory game components. Built for scale with lazy
 ```rust
 use factory_client::ClientSubsystem;
 use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
+use factory_core::logistics::SlotLimitConfig;
 
 // Build a segment
 let mut world = World::new_sequential();
@@ -14,12 +15,14 @@ let power_node = world.add_power_node();
 let network = world.network_for_node(power_node).unwrap();
 world.add_passive_generator(network, 1000).unwrap();
 
+let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
 let segment = SegmentBuilder::new()
     .factory(FactoryBuilder::source(1, 1, 60)
         .with_power_consumer(power_node, 100))
-    .storage(1000)
+    .storage(1000, cfg)
     .connect_factory_to_storage(0, 0)
-    .build();
+    .build_with_world(&world);
 
 let segment_id = world.add_segment(segment).unwrap();
 

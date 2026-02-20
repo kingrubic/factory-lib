@@ -153,16 +153,19 @@ if let Some(cache) = services.factory_cache(segment_id) {
 }
 ```
 
-## Querying State via World
+## Querying State
 
-For non-rendering queries, use `World` methods (preferred over direct segment access):
+Most query methods are available directly on `ClientSubsystem` (preferred) or via `client.world()`:
 
 ```rust
-// Query via World (recommended)
+// Preferred: query directly on ClientSubsystem
+let items = client.storage_item_count(StorageRef::new(segment_id, storage_id))?;
+let items_by_type = client.storage_item_count_by_type(storage_ref, item_type)?;
+let satisfaction = client.power_satisfaction(network_id)?;
+let factory_power = client.factory_satisfaction(FactoryRef::new(segment_id, factory_id))?;
+
+// Also available via client.world() for read-only access
 let items = client.world().storage_item_count(StorageRef::new(segment_id, storage_id))?;
-let items_by_type = client.world().storage_item_count_by_type(storage_ref, item_type)?;
-let satisfaction = client.world().power_satisfaction(network_id)?;
-let factory_power = client.world().factory_satisfaction(FactoryRef::new(segment_id, factory_id))?;
 ```
 
 ## Segment Access (When Needed)
@@ -255,7 +258,7 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `add_segment(segment)` | Add a segment with auto-generated ID |
 | `insert_segment(id, segment)` | Insert a segment with a specific ID |
 | `remove_segment(id)` | Remove segment and clear its caches |
-| `add_power_network(network)` | Add power network, returns `PowerNetworkId` |
+| `add_power_network(id, network)` | Insert power network with a specific ID |
 | `add_power_node()` | Add power node, returns `PowerNodeId` |
 | `remove_power_node(id)` | Remove power node |
 | `add_passive_generator(network, watts)` | Add passive generator to network |
@@ -264,7 +267,11 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `current_tick()` | Get current simulation tick |
 | `world()` | Access underlying World for read-only queries |
 | `services()` / `services_mut()` | Access ClientServices for rendering caches |
+| `stack_size_config()` / `set_stack_size_config()` | Get/set stack size configuration |
+| `add_slot_limit_config(config)` | Register a slot limit config, returns `SlotLimitConfigId` |
+| `slot_limit_config(id)` / `set_slot_limit_config(id, config)` | Get/set slot limit config by ID |
 | `mutate_segment(id, closure)` | Mutate segment (auto-prunes caches) |
+| `segment(id)` | Get segment `Arc<Mutex<Segment>>` |
 | `attach_to_power_node(entity, node)` | Attach entity to power node (syncs cache) |
 | `detach_from_power(entity)` | Detach entity from power (syncs cache) |
 | `connect_power_nodes(a, b)` | Connect two power nodes (syncs caches) |
@@ -287,25 +294,53 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `entities_on_node(PowerNodeId)` | List all entities on a node |
 | `power_network_count()` | Number of power networks |
 | `storage_info(StorageRef)` | Full storage state including slot contents |
+| `storage_item_count(StorageRef)` | Total item count in storage |
+| `storage_item_count_by_type(StorageRef, ItemType)` | Item count for a specific type |
 | `storage_set_slot(ref, idx, stack)` | Place stack at slot (merge or swap) |
 | `storage_take_slot(ref, idx)` | Remove and return stack at slot |
 | `storage_move_stack(ref, from, to)` | Move stack between slots |
 | `storage_split_stack(ref, from, n, to)` | Split n items from one slot to another |
+| `storage_push_stacks(ref, &[Stack])` | Push multiple stacks into storage |
+| `storage_pull(ref, max_stacks, stack_size)` | Pull stacks from storage |
 | `set_storage_mode(ref, mode)` | Set extraction mode (FIFO/LIFO) |
-| `set_buffer_filters(segment, ids, filters)` | Set item filters on buffers by ID |
+| `storage_slot_limit_config_id(ref)` | Get slot limit config ID for storage |
+| `set_storage_slot_limit_config_id(ref, id)` | Set slot limit config ID for storage |
+| `set_factory_buffer_filters(ref, ids, filters)` | Set item filters on factory buffers |
+| `factory_buffer_info(FactoryRef)` | Get factory buffer layout (inputs/outputs) |
+| `factory_buffer_port_count(FactoryRef)` | Get (input_count, output_count) for buffers |
+| `factory_buffer_slot_info(FactoryRef, port)` | Get buffer slot info for a specific port |
 | `factory_buffer_push(ref, buf, stack)` | Push stack into factory buffer |
 | `factory_buffer_pull(ref, buf, count)` | Pull items from factory buffer |
+| `observe_factory(segment, id)` | Add factory to observation set (syncs cache) |
+| `unobserve_factory(segment, id)` | Remove factory from observation set |
+| `observed_factories(segment)` | Get observed factory IDs |
+| `set_observed_factories(segment, &[ids])` | Replace observation set (syncs caches) |
+| `cleanup_factory_cache(segment)` | Free stale factory cache entries |
+| `belt_cache(segment)` | Get belt cache (read-only) |
+| `belt_cache_mut(segment)` | Get belt cache (mutable) |
+| `factory_cache(segment)` | Get factory cache (read-only) |
+| `factory_cache_mut(segment)` | Get factory cache (mutable) |
 | `add_drone_network()` | Add drone network |
 | `connect_segments(...)` | Connect segments via cross-segment edge |
 | `disconnect_segments(edge_id)` | Disconnect cross-segment edge |
+| `wave_count()` | Number of execution waves |
 
 ### ClientServices Methods
 
 | Method | Description |
 |--------|-------------|
-| `belt_cache_mut(segment_id)` | Get belt cache for segment |
-| `factory_cache_mut(segment_id)` | Get factory cache for segment |
-| `set_observed_factories(segment_id, &[ids])` | Register factories for observation |
+| `belt_cache(segment_id)` | Get belt cache for segment (read-only) |
+| `belt_cache_mut(segment_id)` | Get belt cache for segment (mutable) |
+| `ensure_belt_cache(segment_id)` | Get or create belt cache for segment |
+| `factory_cache(segment_id)` | Get factory cache for segment (read-only) |
+| `factory_cache_mut(segment_id)` | Get factory cache for segment (mutable) |
+| `ensure_factory_cache(segment_id)` | Get or create factory cache for segment |
+| `set_observed_factories(segment_id, &[ids])` | Register factories for observation (replaces set) |
+| `observe_factory(segment_id, id)` | Add a single factory to observation set |
+| `unobserve_factory(segment_id, id)` | Remove a single factory from observation set |
+| `observed_factories(segment_id)` | Get observed factory IDs for a segment |
+| `cleanup_factory_cache(segment_id)` | Free memory from stale cache entries |
+| `remove_segment(segment_id)` | Remove all caches for a segment |
 
 ### RenderTick Methods
 
@@ -316,13 +351,14 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 
 ### World Query Methods (via `client.world()`)
 
-Read-only queries not yet wrapped on `ClientSubsystem`:
+Most query methods are now wrapped directly on `ClientSubsystem`. These remain accessible only via `client.world()`:
 
 | Method | Description |
 |--------|-------------|
 | `segment_count()` | Number of segments in world |
 | `has_segment(SegmentId)` | Check if a segment exists |
 | `segment_ids()` | Iterate over all segment IDs |
+| `segment(SegmentId)` | Get segment `Arc<Mutex<Segment>>` for direct access |
 
 ## License
 

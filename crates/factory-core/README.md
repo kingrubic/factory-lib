@@ -67,9 +67,10 @@ Only access `FactoryArrays`, `RouterArrays`, etc. directly when:
 src/
 ├── logistics/          # Item transport: belts, buffers, routers, storage
 │   ├── belt.rs              # Belt implementation (FIFO conveyor)
-│   ├── belt_endpoints.rs    # BeltEndpoints struct
+│   ├── belt_endpoints.rs    # BeltEndpoints (pub(crate), testing-only export)
 │   ├── belt_sleep.rs        # BeltSleepArrays SoA
 │   ├── buffer.rs            # ConnectionBufferArrays pool
+│   ├── config.rs            # SlotLimitConfig, StackSizeConfig, registries
 │   ├── router.rs            # RouterArrays, Router, port types
 │   ├── stack.rs             # Stack, MultiStack
 │   └── storage.rs           # Storage struct
@@ -105,7 +106,6 @@ Item transport primitives for conveyor belt systems:
 |------|-------------|
 | `Stack` | Batch of homogeneous items with `multiplicity` for efficient repeated stacks |
 | `Belt` | FIFO conveyor tracking items with gaps; merges adjacent identical stacks |
-| `BeltEndpoints` | Belt endpoint connection state |
 | `BeltSleepArrays` | SoA storage for belt sleep/wake state (in `belt_sleep.rs`) |
 | `ConnectionBufferArrays` | Unified SoA storage for all connection buffers |
 | `Router` | Routes items from priority inputs to priority outputs, then round-robin |
@@ -113,6 +113,9 @@ Item transport primitives for conveyor belt systems:
 | `RouterPortKind` | Priority or RoundRobin port classification |
 | `PortDirection` | Input or Output direction |
 | `Storage` | Item storage containers with configurable capacity |
+| `SlotLimitConfig` | Per-item-type slot limits for storage (in `config.rs`) |
+| `StackSizeConfig` | Global stack size configuration (in `config.rs`) |
+| `SlotLimitConfigRegistry` | Registry of shared `SlotLimitConfig` entries (in `config.rs`) |
 
 ### production
 
@@ -180,7 +183,9 @@ The `Segment` is the core execution unit containing:
 
 ```rust
 pub struct Segment {
-    // Components
+    id: SegmentId,
+
+    // Components (all fields are pub(super), not externally accessible)
     belts: Vec<Belt>,
     storages: Vec<Storage>,
 
@@ -190,14 +195,14 @@ pub struct Segment {
     belt_sleep_arrays: BeltSleepArrays,
     connection_buffers: ConnectionBufferArrays,
     power_buffers: StationPowerBuffers,
-    station_arrays: SegmentStationArrays,
-    drone_queues: DroneQueues,
+    current_tick: Ticks,
 
-    // Graph and scheduling
-    graph_edges: Vec<GraphEdge>,
-    belt_to_graph_edge: Vec<usize>,       // O(1) dense index (NO_EDGE sentinel)
+    // Execution order and scheduling
     execution_order: Vec<ExecutionStep>,
     batch_schedule: BatchSchedule,
+
+    // Segment-local drone logistics
+    drone_state: SegmentDroneState,
 
     // Pre-computed neighbor indices (O(1) adjacency lookups)
     factory_to_upstream_belts: Vec<Vec<BeltId>>,
@@ -207,19 +212,30 @@ pub struct Segment {
     router_to_upstream_belts: Vec<Vec<BeltId>>,
     router_to_downstream_belts: Vec<Vec<BeltId>>,
 
-    // Topology-time caches (rebuilt on mutation, eliminates per-tick lookups)
+    // Reusable scratch buffers (zero per-tick allocation)
+    ff_completed_scratch: FixedBitSet,
+    belt_classification: BeltClassificationResult,
+    belt_io_results: Vec<(BeltId, BeltRunResult)>,
+    factory_completing_scratch: Vec<FactoryId>,
+    factory_idle_scratch: Vec<FactoryId>,
+    factory_mid_cycle_scratch: Vec<FactoryId>,
+    // ... additional factory partition scratch vectors
+
+    // Power satisfaction (updated by World before each run())
+    network_satisfactions: Vec<u64>,
+    network_power_delivered: Vec<u64>,
+
+    // Unified graph representation
+    graph_edges: Vec<GraphEdge>,
+    belt_to_graph_edge: Vec<usize>,       // O(1) dense index (NO_EDGE sentinel)
+
+    // Topology-time caches (rebuilt on mutation)
     belt_has_input_cache: PackedBitmap,
     belt_has_output_cache: PackedBitmap,
     belt_io_topology_cache: Vec<BeltIoTopologyCacheEntry>,
 
-    // Reusable scratch buffers (zero per-tick allocation)
-    ff_completed_scratch: FixedBitSet,
-    belt_classification: BeltClassificationResult,
-
     // Compiled execution
     compiled_state: Option<CompiledSegmentState>,
-
-    current_tick: Ticks,
 }
 ```
 
@@ -287,7 +303,6 @@ SoA types belong in their domain module, not in `world/segment.rs`:
 | Factory | `FactoryArrays` | `production/factory.rs` |
 | Router | `RouterArrays` | `logistics/router.rs` |
 | Belt | `BeltSleepArrays` | `logistics/belt_sleep.rs` |
-| Belt | `BeltEndpoints` | `logistics/belt_endpoints.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
 | Station (world) | `StationArrays` | `drone/station.rs` |
