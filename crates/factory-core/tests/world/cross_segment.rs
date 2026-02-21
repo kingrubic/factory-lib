@@ -24,6 +24,7 @@ fn cross_segment_factory_to_factory() {
     // Segment 0: Source factory producing item type 1
     // Segment 1: Processor factory consuming type 1, producing type 2
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
 
     // Segment 0: Source factory
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -153,6 +154,7 @@ fn cross_segment_storage_to_factory() {
     // Segment 0: Storage pre-filled with items
     // Segment 1: Sink factory consuming items
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Storage with items
@@ -253,6 +255,7 @@ fn cross_segment_storage_to_storage() {
     // Segment 0: Storage pre-filled with items
     // Segment 1: Empty storage receiving items
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source storage with items
@@ -338,6 +341,7 @@ fn cross_segment_multi_input_factory() {
     // Segment 0: Source factory producing type 1
     // Segment 1: Local source factory producing type 2 + dual-input processor
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
 
     // Segment 0: Source factory for type 1
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -501,6 +505,7 @@ fn cross_segment_diamond_dependency() {
     // Diamond pattern:
     // Segment 0 (source) -> Segment 1, Segment 2 -> Segment 3 (sink)
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source factory with 2 outputs
@@ -664,6 +669,7 @@ fn cross_segment_diamond_dependency() {
 fn cross_segment_linear_chain() {
     // Linear chain: Segment 0 (source) -> Segment 1 (processor) -> Segment 2 (storage)
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source factory
@@ -809,6 +815,7 @@ fn cross_segment_linear_chain() {
 fn cross_segment_fanout() {
     // Fanout: Segment 0 (factory with 2 outputs) -> Segment 1, Segment 2
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Source factory with 2 outputs
@@ -942,6 +949,7 @@ fn cross_segment_powered_factory() {
     // Segment 0: Powered source factory
     // Segment 1: Storage receiving items
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power network with enough power
@@ -1037,6 +1045,7 @@ fn cross_segment_wake_propagation() {
     // Segment 0: Source factory (slower cycle)
     // Segment 1: Processor factory that should wake when items arrive
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
 
     // Segment 0: Source factory with 3-tick cycle
     let mut factory_arrays_0 = FactoryArrays::new();
@@ -1184,6 +1193,7 @@ fn cross_segment_bidirectional() {
     // Segment 1: Storage B (has type 2), Sink factory (consumes type 1)
     // Edges: Storage A -> Factory in Seg 1, Storage B -> Factory in Seg 0
     let mut world = World::new();
+    world.set_slot_limit_config(SlotLimitConfigId(0), SlotLimitConfig::new(10));
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 0: Storage with type 1, sink for type 2

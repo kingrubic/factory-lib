@@ -20,7 +20,7 @@
 //! - `ConnectionBufferId`: Generational ID for safe slot reuse
 //! - `BufferRef`: Reference enum pointing to buffer arrays or direct Storage
 
-use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
+use crate::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
@@ -494,7 +494,7 @@ impl ItemBufferState {
     }
 
     #[cfg(feature = "sanity-check")]
-    pub(crate) fn sanity_check(&self) {
+    pub(crate) fn sanity_check(&self, config: &SlotLimitConfig) {
         // 1. Capacity invariant
         debug_assert!(
             self.buffered_item_count() <= self.cached_item_limit,
@@ -533,6 +533,18 @@ impl ItemBufferState {
                 filter
             );
         }
+
+        // 5. Cached limit matches config (same logic as refresh_cached_limit)
+        let expected_limit = if let Some(stack) = &self.buffer {
+            config.get(stack.item_type)
+        } else {
+            Self::resolve_limit_from_filter(&self.item_filter, config)
+        };
+        debug_assert_eq!(
+            self.cached_item_limit, expected_limit,
+            "cached_item_limit={} doesn't match config (expected {})",
+            self.cached_item_limit, expected_limit
+        );
     }
 }
 
@@ -939,8 +951,8 @@ impl OutputItemBuffer {
     ///
     /// This is only compiled when the `sanity-check` feature is enabled.
     #[cfg(feature = "sanity-check")]
-    pub fn sanity_check(&self) {
-        self.state.sanity_check();
+    pub fn sanity_check(&self, config: &SlotLimitConfig) {
+        self.state.sanity_check(config);
         if let Some(size) = self.output_stack_size_override {
             debug_assert!(size > 0, "output_stack_size_override must be positive");
         }
@@ -949,7 +961,7 @@ impl OutputItemBuffer {
     /// No-op when sanity-check feature is disabled.
     #[cfg(not(feature = "sanity-check"))]
     #[inline]
-    pub fn sanity_check(&self) {}
+    pub fn sanity_check(&self, _config: &SlotLimitConfig) {}
 }
 
 impl std::ops::Deref for OutputItemBuffer {
@@ -1713,7 +1725,7 @@ impl ConnectionBufferArrays {
     ///
     /// This is only compiled when the `sanity-check` feature is enabled.
     #[cfg(feature = "sanity-check")]
-    pub fn sanity_check(&self) {
+    pub fn sanity_check(&self, slot_limit_registry: &SlotLimitConfigRegistry) {
         // 1. Parallel array lengths match
         debug_assert_eq!(
             self.buffers.len(),
@@ -1771,8 +1783,14 @@ impl ConnectionBufferArrays {
         // 6. Per-alive-buffer invariants
         for idx in self.is_alive.iter_set_bits() {
             match &self.buffers[idx] {
-                ConnectionBuffer::InputItem(b) => b.sanity_check(),
-                ConnectionBuffer::OutputItem(b) => b.sanity_check(),
+                ConnectionBuffer::InputItem(b) => {
+                    let config = slot_limit_registry.get(b.slot_limit_config_id);
+                    b.sanity_check(config);
+                }
+                ConnectionBuffer::OutputItem(b) => {
+                    let config = slot_limit_registry.get(b.slot_limit_config_id);
+                    b.sanity_check(config);
+                }
                 ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => {
                     // Stack buffers are trivially correct (Option<Stack>)
                 }
@@ -1783,7 +1801,7 @@ impl ConnectionBufferArrays {
     /// No-op when sanity-check feature is disabled.
     #[cfg(not(feature = "sanity-check"))]
     #[inline]
-    pub fn sanity_check(&self) {}
+    pub fn sanity_check(&self, _slot_limit_registry: &SlotLimitConfigRegistry) {}
 }
 
 // =============================================================================

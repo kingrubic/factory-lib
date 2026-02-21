@@ -523,7 +523,6 @@ fn recipe_change_wakes_blocked_belt() {
 #[test]
 fn belt_delivers_at_belt_speed_after_stall_wake() {
     let config = StackSizeConfig::default();
-    // Use limit 10, matching SegmentBuilder::build() default.
     let mut registry = factory_core::logistics::SlotLimitConfigRegistry::new();
     registry.add(factory_core::logistics::SlotLimitConfig::new(10));
     let belt_speed = 64u32;
@@ -532,7 +531,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5))
         .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5))
         .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(2560, belt_speed))
-        .build();
+        .build_with_registry(&registry);
 
     // Clear sink recipe and set reject-all filter so items can't exit belt.
     let sink_id = FactoryId::new(1, 0);
@@ -574,7 +573,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.set_factory_recipe(sink_id, sink_recipe, 60);
-        mutation.commit().unwrap();
+        mutation.commit_with_registry(&registry).unwrap();
     }
 
     // Phase 3: Run tick-by-tick and verify delivery rate via last_run_front_consumed.

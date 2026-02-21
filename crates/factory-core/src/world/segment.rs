@@ -1310,7 +1310,7 @@ impl Segment {
         }
 
         // 3. Connection buffer pool
-        self.connection_buffers.sanity_check();
+        self.connection_buffers.sanity_check(slot_limit_registry);
 
         // 4. Factory arrays
         self.factory_arrays.sanity_check();
@@ -3610,7 +3610,8 @@ mod dangling_wake_tests {
 
     /// Creates a minimal segment with a single belt and a dangling edge.
     /// The belt has an item on it at the back (not yet at front).
-    fn segment_with_dangling_belt(dangling_end: &str) -> Segment {
+    /// Returns the segment and a matching registry containing the buffer config.
+    fn segment_with_dangling_belt(dangling_end: &str) -> (Segment, SlotLimitConfigRegistry) {
         let belt_id = BeltId::new(0, 0);
         let factory_id = FactoryId::new(0, 0);
 
@@ -3622,13 +3623,14 @@ mod dangling_wake_tests {
         let mut buffers = ConnectionBufferArrays::new();
         let factory_node = GraphNode::Factory(factory_id);
 
-        let slot_cfg = SlotLimitConfig::new(10);
+        let mut registry = SlotLimitConfigRegistry::new();
+        let config_id = registry.add(SlotLimitConfig::new(10));
+        let slot_cfg = registry.get(config_id);
 
         let edge = match dangling_end {
             "sink" => {
                 // Source connected to factory output, sink dangling
-                let buf_id =
-                    buffers.allocate_output_item(SlotLimitConfigId(0), &slot_cfg, Some(1), None);
+                let buf_id = buffers.allocate_output_item(config_id, slot_cfg, Some(1), None);
                 GraphEdge::dangling_from_source(
                     belt_id,
                     GraphEndpoint::new(
@@ -3639,7 +3641,7 @@ mod dangling_wake_tests {
             }
             "source" => {
                 // Source dangling, sink connected to factory input
-                let buf_id = buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, None);
+                let buf_id = buffers.allocate_input_item(config_id, slot_cfg, None);
                 GraphEdge::dangling_to_sink(
                     belt_id,
                     GraphEndpoint::new(
@@ -3654,29 +3656,26 @@ mod dangling_wake_tests {
 
         let factory_arrays = FactoryArrays::new();
 
-        Segment::new(
+        let segment = Segment::new(
             vec![belt],
             factory_arrays,
             RouterArrays::new(),
             vec![],
             buffers,
             vec![edge],
-        )
+        );
+        (segment, registry)
     }
 
     #[test]
     fn dangling_sink_belt_runs_without_panic() {
-        let mut segment = segment_with_dangling_belt("sink");
+        let (mut segment, registry) = segment_with_dangling_belt("sink");
         let networks: Vec<&crate::power::PowerNetwork> = vec![];
 
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing sink endpoint
         for _ in 0..10 {
-            segment.run(
-                &networks,
-                &StackSizeConfig::default(),
-                &SlotLimitConfigRegistry::new(),
-            );
+            segment.run(&networks, &StackSizeConfig::default(), &registry);
         }
 
         // Belt should have executed (item stalled at front since no output)
@@ -3690,9 +3689,8 @@ mod dangling_wake_tests {
 
     #[test]
     fn dangling_source_belt_runs_without_panic() {
-        let mut segment = segment_with_dangling_belt("source");
+        let (mut segment, registry) = segment_with_dangling_belt("source");
         let networks: Vec<&crate::power::PowerNetwork> = vec![];
-        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
 
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing source endpoint
@@ -3711,17 +3709,13 @@ mod dangling_wake_tests {
 
     #[test]
     fn disconnected_belt_runs_without_panic() {
-        let mut segment = segment_with_dangling_belt("both");
+        let (mut segment, registry) = segment_with_dangling_belt("both");
         let networks: Vec<&crate::power::PowerNetwork> = vec![];
 
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip both missing endpoints
         for _ in 0..10 {
-            segment.run(
-                &networks,
-                &StackSizeConfig::default(),
-                &SlotLimitConfigRegistry::new(),
-            );
+            segment.run(&networks, &StackSizeConfig::default(), &registry);
         }
 
         // Belt should have executed (item stalled at front since no output)
