@@ -429,3 +429,176 @@ fn mid_sim_factory_add_no_backfill() {
         "Consumer buffer should not backfill: level={level}, expected <= 10 (one tick's fill)"
     );
 }
+
+// =========================================================================
+// Processor + Fluid Integration Tests
+// =========================================================================
+
+const CRUDE_OIL: ItemType = 10;
+const RUBBER: ItemType = 11;
+const PLASTIC: ItemType = 12;
+const HEAVY_OIL_RESIDUE: FluidType = 3;
+
+/// A processor factory with both item inputs (via belt) and fluid inputs
+/// (via network) should only start cycles when both are satisfied.
+#[test]
+fn processor_with_fluid_input_gates_on_both() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let water_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // vpc=100, tpc=10 -> fill rate 10 mB/tick. Buffer needs 100 mB -> 10 ticks to fill.
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, tpc).with_power_consumer(power_node, 100))
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, water_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 3,
+        "Processor with fluid+item inputs should produce items, got {items}"
+    );
+
+    drop(seg);
+
+    let stats = world.fluid_network_stats(water_net).unwrap();
+    assert!(
+        stats.consumption > 0,
+        "Water network should report consumption from processor"
+    );
+}
+
+/// Full oil-refinery chain: items flow through belts while fluids flow through
+/// networks. The heavy oil residue network has NO passive source — all fluid
+/// is produced by the Refinery and consumed by the Plasticizer.
+///
+/// Topology:
+///   Oil Extractor (source: CRUDE_OIL)
+///         | belt
+///         v
+///   Refinery (processor: CRUDE_OIL -> RUBBER)
+///     fluid input: WATER (passive source, abundant)
+///     fluid output: HEAVY_OIL_RESIDUE (factory-produced only)
+///         | belt
+///         v
+///   Plasticizer (processor: RUBBER -> PLASTIC)
+///     fluid input: HEAVY_OIL_RESIDUE (consumed from network)
+///         | belt
+///         v
+///   Output Storage
+#[test]
+fn refinery_chain_fluid_and_item_pipeline() {
+    let mut world = World::new_sequential();
+
+    // Power
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Water fluid network (passive source, abundant supply)
+    let water_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    // Heavy oil residue network (NO passive source -- bootstrapped by Refinery)
+    let heavy_oil_net = world.add_fluid_network(HEAVY_OIL_RESIDUE);
+    world.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        // Factory 0: Oil Extractor
+        .factory(FactoryBuilder::source(CRUDE_OIL, 1, tpc).with_power_consumer(power_node, 100))
+        // Factory 1: Refinery (crude oil -> rubber, water in, heavy oil out)
+        .factory(
+            FactoryBuilder::processor(vec![(CRUDE_OIL, 1)], vec![(RUBBER, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, water_net)
+                .with_fluid_output(HEAVY_OIL_RESIDUE, vpc, 500, heavy_oil_net),
+        )
+        // Factory 2: Plasticizer (rubber -> plastic, heavy oil input)
+        .factory(
+            FactoryBuilder::processor(vec![(RUBBER, 1)], vec![(PLASTIC, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(HEAVY_OIL_RESIDUE, vpc, 500, heavy_oil_net),
+        )
+        // Storage 0: Output for plastic
+        .storage(10_000, cfg)
+        // Belt connections: Extractor -> Refinery -> Plasticizer -> Storage
+        .connect_chain(&[0, 1, 2])
+        .connect_factory_to_storage(2, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // --- Item production: full chain produced plastic ---
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let plastic_count = seg.storages()[0].total_item_count();
+    assert!(
+        plastic_count >= 3,
+        "Full pipeline should produce plastic items, got {plastic_count}"
+    );
+
+    // --- Fluid buffer counts ---
+    assert!(
+        seg.fluid_buffers().consumer_count() >= 2,
+        "Should have at least 2 fluid consumers (water + heavy oil)"
+    );
+    assert!(
+        seg.fluid_buffers().producer_count() >= 1,
+        "Should have at least 1 fluid producer (heavy oil from refinery)"
+    );
+    drop(seg);
+
+    // --- Water network: passive source consumed by refinery ---
+    let water_stats = world.fluid_network_stats(water_net).unwrap();
+    assert!(
+        water_stats.consumption > 0,
+        "Water network should have consumption from refinery"
+    );
+
+    // --- Heavy oil network: factory-driven producer -> consumer flow ---
+    let heavy_oil_stats = world.fluid_network_stats(heavy_oil_net).unwrap();
+    assert!(
+        heavy_oil_stats.consumption > 0,
+        "Heavy oil network should have consumption from plasticizer"
+    );
+    assert!(
+        heavy_oil_stats.production > 0,
+        "Heavy oil network should have production from refinery (no passive source)"
+    );
+}
