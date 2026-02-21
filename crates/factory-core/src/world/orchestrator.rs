@@ -1139,6 +1139,22 @@ impl World {
         delivered
     }
 
+    /// Collects per-network pool net drain rates (in FLUID_SCALE units).
+    ///
+    /// Returns a `Vec<u64>` indexed by `FluidNetworkId`, suitable for passing to
+    /// `Segment::set_fluid_pool_drain_rates`.
+    fn collect_fluid_pool_drain_rates(&self) -> Vec<u64> {
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max();
+        let Some(max_id) = max_id else {
+            return Vec::new();
+        };
+        let mut rates = vec![0u64; max_id + 1];
+        for (&id, network) in &self.fluid_networks {
+            rates[id.0] = network.read().unwrap().pool_net_drain_rate();
+        }
+        rates
+    }
+
     /// Wakes all factories on a fluid network across all segments when
     /// the network's satisfaction transitions from lower to higher.
     fn broadcast_fluid_wake(&self, network_id: FluidNetworkId) {
@@ -1702,11 +1718,16 @@ impl World {
             let _span = info_span!("fluid_phase").entered();
             self.update_fluid_networks();
 
-            // Broadcast wake events for fluid networks where satisfaction increased.
+            // Broadcast wake events for fluid networks where conditions improved.
+            // - satisfaction_increased: wakes consumer-blocked factories (more fluid available)
+            // - drain_rate_became_positive: wakes producer-blocked factories (consumers now draining)
             let fluid_networks_to_wake: Vec<_> = self
                 .fluid_networks
                 .iter()
-                .filter(|(_, n)| n.read().unwrap().satisfaction_increased())
+                .filter(|(_, n)| {
+                    let n = n.read().unwrap();
+                    n.satisfaction_increased() || n.drain_rate_became_positive()
+                })
                 .map(|(&id, _)| id)
                 .collect();
 
@@ -1852,6 +1873,7 @@ impl World {
         // Collect fluid data once (reused across all waves)
         let fluid_satisfactions = self.collect_fluid_satisfactions();
         let fluid_delivered = self.collect_fluid_delivered();
+        let fluid_pool_drain_rates = self.collect_fluid_pool_drain_rates();
 
         // 1. Drain incoming messages from drone networks
         for segment_arc in self.segments.values() {
@@ -1879,6 +1901,7 @@ impl World {
                     power_delivered,
                     &fluid_satisfactions,
                     &fluid_delivered,
+                    &fluid_pool_drain_rates,
                     results,
                 );
             } else {
@@ -1925,6 +1948,7 @@ impl World {
                             &network_refs,
                             &fluid_satisfactions,
                             &fluid_delivered,
+                            &fluid_pool_drain_rates,
                             &fluid_refs,
                             &self.stack_size_config,
                             slot_limit_registry,
@@ -1955,6 +1979,7 @@ impl World {
     /// same network concurrently for atomic operations.
     ///
     /// Results are collected into `results` for each segment that runs.
+    #[allow(clippy::too_many_arguments)]
     fn run_wave_with_pool(
         &self,
         wave: &[SegmentId],
@@ -1962,6 +1987,7 @@ impl World {
         power_delivered: &[u64],
         fluid_satisfactions: &[u64],
         fluid_delivered: &[u64],
+        fluid_pool_drain_rates: &[u64],
         results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
     ) {
         // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
@@ -1969,6 +1995,7 @@ impl World {
         let power_delivered: Arc<[u64]> = power_delivered.into();
         let fluid_satisfactions: Arc<[u64]> = fluid_satisfactions.into();
         let fluid_delivered: Arc<[u64]> = fluid_delivered.into();
+        let fluid_pool_drain_rates: Arc<[u64]> = fluid_pool_drain_rates.into();
         let max_idx = satisfactions.len();
         let fluid_max_idx = fluid_satisfactions.len();
         // Collect network (id, Arc) pairs for index-correct parallel access.
@@ -1995,6 +2022,7 @@ impl World {
                 let power_delivered = Arc::clone(&power_delivered);
                 let fluid_satisfactions = Arc::clone(&fluid_satisfactions);
                 let fluid_delivered = Arc::clone(&fluid_delivered);
+                let fluid_pool_drain_rates = Arc::clone(&fluid_pool_drain_rates);
                 let networks = networks.clone();
                 let fluid_nets = fluid_nets.clone();
                 let results = Arc::clone(results);
@@ -2035,6 +2063,7 @@ impl World {
                         &network_refs,
                         &fluid_satisfactions,
                         &fluid_delivered,
+                        &fluid_pool_drain_rates,
                         &fluid_refs,
                         &stack_size_config,
                         &slot_limit_registry,
@@ -2069,6 +2098,7 @@ impl World {
         networks: &[&PowerNetwork],
         fluid_satisfactions: &[u64],
         fluid_delivered: &[u64],
+        fluid_pool_drain_rates: &[u64],
         fluid_networks: &[&FluidNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
@@ -2088,6 +2118,7 @@ impl World {
         // Fluid setup
         segment.set_fluid_satisfactions(fluid_satisfactions);
         segment.set_fluid_delivered(fluid_delivered);
+        segment.set_fluid_pool_drain_rates(fluid_pool_drain_rates);
 
         // Drain producer buffers into network pools (deposit via atomic CAS).
         // If the pool is full, return overflow to the producer buffer so fluid
@@ -2110,21 +2141,7 @@ impl World {
             }
         }
 
-        // Fill consumer buffers via cumulative delivery counter
-        let woken_consumers = segment
-            .fluid_buffers_mut()
-            .fill_consumer_buffers(fluid_delivered);
-        if !woken_consumers.is_empty() {
-            let next_tick = segment.current_tick() + 1;
-            // Wake factories that own these consumers
-            for consumer_id in woken_consumers {
-                if let Some(fid) = segment.fluid_buffers().factory_for_consumer(consumer_id) {
-                    segment.factory_arrays_mut().wake(fid, next_tick);
-                }
-            }
-        }
-
-        // Run segment
+        // Run segment (consumer buffers are flushed lazily when factories wake)
         let entities = segment.run(networks, stack_size_config, slot_limit_registry);
 
         // Process deferred fluid reports (online/offline)

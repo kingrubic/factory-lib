@@ -103,6 +103,13 @@ pub struct FluidNetwork {
     /// `None` if regime is stable (e.g., filling with no capacity limit, or empty with no production).
     regime_transition_tick: Option<Ticks>,
 
+    // === Drain Rate Tracking ===
+    /// Snapshotted pool drain rate from the previous update() call.
+    previous_drain_rate: u64,
+
+    /// Snapshotted pool drain rate from the current update() call.
+    current_drain_rate: u64,
+
     // === Dirty Flag ===
     /// Set when production or consumption changes.
     /// Atomic because report_*_online/offline use &self.
@@ -128,6 +135,8 @@ impl FluidNetwork {
             last_delivery_tick: 0,
             current_regime: FluidRegime::PoolFilling,
             regime_transition_tick: None,
+            previous_drain_rate: 0,
+            current_drain_rate: 0,
             dirty: AtomicBool::new(true), // Start dirty to ensure first update() recalculates
         }
     }
@@ -225,6 +234,7 @@ impl FluidNetwork {
     /// Call this once per tick during the fluid phase.
     pub fn update(&mut self, current_tick: Ticks) {
         self.previous_satisfaction = self.current_satisfaction;
+        self.previous_drain_rate = self.current_drain_rate;
         self.current_tick = current_tick;
 
         // Track pool state before advancing
@@ -245,6 +255,9 @@ impl FluidNetwork {
 
         // Detect and predict regime transitions
         self.update_regime();
+
+        // Snapshot drain rate for transition detection
+        self.current_drain_rate = self.pool_net_drain_rate();
     }
 
     // === Satisfaction Queries ===
@@ -266,6 +279,15 @@ impl FluidNetwork {
     /// Used for client cache sync — need to sync even when satisfaction decreases.
     pub fn satisfaction_changed(&self) -> bool {
         self.previous_satisfaction != self.current_satisfaction
+    }
+
+    /// Returns true if the pool drain rate transitioned from 0 to >0.
+    ///
+    /// Used to wake producer-blocked factories when consumers come online.
+    /// Without this, a producer sleeping with drain_rate=0 would never be
+    /// woken because `satisfaction_increased` only covers the consumer side.
+    pub fn drain_rate_became_positive(&self) -> bool {
+        self.previous_drain_rate == 0 && self.current_drain_rate > 0
     }
 
     /// Returns the previous satisfaction ratio (before the last update).
@@ -306,6 +328,17 @@ impl FluidNetwork {
     /// Returns the online consumption rate (mB/tick), unscaled for external use.
     pub fn online_consumption(&self) -> FluidRate {
         self.online_consumption.load(Ordering::Acquire) / FLUID_SCALE
+    }
+
+    /// Returns the net pool drain rate in FLUID_SCALE units (raw, not divided).
+    ///
+    /// Positive when consumption exceeds production (pool is draining).
+    /// Zero when production meets or exceeds consumption (pool is filling/stable).
+    /// Used by segments to predict when producer buffers will have space.
+    pub fn pool_net_drain_rate(&self) -> u64 {
+        let consumption = self.online_consumption.load(Ordering::Acquire);
+        let production = self.passive_production + self.online_production.load(Ordering::Acquire);
+        consumption.saturating_sub(production)
     }
 
     // === Online Production Reporting (for producer factories) ===

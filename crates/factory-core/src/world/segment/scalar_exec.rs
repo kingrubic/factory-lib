@@ -6,6 +6,7 @@
 use crate::execution::ExecutionStep;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
+use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, NodeId, PowerRole, RouterId, Ticks};
 
@@ -287,9 +288,20 @@ impl Segment {
         // run_lazy. This prevents starting a cycle without the required fluids.
         let remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
         if remaining == 0 {
-            let fluid_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, factory_id)
-                && has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, factory_id);
-            if !fluid_ok {
+            // Flush consumer buffers so has_fluid_inputs sees current levels
+            {
+                let consumer_ids = self.factory_arrays.fluid_consumer_ids(factory_id);
+                if !consumer_ids.is_empty() {
+                    self.fluid_buffers
+                        .flush_consumers(consumer_ids, &self.fluid_delivered);
+                }
+            }
+
+            let fluid_input_ok =
+                has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, factory_id);
+            let fluid_output_ok =
+                has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, factory_id);
+            if !fluid_input_ok || !fluid_output_ok {
                 // Can't start — handle offline transition if needed.
                 if self.factory_arrays.is_online(factory_id) {
                     self.factory_arrays.set_online(factory_id, false);
@@ -310,6 +322,48 @@ impl Segment {
                         &[factory_id],
                         &mut self.fluid_reports,
                     );
+                }
+                // Schedule wake based on which fluid resource is blocking
+                if !fluid_input_ok {
+                    // Predict when consumer buffers will reach vpc threshold
+                    let predicted_ticks = {
+                        let cids = self.factory_arrays.fluid_consumer_ids(factory_id);
+                        if cids.is_empty() {
+                            None
+                        } else {
+                            self.fluid_buffers
+                                .predict_fill_ticks(cids, &self.fluid_satisfactions)
+                        }
+                    };
+                    if let Some(ticks) = predicted_ticks
+                        && ticks > 0
+                    {
+                        self.factory_arrays.wake(factory_id, current_tick + ticks);
+                    }
+                } else {
+                    // Predict when producer buffers will have space based on pool drain rate
+                    let predicted_ticks = {
+                        let pids = self.factory_arrays.fluid_producer_ids(factory_id);
+                        if let Some(config) = self.factory_arrays.config(factory_id) {
+                            let vpcs: Vec<u64> = config
+                                .fluid_outputs
+                                .iter()
+                                .map(|req| req.volume_per_cycle)
+                                .collect();
+                            self.fluid_buffers.predict_drain_ticks(
+                                pids,
+                                &vpcs,
+                                &self.fluid_pool_drain_rates,
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ticks) = predicted_ticks
+                        && ticks > 0
+                    {
+                        self.factory_arrays.wake(factory_id, current_tick + ticks);
+                    }
                 }
                 return;
             }

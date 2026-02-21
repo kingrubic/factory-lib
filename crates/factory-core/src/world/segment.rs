@@ -209,6 +209,11 @@ pub struct Segment {
     pub(super) fluid_delivered: Vec<u64>,
     /// True when `set_fluid_delivered` was called (World path).
     fluid_delivered_set_by_world: bool,
+    /// Net pool drain rate per network in FLUID_SCALE units.
+    /// Positive when consumption > production (pool draining, producer buffers
+    /// can clear). Zero when production >= consumption (pool stable/filling).
+    /// Used by producer drain prediction to schedule timed wakes.
+    pub(super) fluid_pool_drain_rates: Vec<u64>,
     /// Deferred fluid network reports from batch execution.
     /// Accumulated during `execute_factory_batch` Phase 4, processed by World
     /// in `prepare_and_run_segment` after `run()` returns.
@@ -384,6 +389,7 @@ impl Segment {
             fluid_satisfactions: Vec::new(),
             fluid_delivered: Vec::new(),
             fluid_delivered_set_by_world: false,
+            fluid_pool_drain_rates: Vec::new(),
             fluid_reports: Vec::new(),
             // Unified graph representation
             graph_edges,
@@ -1656,6 +1662,13 @@ impl Segment {
         self.fluid_delivered.clear();
         self.fluid_delivered.extend_from_slice(delivered);
         self.fluid_delivered_set_by_world = true;
+    }
+
+    /// Sets the per-network pool drain rates (in FLUID_SCALE units).
+    /// Called by World before segment execution.
+    pub fn set_fluid_pool_drain_rates(&mut self, rates: &[u64]) {
+        self.fluid_pool_drain_rates.clear();
+        self.fluid_pool_drain_rates.extend_from_slice(rates);
     }
 
     /// Drains accumulated fluid network reports from batch execution.

@@ -6,6 +6,7 @@
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
+use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 
 use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, Ticks};
@@ -713,6 +714,44 @@ impl Segment {
         self.batch_metrics.factories_starting += result.started.len() as u64;
         self.batch_metrics.factories_io_blocked += result.idle.len() as u64;
 
+        // Schedule timed wakes for idle factories blocked on fluid availability.
+        for &fid in &result.idle {
+            let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
+            let fluid_output_ok =
+                has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
+
+            if !fluid_input_ok {
+                // Predict when consumer buffers will reach vpc threshold
+                let consumer_ids = self.factory_arrays.fluid_consumer_ids(fid);
+                if !consumer_ids.is_empty()
+                    && let Some(ticks) = self
+                        .fluid_buffers
+                        .predict_fill_ticks(consumer_ids, &self.fluid_satisfactions)
+                    && ticks > 0
+                {
+                    self.factory_arrays.wake(fid, current_tick + ticks);
+                }
+            } else if !fluid_output_ok {
+                // Predict when producer buffers will have space based on pool drain rate
+                let producer_ids = self.factory_arrays.fluid_producer_ids(fid);
+                if let Some(config) = self.factory_arrays.config(fid) {
+                    let vpcs: Vec<u64> = config
+                        .fluid_outputs
+                        .iter()
+                        .map(|req| req.volume_per_cycle)
+                        .collect();
+                    if let Some(ticks) = self.fluid_buffers.predict_drain_ticks(
+                        producer_ids,
+                        &vpcs,
+                        &self.fluid_pool_drain_rates,
+                    ) && ticks > 0
+                    {
+                        self.factory_arrays.wake(fid, current_tick + ticks);
+                    }
+                }
+            }
+        }
+
         // === Phase 3: Process mid-cycle factories ===
         if !mid_cycle.is_empty() {
             self.batch_metrics.factories_mid_cycle += mid_cycle_with_sat.len() as u64;
@@ -858,6 +897,14 @@ impl Segment {
             return CompletedFactoriesResult::default();
         }
 
+        // Flush consumer buffers so has_fluid_inputs sees current levels
+        flush_fluid_consumers(
+            &self.factory_arrays,
+            &mut self.fluid_buffers,
+            completing,
+            &self.fluid_delivered,
+        );
+
         // Step A: Check output space and partition (items + fluids)
         let mut can_emit: Vec<FactoryId> = Vec::with_capacity(completing.len());
         let mut output_blocked: Vec<FactoryId> = Vec::new();
@@ -954,6 +1001,14 @@ impl Segment {
         if idle_factories.is_empty() {
             return CompletedFactoriesResult::default();
         }
+
+        // Flush consumer buffers so has_fluid_inputs sees current levels
+        flush_fluid_consumers(
+            &self.factory_arrays,
+            &mut self.fluid_buffers,
+            idle_factories,
+            &self.fluid_delivered,
+        );
 
         // Check if factory can start (items + fluids: both inputs and outputs)
         let mut can_start: Vec<FactoryId> = Vec::with_capacity(idle_factories.len());
@@ -1285,6 +1340,22 @@ pub(super) fn collect_fluid_reports_offline(
                     kind: super::FluidReportKind::ProductionOffline,
                 });
             }
+        }
+    }
+}
+
+/// Flushes fluid consumer buffers for a set of factories using the cumulative
+/// delivery counter. Only the consumers owned by the given factories are updated.
+pub(super) fn flush_fluid_consumers(
+    factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &mut FluidBufferArrays,
+    factories: &[FactoryId],
+    fluid_delivered: &[u64],
+) {
+    for &fid in factories {
+        let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
+        if !consumer_ids.is_empty() {
+            fluid_buffers.flush_consumers(consumer_ids, fluid_delivered);
         }
     }
 }
