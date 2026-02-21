@@ -182,8 +182,6 @@ impl FluidBufferArrays {
                 continue;
             }
 
-            self.consumer_last_observed_delivery[i] = delivered;
-
             let vpc = self.consumer_volume_per_cycle[i];
             let tpc = self.consumer_ticks_per_cycle[i];
             let divisor = tpc * FLUID_SCALE;
@@ -194,6 +192,12 @@ impl FluidBufferArrays {
             if fill == 0 {
                 continue;
             }
+
+            // Only advance last_observed by the delivery units actually consumed.
+            // The remainder stays in the delta for next flush, preventing precision
+            // loss when vpc < tpc (sub-1 mB/tick rates).
+            let consumed_delivery = fill as u128 * divisor as u128 / vpc as u128;
+            self.consumer_last_observed_delivery[i] = last_observed + consumed_delivery as u64;
 
             let capacity = self.consumer_capacities[i];
             self.consumer_levels[i] =
@@ -574,6 +578,43 @@ mod tests {
 
         // fill = (60 * 1024 * 100) / (60 * 1024) = 100 (exact!)
         assert_eq!(buffers.consumer_level(id), 100);
+    }
+
+    #[test]
+    fn flush_consumers_sub_1mb_per_tick_rate() {
+        let mut buffers = FluidBufferArrays::new();
+        // vpc=10, tpc=100 → 0.1 mB/tick. Per-tick flush would truncate to 0.
+        let id = buffers.add_consumer(Some(FluidNetworkId(0)), 10000, 10, 100, WATER);
+        buffers.set_consumer_last_observed_delivery(id, 0);
+
+        // Flush once per tick for 100 ticks at 100% satisfaction.
+        // Without remainder preservation, each tick truncates to 0 and the
+        // buffer never fills. With the fix, remainder accumulates until a
+        // whole mB crosses the threshold.
+        for tick in 1..=100u64 {
+            let fluid_delivered = vec![tick * FLUID_SCALE];
+            buffers.flush_consumers(&[id], &fluid_delivered);
+        }
+
+        // Must have exactly vpc=10 mB after a full cycle
+        assert_eq!(buffers.consumer_level(id), 10);
+    }
+
+    #[test]
+    fn flush_consumers_remainder_preserved_across_flushes() {
+        let mut buffers = FluidBufferArrays::new();
+        // vpc=3, tpc=10 → 0.3 mB/tick. Non-integer rate.
+        let id = buffers.add_consumer(Some(FluidNetworkId(0)), 10000, 3, 10, WATER);
+        buffers.set_consumer_last_observed_delivery(id, 0);
+
+        // Flush once per tick for 10 ticks
+        for tick in 1..=10u64 {
+            let fluid_delivered = vec![tick * FLUID_SCALE];
+            buffers.flush_consumers(&[id], &fluid_delivered);
+        }
+
+        // Must have exactly vpc=3 mB after a full cycle
+        assert_eq!(buffers.consumer_level(id), 3);
     }
 
     // =========================================================================
