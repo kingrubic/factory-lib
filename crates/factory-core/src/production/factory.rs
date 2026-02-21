@@ -3044,6 +3044,22 @@ impl FactoryArrays {
                     self.output_buffer_ids[idx].len(),
                     recipe.output_products.len()
                 );
+
+                // 5d. Fluid buffer count >= recipe fluid requirement count
+                debug_assert!(
+                    self.fluid_consumer_ids[idx].len() >= recipe.fluid_inputs.len(),
+                    "factory[{}]: fluid_consumer_ids.len()={} < recipe fluid_inputs.len()={}",
+                    idx,
+                    self.fluid_consumer_ids[idx].len(),
+                    recipe.fluid_inputs.len()
+                );
+                debug_assert!(
+                    self.fluid_producer_ids[idx].len() >= recipe.fluid_outputs.len(),
+                    "factory[{}]: fluid_producer_ids.len()={} < recipe fluid_outputs.len()={}",
+                    idx,
+                    self.fluid_producer_ids[idx].len(),
+                    recipe.fluid_outputs.len()
+                );
             }
         }
     }
