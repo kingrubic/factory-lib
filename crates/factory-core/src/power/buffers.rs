@@ -3,6 +3,7 @@
 //! Stations accumulate energy based on network satisfaction and consume it per-trip.
 //! Factories use network satisfaction directly and do not use power buffers.
 
+use super::network::POWER_SCALE;
 use factory_types::{Energy, PowerConsumerId, PowerNetworkId, SegmentLocalStationId};
 
 /// Type of power consumer (for wake event routing).
@@ -30,6 +31,10 @@ pub struct StationPowerBuffers {
     consumer_types: Vec<PowerConsumerType>,
     /// Tracks which stations are waiting for power (couldn't consume last tick).
     waiting_for_power: Vec<bool>,
+    /// Fractional energy accumulator for each station. Tracks sub-unit remainder
+    /// from `capacity * satisfaction / (10 * POWER_SCALE)` across ticks, preventing
+    /// truncation dead zones for small capacities or partial satisfaction.
+    energy_remainder: Vec<u32>,
 }
 
 impl StationPowerBuffers {
@@ -40,6 +45,7 @@ impl StationPowerBuffers {
             network_ids: Vec::new(),
             consumer_types: Vec::new(),
             waiting_for_power: Vec::new(),
+            energy_remainder: Vec::new(),
         }
     }
 
@@ -58,6 +64,7 @@ impl StationPowerBuffers {
         self.consumer_types
             .push(PowerConsumerType::Station(station_id));
         self.waiting_for_power.push(false);
+        self.energy_remainder.push(0);
         id
     }
 
@@ -134,11 +141,14 @@ impl StationPowerBuffers {
             let was_waiting = self.waiting_for_power[i];
             let was_empty = self.energy_buffers[i] == 0;
 
-            // Station accumulates energy based on capacity and satisfaction
-            // For simplicity, add a fixed amount per tick scaled by satisfaction
-            // This gives stations ~capacity/10 ticks worth of energy per tick at 100% satisfaction
-            let max_add = self.energy_capacities[i] / 10;
-            let add_amount = (max_add * satisfaction) >> 10; // Scale by satisfaction
+            // Station accumulates capacity/10 energy per tick at 100% satisfaction.
+            // Compute in one step with fractional accumulator to avoid truncation
+            // dead zones for small capacities or partial satisfaction.
+            const DIVISOR: u64 = 10 * POWER_SCALE;
+            let energy_scaled = self.energy_capacities[i] * satisfaction;
+            let accum = self.energy_remainder[i] as u64 + energy_scaled;
+            let add_amount = accum / DIVISOR;
+            self.energy_remainder[i] = (accum % DIVISOR) as u32;
 
             self.energy_buffers[i] =
                 (self.energy_buffers[i] + add_amount).min(self.energy_capacities[i]);
@@ -151,5 +161,66 @@ impl StationPowerBuffers {
         }
 
         woken_consumers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_buffers(capacity: Energy) -> (StationPowerBuffers, PowerConsumerId) {
+        let mut buffers = StationPowerBuffers::new();
+        let id = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            capacity,
+            SegmentLocalStationId(0),
+        );
+        (buffers, id)
+    }
+
+    #[test]
+    fn capacity_1_charges_over_10_ticks() {
+        let (mut buffers, id) = make_buffers(1);
+        let satisfactions = [POWER_SCALE]; // 100%
+
+        for _ in 0..10 {
+            buffers.fill_station_buffers(&satisfactions);
+        }
+        // capacity/10 = 0.1 per tick → 1 energy after 10 ticks
+        assert_eq!(buffers.buffer_level(id), 1);
+    }
+
+    #[test]
+    fn small_capacity_charges_at_partial_satisfaction() {
+        let (mut buffers, id) = make_buffers(10);
+        let satisfactions = [POWER_SCALE / 2]; // 50%
+
+        for _ in 0..20 {
+            buffers.fill_station_buffers(&satisfactions);
+        }
+        // At 100%: 10/10 = 1 per tick. At 50%: 0.5 per tick → 10 after 20 ticks.
+        assert_eq!(buffers.buffer_level(id), 10);
+    }
+
+    #[test]
+    fn zero_satisfaction_no_remainder_leak() {
+        let (mut buffers, id) = make_buffers(100);
+        let satisfactions = [0u64];
+
+        for _ in 0..100 {
+            buffers.fill_station_buffers(&satisfactions);
+        }
+        assert_eq!(buffers.buffer_level(id), 0);
+        assert_eq!(buffers.energy_remainder[id.0], 0);
+    }
+
+    #[test]
+    fn large_capacity_unchanged() {
+        let (mut buffers, id) = make_buffers(10000);
+        let satisfactions = [POWER_SCALE]; // 100%
+
+        buffers.fill_station_buffers(&satisfactions);
+        // capacity/10 = 1000 per tick at 100%
+        assert_eq!(buffers.buffer_level(id), 1000);
     }
 }
