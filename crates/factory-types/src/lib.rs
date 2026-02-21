@@ -481,10 +481,11 @@ pub enum PoweredEntityId {
 // =============================================================================
 
 /// Volume of fluid measured in millibuckets (mB). 1000 mB = 1 bucket.
-pub type FluidVolume = u64;
+/// u32 gives a max of ~4.29 billion mB (~4.29 million buckets).
+pub type FluidVolume = u32;
 
 /// Fluid flow rate in millibuckets per tick (mB/tick).
-pub type FluidRate = u64;
+pub type FluidRate = u32;
 
 /// A fluid type identifier (parallel to [`ItemType`] for solid items).
 pub type FluidType = u16;

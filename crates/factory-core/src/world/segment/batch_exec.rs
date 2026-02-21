@@ -9,7 +9,7 @@ use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 
-use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, Ticks};
+use factory_types::{BeltId, FactoryId, FluidVolume, PowerRole, RouterId, StorageId, Ticks};
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
@@ -735,7 +735,7 @@ impl Segment {
                 // Predict when producer buffers will have space based on pool drain rate
                 let producer_ids = self.factory_arrays.fluid_producer_ids(fid);
                 if let Some(config) = self.factory_arrays.config(fid) {
-                    let vpcs: Vec<u64> = config
+                    let vpcs: Vec<FluidVolume> = config
                         .fluid_outputs
                         .iter()
                         .map(|req| req.volume_per_cycle)
@@ -1289,7 +1289,7 @@ pub(super) fn collect_fluid_reports_online(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
                     kind: super::FluidReportKind::ConsumptionOnline,
                 });
             }
@@ -1299,7 +1299,7 @@ pub(super) fn collect_fluid_reports_online(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
                     kind: super::FluidReportKind::ProductionOnline,
                 });
             }
@@ -1326,7 +1326,7 @@ pub(super) fn collect_fluid_reports_offline(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
                     kind: super::FluidReportKind::ConsumptionOffline,
                 });
             }
@@ -1336,7 +1336,7 @@ pub(super) fn collect_fluid_reports_offline(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
                     kind: super::FluidReportKind::ProductionOffline,
                 });
             }

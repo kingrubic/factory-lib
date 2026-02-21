@@ -8,7 +8,7 @@ use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, NodeId, PowerRole, RouterId, Ticks};
+use factory_types::{BeltId, FactoryId, FluidVolume, NodeId, PowerRole, RouterId, Ticks};
 
 use super::NO_EDGE;
 use fixedbitset::FixedBitSet;
@@ -345,7 +345,7 @@ impl Segment {
                     let predicted_ticks = {
                         let pids = self.factory_arrays.fluid_producer_ids(factory_id);
                         if let Some(config) = self.factory_arrays.config(factory_id) {
-                            let vpcs: Vec<u64> = config
+                            let vpcs: Vec<FluidVolume> = config
                                 .fluid_outputs
                                 .iter()
                                 .map(|req| req.volume_per_cycle)

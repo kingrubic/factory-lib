@@ -190,13 +190,14 @@ impl FluidBufferArrays {
             if divisor == 0 || vpc == 0 {
                 continue;
             }
-            let fill = (delta * vpc) / divisor;
+            let fill = (delta * vpc as u64) / divisor;
             if fill == 0 {
                 continue;
             }
 
             let capacity = self.consumer_capacities[i];
-            self.consumer_levels[i] = (self.consumer_levels[i] + fill).min(capacity);
+            self.consumer_levels[i] =
+                (self.consumer_levels[i] as u64 + fill).min(capacity as u64) as FluidVolume;
         }
     }
 

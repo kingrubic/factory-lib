@@ -65,7 +65,9 @@ pub struct FluidNetwork {
 
     // === Passive Production ===
     /// Passive fluid production rate in scaled units (mB/tick × FLUID_SCALE).
-    passive_production: FluidRate,
+    /// Stored as u64 internally because the scaled value can exceed u32 for
+    /// high-rate sources (e.g., 4M mB/tick × 1024 > u32::MAX).
+    passive_production: u64,
 
     // === Online Tracking (atomics for concurrent segment access) ===
     /// Online production rate in scaled units (mB/tick × FLUID_SCALE).
@@ -152,12 +154,12 @@ impl FluidNetwork {
 
     /// Returns the current pool level (mB).
     pub fn pool_level(&self) -> FluidVolume {
-        self.pool_level.load(Ordering::Acquire)
+        self.pool_level.load(Ordering::Acquire) as FluidVolume
     }
 
     /// Returns the maximum pool capacity (mB).
     pub fn pool_capacity(&self) -> FluidVolume {
-        self.pool_capacity
+        self.pool_capacity as FluidVolume
     }
 
     /// Returns the current satisfaction regime.
@@ -174,7 +176,7 @@ impl FluidNetwork {
 
     /// Adds tank capacity to the network's pool.
     pub fn add_tank_capacity(&mut self, capacity: FluidVolume) {
-        self.pool_capacity += capacity;
+        self.pool_capacity += capacity as u64;
     }
 
     /// Removes tank capacity from the network's pool.
@@ -182,7 +184,7 @@ impl FluidNetwork {
     /// If this reduces capacity below current pool level,
     /// pool level is clamped to the new capacity.
     pub fn remove_tank_capacity(&mut self, capacity: FluidVolume) {
-        self.pool_capacity = self.pool_capacity.saturating_sub(capacity);
+        self.pool_capacity = self.pool_capacity.saturating_sub(capacity as u64);
         // Clamp pool level to new capacity
         let level = self.pool_level.load(Ordering::Acquire);
         if level > self.pool_capacity {
@@ -196,9 +198,9 @@ impl FluidNetwork {
     pub fn add_fluid(&mut self, amount: FluidVolume) -> FluidVolume {
         let level = self.pool_level.load(Ordering::Acquire);
         let space = self.pool_capacity.saturating_sub(level);
-        let added = amount.min(space);
+        let added = (amount as u64).min(space);
         self.pool_level.store(level + added, Ordering::Release);
-        added
+        added as FluidVolume
     }
 
     // === Passive Source Management ===
@@ -208,19 +210,21 @@ impl FluidNetwork {
     /// Passive sources produce fluid continuously at a fixed rate (mB/tick).
     /// Stored internally in scaled units (mB/tick × FLUID_SCALE).
     pub fn add_passive_source(&mut self, rate: FluidRate) {
-        self.passive_production += rate * FLUID_SCALE;
+        self.passive_production += rate as u64 * FLUID_SCALE;
         self.dirty.store(true, Ordering::Release);
     }
 
     /// Removes a passive fluid source from the network.
     pub fn remove_passive_source(&mut self, rate: FluidRate) {
-        self.passive_production = self.passive_production.saturating_sub(rate * FLUID_SCALE);
+        self.passive_production = self
+            .passive_production
+            .saturating_sub(rate as u64 * FLUID_SCALE);
         self.dirty.store(true, Ordering::Release);
     }
 
     /// Returns the passive production rate (mB/tick), unscaled for external use.
     pub fn passive_production(&self) -> FluidRate {
-        self.passive_production / FLUID_SCALE
+        (self.passive_production / FLUID_SCALE) as FluidRate
     }
 
     // === Update ===
@@ -317,17 +321,18 @@ impl FluidNetwork {
     /// Returns the total production rate (passive + online factory production).
     /// Returns total production rate (mB/tick), unscaled for external use.
     pub fn total_production(&self) -> FluidRate {
-        (self.passive_production + self.online_production.load(Ordering::Acquire)) / FLUID_SCALE
+        ((self.passive_production + self.online_production.load(Ordering::Acquire)) / FLUID_SCALE)
+            as FluidRate
     }
 
     /// Returns the online production rate (mB/tick), unscaled for external use.
     pub fn online_production(&self) -> FluidRate {
-        self.online_production.load(Ordering::Acquire) / FLUID_SCALE
+        (self.online_production.load(Ordering::Acquire) / FLUID_SCALE) as FluidRate
     }
 
     /// Returns the online consumption rate (mB/tick), unscaled for external use.
     pub fn online_consumption(&self) -> FluidRate {
-        self.online_consumption.load(Ordering::Acquire) / FLUID_SCALE
+        (self.online_consumption.load(Ordering::Acquire) / FLUID_SCALE) as FluidRate
     }
 
     /// Returns the net pool drain rate in FLUID_SCALE units (raw, not divided).
@@ -347,7 +352,7 @@ impl FluidNetwork {
     ///
     /// IMPORTANT: Takes &self (not &mut self) — atomics don't need mutable borrow.
     /// This allows multiple segments to update the same network concurrently.
-    pub fn report_production_online(&self, rate: FluidRate) {
+    pub fn report_production_online(&self, rate: u64) {
         self.online_production.fetch_add(rate, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }
@@ -355,7 +360,7 @@ impl FluidNetwork {
     /// Called by producer factories when they go idle.
     ///
     /// IMPORTANT: Takes &self (not &mut self) for concurrent segment access.
-    pub fn report_production_offline(&self, rate: FluidRate) {
+    pub fn report_production_offline(&self, rate: u64) {
         self.online_production.fetch_sub(rate, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }
@@ -366,7 +371,7 @@ impl FluidNetwork {
     ///
     /// IMPORTANT: Takes &self (not &mut self) — atomics don't need mutable borrow.
     /// This allows multiple segments to update the same network concurrently.
-    pub fn report_consumption_online(&self, rate: FluidRate) {
+    pub fn report_consumption_online(&self, rate: u64) {
         self.online_consumption.fetch_add(rate, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }
@@ -374,7 +379,7 @@ impl FluidNetwork {
     /// Called by consumer factories when they go idle.
     ///
     /// IMPORTANT: Takes &self (not &mut self) for concurrent segment access.
-    pub fn report_consumption_offline(&self, rate: FluidRate) {
+    pub fn report_consumption_offline(&self, rate: u64) {
         self.online_consumption.fetch_sub(rate, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }
@@ -389,6 +394,7 @@ impl FluidNetwork {
         if amount == 0 {
             return 0;
         }
+        let amount = amount as u64;
         loop {
             let current = self.pool_level.load(Ordering::Acquire);
             let capacity = self.pool_capacity;
@@ -402,7 +408,7 @@ impl FluidNetwork {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return amount - accepted,
+                Ok(_) => return (amount - accepted) as FluidVolume,
                 Err(_) => continue, // Retry on contention
             }
         }
@@ -416,6 +422,7 @@ impl FluidNetwork {
         if amount == 0 {
             return 0;
         }
+        let amount = amount as u64;
         loop {
             let current = self.pool_level.load(Ordering::Acquire);
             let withdrawn = amount.min(current);
@@ -427,7 +434,7 @@ impl FluidNetwork {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return withdrawn,
+                Ok(_) => return withdrawn as FluidVolume,
                 Err(_) => continue, // Retry on contention
             }
         }
@@ -440,8 +447,8 @@ impl FluidNetwork {
         FluidNetworkStats {
             fluid_type: self.fluid_type,
             satisfaction: self.current_satisfaction,
-            pool_level: self.pool_level.load(Ordering::Acquire),
-            pool_capacity: self.pool_capacity,
+            pool_level: self.pool_level.load(Ordering::Acquire) as FluidVolume,
+            pool_capacity: self.pool_capacity as FluidVolume,
             production: self.total_production(),
             consumption: self.online_consumption(),
             regime: self.current_regime,

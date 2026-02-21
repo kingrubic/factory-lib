@@ -72,9 +72,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltId, FactoryId, FluidNetworkId, FluidRate, FluidRequirement, ItemBatch, ItemType, NodeId,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, RouterId, SegmentLocalStationId,
-    SlotLimitConfigId, StationSlotId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNetworkId, FluidRequirement, ItemBatch, ItemType, NodeId, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId,
+    StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -638,13 +638,13 @@ pub struct CommitResult {
     /// The caller (World) should call `report_capacity_offline` for each.
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
     /// Fluid consumers that went offline during removal.
-    /// Each tuple is (network_id, per_tick_rate).
+    /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_consumption_offline` for each.
-    pub fluid_consumers_offline: Vec<(FluidNetworkId, FluidRate)>,
+    pub fluid_consumers_offline: Vec<(FluidNetworkId, u64)>,
     /// Fluid producers that went offline during removal.
-    /// Each tuple is (network_id, per_tick_rate).
+    /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_production_offline` for each.
-    pub fluid_producers_offline: Vec<(FluidNetworkId, FluidRate)>,
+    pub fluid_producers_offline: Vec<(FluidNetworkId, u64)>,
     /// Recipe changes applied during this mutation.
     pub recipe_changes: Vec<RecipeChangeInfo>,
     /// Belt modifications applied during this mutation.
@@ -1964,15 +1964,19 @@ impl<'a> SegmentMutation<'a> {
                         let tpc = segment.factory_arrays().ticks_per_cycle(id);
                         for req in &config.fluid_inputs {
                             if let Some(network_id) = req.network_id {
-                                let rate =
-                                    crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc);
+                                let rate = crate::fluid::fluid_rate_per_tick(
+                                    req.volume_per_cycle as u64,
+                                    tpc,
+                                );
                                 result.fluid_consumers_offline.push((network_id, rate));
                             }
                         }
                         for req in &config.fluid_outputs {
                             if let Some(network_id) = req.network_id {
-                                let rate =
-                                    crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc);
+                                let rate = crate::fluid::fluid_rate_per_tick(
+                                    req.volume_per_cycle as u64,
+                                    tpc,
+                                );
                                 result.fluid_producers_offline.push((network_id, rate));
                             }
                         }
