@@ -38,6 +38,9 @@ pub struct FactoryCacheEntry {
     status: FactoryStatus,
     /// Power satisfaction ratio (0-1024 scale, 1024 = 100%).
     power_satisfaction: u64,
+    /// Fluid satisfaction ratio (0-1024 scale, 1024 = 100%).
+    /// Minimum satisfaction across all fluid inputs. 1024 if no fluid inputs.
+    fluid_satisfaction: u64,
 }
 
 impl FactoryCacheEntry {
@@ -50,6 +53,7 @@ impl FactoryCacheEntry {
             ticks_per_cycle: 0,
             status: FactoryStatus::Ready,
             power_satisfaction: 0,
+            fluid_satisfaction: 1024, // No fluid inputs = fully satisfied
         }
     }
 
@@ -86,6 +90,7 @@ impl FactoryCacheEntry {
         // - Producer factories: always 100% (they produce power, don't consume it)
         // - PowerRole::None: always 100% (no power requirements)
         self.power_satisfaction = segment.factory_satisfaction(factory_id);
+        self.fluid_satisfaction = segment.factory_fluid_satisfaction(factory_id);
     }
 
     /// Returns the factory ID.
@@ -110,9 +115,10 @@ impl FactoryCacheEntry {
         }
 
         let elapsed = render.elapsed_from(self.sync_tick);
-        // Scale elapsed by power satisfaction (0-1024 scale where 1024 = 100%).
-        // At partial power, factories make less progress per wall-clock tick.
-        let effective_elapsed = elapsed * (self.power_satisfaction as f32 / 1024.0);
+        // Scale elapsed by the minimum of power and fluid satisfaction (0-1024 each).
+        // At partial satisfaction, factories make less progress per wall-clock tick.
+        let satisfaction = self.power_satisfaction.min(self.fluid_satisfaction);
+        let effective_elapsed = elapsed * (satisfaction as f32 / 1024.0);
         let remaining = (self.remaining_at_sync as f32 - effective_elapsed).max(0.0);
         (1.0 - (remaining / self.ticks_per_cycle as f32)).clamp(0.0, 1.0)
     }
@@ -132,6 +138,12 @@ impl FactoryCacheEntry {
         self.power_satisfaction
     }
 
+    /// Returns the fluid satisfaction ratio (0-1024 scale).
+    /// Minimum satisfaction across all fluid inputs. 1024 if no fluid inputs.
+    pub fn fluid_satisfaction(&self) -> u64 {
+        self.fluid_satisfaction
+    }
+
     /// Returns remaining ticks at the given render tick.
     ///
     /// Unlike `progress()`, this returns the raw remaining tick count
@@ -139,8 +151,9 @@ impl FactoryCacheEntry {
     /// scaled by power satisfaction.
     pub fn remaining_ticks(&self, render: RenderTick) -> f32 {
         let elapsed = render.elapsed_from(self.sync_tick);
-        // Scale elapsed by power satisfaction (0-1024 scale where 1024 = 100%).
-        let effective_elapsed = elapsed * (self.power_satisfaction as f32 / 1024.0);
+        // Scale elapsed by the minimum of power and fluid satisfaction.
+        let satisfaction = self.power_satisfaction.min(self.fluid_satisfaction);
+        let effective_elapsed = elapsed * (satisfaction as f32 / 1024.0);
         (self.remaining_at_sync as f32 - effective_elapsed).max(0.0)
     }
 
@@ -159,6 +172,7 @@ impl Default for FactoryCacheEntry {
             ticks_per_cycle: 0,
             status: FactoryStatus::Ready,
             power_satisfaction: 0,
+            fluid_satisfaction: 1024,
         }
     }
 }

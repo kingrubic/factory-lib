@@ -5,5 +5,6 @@ mod common;
 
 mod world {
     mod cross_segment;
+    mod fluid;
     mod orchestrator;
 }

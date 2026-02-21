@@ -93,6 +93,7 @@ pub use factory_core;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
+pub use factory_core::fluid::FluidNetworkStats;
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -119,9 +120,10 @@ use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, ItemType, Power,
-    PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StorageRef, Ticks, TransportCostConfigId,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, FluidNetworkId,
+    FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId,
+    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    TransportCostConfigId,
 };
 use tracing::info;
 
@@ -490,6 +492,86 @@ impl ClientSubsystem {
     /// Returns the number of power networks.
     pub fn power_network_count(&self) -> usize {
         self.world.power_network_count()
+    }
+
+    // === Fluid Network Management ===
+
+    /// Creates a new fluid network for the given fluid type.
+    pub fn add_fluid_network(&mut self, fluid_type: FluidType) -> FluidNetworkId {
+        self.world.add_fluid_network(fluid_type)
+    }
+
+    /// Removes a fluid network.
+    pub fn remove_fluid_network(&mut self, id: FluidNetworkId) {
+        self.world.remove_fluid_network(id);
+    }
+
+    /// Returns the number of fluid networks.
+    pub fn fluid_network_count(&self) -> usize {
+        self.world.fluid_network_count()
+    }
+
+    /// Returns the fluid satisfaction ratio for a network (0-1024, where 1024 = 100%).
+    pub fn fluid_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
+        self.world.fluid_satisfaction(network_id)
+    }
+
+    /// Returns the pool level and capacity for a fluid network.
+    pub fn fluid_pool_level(
+        &self,
+        network_id: FluidNetworkId,
+    ) -> Option<(FluidVolume, FluidVolume)> {
+        self.world.fluid_pool_level(network_id)
+    }
+
+    /// Returns full stats for a fluid network.
+    pub fn fluid_network_stats(&self, network_id: FluidNetworkId) -> Option<FluidNetworkStats> {
+        self.world.fluid_network_stats(network_id)
+    }
+
+    /// Adds a passive fluid source to a network.
+    pub fn add_passive_fluid_source(
+        &mut self,
+        network_id: FluidNetworkId,
+        rate: FluidRate,
+    ) -> Option<()> {
+        self.world.add_passive_fluid_source(network_id, rate)
+    }
+
+    /// Removes a passive fluid source from a network.
+    pub fn remove_passive_fluid_source(
+        &mut self,
+        network_id: FluidNetworkId,
+        rate: FluidRate,
+    ) -> Option<()> {
+        self.world.remove_passive_fluid_source(network_id, rate)
+    }
+
+    /// Adds tank capacity to a fluid network.
+    pub fn add_tank_capacity(
+        &mut self,
+        network_id: FluidNetworkId,
+        capacity: FluidVolume,
+    ) -> Option<()> {
+        self.world.add_tank_capacity(network_id, capacity)
+    }
+
+    /// Removes tank capacity from a fluid network.
+    pub fn remove_tank_capacity(
+        &mut self,
+        network_id: FluidNetworkId,
+        capacity: FluidVolume,
+    ) -> Option<()> {
+        self.world.remove_tank_capacity(network_id, capacity)
+    }
+
+    /// Adds fluid directly to a network's pool.
+    pub fn add_fluid_to_pool(
+        &mut self,
+        network_id: FluidNetworkId,
+        amount: FluidVolume,
+    ) -> Option<FluidVolume> {
+        self.world.add_fluid_to_pool(network_id, amount)
     }
 
     // === Storage Access ===
@@ -1383,6 +1465,8 @@ mod tests {
                 power_role: factory_types::PowerRole::consumer(100),
                 power_node_id: None,
                 network_id: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             },
             1,
             SlotLimitConfigId(0),
@@ -1443,6 +1527,8 @@ mod tests {
                 power_role: factory_types::PowerRole::consumer(100),
                 power_node_id: Some(node_b),
                 network_id: Some(network_b),
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             },
             1,
             SlotLimitConfigId(0),
@@ -1499,6 +1585,8 @@ mod tests {
                 power_role: factory_types::PowerRole::consumer(100),
                 power_node_id: None,
                 network_id: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             },
             1,
             SlotLimitConfigId(0),

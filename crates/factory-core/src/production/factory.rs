@@ -206,8 +206,8 @@ use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, SlotLimitConfigId,
-    TICK_NEVER, Ticks,
+    FactoryId, FluidConsumerId, FluidProducerId, FluidRequirement, ItemBatch, ItemType,
+    PowerNetworkId, PowerNodeId, PowerRole, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 
 /// A factory's production recipe - what it consumes and produces per cycle.
@@ -262,6 +262,14 @@ pub struct FactoryConfig {
     /// This is an internal field set by the World when the factory is attached
     /// to a power node. Used for runtime satisfaction lookup.
     pub network_id: Option<PowerNetworkId>,
+    /// Fluid inputs consumed per production cycle.
+    /// Each entry specifies a fluid type, volume per cycle, buffer capacity,
+    /// and which fluid network to draw from.
+    pub fluid_inputs: Vec<FluidRequirement>,
+    /// Fluid outputs produced per production cycle.
+    /// Each entry specifies a fluid type, volume per cycle, buffer capacity,
+    /// and which fluid network to deposit into.
+    pub fluid_outputs: Vec<FluidRequirement>,
 }
 
 impl FactoryConfig {
@@ -278,6 +286,8 @@ impl FactoryConfig {
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -293,6 +303,8 @@ impl FactoryConfig {
             power_role,
             power_node_id: None,
             network_id,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -639,6 +651,14 @@ pub struct FactoryArrays {
     /// Idle factories (waiting for inputs/outputs) don't participate in power.
     is_online: Vec<bool>,
 
+    // === FLUID BUFFER IDS ===
+    /// Fluid consumer buffer IDs per factory (indexes into segment's FluidBufferArrays).
+    /// Ordered to match `FactoryConfig::fluid_inputs` — slot N maps to fluid_inputs[N].
+    fluid_consumer_ids: Vec<Vec<FluidConsumerId>>,
+    /// Fluid producer buffer IDs per factory (indexes into segment's FluidBufferArrays).
+    /// Ordered to match `FactoryConfig::fluid_outputs` — slot N maps to fluid_outputs[N].
+    fluid_producer_ids: Vec<Vec<FluidProducerId>>,
+
     // === OPTIMIZATION CACHES ===
     /// Reusable cache for grouping factories by network during fast-forward.
     /// Cleared and reused each tick to avoid repeated allocations.
@@ -699,6 +719,8 @@ impl FactoryArrays {
             self.slot_limit_config_ids[idx] = slot_limit_config_id;
             self.last_observed_power[idx] = 0;
             self.is_online[idx] = false;
+            self.fluid_consumer_ids[idx] = Vec::new();
+            self.fluid_producer_ids[idx] = Vec::new();
             self.dead_count -= 1;
             FactoryId::new(reuse_idx, generation)
         } else {
@@ -719,6 +741,8 @@ impl FactoryArrays {
             self.slot_limit_config_ids.push(slot_limit_config_id);
             self.last_observed_power.push(0);
             self.is_online.push(false);
+            self.fluid_consumer_ids.push(Vec::new());
+            self.fluid_producer_ids.push(Vec::new());
             id
         }
     }
@@ -1095,6 +1119,26 @@ impl FactoryArrays {
     /// Adds an output buffer ID to a factory's list.
     pub fn add_output_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
         self.output_buffer_ids[id.idx()].push(buffer_id);
+    }
+
+    /// Returns the fluid consumer buffer IDs for a factory.
+    pub fn fluid_consumer_ids(&self, id: FactoryId) -> &[FluidConsumerId] {
+        &self.fluid_consumer_ids[id.idx()]
+    }
+
+    /// Returns the fluid producer buffer IDs for a factory.
+    pub fn fluid_producer_ids(&self, id: FactoryId) -> &[FluidProducerId] {
+        &self.fluid_producer_ids[id.idx()]
+    }
+
+    /// Sets the fluid consumer buffer IDs for a factory.
+    pub fn set_fluid_consumer_ids(&mut self, id: FactoryId, ids: Vec<FluidConsumerId>) {
+        self.fluid_consumer_ids[id.idx()] = ids;
+    }
+
+    /// Sets the fluid producer buffer IDs for a factory.
+    pub fn set_fluid_producer_ids(&mut self, id: FactoryId, ids: Vec<FluidProducerId>) {
+        self.fluid_producer_ids[id.idx()] = ids;
     }
 
     // Note: drain_due_factories() is now provided by WakeableArrays::drain_due()
@@ -1518,6 +1562,8 @@ impl FactoryArrays {
             power_role,
             power_node_id,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         };
         let id = self.add(config, 1, slot_limit_config_id); // ticks_per_cycle=1 (unused until recipe set)
         self.wake_at_tick[id.idx()] = TICK_NEVER;
@@ -2728,6 +2774,8 @@ pub(crate) mod tests {
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             },
             ticks_per_cycle,
             TEST_CONFIG_ID,
@@ -2857,6 +2905,8 @@ pub(crate) mod tests {
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         };
         let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         // Set up mid-cycle state: remaining=5, wake at tick 100, last computed at 95
@@ -2885,6 +2935,8 @@ pub(crate) mod tests {
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         };
         let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         arrays.set_remaining_ticks_in_cycle(fid, 5);
@@ -3183,6 +3235,8 @@ pub(crate) mod tests {
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             },
             10,
             TEST_CONFIG_ID,
@@ -3223,6 +3277,8 @@ pub(crate) mod tests {
                 power_role: PowerRole::None,
                 power_node_id: None,
                 network_id: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             },
             10,
             TEST_CONFIG_ID,

@@ -29,6 +29,8 @@ fn mid_cycle_resets_progress_on_recipe_change() {
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     // Allocate buffers manually

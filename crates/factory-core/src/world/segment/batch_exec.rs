@@ -751,44 +751,53 @@ impl Segment {
         // === Phase 4: Power reporting + wake propagation ===
         let next_tick = current_tick + 1;
 
-        // Report power online for factories that started
+        // Report power + fluid online for factories that transitioned offline→online.
+        // set_online is called unconditionally so fluid-only factories are tracked too.
         for &fid in &result.started {
+            if self.factory_arrays.is_online(fid) {
+                continue; // Already online (completing→re-start), no transition
+            }
+            self.factory_arrays.set_online(fid, true);
+            // Power online
             let power_info = self
                 .factory_arrays
                 .config(fid)
                 .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
             if let Some((network_id, power_role)) = power_info
-                && !self.factory_arrays.is_online(fid)
+                && let Some(network) = networks.get(network_id.0)
             {
-                self.factory_arrays.set_online(fid, true);
-                if let Some(network) = networks.get(network_id.0) {
-                    match power_role {
-                        PowerRole::Producer { watts } => network.report_capacity_online(watts),
-                        PowerRole::Consumer { watts } => network.report_consumer_online(watts),
-                        PowerRole::None => {}
-                    }
+                match power_role {
+                    PowerRole::Producer { watts } => network.report_capacity_online(watts),
+                    PowerRole::Consumer { watts } => network.report_consumer_online(watts),
+                    PowerRole::None => {}
                 }
             }
+            // Fluid online
+            collect_fluid_reports_online(&self.factory_arrays, &[fid], &mut self.fluid_reports);
         }
 
-        // Report power offline for idle factories (output-blocked or input-blocked)
+        // Report power + fluid offline for factories that transitioned online→offline.
         for &fid in &result.idle {
+            if !self.factory_arrays.is_online(fid) {
+                continue; // Already offline, no transition
+            }
+            self.factory_arrays.set_online(fid, false);
+            // Power offline
             let power_info = self
                 .factory_arrays
                 .config(fid)
                 .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
             if let Some((network_id, power_role)) = power_info
-                && self.factory_arrays.is_online(fid)
+                && let Some(network) = networks.get(network_id.0)
             {
-                self.factory_arrays.set_online(fid, false);
-                if let Some(network) = networks.get(network_id.0) {
-                    match power_role {
-                        PowerRole::Producer { watts } => network.report_capacity_offline(watts),
-                        PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
-                        PowerRole::None => {}
-                    }
+                match power_role {
+                    PowerRole::Producer { watts } => network.report_capacity_offline(watts),
+                    PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                    PowerRole::None => {}
                 }
             }
+            // Fluid offline
+            collect_fluid_reports_offline(&self.factory_arrays, &[fid], &mut self.fluid_reports);
         }
 
         // Wake downstream belts for factories that emitted
@@ -849,7 +858,7 @@ impl Segment {
             return CompletedFactoriesResult::default();
         }
 
-        // Step A: Check output space and partition
+        // Step A: Check output space and partition (items + fluids)
         let mut can_emit: Vec<FactoryId> = Vec::with_capacity(completing.len());
         let mut output_blocked: Vec<FactoryId> = Vec::new();
 
@@ -857,18 +866,21 @@ impl Segment {
             let config_id = self.factory_arrays.slot_limit_config_id(fid);
             let slot_limit_config = slot_limit_registry.get(config_id);
             // has_output_space returns false for NoRecipe, so they land in output_blocked
-            if self.factory_arrays.has_output_space(
+            let item_output_ok = self.factory_arrays.has_output_space(
                 fid,
                 &self.connection_buffers,
                 slot_limit_config,
-            ) {
+            );
+            let fluid_output_ok =
+                has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
+            if item_output_ok && fluid_output_ok {
                 can_emit.push(fid);
             } else {
                 output_blocked.push(fid);
             }
         }
 
-        // Step B: Emit outputs for factories with space
+        // Step B: Emit outputs for factories with space (items + fluids)
         let emitted = if !can_emit.is_empty() {
             self.factory_arrays.emit_outputs_batch(
                 &can_emit,
@@ -879,26 +891,30 @@ impl Segment {
         } else {
             Vec::new()
         };
+        // Deposit fluid outputs for emitted factories
+        deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &emitted);
 
-        // Step C: Check input availability on emitted factories
+        // Step C: Check input availability on emitted factories (items + fluids)
         let mut can_start: Vec<FactoryId> = Vec::with_capacity(emitted.len());
         let mut input_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in &emitted {
             let config_id = self.factory_arrays.slot_limit_config_id(fid);
             let slot_limit_config = slot_limit_registry.get(config_id);
-            if self.factory_arrays.has_inputs_available(
+            let item_input_ok = self.factory_arrays.has_inputs_available(
                 fid,
                 &self.connection_buffers,
                 slot_limit_config,
-            ) {
+            );
+            let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
+            if item_input_ok && fluid_input_ok {
                 can_start.push(fid);
             } else {
                 input_blocked.push(fid);
             }
         }
 
-        // Step D: Consume inputs and start new cycle
+        // Step D: Consume inputs and start new cycle (items + fluids)
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(
                 &can_start,
@@ -908,6 +924,8 @@ impl Segment {
         } else {
             Vec::new()
         };
+        // Consume fluid inputs for started factories
+        consume_fluid_inputs(&self.factory_arrays, &mut self.fluid_buffers, &started);
 
         // Combine all idle factories
         let mut idle = output_blocked;
@@ -937,18 +955,22 @@ impl Segment {
             return CompletedFactoriesResult::default();
         }
 
-        // Check if factory can start (both inputs and outputs for the new cycle)
+        // Check if factory can start (items + fluids: both inputs and outputs)
         let mut can_start: Vec<FactoryId> = Vec::with_capacity(idle_factories.len());
         let mut still_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in idle_factories {
             let config_id = self.factory_arrays.slot_limit_config_id(fid);
             let slot_limit_config = slot_limit_registry.get(config_id);
-            if self.factory_arrays.can_start_cycle_from_config(
+            let item_ok = self.factory_arrays.can_start_cycle_from_config(
                 fid,
                 &self.connection_buffers,
                 slot_limit_config,
-            ) {
+            );
+            let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
+            let fluid_output_ok =
+                has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
+            if item_ok && fluid_input_ok && fluid_output_ok {
                 can_start.push(fid);
             } else {
                 still_blocked.push(fid);
@@ -964,6 +986,8 @@ impl Segment {
         } else {
             Vec::new()
         };
+        // Consume fluid inputs for started factories
+        consume_fluid_inputs(&self.factory_arrays, &mut self.fluid_buffers, &started);
 
         CompletedFactoriesResult {
             emitted: Vec::new(),
@@ -1065,5 +1089,202 @@ impl Segment {
     pub(super) fn execute_storage(&mut self, storage_id: StorageId, current_tick: Ticks) {
         self.batch_metrics.components_executed += 1;
         self.wake_storage_neighbors(storage_id, current_tick);
+    }
+}
+
+// =========================================================================
+// Fluid Check / Consume / Deposit Helpers
+// =========================================================================
+//
+// Free functions to avoid borrow conflicts when accessing disjoint Segment
+// fields (factory_arrays + fluid_buffers) simultaneously.
+
+use crate::fluid::FluidBufferArrays;
+
+/// Returns true if all fluid producer buffers for this factory have space
+/// for the per-cycle output volume. Vacuously true for factories with no
+/// fluid outputs.
+pub(super) fn has_fluid_output_space(
+    factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &FluidBufferArrays,
+    fid: FactoryId,
+) -> bool {
+    let Some(config) = factory_arrays.config(fid) else {
+        return true;
+    };
+    if config.fluid_outputs.is_empty() {
+        return true;
+    }
+    let producer_ids = factory_arrays.fluid_producer_ids(fid);
+    debug_assert_eq!(
+        producer_ids.len(),
+        config.fluid_outputs.len(),
+        "fluid producer buffer count mismatch for factory {:?}",
+        fid
+    );
+    config.fluid_outputs.iter().enumerate().all(|(i, req)| {
+        producer_ids
+            .get(i)
+            .is_none_or(|&pid| fluid_buffers.producer_has_space(pid, req.volume_per_cycle))
+    })
+}
+
+/// Returns true if all fluid consumer buffers for this factory have
+/// sufficient fluid for the per-cycle input volume. Vacuously true for
+/// factories with no fluid inputs.
+pub(super) fn has_fluid_inputs(
+    factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &FluidBufferArrays,
+    fid: FactoryId,
+) -> bool {
+    let Some(config) = factory_arrays.config(fid) else {
+        return true;
+    };
+    if config.fluid_inputs.is_empty() {
+        return true;
+    }
+    let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
+    debug_assert_eq!(
+        consumer_ids.len(),
+        config.fluid_inputs.len(),
+        "fluid consumer buffer count mismatch for factory {:?}",
+        fid
+    );
+    config.fluid_inputs.iter().enumerate().all(|(i, req)| {
+        consumer_ids
+            .get(i)
+            .is_none_or(|&cid| fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle))
+    })
+}
+
+/// Deposits fluid outputs into producer buffers for each factory.
+/// Called after item emission succeeds.
+pub(super) fn deposit_fluid_outputs(
+    factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &mut FluidBufferArrays,
+    factories: &[FactoryId],
+) {
+    for &fid in factories {
+        let Some(config) = factory_arrays.config(fid) else {
+            continue;
+        };
+        if config.fluid_outputs.is_empty() {
+            continue;
+        }
+        let producer_ids = factory_arrays.fluid_producer_ids(fid);
+        debug_assert_eq!(
+            producer_ids.len(),
+            config.fluid_outputs.len(),
+            "fluid producer buffer count mismatch for factory {:?}",
+            fid
+        );
+        for (i, req) in config.fluid_outputs.iter().enumerate() {
+            if let Some(&pid) = producer_ids.get(i) {
+                fluid_buffers.deposit_to_producer(pid, req.volume_per_cycle);
+            }
+        }
+    }
+}
+
+/// Consumes fluid inputs from consumer buffers for each factory.
+/// Called after item consumption succeeds and cycle starts.
+pub(super) fn consume_fluid_inputs(
+    factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &mut FluidBufferArrays,
+    factories: &[FactoryId],
+) {
+    for &fid in factories {
+        let Some(config) = factory_arrays.config(fid) else {
+            continue;
+        };
+        if config.fluid_inputs.is_empty() {
+            continue;
+        }
+        let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
+        debug_assert_eq!(
+            consumer_ids.len(),
+            config.fluid_inputs.len(),
+            "fluid consumer buffer count mismatch for factory {:?}",
+            fid
+        );
+        for (i, req) in config.fluid_inputs.iter().enumerate() {
+            if let Some(&cid) = consumer_ids.get(i) {
+                fluid_buffers.consume_from_consumer(cid, req.volume_per_cycle);
+            }
+        }
+    }
+}
+
+/// Collects fluid online reports for factories that just started a cycle.
+///
+/// For each started factory with fluid requirements, records consumption/production
+/// online events. These are processed by World after `run()` returns.
+pub(super) fn collect_fluid_reports_online(
+    factory_arrays: &crate::production::FactoryArrays,
+    started: &[FactoryId],
+    reports: &mut Vec<super::FluidReport>,
+) {
+    for &fid in started {
+        let Some(config) = factory_arrays.config(fid) else {
+            continue;
+        };
+        let tpc = factory_arrays.ticks_per_cycle(fid);
+        // Report consumption online for fluid inputs
+        for req in &config.fluid_inputs {
+            if let Some(network_id) = req.network_id {
+                reports.push(super::FluidReport {
+                    network_id,
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    kind: super::FluidReportKind::ConsumptionOnline,
+                });
+            }
+        }
+        // Report production online for fluid outputs
+        for req in &config.fluid_outputs {
+            if let Some(network_id) = req.network_id {
+                reports.push(super::FluidReport {
+                    network_id,
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    kind: super::FluidReportKind::ProductionOnline,
+                });
+            }
+        }
+    }
+}
+
+/// Collects fluid offline reports for factories that went idle.
+///
+/// For each idle factory with fluid requirements, records consumption/production
+/// offline events. These are processed by World after `run()` returns.
+pub(super) fn collect_fluid_reports_offline(
+    factory_arrays: &crate::production::FactoryArrays,
+    idle: &[FactoryId],
+    reports: &mut Vec<super::FluidReport>,
+) {
+    for &fid in idle {
+        let Some(config) = factory_arrays.config(fid) else {
+            continue;
+        };
+        let tpc = factory_arrays.ticks_per_cycle(fid);
+        // Report consumption offline for fluid inputs
+        for req in &config.fluid_inputs {
+            if let Some(network_id) = req.network_id {
+                reports.push(super::FluidReport {
+                    network_id,
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    kind: super::FluidReportKind::ConsumptionOffline,
+                });
+            }
+        }
+        // Report production offline for fluid outputs
+        for req in &config.fluid_outputs {
+            if let Some(network_id) = req.network_id {
+                reports.push(super::FluidReport {
+                    network_id,
+                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc),
+                    kind: super::FluidReportKind::ProductionOffline,
+                });
+            }
+        }
     }
 }

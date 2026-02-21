@@ -44,6 +44,8 @@ fn sample_factory(
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     let fid = fixture
@@ -83,6 +85,8 @@ fn consumer_factory(
         power_role: PowerRole::Consumer { watts },
         power_node_id: None,
         network_id: Some(PowerNetworkId(0)),
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     let fid = fixture
@@ -122,6 +126,8 @@ fn producer_factory(
         power_role: PowerRole::Producer { watts },
         power_node_id: None,
         network_id: Some(PowerNetworkId(0)),
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     let fid = fixture

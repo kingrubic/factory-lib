@@ -47,6 +47,8 @@ fn make_config(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> Facto
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     }
 }
 
@@ -440,6 +442,8 @@ fn clear_recipe_on_no_recipe_factory_errors() {
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
     let factory_id = factory_arrays.add_from_config(config, 1, SlotLimitConfigId(0));
 

@@ -477,6 +477,39 @@ pub enum PoweredEntityId {
 }
 
 // =============================================================================
+// Fluid IDs (Globally Unique - no segment qualifier needed)
+// =============================================================================
+
+/// Volume of fluid measured in millibuckets (mB). 1000 mB = 1 bucket.
+pub type FluidVolume = u64;
+
+/// Fluid flow rate in millibuckets per tick (mB/tick).
+pub type FluidRate = u64;
+
+/// A fluid type identifier (parallel to [`ItemType`] for solid items).
+pub type FluidType = u16;
+
+define_simple_id!(FluidNetworkId, usize);
+
+// Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
+define_simple_id!(FluidConsumerId, usize);
+
+// Segment-local fluid producer buffer ID (indexes into FluidBufferArrays).
+define_simple_id!(FluidProducerId, usize);
+
+/// A factory's fluid requirement for one input or output slot.
+///
+/// Specifies the fluid type, volume consumed/produced per cycle,
+/// local buffer capacity, and which fluid network it connects to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidRequirement {
+    pub fluid_type: FluidType,
+    pub volume_per_cycle: FluidVolume,
+    pub buffer_capacity: FluidVolume,
+    pub network_id: Option<FluidNetworkId>,
+}
+
+// =============================================================================
 // Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================
 

@@ -6,6 +6,7 @@
 use crate::drone::DroneNetwork;
 use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
+use crate::fluid::{FluidNetwork, FluidNetworkStats};
 use crate::logistics::buffer::ConnectionBufferId;
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -18,9 +19,10 @@ use crate::power::{
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, ItemType, Power,
-    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
+    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, FluidConsumerId,
+    FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId,
+    PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
+    StorageRef, Ticks, TransportCostConfigId,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -99,6 +101,9 @@ pub struct World {
     pub(super) power_networks: HashMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
     pub(super) power_node_graph: PowerNodeGraph,
 
+    // Fluid networks
+    pub(super) fluid_networks: HashMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
+
     // Drone logistics
     pub(super) drone_networks: HashMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
     pub(super) current_tick: Ticks,
@@ -131,6 +136,7 @@ pub struct World {
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     next_power_network_id: usize,
+    next_fluid_network_id: usize,
     next_drone_network_id: usize,
 
     // Parallel execution
@@ -158,6 +164,7 @@ impl World {
             segment_ids_cache: HashSet::new(),
             power_networks: HashMap::new(),
             power_node_graph: PowerNodeGraph::new(),
+            fluid_networks: HashMap::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
@@ -165,6 +172,7 @@ impl World {
             transport_cost_registry: TransportCostConfigRegistry::new(),
             next_segment: 0,
             next_power_network_id: 0,
+            next_fluid_network_id: 0,
             next_drone_network_id: 0,
             dependency_graph: SegmentDependencyGraph::new(),
             pool: ThreadPool::new(effective_count),
@@ -279,6 +287,20 @@ impl World {
             segment
                 .factory_arrays_mut()
                 .set_factory_network(factory_id, Some(network_id));
+        }
+
+        // Sync fluid consumer buffers so they don't backfill historical
+        // fluid_delivered accumulated before this segment was added.
+        let fluid_delivered = self.collect_fluid_delivered();
+        segment.set_fluid_delivered(&fluid_delivered);
+        for i in 0..segment.fluid_buffers().consumer_count() {
+            let cid = FluidConsumerId(i);
+            if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
+                let delivered = fluid_delivered.get(network_id.0).copied().unwrap_or(0);
+                segment
+                    .fluid_buffers_mut()
+                    .set_consumer_last_observed_delivery(cid, delivered);
+            }
         }
 
         // Insert segment
@@ -948,6 +970,212 @@ impl World {
             .map(|n| n.write().unwrap().remove_passive_generator(output_per_tick))
     }
 
+    // =========================================================================
+    // Fluid Network Management
+    // =========================================================================
+
+    /// Adds a fluid network for the given fluid type with an auto-generated ID.
+    pub fn add_fluid_network(&mut self, fluid_type: FluidType) -> FluidNetworkId {
+        let id = FluidNetworkId(self.next_fluid_network_id);
+        self.next_fluid_network_id += 1;
+        self.fluid_networks
+            .insert(id, Arc::new(RwLock::new(FluidNetwork::new(fluid_type))));
+        id
+    }
+
+    /// Inserts a fluid network with a specific ID (for client sync).
+    pub fn insert_fluid_network(
+        &mut self,
+        id: FluidNetworkId,
+        network: FluidNetwork,
+    ) -> Result<(), InsertError<FluidNetworkId>> {
+        if self.fluid_networks.contains_key(&id) {
+            return Err(InsertError { id });
+        }
+        self.next_fluid_network_id = self.next_fluid_network_id.max(id.0 + 1);
+        self.fluid_networks
+            .insert(id, Arc::new(RwLock::new(network)));
+        Ok(())
+    }
+
+    /// Removes a fluid network.
+    ///
+    /// Returns `true` if the network existed and was removed.
+    pub fn remove_fluid_network(&mut self, id: FluidNetworkId) -> bool {
+        self.fluid_networks.remove(&id).is_some()
+    }
+
+    /// Returns the number of fluid networks.
+    pub fn fluid_network_count(&self) -> usize {
+        self.fluid_networks.len()
+    }
+
+    /// Returns the satisfaction ratio for a fluid network (0-1024, where 1024 = 100%).
+    ///
+    /// Returns 0 if the network doesn't exist.
+    pub fn fluid_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.read().unwrap().satisfaction())
+            .unwrap_or(0)
+    }
+
+    /// Returns the pool level and capacity for a fluid network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn fluid_pool_level(
+        &self,
+        network_id: FluidNetworkId,
+    ) -> Option<(FluidVolume, FluidVolume)> {
+        let network_arc = self.fluid_networks.get(&network_id)?;
+        let network = network_arc.read().unwrap();
+        Some((network.pool_level(), network.pool_capacity()))
+    }
+
+    /// Returns statistics for a fluid network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn fluid_network_stats(&self, network_id: FluidNetworkId) -> Option<FluidNetworkStats> {
+        let network_arc = self.fluid_networks.get(&network_id)?;
+        Some(network_arc.read().unwrap().stats())
+    }
+
+    /// Adds a passive fluid source to a network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn add_passive_fluid_source(
+        &mut self,
+        network_id: FluidNetworkId,
+        rate: FluidRate,
+    ) -> Option<()> {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().add_passive_source(rate))
+    }
+
+    /// Removes a passive fluid source from a network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn remove_passive_fluid_source(
+        &mut self,
+        network_id: FluidNetworkId,
+        rate: FluidRate,
+    ) -> Option<()> {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().remove_passive_source(rate))
+    }
+
+    /// Adds tank capacity to a fluid network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn add_tank_capacity(
+        &mut self,
+        network_id: FluidNetworkId,
+        capacity: FluidVolume,
+    ) -> Option<()> {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().add_tank_capacity(capacity))
+    }
+
+    /// Removes tank capacity from a fluid network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn remove_tank_capacity(
+        &mut self,
+        network_id: FluidNetworkId,
+        capacity: FluidVolume,
+    ) -> Option<()> {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().remove_tank_capacity(capacity))
+    }
+
+    /// Adds fluid directly to a network's pool (e.g., tank with initial contents).
+    ///
+    /// Clamped to pool capacity. Returns the amount actually added,
+    /// or `None` if the network doesn't exist.
+    pub fn add_fluid_to_pool(
+        &mut self,
+        network_id: FluidNetworkId,
+        amount: FluidVolume,
+    ) -> Option<FluidVolume> {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().add_fluid(amount))
+    }
+
+    /// Collects current fluid satisfaction values from all networks.
+    ///
+    /// Returns a `Vec<u64>` indexed by `FluidNetworkId`, suitable for passing to
+    /// `Segment::set_fluid_satisfactions`.
+    fn collect_fluid_satisfactions(&self) -> Vec<u64> {
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max();
+        let Some(max_id) = max_id else {
+            return Vec::new();
+        };
+        let mut satisfactions = vec![crate::fluid::FLUID_SCALE; max_id + 1];
+        for (&id, network) in &self.fluid_networks {
+            satisfactions[id.0] = network.read().unwrap().satisfaction();
+        }
+        satisfactions
+    }
+
+    /// Collects cumulative fluid delivered values from all networks.
+    ///
+    /// Returns a `Vec<u64>` indexed by `FluidNetworkId`, suitable for passing to
+    /// `Segment::set_fluid_delivered`.
+    fn collect_fluid_delivered(&self) -> Vec<u64> {
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max();
+        let Some(max_id) = max_id else {
+            return Vec::new();
+        };
+        let current_tick = self.current_tick;
+        let mut delivered = vec![0u64; max_id + 1];
+        for (&id, network) in &self.fluid_networks {
+            delivered[id.0] = network.read().unwrap().fluid_delivered(current_tick);
+        }
+        delivered
+    }
+
+    /// Wakes all factories on a fluid network across all segments when
+    /// the network's satisfaction transitions from lower to higher.
+    fn broadcast_fluid_wake(&self, network_id: FluidNetworkId) {
+        for segment_arc in self.segments.values() {
+            segment_arc
+                .lock()
+                .unwrap()
+                .wake_factories_on_fluid_network(network_id);
+        }
+    }
+
+    /// Updates all fluid networks for the current tick.
+    fn update_fluid_networks(&self) {
+        if self.fluid_networks.is_empty() {
+            return;
+        }
+
+        let current_tick = self.current_tick;
+        if self.is_parallel() && self.fluid_networks.len() >= 2 {
+            let jobs: Vec<_> = self
+                .fluid_networks
+                .values()
+                .map(|network_arc| {
+                    let network_arc = Arc::clone(network_arc);
+                    move || {
+                        network_arc.write().unwrap().update(current_tick);
+                    }
+                })
+                .collect();
+            self.pool.execute_batch(jobs);
+        } else {
+            for network_arc in self.fluid_networks.values() {
+                network_arc.write().unwrap().update(current_tick);
+            }
+        }
+    }
+
     /// Returns the total item count in a storage.
     ///
     /// Convenience method to avoid verbose lock chains in tests.
@@ -1318,6 +1546,17 @@ impl World {
                         .report_capacity_offline(power_output);
                 }
             }
+            // Process fluid consumer/producer removals
+            for &(network_id, rate) in &commit_result.fluid_consumers_offline {
+                if let Some(network_arc) = self.fluid_networks.get(&network_id) {
+                    network_arc.read().unwrap().report_consumption_offline(rate);
+                }
+            }
+            for &(network_id, rate) in &commit_result.fluid_producers_offline {
+                if let Some(network_arc) = self.fluid_networks.get(&network_id) {
+                    network_arc.read().unwrap().report_production_offline(rate);
+                }
+            }
         }
 
         Some(result)
@@ -1457,6 +1696,26 @@ impl World {
         }
 
         // =====================================================================
+        // PHASE 1b: Fluid Network Update & Satisfaction Calculation
+        // =====================================================================
+        {
+            let _span = info_span!("fluid_phase").entered();
+            self.update_fluid_networks();
+
+            // Broadcast wake events for fluid networks where satisfaction increased.
+            let fluid_networks_to_wake: Vec<_> = self
+                .fluid_networks
+                .iter()
+                .filter(|(_, n)| n.read().unwrap().satisfaction_increased())
+                .map(|(&id, _)| id)
+                .collect();
+
+            for network_id in fluid_networks_to_wake {
+                self.broadcast_fluid_wake(network_id);
+            }
+        }
+
+        // =====================================================================
         // PHASE 2: Segment + Drone Network Execution
         //
         // Parallel mode (current): Drone networks run first, then segments.
@@ -1590,6 +1849,10 @@ impl World {
     ) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
+        // Collect fluid data once (reused across all waves)
+        let fluid_satisfactions = self.collect_fluid_satisfactions();
+        let fluid_delivered = self.collect_fluid_delivered();
+
         // 1. Drain incoming messages from drone networks
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
@@ -1610,22 +1873,44 @@ impl World {
 
             // Run segments in wave using parallel execution
             if self.is_parallel() && wave.len() > 1 {
-                self.run_wave_with_pool(&wave, satisfactions, power_delivered, results);
+                self.run_wave_with_pool(
+                    &wave,
+                    satisfactions,
+                    power_delivered,
+                    &fluid_satisfactions,
+                    &fluid_delivered,
+                    results,
+                );
             } else {
                 // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
                 // Factories use network_id.0 as an index into the networks slice,
                 // so arbitrary HashMap iteration order would map to wrong networks.
-                let dummy = PowerNetwork::new();
+                let dummy_power = PowerNetwork::new();
                 let network_guards: Vec<_> = self
                     .power_networks
                     .iter()
                     .map(|(&id, n)| (id.0, n.read().unwrap()))
                     .collect();
                 let max_idx = satisfactions.len();
-                let mut network_refs: Vec<&PowerNetwork> = vec![&dummy; max_idx];
+                let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
                 for (id, guard) in &network_guards {
                     if *id < max_idx {
                         network_refs[*id] = &**guard;
+                    }
+                }
+
+                // Lock all fluid networks indexed by FluidNetworkId
+                let dummy_fluid = FluidNetwork::new(0);
+                let fluid_guards: Vec<_> = self
+                    .fluid_networks
+                    .iter()
+                    .map(|(&id, n)| (id.0, n.read().unwrap()))
+                    .collect();
+                let fluid_max_idx = fluid_satisfactions.len();
+                let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
+                for (id, guard) in &fluid_guards {
+                    if *id < fluid_max_idx {
+                        fluid_refs[*id] = &**guard;
                     }
                 }
 
@@ -1638,6 +1923,9 @@ impl World {
                             satisfactions,
                             power_delivered,
                             &network_refs,
+                            &fluid_satisfactions,
+                            &fluid_delivered,
+                            &fluid_refs,
                             &self.stack_size_config,
                             slot_limit_registry,
                         );
@@ -1672,16 +1960,26 @@ impl World {
         wave: &[SegmentId],
         satisfactions: &[u64],
         power_delivered: &[u64],
+        fluid_satisfactions: &[u64],
+        fluid_delivered: &[u64],
         results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
     ) {
         // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
         let satisfactions: Arc<[u64]> = satisfactions.into();
         let power_delivered: Arc<[u64]> = power_delivered.into();
+        let fluid_satisfactions: Arc<[u64]> = fluid_satisfactions.into();
+        let fluid_delivered: Arc<[u64]> = fluid_delivered.into();
         let max_idx = satisfactions.len();
+        let fluid_max_idx = fluid_satisfactions.len();
         // Collect network (id, Arc) pairs for index-correct parallel access.
         // Factories use network_id.0 as an index, so HashMap iteration order is wrong.
         let networks: Vec<_> = self
             .power_networks
+            .iter()
+            .map(|(&id, arc)| (id.0, arc.clone()))
+            .collect();
+        let fluid_nets: Vec<_> = self
+            .fluid_networks
             .iter()
             .map(|(&id, arc)| (id.0, arc.clone()))
             .collect();
@@ -1695,21 +1993,37 @@ impl World {
             .map(|(seg_id, segment_arc)| {
                 let satisfactions = Arc::clone(&satisfactions);
                 let power_delivered = Arc::clone(&power_delivered);
+                let fluid_satisfactions = Arc::clone(&fluid_satisfactions);
+                let fluid_delivered = Arc::clone(&fluid_delivered);
                 let networks = networks.clone();
+                let fluid_nets = fluid_nets.clone();
                 let results = Arc::clone(results);
                 let stack_size_config = Arc::clone(&stack_size_config);
                 let slot_limit_registry = Arc::clone(&slot_limit_registry);
                 move || {
-                    // Lock all networks indexed by PowerNetworkId for correct lookup
-                    let dummy = PowerNetwork::new();
+                    // Lock all power networks indexed by PowerNetworkId for correct lookup
+                    let dummy_power = PowerNetwork::new();
                     let network_guards: Vec<_> = networks
                         .iter()
                         .map(|(id, arc)| (*id, arc.read().unwrap()))
                         .collect();
-                    let mut network_refs: Vec<&PowerNetwork> = vec![&dummy; max_idx];
+                    let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
                     for (id, guard) in &network_guards {
                         if *id < max_idx {
                             network_refs[*id] = &**guard;
+                        }
+                    }
+
+                    // Lock all fluid networks indexed by FluidNetworkId
+                    let dummy_fluid = FluidNetwork::new(0);
+                    let fluid_guards: Vec<_> = fluid_nets
+                        .iter()
+                        .map(|(id, arc)| (*id, arc.read().unwrap()))
+                        .collect();
+                    let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
+                    for (id, guard) in &fluid_guards {
+                        if *id < fluid_max_idx {
+                            fluid_refs[*id] = &**guard;
                         }
                     }
 
@@ -1719,6 +2033,9 @@ impl World {
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
+                        &fluid_satisfactions,
+                        &fluid_delivered,
+                        &fluid_refs,
                         &stack_size_config,
                         &slot_limit_registry,
                     );
@@ -1741,14 +2058,22 @@ impl World {
     ///
     /// The `networks` slice contains shared references to power networks for
     /// atomic fuel capacity updates during factory execution.
+    ///
+    /// The `fluid_networks` slice contains shared references to fluid networks for
+    /// producer buffer drain (deposit into pool) and post-run online/offline reporting.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_and_run_segment(
         segment: &mut Segment,
         satisfactions: &[u64],
         power_delivered: &[u64],
         networks: &[&PowerNetwork],
+        fluid_satisfactions: &[u64],
+        fluid_delivered: &[u64],
+        fluid_networks: &[&FluidNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> EntitiesToSync {
+        // Power setup
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
 
@@ -1760,7 +2085,71 @@ impl World {
             segment.wake_station(station_id);
         }
 
-        segment.run(networks, stack_size_config, slot_limit_registry)
+        // Fluid setup
+        segment.set_fluid_satisfactions(fluid_satisfactions);
+        segment.set_fluid_delivered(fluid_delivered);
+
+        // Drain producer buffers into network pools (deposit via atomic CAS).
+        // If the pool is full, return overflow to the producer buffer so fluid
+        // isn't silently lost.
+        let drained = segment.fluid_buffers_mut().drain_producer_buffers();
+        for (producer_id, network_id, volume) in &drained {
+            if let Some(network) = fluid_networks.get(network_id.0) {
+                let overflow = network.deposit(*volume);
+                if overflow > 0 {
+                    segment
+                        .fluid_buffers_mut()
+                        .return_producer_overflow(*producer_id, overflow);
+                }
+            } else {
+                // Network missing (removed or invalid ID) — return fluid to
+                // the producer buffer rather than silently losing it.
+                segment
+                    .fluid_buffers_mut()
+                    .return_producer_overflow(*producer_id, *volume);
+            }
+        }
+
+        // Fill consumer buffers via cumulative delivery counter
+        let woken_consumers = segment
+            .fluid_buffers_mut()
+            .fill_consumer_buffers(fluid_delivered);
+        if !woken_consumers.is_empty() {
+            let next_tick = segment.current_tick() + 1;
+            // Wake factories that own these consumers
+            for consumer_id in woken_consumers {
+                if let Some(fid) = segment.fluid_buffers().factory_for_consumer(consumer_id) {
+                    segment.factory_arrays_mut().wake(fid, next_tick);
+                }
+            }
+        }
+
+        // Run segment
+        let entities = segment.run(networks, stack_size_config, slot_limit_registry);
+
+        // Process deferred fluid reports (online/offline)
+        let fluid_reports = segment.drain_fluid_reports();
+        for report in fluid_reports {
+            if let Some(network) = fluid_networks.get(report.network_id.0) {
+                use super::segment::FluidReportKind;
+                match report.kind {
+                    FluidReportKind::ConsumptionOnline => {
+                        network.report_consumption_online(report.rate);
+                    }
+                    FluidReportKind::ConsumptionOffline => {
+                        network.report_consumption_offline(report.rate);
+                    }
+                    FluidReportKind::ProductionOnline => {
+                        network.report_production_online(report.rate);
+                    }
+                    FluidReportKind::ProductionOffline => {
+                        network.report_production_offline(report.rate);
+                    }
+                }
+            }
+        }
+
+        entities
     }
 
     // transfer_cross_segment_items and collect_cross_segment_outputs are in cross_segment.rs

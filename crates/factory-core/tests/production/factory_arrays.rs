@@ -54,6 +54,8 @@ fn sample_factory(
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     let fid = fixture
@@ -465,6 +467,8 @@ fn buffer_info_returns_filter_and_contents() {
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     let fid = fixture
@@ -567,6 +571,8 @@ fn buffer_info_reflects_recipe_filter_change() {
         power_role: PowerRole::None,
         power_node_id: None,
         network_id: None,
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     let fid = fixture

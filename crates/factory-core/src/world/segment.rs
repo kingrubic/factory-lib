@@ -4,6 +4,7 @@ use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
     BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
+use crate::fluid::FluidBufferArrays;
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{
     BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
@@ -25,12 +26,33 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, RouterId, SegmentId,
-    SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId, StorageId, Ticks,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, ItemType, PowerNetworkId,
+    RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId,
+    StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
 use tracing::trace_span;
+
+/// A deferred fluid network report collected during segment execution.
+///
+/// Accumulated in `Segment::fluid_reports` during `execute_factory_batch`,
+/// then processed by World in `prepare_and_run_segment` after `run()` returns.
+#[derive(Debug, Clone, Copy)]
+pub struct FluidReport {
+    pub network_id: FluidNetworkId,
+    pub rate: u64,
+    pub kind: FluidReportKind,
+}
+
+/// The kind of fluid network state change to report.
+#[derive(Debug, Clone, Copy)]
+pub enum FluidReportKind {
+    ConsumptionOnline,
+    ConsumptionOffline,
+    ProductionOnline,
+    ProductionOffline,
+}
 
 /// Entities that need cache synchronization after a tick.
 ///
@@ -106,6 +128,8 @@ pub struct Segment {
     pub(super) router_arrays: RouterArrays,
     /// Segment-local power buffers for all power consumers.
     pub(super) power_buffers: StationPowerBuffers,
+    /// Segment-local fluid buffers for factory fluid I/O.
+    pub(super) fluid_buffers: FluidBufferArrays,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
     /// Unified connection buffer arrays for all belt endpoints.
@@ -176,6 +200,20 @@ pub struct Segment {
     /// When false, `run_batched` rebuilds from the networks slice each tick.
     network_power_delivered_set_by_world: bool,
 
+    // === Fluid Satisfaction ===
+    /// Cached fluid network satisfaction ratios (0-1024), indexed by FluidNetworkId.
+    /// Updated by World before each run() call.
+    pub(super) fluid_satisfactions: Vec<u64>,
+    /// Cumulative fluid delivered per network at current tick.
+    /// Indexed by FluidNetworkId. Updated by World before each run() call.
+    pub(super) fluid_delivered: Vec<u64>,
+    /// True when `set_fluid_delivered` was called (World path).
+    fluid_delivered_set_by_world: bool,
+    /// Deferred fluid network reports from batch execution.
+    /// Accumulated during `execute_factory_batch` Phase 4, processed by World
+    /// in `prepare_and_run_segment` after `run()` returns.
+    pub(super) fluid_reports: Vec<FluidReport>,
+
     // === Unified Graph Representation ===
     /// Unified graph edges including router connections.
     /// This is the primary source of truth for topology; edges and router belt lists
@@ -245,6 +283,11 @@ impl PartialEq for Segment {
             && self.network_satisfactions == other.network_satisfactions
             && self.network_power_delivered == other.network_power_delivered
 
+            // Fluid state
+            && self.fluid_buffers == other.fluid_buffers
+            && self.fluid_satisfactions == other.fluid_satisfactions
+            && self.fluid_delivered == other.fluid_delivered
+
             // Drone logistics state
             && self.drone_state == other.drone_state
 
@@ -305,6 +348,7 @@ impl Segment {
             storages,
             router_arrays,
             power_buffers,
+            fluid_buffers: FluidBufferArrays::new(),
             factory_arrays,
             connection_buffers,
             belt_sleep_arrays,
@@ -336,6 +380,11 @@ impl Segment {
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
             network_power_delivered_set_by_world: false,
+            // Fluid satisfaction (populated by World before run)
+            fluid_satisfactions: Vec::new(),
+            fluid_delivered: Vec::new(),
+            fluid_delivered_set_by_world: false,
+            fluid_reports: Vec::new(),
             // Unified graph representation
             graph_edges,
             belt_to_graph_edge,
@@ -1095,8 +1144,9 @@ impl Segment {
             None => return Ok(EntitiesToSync::default()),
         };
 
-        // 1. Advance global tick counter
+        // 1. Advance global tick counter + clear transient state
         self.current_tick = self.current_tick.wrapping_add(1);
+        self.fluid_reports.clear();
 
         // 2. Check power satisfaction
         let satisfaction = if let Some(network_id) = compiled.power_network_id {
@@ -1201,8 +1251,9 @@ impl Segment {
             self.recompute_execution_order();
         }
 
-        // 3. Advance global tick counter
+        // 3. Advance global tick counter + clear transient state
         self.current_tick = self.current_tick.wrapping_add(1);
+        self.fluid_reports.clear();
 
         // 4. Collect components due to run this tick (clears their wake_at_tick)
         //    Work set is fixed at tick start - no mid-tick additions
@@ -1418,6 +1469,27 @@ impl Segment {
         }
     }
 
+    /// Wakes all factories that have fluid requirements on a given fluid network.
+    ///
+    /// Called by World when a fluid network's satisfaction increases, allowing
+    /// stalled factories to re-evaluate their fluid availability.
+    pub fn wake_factories_on_fluid_network(&mut self, network_id: FluidNetworkId) {
+        let next_tick = self.current_tick + 1;
+        for i in 0..self.factory_arrays.len() {
+            let fid = FactoryId::new(i as u32, 0);
+            if let Some(config) = self.factory_arrays.config(fid) {
+                let uses_network = config
+                    .fluid_inputs
+                    .iter()
+                    .chain(config.fluid_outputs.iter())
+                    .any(|req| req.network_id == Some(network_id));
+                if uses_network {
+                    self.factory_arrays.wake(fid, next_tick);
+                }
+            }
+        }
+    }
+
     /// Process factory timed wakes using WakeableArrays::drain_due.
     ///
     /// Returns factories with wake_at_tick <= current_tick.
@@ -1496,6 +1568,37 @@ impl Segment {
         POWER_SCALE // Not a consumer (None or Producer) = 100% satisfied
     }
 
+    /// Returns the minimum fluid satisfaction across all fluid inputs for a factory.
+    ///
+    /// Returns `FLUID_SCALE` (1024) if the factory has no fluid inputs.
+    /// Returns 0 if any fluid input has no network assigned.
+    pub fn factory_fluid_satisfaction(&self, factory_id: FactoryId) -> u64 {
+        use crate::fluid::FLUID_SCALE;
+
+        let Some(config) = self.factory_arrays.config(factory_id) else {
+            return FLUID_SCALE;
+        };
+        if config.fluid_inputs.is_empty() {
+            return FLUID_SCALE;
+        }
+
+        config
+            .fluid_inputs
+            .iter()
+            .map(|req| {
+                if let Some(network_id) = req.network_id {
+                    self.fluid_satisfactions
+                        .get(network_id.0)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0 // No network = no fluid
+                }
+            })
+            .min()
+            .unwrap_or(FLUID_SCALE)
+    }
+
     /// Returns consumer factory IDs that are on any of the given power networks.
     ///
     /// Used to find factories that need cache sync when network satisfaction changes.
@@ -1528,6 +1631,39 @@ impl Segment {
         self.network_power_delivered
             .extend_from_slice(power_delivered);
         self.network_power_delivered_set_by_world = true;
+    }
+
+    /// Returns a reference to the segment's fluid buffer arrays.
+    pub fn fluid_buffers(&self) -> &FluidBufferArrays {
+        &self.fluid_buffers
+    }
+
+    /// Returns a mutable reference to the segment's fluid buffer arrays.
+    pub fn fluid_buffers_mut(&mut self) -> &mut FluidBufferArrays {
+        &mut self.fluid_buffers
+    }
+
+    /// Sets the fluid satisfaction ratios for all fluid networks.
+    /// Called by World before segment execution.
+    pub fn set_fluid_satisfactions(&mut self, satisfactions: &[u64]) {
+        self.fluid_satisfactions.clear();
+        self.fluid_satisfactions.extend_from_slice(satisfactions);
+    }
+
+    /// Sets the cumulative fluid delivered for all fluid networks.
+    /// Called by World before segment execution.
+    pub fn set_fluid_delivered(&mut self, delivered: &[u64]) {
+        self.fluid_delivered.clear();
+        self.fluid_delivered.extend_from_slice(delivered);
+        self.fluid_delivered_set_by_world = true;
+    }
+
+    /// Drains accumulated fluid network reports from batch execution.
+    ///
+    /// Returns the reports and clears the internal buffer. Called by World
+    /// in `prepare_and_run_segment` after `run()` returns.
+    pub fn drain_fluid_reports(&mut self) -> Vec<FluidReport> {
+        std::mem::take(&mut self.fluid_reports)
     }
 
     /// Returns the cumulative power delivered for a factory's power network.

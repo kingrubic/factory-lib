@@ -7,6 +7,8 @@
 pub mod drone;
 /// Execution scheduling primitives (lazy evaluation, compiled execution).
 pub mod execution;
+/// Fluid network system with conservation-based pool mechanics.
+pub mod fluid;
 /// Core logistics primitives (belts, routers, storage, connections).
 pub mod logistics;
 /// Power generation and distribution system.

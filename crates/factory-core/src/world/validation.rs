@@ -265,6 +265,12 @@ pub enum ValidationError {
         /// The distinct network IDs found in the segment.
         network_ids: Vec<PowerNetworkId>,
     },
+    /// Compiled segment contains factories with fluid requirements.
+    /// Fluid factories are not yet supported in compiled mode.
+    FluidFactoriesInCompiledSegment {
+        /// Factories that have fluid inputs or outputs.
+        factories: Vec<FactoryId>,
+    },
     /// Exit factory is not ready for compilation.
     /// Exit factories must either be mid-cycle OR have sufficient input items buffered.
     /// This prevents compiled mode from "creating items from nothing".
@@ -382,6 +388,13 @@ impl std::fmt::Display for ValidationError {
                     f,
                     "compiled segment contains factories on {} different power networks",
                     network_ids.len()
+                )
+            }
+            Self::FluidFactoriesInCompiledSegment { factories } => {
+                write!(
+                    f,
+                    "compiled segment contains {} fluid factory(ies); fluid is not yet supported in compiled mode",
+                    factories.len()
                 )
             }
             Self::ExitFactoryNotReady {
@@ -1072,6 +1085,24 @@ pub fn validate_compilation_eligibility(
         errors.push(ValidationError::MultipleNetworksInCompiledSegment {
             network_ids: network_ids.clone(),
         });
+    }
+
+    // 1b. Reject fluid factories (not yet supported in compiled mode)
+    {
+        let mut fluid_factories = Vec::new();
+        for fid_idx in 0..segment.factory_arrays().len() {
+            let fid = FactoryId::new(fid_idx as u32, 0);
+            if let Some(config) = segment.factory_arrays().config(fid)
+                && (!config.fluid_inputs.is_empty() || !config.fluid_outputs.is_empty())
+            {
+                fluid_factories.push(fid);
+            }
+        }
+        if !fluid_factories.is_empty() {
+            errors.push(ValidationError::FluidFactoriesInCompiledSegment {
+                factories: fluid_factories,
+            });
+        }
     }
 
     // 2. Check throughput balance

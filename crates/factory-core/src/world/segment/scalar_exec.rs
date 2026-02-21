@@ -7,7 +7,7 @@ use crate::execution::ExecutionStep;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, NodeId, RouterId, Ticks};
+use factory_types::{BeltId, FactoryId, NodeId, PowerRole, RouterId, Ticks};
 
 use super::NO_EDGE;
 use fixedbitset::FixedBitSet;
@@ -85,57 +85,7 @@ impl Segment {
         let _span = tracing::trace_span!("run_node_scalar").entered();
         match node_id {
             NodeId::Factory(factory_id) => {
-                let _factory_span = tracing::trace_span!("run_factory_scalar").entered();
-                // Note: The scalar factory path uses monolithic run_lazy() while the batch
-                // path uses a streaming pipeline (fast-forward → partition → emit → consume).
-                // This divergence is intentional — the batch path benefits from batched I/O
-                // operations and SoA-friendly iteration patterns that don't apply to single
-                // factory execution.
-
-                // Check power satisfaction
-                let satisfaction = self.factory_satisfaction(factory_id);
-                if satisfaction == 0 {
-                    // No power available - factory makes no progress
-                    // It will be woken via wake_factories_on_network when power is restored
-                    return;
-                }
-
-                // Get power delivered for this factory's network
-                let power_delivered = self.factory_power_delivered(factory_id);
-
-                // Run the factory with satisfaction-based efficiency using buffer-based I/O
-                let config_id = self.factory_arrays.slot_limit_config_id(factory_id);
-                let slot_limit_config = slot_limit_registry.get(config_id);
-                let produced = self.factory_arrays.run_lazy(
-                    factory_id,
-                    current_tick,
-                    satisfaction,
-                    power_delivered,
-                    networks,
-                    &mut self.connection_buffers,
-                    slot_limit_config,
-                );
-
-                // If produced items, wake downstream and upstream belts for next tick.
-                // Upstream wakes because the factory likely consumed inputs, freeing space.
-                // Uses disjoint field borrows: factory_to_*_belts are read-only while
-                // belt_sleep_arrays and batch_metrics are mutated independently.
-                if produced {
-                    let next_tick = current_tick + 1;
-                    if let Some(downstream) = self.factory_to_downstream_belts.get(factory_id.idx())
-                    {
-                        for &belt_id in downstream {
-                            self.belt_sleep_arrays.wake(belt_id, next_tick);
-                            self.batch_metrics.belts_event_wakes += 1;
-                        }
-                    }
-                    if let Some(upstream) = self.factory_to_upstream_belts.get(factory_id.idx()) {
-                        for &belt_id in upstream {
-                            self.belt_sleep_arrays.wake(belt_id, next_tick);
-                            self.batch_metrics.belts_event_wakes += 1;
-                        }
-                    }
-                }
+                self.run_factory_scalar(factory_id, current_tick, networks, slot_limit_registry);
             }
             NodeId::Storage(storage_id) => {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
@@ -301,6 +251,140 @@ impl Segment {
             }
             if let Some(upstream_belts) = self.router_to_upstream_belts.get(rid_idx) {
                 for &belt_id in upstream_belts {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
+            }
+        }
+    }
+
+    /// Runs a single factory for scalar fallback, including fluid logic.
+    ///
+    /// Mirrors the batch path's fluid handling: gates idle factories on fluid
+    /// availability, deposits fluid outputs after production, and consumes
+    /// fluid inputs / reports online-offline transitions.
+    fn run_factory_scalar(
+        &mut self,
+        factory_id: FactoryId,
+        current_tick: Ticks,
+        networks: &[&PowerNetwork],
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) {
+        use super::batch_exec::{
+            collect_fluid_reports_offline, collect_fluid_reports_online, consume_fluid_inputs,
+            deposit_fluid_outputs, has_fluid_inputs, has_fluid_output_space,
+        };
+
+        let _factory_span = tracing::trace_span!("run_factory_scalar").entered();
+
+        // Check power satisfaction — if 0, factory makes no progress.
+        let satisfaction = self.factory_satisfaction(factory_id);
+        if satisfaction == 0 {
+            return;
+        }
+
+        // For idle factories, gate on fluid buffer availability before calling
+        // run_lazy. This prevents starting a cycle without the required fluids.
+        let remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
+        if remaining == 0 {
+            let fluid_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, factory_id)
+                && has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, factory_id);
+            if !fluid_ok {
+                // Can't start — handle offline transition if needed.
+                if self.factory_arrays.is_online(factory_id) {
+                    self.factory_arrays.set_online(factory_id, false);
+                    // Report power offline (mirrors run_lazy's idle path)
+                    if let Some(config) = self.factory_arrays.config(factory_id)
+                        && let Some(network_id) = config.network_id
+                        && let Some(network) = networks.get(network_id.0)
+                    {
+                        match config.power_role {
+                            PowerRole::Producer { watts } => network.report_capacity_offline(watts),
+                            PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                            PowerRole::None => {}
+                        }
+                    }
+                    // Report fluid offline
+                    collect_fluid_reports_offline(
+                        &self.factory_arrays,
+                        &[factory_id],
+                        &mut self.fluid_reports,
+                    );
+                }
+                return;
+            }
+        }
+
+        // Capture online state for fluid transition detection
+        let was_online = self.factory_arrays.is_online(factory_id);
+
+        // Run factory with power-scaled efficiency
+        let power_delivered = self.factory_power_delivered(factory_id);
+        let config_id = self.factory_arrays.slot_limit_config_id(factory_id);
+        let slot_limit_config = slot_limit_registry.get(config_id);
+        let produced = self.factory_arrays.run_lazy(
+            factory_id,
+            current_tick,
+            satisfaction,
+            power_delivered,
+            networks,
+            &mut self.connection_buffers,
+            slot_limit_config,
+        );
+
+        // Deposit fluid outputs if factory completed a cycle
+        if produced {
+            deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &[factory_id]);
+        }
+
+        // Consume fluid inputs on every cycle start (not just transitions).
+        // A factory starts a new cycle when it was idle and run_lazy succeeded.
+        // run_lazy only calls consume_inputs when remaining was 0.
+        let factory_started_cycle = remaining == 0 && produced;
+        if factory_started_cycle {
+            consume_fluid_inputs(&self.factory_arrays, &mut self.fluid_buffers, &[factory_id]);
+        }
+
+        // run_lazy only toggles is_online for powered factories (guarded by
+        // network_id). Fluid-only factories need the toggle here so their
+        // rates are reported correctly. The conditions are idempotent with
+        // run_lazy's own toggles, so powered factories are unaffected.
+        if factory_started_cycle && !self.factory_arrays.is_online(factory_id) {
+            self.factory_arrays.set_online(factory_id, true);
+        } else if remaining == 0 && !produced && self.factory_arrays.is_online(factory_id) {
+            // Factory was idle (remaining==0), failed to start (!produced) →
+            // going offline. For powered factories run_lazy already cleared
+            // is_online, so the guard is false and this is a no-op.
+            self.factory_arrays.set_online(factory_id, false);
+        }
+
+        // Handle fluid online/offline transitions (rate reporting only)
+        let is_online = self.factory_arrays.is_online(factory_id);
+        if !was_online && is_online {
+            collect_fluid_reports_online(
+                &self.factory_arrays,
+                &[factory_id],
+                &mut self.fluid_reports,
+            );
+        } else if was_online && !is_online {
+            collect_fluid_reports_offline(
+                &self.factory_arrays,
+                &[factory_id],
+                &mut self.fluid_reports,
+            );
+        }
+
+        // Wake downstream/upstream belts if produced
+        if produced {
+            let next_tick = current_tick + 1;
+            if let Some(downstream) = self.factory_to_downstream_belts.get(factory_id.idx()) {
+                for &belt_id in downstream {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
+            }
+            if let Some(upstream) = self.factory_to_upstream_belts.get(factory_id.idx()) {
+                for &belt_id in upstream {
                     self.belt_sleep_arrays.wake(belt_id, next_tick);
                     self.batch_metrics.belts_event_wakes += 1;
                 }

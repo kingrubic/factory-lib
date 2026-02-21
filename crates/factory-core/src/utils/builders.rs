@@ -16,8 +16,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::Segment;
 use factory_types::{
-    BeltId, FactoryId, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId,
-    PowerRole, SegmentId, SlotLimitConfigId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNetworkId, FluidRequirement, FluidType, FluidVolume, ITEM_SIZE,
+    ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
+    SlotLimitConfigId, StorageId, Ticks,
 };
 
 // =============================================================================
@@ -46,6 +47,10 @@ pub struct FactoryBuilder {
     pub network_id: Option<PowerNetworkId>,
     /// Slot limit config for connection buffers
     pub slot_limit_config_id: Option<SlotLimitConfigId>,
+    /// Fluid inputs consumed per cycle
+    pub fluid_inputs: Vec<FluidRequirement>,
+    /// Fluid outputs produced per cycle
+    pub fluid_outputs: Vec<FluidRequirement>,
 }
 
 impl FactoryBuilder {
@@ -61,6 +66,8 @@ impl FactoryBuilder {
             power_role: PowerRole::None,
             network_id: None,
             slot_limit_config_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -80,6 +87,8 @@ impl FactoryBuilder {
             power_role: PowerRole::None,
             network_id: None,
             slot_limit_config_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -95,6 +104,8 @@ impl FactoryBuilder {
             power_role: PowerRole::None,
             network_id: None,
             slot_limit_config_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -150,6 +161,40 @@ impl FactoryBuilder {
         self
     }
 
+    /// Adds a fluid input requirement to this factory.
+    pub fn with_fluid_input(
+        mut self,
+        fluid_type: FluidType,
+        volume_per_cycle: FluidVolume,
+        buffer_capacity: FluidVolume,
+        network_id: FluidNetworkId,
+    ) -> Self {
+        self.fluid_inputs.push(FluidRequirement {
+            fluid_type,
+            volume_per_cycle,
+            buffer_capacity,
+            network_id: Some(network_id),
+        });
+        self
+    }
+
+    /// Adds a fluid output requirement to this factory.
+    pub fn with_fluid_output(
+        mut self,
+        fluid_type: FluidType,
+        volume_per_cycle: FluidVolume,
+        buffer_capacity: FluidVolume,
+        network_id: FluidNetworkId,
+    ) -> Self {
+        self.fluid_outputs.push(FluidRequirement {
+            fluid_type,
+            volume_per_cycle,
+            buffer_capacity,
+            network_id: Some(network_id),
+        });
+        self
+    }
+
     /// Converts to `FactoryConfig`.
     pub fn to_config(&self) -> FactoryConfig {
         let input_requirements: Vec<ItemBatch> = self
@@ -175,6 +220,8 @@ impl FactoryBuilder {
             power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: self.network_id, // Normally set by World, can be set explicitly for tests
+            fluid_inputs: self.fluid_inputs.clone(),
+            fluid_outputs: self.fluid_outputs.clone(),
         }
     }
 
@@ -236,6 +283,8 @@ impl FactoryBuilder {
             slot_limit_config_id: self.slot_limit_config_id.unwrap_or(SlotLimitConfigId(0)),
             output_stack_size: self.output_stack_size.map(|s| s as u32),
             input_filters,
+            fluid_inputs: self.fluid_inputs.clone(),
+            fluid_outputs: self.fluid_outputs.clone(),
         }
     }
 }
@@ -1114,6 +1163,8 @@ pub fn source_factory(
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1139,6 +1190,8 @@ pub fn sink_factory(
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1169,6 +1222,8 @@ pub fn processor_factory(
             power_role: PowerRole::None,
             power_node_id: None,
             network_id: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1196,6 +1251,8 @@ pub fn powered_source_factory(
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1223,6 +1280,8 @@ pub fn powered_sink_factory(
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1252,6 +1311,8 @@ pub fn source_factory_dual_output(
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1291,6 +1352,8 @@ pub fn processor_factory_dual_input(
             power_role: PowerRole::consumer(watts),
             power_node_id: None,
             network_id: Some(network_id),
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1323,6 +1386,8 @@ pub fn fuel_generator(
             power_role: PowerRole::producer(watts),
             power_node_id: None,
             network_id: Some(network_id),
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         },
         cycle_ticks,
         TEST_CONFIG_ID,

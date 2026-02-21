@@ -1,0 +1,431 @@
+//! Integration tests for the fluid network system.
+//!
+//! These tests verify end-to-end fluid behavior through World::run(),
+//! covering both scalar and batch execution paths, mutation lifecycle,
+//! and network conservation invariants.
+//!
+//! # Fluid fill rate arithmetic
+//!
+//! Consumer buffers fill at `(delta * vpc) / (tpc * FLUID_SCALE)` mB per tick,
+//! where `delta = satisfaction * elapsed` (in FLUID_SCALE units). At 100%
+//! satisfaction this simplifies to `vpc / tpc` mB per tick (integer division).
+//! Test parameters must yield non-zero fill rates: `vpc >= tpc`.
+
+use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
+use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
+use factory_types::{FactoryId, FluidType, ItemType};
+
+const ITEM_A: ItemType = 1;
+const ITEM_B: ItemType = 2;
+const WATER: FluidType = 1;
+const STEAM: FluidType = 2;
+
+// =========================================================================
+// Fluid Consumer Cycle Consumption
+// =========================================================================
+
+/// Fluid consumer with ticks_per_cycle > 1 should consume fluid from its
+/// buffer at each cycle start, not just on the first online transition.
+#[test]
+fn fluid_consumer_consumes_each_cycle_start() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // vpc=100, tpc=10 -> fill 10 mB/tick. Buffer needs 100 mB -> 10 ticks fill + 10 produce.
+    // In 200 ticks we expect ~10 cycles.
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 3,
+        "Factory should have completed at least 3 cycles, got {items} items"
+    );
+
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        stats.consumption > 0,
+        "Network should report non-zero consumption from factory"
+    );
+}
+
+// =========================================================================
+// Fluid-Only Factory Online/Offline Transitions
+// =========================================================================
+
+/// A factory with fluid requirements but no power network should still
+/// report online/offline transitions and affect FluidNetwork rates.
+#[test]
+fn fluid_only_factory_reports_transitions() {
+    let mut world = World::new_sequential();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Fluid-only factory (no power_node). vpc=100, tpc=10 -> fills in 10 ticks.
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc).with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run enough ticks for buffer to fill (10) and factory to start.
+    for _ in 0..20 {
+        world.run();
+    }
+
+    // Check that the network reports consumption (factory is online).
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        stats.consumption > 0,
+        "Fluid-only factory should be online with reported consumption, got {}",
+        stats.consumption
+    );
+
+    // Run long enough to produce output.
+    for _ in 0..tpc + 20 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let items = seg.lock().unwrap().storages()[0].total_item_count();
+    assert!(
+        items >= 1,
+        "Fluid-only factory should have produced at least 1 item"
+    );
+}
+
+// =========================================================================
+// Producer Overflow Conservation
+// =========================================================================
+
+/// When the network pool is full, drained producer fluid should be returned
+/// to the producer buffer rather than silently lost.
+#[test]
+fn producer_overflow_returns_to_buffer() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Pool already at capacity.
+    let fluid_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(fluid_net, 100).unwrap();
+    world.add_fluid_to_pool(fluid_net, 100).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc = 10;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(STEAM, 200, 1000, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..tpc + 20 {
+        world.run();
+    }
+
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(capacity, 100);
+    assert_eq!(level, 100, "Pool should remain at capacity");
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    assert!(
+        seg.fluid_buffers().producer_count() > 0,
+        "Factory with fluid output should have producer buffer(s)"
+    );
+    assert!(level <= capacity, "Pool must not exceed capacity");
+}
+
+// =========================================================================
+// Missing Fluid Network Conservation
+// =========================================================================
+
+/// When a fluid network is removed, producer buffers with that network ID
+/// should not lose fluid -- the overflow-return path handles missing networks.
+#[test]
+fn missing_network_does_not_lose_fluid() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(fluid_net, 10_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc = 10;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(STEAM, 200, 1000, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..5 {
+        world.run();
+    }
+
+    world.remove_fluid_network(fluid_net);
+
+    // Run with missing network -- no panic, producer fluid returned to buffer.
+    for _ in 0..tpc + 20 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 1,
+        "Factory should still produce items even without fluid network"
+    );
+}
+
+// =========================================================================
+// Mutation Remove: Fluid Rate Accounting
+// =========================================================================
+
+/// Removing an online fluid factory should decrement network rates.
+#[test]
+fn remove_online_fluid_factory_decrements_rates() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // vpc=100, tpc=10 -> fills in 10 ticks.
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .factory(
+            FactoryBuilder::source(ITEM_B, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run enough for buffers to fill and factories to go online.
+    for _ in 0..20 {
+        world.run();
+    }
+
+    let stats_before = world.fluid_network_stats(fluid_net).unwrap();
+    let consumption_before = stats_before.consumption;
+    assert!(
+        consumption_before > 0,
+        "Should have consumption from 2 factories"
+    );
+
+    // Remove factory 0.
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run a tick to process the offline report.
+    world.run();
+
+    let stats_after = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        stats_after.consumption < consumption_before,
+        "Consumption should decrease after removing one factory: before={}, after={}",
+        consumption_before,
+        stats_after.consumption
+    );
+}
+
+// =========================================================================
+// Compiled Mode Rejects Fluid Factories
+// =========================================================================
+
+/// Segment validation should reject compilation when fluid factories exist.
+#[test]
+fn compiled_mode_rejects_fluid_factories() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 60)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let seg_arc = world.segment(segment_id).unwrap();
+    let seg = seg_arc.lock().unwrap();
+
+    let result = validate_compilation_eligibility(&seg, world.slot_limit_registry());
+    assert!(
+        !result.is_eligible,
+        "Segment with fluid factories should not be eligible for compilation"
+    );
+
+    let has_fluid_error = result
+        .errors
+        .iter()
+        .any(|e| matches!(e, ValidationError::FluidFactoriesInCompiledSegment { .. }));
+    assert!(
+        has_fluid_error,
+        "Should contain FluidFactoriesInCompiledSegment error, got: {:?}",
+        result.errors
+    );
+}
+
+// =========================================================================
+// Mid-Sim Factory Add: No Historical Backfill
+// =========================================================================
+
+/// A factory added mid-simulation should not backfill historical
+/// fluid_delivered, preventing instant catch-up fill of consumer buffers.
+#[test]
+fn mid_sim_factory_add_no_backfill() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_fluid_to_pool(fluid_net, 10_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Initial segment with no fluid factories.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let _segment_id = world.add_segment(segment).unwrap();
+
+    // Run for 500 ticks so fluid_delivered accumulates significantly.
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // Now add a new segment with a fluid consumer factory.
+    // vpc=100, tpc=10 -> at 100% fill rate: 10 mB/tick.
+    let tpc = 10;
+    let vpc = 100;
+    let fluid_segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_B, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let fluid_segment_id = world.add_segment(fluid_segment).unwrap();
+
+    // Run just 1 tick. The consumer buffer should NOT be instantly filled
+    // from historical fluid_delivered.
+    world.run();
+
+    let seg = world.segment(fluid_segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let consumer_count = seg.fluid_buffers().consumer_count();
+    assert!(consumer_count > 0, "Should have a consumer buffer");
+
+    // At most one tick's worth of fill: 10 mB (not 500 ticks of backfill).
+    let level = seg
+        .fluid_buffers()
+        .consumer_level(factory_types::FluidConsumerId(0));
+    assert!(
+        level <= 10,
+        "Consumer buffer should not backfill: level={level}, expected <= 10 (one tick's fill)"
+    );
+}

@@ -72,8 +72,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltId, FactoryId, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNetworkId, FluidRate, FluidRequirement, ItemBatch, ItemType, NodeId,
+    Power, PowerNetworkId, PowerNodeId, PowerRole, RouterId, SegmentLocalStationId,
+    SlotLimitConfigId, StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -636,6 +637,14 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_output).
     /// The caller (World) should call `report_capacity_offline` for each.
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
+    /// Fluid consumers that went offline during removal.
+    /// Each tuple is (network_id, per_tick_rate).
+    /// The caller (World) should call `report_consumption_offline` for each.
+    pub fluid_consumers_offline: Vec<(FluidNetworkId, FluidRate)>,
+    /// Fluid producers that went offline during removal.
+    /// Each tuple is (network_id, per_tick_rate).
+    /// The caller (World) should call `report_production_offline` for each.
+    pub fluid_producers_offline: Vec<(FluidNetworkId, FluidRate)>,
     /// Recipe changes applied during this mutation.
     pub recipe_changes: Vec<RecipeChangeInfo>,
     /// Belt modifications applied during this mutation.
@@ -739,6 +748,10 @@ pub struct FactorySpec {
     pub output_stack_size: Option<u32>,
     /// Per-input filters. If None, no filter. If Some, length must match num_inputs.
     pub input_filters: Option<Vec<Option<Vec<ItemType>>>>,
+    /// Fluid inputs consumed per production cycle.
+    pub fluid_inputs: Vec<FluidRequirement>,
+    /// Fluid outputs produced per production cycle.
+    pub fluid_outputs: Vec<FluidRequirement>,
 }
 
 impl FactorySpec {
@@ -763,6 +776,8 @@ impl FactorySpec {
             slot_limit_config_id,
             output_stack_size: None,
             input_filters: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -788,6 +803,8 @@ impl FactorySpec {
             slot_limit_config_id,
             output_stack_size: None,
             input_filters: None,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
@@ -835,6 +852,8 @@ impl FactorySpec {
             power_role: self.power_role,
             power_node_id: self.power_node_id,
             network_id: self.network_id,
+            fluid_inputs: self.fluid_inputs.clone(),
+            fluid_outputs: self.fluid_outputs.clone(),
         }
     }
 
@@ -1460,6 +1479,61 @@ impl<'a> SegmentMutation<'a> {
                     .set_output_buffer_ids(factory_id, all_ids);
             }
 
+            // Allocate fluid buffers in segment's FluidBufferArrays
+            if !spec.fluid_inputs.is_empty() {
+                let consumer_ids: Vec<_> = spec
+                    .fluid_inputs
+                    .iter()
+                    .map(|req| {
+                        segment.fluid_buffers_mut().add_consumer(
+                            req.network_id,
+                            req.buffer_capacity,
+                            req.volume_per_cycle,
+                            spec.ticks_per_cycle,
+                            req.fluid_type,
+                        )
+                    })
+                    .collect();
+                for &cid in &consumer_ids {
+                    segment
+                        .fluid_buffers_mut()
+                        .register_consumer_owner(cid, factory_id);
+                }
+                // Sync last_observed_delivery from current network state so
+                // the buffer doesn't catch up on historical delivery.
+                for (i, &cid) in consumer_ids.iter().enumerate() {
+                    if let Some(network_id) = spec.fluid_inputs[i].network_id {
+                        let delivered = segment
+                            .fluid_delivered
+                            .get(network_id.0)
+                            .copied()
+                            .unwrap_or(0);
+                        segment
+                            .fluid_buffers_mut()
+                            .set_consumer_last_observed_delivery(cid, delivered);
+                    }
+                }
+                segment
+                    .factory_arrays_mut()
+                    .set_fluid_consumer_ids(factory_id, consumer_ids);
+            }
+            if !spec.fluid_outputs.is_empty() {
+                let producer_ids: Vec<_> = spec
+                    .fluid_outputs
+                    .iter()
+                    .map(|req| {
+                        segment.fluid_buffers_mut().add_producer(
+                            req.network_id,
+                            req.buffer_capacity,
+                            req.fluid_type,
+                        )
+                    })
+                    .collect();
+                segment
+                    .factory_arrays_mut()
+                    .set_fluid_producer_ids(factory_id, producer_ids);
+            }
+
             result.factory_id_map.insert(pending_id, factory_id);
         }
 
@@ -1881,6 +1955,42 @@ impl<'a> SegmentMutation<'a> {
                         && segment.factory_arrays().is_online(id)
                     {
                         result.power_generators_offline.push((network_id, watts));
+                    }
+
+                    // Check for fluid consumers/producers going offline
+                    if let Some(config) = segment.factory_arrays().config(id)
+                        && segment.factory_arrays().is_online(id)
+                    {
+                        let tpc = segment.factory_arrays().ticks_per_cycle(id);
+                        for req in &config.fluid_inputs {
+                            if let Some(network_id) = req.network_id {
+                                let rate =
+                                    crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc);
+                                result.fluid_consumers_offline.push((network_id, rate));
+                            }
+                        }
+                        for req in &config.fluid_outputs {
+                            if let Some(network_id) = req.network_id {
+                                let rate =
+                                    crate::fluid::fluid_rate_per_tick(req.volume_per_cycle, tpc);
+                                result.fluid_producers_offline.push((network_id, rate));
+                            }
+                        }
+                    }
+
+                    // Tombstone fluid buffers
+                    {
+                        let consumer_ids: Vec<_> =
+                            segment.factory_arrays().fluid_consumer_ids(id).to_vec();
+                        let producer_ids: Vec<_> =
+                            segment.factory_arrays().fluid_producer_ids(id).to_vec();
+                        let fluid_buffers = segment.fluid_buffers_mut();
+                        for cid in consumer_ids {
+                            fluid_buffers.tombstone_consumer(cid);
+                        }
+                        for pid in producer_ids {
+                            fluid_buffers.tombstone_producer(pid);
+                        }
                     }
 
                     segment.factory_arrays_mut().remove(id);
@@ -3578,6 +3688,8 @@ mod tests {
                 network_id: None,
                 output_stack_size: None,
                 input_filters: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
             });
 
             // Belt from source, dangling at front
