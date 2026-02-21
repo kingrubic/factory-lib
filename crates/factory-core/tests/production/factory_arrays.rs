@@ -3,6 +3,7 @@
 //! These tests verify factory behavior when interacting with input/output buffers,
 //! including cycle completion, I/O blocking, and batch operations.
 
+use factory_core::fluid::FluidBufferArrays;
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfig};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::{
@@ -23,6 +24,7 @@ const OUTPUT_TYPE: ItemType = 2;
 struct TestFixture {
     arrays: FactoryArrays,
     buffers: ConnectionBufferArrays,
+    fluid_buffers: FluidBufferArrays,
 }
 
 impl TestFixture {
@@ -30,6 +32,7 @@ impl TestFixture {
         Self {
             arrays: FactoryArrays::new(),
             buffers: ConnectionBufferArrays::new(),
+            fluid_buffers: FluidBufferArrays::new(),
         }
     }
 }
@@ -297,9 +300,15 @@ fn set_recipe_activates_factory() {
             quantity: 3,
         }],
     );
-    let result = fixture
-        .arrays
-        .set_recipe(fid, recipe, 10, &mut fixture.buffers, 100);
+    let result = fixture.arrays.set_recipe(
+        fid,
+        recipe,
+        10,
+        &mut fixture.buffers,
+        &mut fixture.fluid_buffers,
+        &[],
+        100,
+    );
 
     assert!(result.is_ok());
 
@@ -328,9 +337,15 @@ fn set_recipe_on_factory_with_recipe_succeeds() {
             quantity: 1,
         }],
     );
-    let result = fixture
-        .arrays
-        .set_recipe(fid, recipe, 10, &mut fixture.buffers, 100);
+    let result = fixture.arrays.set_recipe(
+        fid,
+        recipe,
+        10,
+        &mut fixture.buffers,
+        &mut fixture.fluid_buffers,
+        &[],
+        100,
+    );
 
     assert!(result.is_ok());
 }
@@ -414,7 +429,15 @@ fn power_role_preserved_through_recipe_lifecycle() {
     );
     fixture
         .arrays
-        .set_recipe(fid, recipe, 10, &mut fixture.buffers, 100)
+        .set_recipe(
+            fid,
+            recipe,
+            10,
+            &mut fixture.buffers,
+            &mut fixture.fluid_buffers,
+            &[],
+            100,
+        )
         .unwrap();
 
     // Verify power role is still set
@@ -535,6 +558,9 @@ fn buffer_info_empty_after_resize_to_zero() {
     let mut fixture = TestFixture::new();
     let (fid, _, _) = sample_factory(&mut fixture, 10);
 
+    // Clear recipe first — resize below active recipe is now rejected
+    fixture.arrays.clear_recipe(fid).unwrap();
+
     // Resize to zero buffers
     let slot_config = SlotLimitConfig::unlimited();
     fixture
@@ -608,7 +634,15 @@ fn buffer_info_reflects_recipe_filter_change() {
     );
     fixture
         .arrays
-        .set_recipe(fid, new_recipe, 10, &mut fixture.buffers, 0)
+        .set_recipe(
+            fid,
+            new_recipe,
+            10,
+            &mut fixture.buffers,
+            &mut fixture.fluid_buffers,
+            &[],
+            0,
+        )
         .unwrap();
 
     let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();

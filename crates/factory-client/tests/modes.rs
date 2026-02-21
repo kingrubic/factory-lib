@@ -2272,10 +2272,12 @@ fn factory_cache_after_set_recipe_with_buffers() {
             item_type: 1,
             quantity: 1,
         }],
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
     client
         .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10);
+            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10, 0, 0);
         })
         .unwrap()
         .unwrap();
@@ -2888,10 +2890,12 @@ fn recipe_change_buffer_correctness() {
             item_type: 6,
             quantity: 1,
         }],
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
     client
         .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10);
+            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10, 0, 0);
         })
         .unwrap()
         .unwrap();

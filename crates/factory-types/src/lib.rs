@@ -242,6 +242,28 @@ pub struct ItemBatch {
     pub quantity: u32,
 }
 
+/// A recipe-level fluid requirement: which fluid and how much per cycle.
+///
+/// Infrastructure fields (buffer capacity, network_id) live on the buffer
+/// itself, set via `resize_fluid_buffers`. This type carries only the
+/// recipe-specific information.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct FluidBatch {
+    pub fluid_type: FluidType,
+    pub volume_per_cycle: FluidVolume,
+}
+
 // =============================================================================
 // World and Segment IDs
 // =============================================================================

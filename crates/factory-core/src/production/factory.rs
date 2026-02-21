@@ -200,14 +200,16 @@
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
+use crate::fluid::FluidBufferArrays;
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfigRegistry};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    FactoryId, FluidConsumerId, FluidProducerId, FluidRequirement, ItemBatch, ItemType,
-    PowerNetworkId, PowerNodeId, PowerRole, SlotLimitConfigId, TICK_NEVER, Ticks,
+    FactoryId, FluidBatch, FluidConsumerId, FluidProducerId, FluidRequirement, FluidType,
+    FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, SlotLimitConfigId,
+    TICK_NEVER, Ticks,
 };
 
 /// A factory's production recipe - what it consumes and produces per cycle.
@@ -221,21 +223,48 @@ pub struct Recipe {
     pub input_requirements: Vec<ItemBatch>,
     /// Items produced per production cycle.
     pub output_products: Vec<ItemBatch>,
+    /// Fluids consumed per production cycle.
+    pub fluid_inputs: Vec<FluidBatch>,
+    /// Fluids produced per production cycle.
+    pub fluid_outputs: Vec<FluidBatch>,
 }
 
 impl Recipe {
-    /// Creates a new recipe with the given inputs and outputs.
+    /// Creates a new recipe with the given solid item inputs and outputs.
+    ///
+    /// Fluid inputs/outputs default to empty. Use [`Recipe::with_fluids`] for
+    /// recipes that also require fluids.
     pub fn new(input_requirements: Vec<ItemBatch>, output_products: Vec<ItemBatch>) -> Self {
         Self {
             input_requirements,
             output_products,
+            fluid_inputs: Vec::new(),
+            fluid_outputs: Vec::new(),
         }
     }
 
-    /// Returns true if this is an "empty" recipe (no inputs, no outputs).
+    /// Creates a recipe with both solid item and fluid requirements.
+    pub fn with_fluids(
+        input_requirements: Vec<ItemBatch>,
+        output_products: Vec<ItemBatch>,
+        fluid_inputs: Vec<FluidBatch>,
+        fluid_outputs: Vec<FluidBatch>,
+    ) -> Self {
+        Self {
+            input_requirements,
+            output_products,
+            fluid_inputs,
+            fluid_outputs,
+        }
+    }
+
+    /// Returns true if this is an "empty" recipe (no solid or fluid inputs/outputs).
     /// Empty recipes allow factories to run freely without consuming or producing.
     pub fn is_empty(&self) -> bool {
-        self.input_requirements.is_empty() && self.output_products.is_empty()
+        self.input_requirements.is_empty()
+            && self.output_products.is_empty()
+            && self.fluid_inputs.is_empty()
+            && self.fluid_outputs.is_empty()
     }
 }
 
@@ -375,6 +404,26 @@ pub struct BufferResizeResult {
     pub new_output_buffers: Vec<ConnectionBufferId>,
 }
 
+/// Result of resizing a factory's fluid buffers.
+///
+/// Contains displaced fluid from removed buffers and the IDs of removed/new buffers.
+/// Fluid buffer resize is independent of recipe — use `set_recipe` separately.
+#[derive(Debug, Clone, Default)]
+pub struct FluidBufferResizeResult {
+    /// Fluid displaced from removed consumer buffers.
+    pub displaced_consumers: Vec<DisplacedFluid>,
+    /// Fluid displaced from removed producer buffers.
+    pub displaced_producers: Vec<DisplacedFluid>,
+    /// Consumer buffer IDs that were removed (shrinking).
+    pub removed_consumers: Vec<FluidConsumerId>,
+    /// Producer buffer IDs that were removed (shrinking).
+    pub removed_producers: Vec<FluidProducerId>,
+    /// New consumer buffer IDs allocated (growing).
+    pub new_consumers: Vec<FluidConsumerId>,
+    /// New producer buffer IDs allocated (growing).
+    pub new_producers: Vec<FluidProducerId>,
+}
+
 /// A stack of items displaced from a buffer during recipe change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplacedStack {
@@ -386,6 +435,24 @@ pub struct DisplacedStack {
     pub buffer_id: ConnectionBufferId,
 }
 
+/// Which buffer a displaced fluid came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplacedFluidSource {
+    Consumer(FluidConsumerId),
+    Producer(FluidProducerId),
+}
+
+/// Fluid displaced from a buffer during resize or recipe change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplacedFluid {
+    /// The type of fluid that was displaced.
+    pub fluid_type: FluidType,
+    /// The volume of fluid displaced.
+    pub volume: FluidVolume,
+    /// The buffer this fluid came from.
+    pub source: DisplacedFluidSource,
+}
+
 /// Result of setting or changing a recipe on a factory.
 ///
 /// Contains items displaced from buffers whose filter changed due to the new recipe.
@@ -395,6 +462,10 @@ pub struct SetRecipeResult {
     pub displaced_inputs: Vec<DisplacedStack>,
     /// Items displaced from output buffers (filter changed, incompatible items).
     pub displaced_outputs: Vec<DisplacedStack>,
+    /// Fluid displaced from consumer buffers (type changed or buffer deactivated).
+    pub displaced_fluid_inputs: Vec<DisplacedFluid>,
+    /// Fluid displaced from producer buffers (type changed or buffer deactivated).
+    pub displaced_fluid_outputs: Vec<DisplacedFluid>,
 }
 
 /// Error returned when modifying a factory's recipe or buffers.
@@ -418,6 +489,31 @@ pub enum RecipeChangeError {
         /// Number of output buffers the recipe requires.
         need: usize,
     },
+    /// Factory does not have enough fluid consumer buffers for this recipe.
+    InsufficientFluidConsumerBuffers {
+        /// Number of fluid consumer buffers the factory currently has.
+        have: usize,
+        /// Number of fluid consumer buffers the recipe requires.
+        need: usize,
+    },
+    /// Factory does not have enough fluid producer buffers for this recipe.
+    InsufficientFluidProducerBuffers {
+        /// Number of fluid producer buffers the factory currently has.
+        have: usize,
+        /// Number of fluid producer buffers the recipe requires.
+        need: usize,
+    },
+    /// Cannot shrink buffers below what the active recipe requires.
+    ///
+    /// Clear or change the recipe first, then resize.
+    ResizeBelowActiveRecipe {
+        /// Which buffer kind: "input", "output", "fluid consumer", "fluid producer".
+        buffer_kind: &'static str,
+        /// The target count requested.
+        target: usize,
+        /// The minimum count the active recipe requires.
+        recipe_requires: usize,
+    },
 }
 
 impl std::fmt::Display for RecipeChangeError {
@@ -432,6 +528,28 @@ impl std::fmt::Display for RecipeChangeError {
             }
             Self::InsufficientOutputBuffers { have, need } => {
                 write!(f, "insufficient output buffers: have {have}, need {need}")
+            }
+            Self::InsufficientFluidConsumerBuffers { have, need } => {
+                write!(
+                    f,
+                    "insufficient fluid consumer buffers: have {have}, need {need}"
+                )
+            }
+            Self::InsufficientFluidProducerBuffers { have, need } => {
+                write!(
+                    f,
+                    "insufficient fluid producer buffers: have {have}, need {need}"
+                )
+            }
+            Self::ResizeBelowActiveRecipe {
+                buffer_kind,
+                target,
+                recipe_requires,
+            } => {
+                write!(
+                    f,
+                    "cannot shrink {buffer_kind} buffers to {target}: active recipe requires {recipe_requires}"
+                )
             }
         }
     }
@@ -1686,7 +1804,10 @@ impl FactoryArrays {
     ///
     /// # Returns
     /// - `Ok(BufferResizeResult)` with displaced items and buffer changes
-    /// - `Err(RecipeChangeError::InvalidFactory)` if the factory ID is invalid
+    ///
+    /// # Errors
+    /// - `InvalidFactory` if the factory ID is invalid
+    /// - `ResizeBelowActiveRecipe` if shrinking below what the active recipe requires
     pub fn resize_buffers(
         &mut self,
         id: FactoryId,
@@ -1700,6 +1821,27 @@ impl FactoryArrays {
             return Err(RecipeChangeError::InvalidFactory);
         }
         let idx = id.idx();
+
+        // Reject shrink below active recipe requirements
+        if let Some(recipe) = &self.configs[idx].recipe {
+            let need_in = recipe.input_requirements.len();
+            if target_inputs < need_in {
+                return Err(RecipeChangeError::ResizeBelowActiveRecipe {
+                    buffer_kind: "input",
+                    target: target_inputs,
+                    recipe_requires: need_in,
+                });
+            }
+            let need_out = recipe.output_products.len();
+            if target_outputs < need_out {
+                return Err(RecipeChangeError::ResizeBelowActiveRecipe {
+                    buffer_kind: "output",
+                    target: target_outputs,
+                    recipe_requires: need_out,
+                });
+            }
+        }
+
         let config_id = self.slot_limit_config_ids[idx];
         let mut result = BufferResizeResult::default();
 
@@ -1763,12 +1905,119 @@ impl FactoryArrays {
         Ok(result)
     }
 
+    /// Resizes a factory's fluid consumer and producer buffers.
+    ///
+    /// Mirrors `resize_buffers` for fluid buffers. Shrinks from the tail
+    /// (collecting displaced fluid), grows by appending inert buffers (vpc=0,
+    /// no network). Does NOT modify `FactoryConfig` — the caller uses
+    /// `set_recipe` afterward to reconcile.
+    ///
+    /// New buffers are inert: vpc=0 means `flush_consumers` skips them,
+    /// and no config entry references them.
+    ///
+    /// # Errors
+    /// - `InvalidFactory` if the factory ID is invalid
+    /// - `ResizeBelowActiveRecipe` if shrinking below what the active recipe requires
+    pub fn resize_fluid_buffers(
+        &mut self,
+        id: FactoryId,
+        target_consumers: usize,
+        target_producers: usize,
+        fluid_buffers: &mut FluidBufferArrays,
+        consumer_capacity: FluidVolume,
+        producer_capacity: FluidVolume,
+    ) -> Result<FluidBufferResizeResult, RecipeChangeError> {
+        if !self.is_valid(id) {
+            return Err(RecipeChangeError::InvalidFactory);
+        }
+        let idx = id.idx();
+
+        // Reject shrink below active recipe requirements
+        if let Some(recipe) = &self.configs[idx].recipe {
+            let need_consumers = recipe.fluid_inputs.len();
+            if target_consumers < need_consumers {
+                return Err(RecipeChangeError::ResizeBelowActiveRecipe {
+                    buffer_kind: "fluid consumer",
+                    target: target_consumers,
+                    recipe_requires: need_consumers,
+                });
+            }
+            let need_producers = recipe.fluid_outputs.len();
+            if target_producers < need_producers {
+                return Err(RecipeChangeError::ResizeBelowActiveRecipe {
+                    buffer_kind: "fluid producer",
+                    target: target_producers,
+                    recipe_requires: need_producers,
+                });
+            }
+        }
+
+        let mut result = FluidBufferResizeResult::default();
+
+        // Shrink consumer buffers (remove from tail)
+        while self.fluid_consumer_ids[idx].len() > target_consumers {
+            let cid = self.fluid_consumer_ids[idx].pop().unwrap();
+            let level = fluid_buffers.consumer_level(cid);
+            if level > 0 {
+                result.displaced_consumers.push(DisplacedFluid {
+                    fluid_type: fluid_buffers.consumer_fluid_type(cid),
+                    volume: level,
+                    source: DisplacedFluidSource::Consumer(cid),
+                });
+            }
+            fluid_buffers.tombstone_consumer(cid);
+            result.removed_consumers.push(cid);
+        }
+
+        // Grow consumer buffers (append inert: no network, vpc=0)
+        while self.fluid_consumer_ids[idx].len() < target_consumers {
+            let new_id = fluid_buffers.add_consumer(
+                None, // no network
+                consumer_capacity,
+                0, // vpc=0: inert sentinel
+                1, // placeholder tpc (never used with vpc=0)
+                0, // placeholder fluid_type
+            );
+            fluid_buffers.register_consumer_owner(new_id, id);
+            self.fluid_consumer_ids[idx].push(new_id);
+            result.new_consumers.push(new_id);
+        }
+
+        // Shrink producer buffers (remove from tail)
+        while self.fluid_producer_ids[idx].len() > target_producers {
+            let pid = self.fluid_producer_ids[idx].pop().unwrap();
+            let level = fluid_buffers.producer_level(pid);
+            if level > 0 {
+                result.displaced_producers.push(DisplacedFluid {
+                    fluid_type: fluid_buffers.producer_fluid_type(pid),
+                    volume: level,
+                    source: DisplacedFluidSource::Producer(pid),
+                });
+            }
+            fluid_buffers.tombstone_producer(pid);
+            result.removed_producers.push(pid);
+        }
+
+        // Grow producer buffers (append inert: no network)
+        while self.fluid_producer_ids[idx].len() < target_producers {
+            let new_id = fluid_buffers.add_producer(
+                None, // no network
+                producer_capacity,
+                0, // placeholder fluid_type
+            );
+            self.fluid_producer_ids[idx].push(new_id);
+            result.new_producers.push(new_id);
+        }
+
+        Ok(result)
+    }
+
     /// Sets or changes the recipe on a factory.
     ///
-    /// Requires that the factory already has enough input and output buffers
-    /// allocated (via `resize_buffers` or factory creation). The first N input
-    /// buffers get filters matching the recipe's input requirements. Items in
-    /// buffers whose filter changes are displaced and returned.
+    /// Requires that the factory already has enough input/output buffers and
+    /// fluid consumer/producer buffers allocated (via `resize_buffers` /
+    /// `resize_fluid_buffers` or factory creation). Updates buffer filters,
+    /// fluid buffer properties, and rebuilds `FactoryConfig` fluid requirements.
     ///
     /// Works for both "no recipe → recipe" and "recipe → recipe" transitions.
     ///
@@ -1777,18 +2026,25 @@ impl FactoryArrays {
     /// * `recipe` - The recipe to set
     /// * `ticks_per_cycle` - Duration of one production cycle
     /// * `buffers` - Connection buffer pool (for updating filters and displacing items)
+    /// * `fluid_buffers` - Fluid buffer pool (for updating fluid properties)
+    /// * `fluid_delivered` - Current cumulative delivery counters per network (for sync)
     /// * `current_tick` - Current simulation tick (for scheduling wake)
     ///
     /// # Errors
     /// - `InvalidFactory` if the factory ID is invalid
     /// - `InsufficientInputBuffers` if input buffer count < recipe input count
     /// - `InsufficientOutputBuffers` if output buffer count < recipe output count
+    /// - `InsufficientFluidConsumerBuffers` if fluid consumer count < recipe fluid input count
+    /// - `InsufficientFluidProducerBuffers` if fluid producer count < recipe fluid output count
+    #[allow(clippy::too_many_arguments)]
     pub fn set_recipe(
         &mut self,
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: Ticks,
         buffers: &mut ConnectionBufferArrays,
+        fluid_buffers: &mut FluidBufferArrays,
+        fluid_delivered: &[u64],
         current_tick: Ticks,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
         if !self.is_valid(id) {
@@ -1796,7 +2052,7 @@ impl FactoryArrays {
         }
         let idx = id.idx();
 
-        // Validate sufficient buffers
+        // Validate sufficient item buffers
         let have_inputs = self.input_buffer_ids[idx].len();
         let need_inputs = recipe.input_requirements.len();
         if have_inputs < need_inputs {
@@ -1812,6 +2068,25 @@ impl FactoryArrays {
             return Err(RecipeChangeError::InsufficientOutputBuffers {
                 have: have_outputs,
                 need: need_outputs,
+            });
+        }
+
+        // Validate sufficient fluid buffers
+        let have_fluid_consumers = self.fluid_consumer_ids[idx].len();
+        let need_fluid_consumers = recipe.fluid_inputs.len();
+        if have_fluid_consumers < need_fluid_consumers {
+            return Err(RecipeChangeError::InsufficientFluidConsumerBuffers {
+                have: have_fluid_consumers,
+                need: need_fluid_consumers,
+            });
+        }
+
+        let have_fluid_producers = self.fluid_producer_ids[idx].len();
+        let need_fluid_producers = recipe.fluid_outputs.len();
+        if have_fluid_producers < need_fluid_producers {
+            return Err(RecipeChangeError::InsufficientFluidProducerBuffers {
+                have: have_fluid_producers,
+                need: need_fluid_producers,
             });
         }
 
@@ -1921,6 +2196,105 @@ impl FactoryArrays {
             buf.set_item_filter(Some(vec![]));
         }
 
+        // =====================================================================
+        // Fluid buffer handling
+        // =====================================================================
+
+        // Update used consumer buffers
+        for (slot_idx, batch) in recipe.fluid_inputs.iter().enumerate() {
+            let cid = self.fluid_consumer_ids[idx][slot_idx];
+            // Displace if fluid type changed and buffer has fluid
+            if fluid_buffers.consumer_fluid_type(cid) != batch.fluid_type
+                && fluid_buffers.consumer_level(cid) > 0
+            {
+                result.displaced_fluid_inputs.push(DisplacedFluid {
+                    fluid_type: fluid_buffers.consumer_fluid_type(cid),
+                    volume: fluid_buffers.consumer_level(cid),
+                    source: DisplacedFluidSource::Consumer(cid),
+                });
+                // Clear the level since fluid was displaced
+                fluid_buffers.deactivate_consumer(cid);
+            }
+            fluid_buffers.set_consumer_fluid_type(cid, batch.fluid_type);
+            fluid_buffers.set_consumer_volume_per_cycle(cid, batch.volume_per_cycle);
+            fluid_buffers.set_consumer_ticks_per_cycle(cid, ticks_per_cycle);
+            // Sync delivery to prevent historical backfill
+            fluid_buffers.sync_consumer_delivery(cid, fluid_delivered);
+        }
+
+        // Update used producer buffers
+        for (slot_idx, batch) in recipe.fluid_outputs.iter().enumerate() {
+            let pid = self.fluid_producer_ids[idx][slot_idx];
+            // Displace if fluid type changed and buffer has fluid
+            if fluid_buffers.producer_fluid_type(pid) != batch.fluid_type
+                && fluid_buffers.producer_level(pid) > 0
+            {
+                result.displaced_fluid_outputs.push(DisplacedFluid {
+                    fluid_type: fluid_buffers.producer_fluid_type(pid),
+                    volume: fluid_buffers.producer_level(pid),
+                    source: DisplacedFluidSource::Producer(pid),
+                });
+                fluid_buffers.deactivate_producer(pid);
+            }
+            fluid_buffers.set_producer_fluid_type(pid, batch.fluid_type);
+        }
+
+        // Deactivate unused consumer buffers
+        for slot_idx in need_fluid_consumers..have_fluid_consumers {
+            let cid = self.fluid_consumer_ids[idx][slot_idx];
+            if let Some((fluid_type, volume)) = fluid_buffers.deactivate_consumer(cid) {
+                result.displaced_fluid_inputs.push(DisplacedFluid {
+                    fluid_type,
+                    volume,
+                    source: DisplacedFluidSource::Consumer(cid),
+                });
+            }
+        }
+
+        // Deactivate unused producer buffers
+        for slot_idx in need_fluid_producers..have_fluid_producers {
+            let pid = self.fluid_producer_ids[idx][slot_idx];
+            if let Some((fluid_type, volume)) = fluid_buffers.deactivate_producer(pid) {
+                result.displaced_fluid_outputs.push(DisplacedFluid {
+                    fluid_type,
+                    volume,
+                    source: DisplacedFluidSource::Producer(pid),
+                });
+            }
+        }
+
+        // Rebuild FactoryConfig.fluid_inputs from recipe + buffer state
+        self.configs[idx].fluid_inputs = recipe
+            .fluid_inputs
+            .iter()
+            .enumerate()
+            .map(|(i, batch)| {
+                let cid = self.fluid_consumer_ids[idx][i];
+                FluidRequirement {
+                    fluid_type: batch.fluid_type,
+                    volume_per_cycle: batch.volume_per_cycle,
+                    buffer_capacity: fluid_buffers.consumer_capacity(cid),
+                    network_id: fluid_buffers.consumer_network_id(cid),
+                }
+            })
+            .collect();
+
+        // Rebuild FactoryConfig.fluid_outputs from recipe + buffer state
+        self.configs[idx].fluid_outputs = recipe
+            .fluid_outputs
+            .iter()
+            .enumerate()
+            .map(|(i, batch)| {
+                let pid = self.fluid_producer_ids[idx][i];
+                FluidRequirement {
+                    fluid_type: batch.fluid_type,
+                    volume_per_cycle: batch.volume_per_cycle,
+                    buffer_capacity: fluid_buffers.producer_capacity(pid),
+                    network_id: fluid_buffers.producer_network_id(pid),
+                }
+            })
+            .collect();
+
         // Set recipe and reset factory state
         self.configs[idx].recipe = Some(recipe);
         self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
@@ -1959,8 +2333,10 @@ impl FactoryArrays {
             return Err(RecipeChangeError::NoRecipeToChange);
         }
 
-        // Clear the recipe
+        // Clear the recipe and fluid config
         self.configs[idx].recipe = None;
+        self.configs[idx].fluid_inputs.clear();
+        self.configs[idx].fluid_outputs.clear();
 
         // Reset factory state
         self.ticks_per_cycle_stored[idx] = 1; // Placeholder, unused until recipe set
@@ -2598,6 +2974,8 @@ impl FactoryArrays {
         debug_assert_eq!(self.last_observed_power.len(), len);
         debug_assert_eq!(self.is_online.len(), len);
         debug_assert_eq!(self.generations.len(), len);
+        debug_assert_eq!(self.fluid_consumer_ids.len(), len);
+        debug_assert_eq!(self.fluid_producer_ids.len(), len);
 
         // 2. is_alive bitmap has sufficient capacity
         debug_assert!(

@@ -142,6 +142,88 @@ impl FluidBufferArrays {
         self.consumer_owners[id.0]
     }
 
+    /// Sets the fluid type of a consumer buffer.
+    pub fn set_consumer_fluid_type(&mut self, id: FluidConsumerId, fluid_type: FluidType) {
+        self.consumer_fluid_types[id.0] = fluid_type;
+    }
+
+    /// Sets the volume per cycle for a consumer buffer.
+    pub fn set_consumer_volume_per_cycle(&mut self, id: FluidConsumerId, vpc: FluidVolume) {
+        self.consumer_volume_per_cycle[id.0] = vpc;
+    }
+
+    /// Sets the ticks per cycle for a consumer buffer.
+    pub fn set_consumer_ticks_per_cycle(&mut self, id: FluidConsumerId, tpc: Ticks) {
+        self.consumer_ticks_per_cycle[id.0] = tpc;
+    }
+
+    /// Sets the network ID for a consumer buffer.
+    pub fn set_consumer_network_id(
+        &mut self,
+        id: FluidConsumerId,
+        network_id: Option<FluidNetworkId>,
+    ) {
+        self.consumer_network_ids[id.0] = network_id;
+    }
+
+    /// Sets the fluid type of a producer buffer.
+    pub fn set_producer_fluid_type(&mut self, id: FluidProducerId, fluid_type: FluidType) {
+        self.producer_fluid_types[id.0] = fluid_type;
+    }
+
+    /// Sets the network ID for a producer buffer.
+    pub fn set_producer_network_id(
+        &mut self,
+        id: FluidProducerId,
+        network_id: Option<FluidNetworkId>,
+    ) {
+        self.producer_network_ids[id.0] = network_id;
+    }
+
+    /// Syncs a consumer buffer's `last_observed_delivery` to the current network
+    /// delivery counter, preventing historical backfill when a buffer is activated
+    /// or changes network.
+    pub fn sync_consumer_delivery(&mut self, id: FluidConsumerId, fluid_delivered: &[u64]) {
+        if let Some(network_id) = self.consumer_network_ids[id.0] {
+            let delivered = fluid_delivered.get(network_id.0).copied().unwrap_or(0);
+            self.consumer_last_observed_delivery[id.0] = delivered;
+        }
+    }
+
+    /// Deactivates a consumer buffer: sets vpc=0, level=0.
+    ///
+    /// vpc=0 is the inert sentinel: `flush_consumers` skips vpc==0 (line 188),
+    /// and no config entry references unused buffers, so no deposits/consumption occur.
+    ///
+    /// Returns `Some((fluid_type, volume))` if the buffer held fluid before
+    /// deactivation, for displacement accounting.
+    pub fn deactivate_consumer(&mut self, id: FluidConsumerId) -> Option<(FluidType, FluidVolume)> {
+        let level = self.consumer_levels[id.0];
+        let fluid_type = self.consumer_fluid_types[id.0];
+        self.consumer_volume_per_cycle[id.0] = 0;
+        self.consumer_levels[id.0] = 0;
+        if level > 0 {
+            Some((fluid_type, level))
+        } else {
+            None
+        }
+    }
+
+    /// Deactivates a producer buffer: sets level=0.
+    ///
+    /// Returns `Some((fluid_type, volume))` if the buffer held fluid before
+    /// deactivation, for displacement accounting.
+    pub fn deactivate_producer(&mut self, id: FluidProducerId) -> Option<(FluidType, FluidVolume)> {
+        let level = self.producer_levels[id.0];
+        let fluid_type = self.producer_fluid_types[id.0];
+        self.producer_levels[id.0] = 0;
+        if level > 0 {
+            Some((fluid_type, level))
+        } else {
+            None
+        }
+    }
+
     /// Tombstones a consumer buffer: clears its network, level, and owner.
     ///
     /// After tombstoning, the buffer is inert: `flush_consumers` skips it
@@ -390,6 +472,19 @@ impl FluidBufferArrays {
     /// The overflow is always <= the original level, so it fits within capacity.
     pub fn return_producer_overflow(&mut self, id: FluidProducerId, overflow: FluidVolume) {
         self.producer_levels[id.0] += overflow;
+    }
+}
+
+#[cfg(test)]
+impl FluidBufferArrays {
+    /// Sets a consumer buffer's level directly. Test-only.
+    pub fn set_consumer_level(&mut self, id: FluidConsumerId, level: FluidVolume) {
+        self.consumer_levels[id.0] = level;
+    }
+
+    /// Sets a producer buffer's level directly. Test-only.
+    pub fn set_producer_level(&mut self, id: FluidProducerId, level: FluidVolume) {
+        self.producer_levels[id.0] = level;
     }
 }
 

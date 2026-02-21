@@ -662,6 +662,8 @@ fn test_set_factory_recipe_via_mutation() {
             item_type: 2,
             quantity: 1,
         }],
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     {
@@ -812,17 +814,19 @@ fn test_change_factory_recipe_via_mutation() {
                 quantity: 1,
             },
         ],
+        fluid_inputs: Vec::new(),
+        fluid_outputs: Vec::new(),
     };
 
     {
         let mut mutation = segment.begin_mutation();
-        mutation.set_factory_recipe_with_buffers(factory_id, new_recipe.clone(), 20);
+        mutation.set_factory_recipe_with_buffers(factory_id, new_recipe.clone(), 20, 0, 0);
         let result = mutation.commit().unwrap();
 
-        // Check both buffer resize and recipe set were reported
-        assert_eq!(result.recipe_changes.len(), 2);
+        // Check buffer resize, fluid buffer resize, and recipe set were reported
+        assert_eq!(result.recipe_changes.len(), 3);
 
-        // First: buffer resize
+        // First: item buffer resize
         match &result.recipe_changes[0] {
             RecipeChangeInfo::BufferResize {
                 factory,
@@ -839,8 +843,16 @@ fn test_change_factory_recipe_via_mutation() {
             _ => panic!("Expected RecipeChangeInfo::BufferResize"),
         }
 
-        // Second: recipe set
+        // Second: fluid buffer resize (no fluids in this recipe, so no-op)
         match &result.recipe_changes[1] {
+            RecipeChangeInfo::FluidBufferResize { factory, .. } => {
+                assert_eq!(*factory, factory_id);
+            }
+            _ => panic!("Expected RecipeChangeInfo::FluidBufferResize"),
+        }
+
+        // Third: recipe set
+        match &result.recipe_changes[2] {
             RecipeChangeInfo::Set { factory, .. } => {
                 assert_eq!(*factory, factory_id);
             }

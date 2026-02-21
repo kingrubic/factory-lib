@@ -1171,16 +1171,17 @@ pub(super) fn has_fluid_output_space(
         return true;
     }
     let producer_ids = factory_arrays.fluid_producer_ids(fid);
-    debug_assert_eq!(
+    debug_assert!(
+        producer_ids.len() >= config.fluid_outputs.len(),
+        "fluid producer buffer count ({}) < config entries ({}) for factory {:?}",
         producer_ids.len(),
         config.fluid_outputs.len(),
-        "fluid producer buffer count mismatch for factory {:?}",
         fid
     );
     config.fluid_outputs.iter().enumerate().all(|(i, req)| {
         producer_ids
             .get(i)
-            .is_none_or(|&pid| fluid_buffers.producer_has_space(pid, req.volume_per_cycle))
+            .is_some_and(|&pid| fluid_buffers.producer_has_space(pid, req.volume_per_cycle))
     })
 }
 
@@ -1199,16 +1200,17 @@ pub(super) fn has_fluid_inputs(
         return true;
     }
     let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
-    debug_assert_eq!(
+    debug_assert!(
+        consumer_ids.len() >= config.fluid_inputs.len(),
+        "fluid consumer buffer count ({}) < config entries ({}) for factory {:?}",
         consumer_ids.len(),
         config.fluid_inputs.len(),
-        "fluid consumer buffer count mismatch for factory {:?}",
         fid
     );
     config.fluid_inputs.iter().enumerate().all(|(i, req)| {
         consumer_ids
             .get(i)
-            .is_none_or(|&cid| fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle))
+            .is_some_and(|&cid| fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle))
     })
 }
 
@@ -1227,10 +1229,11 @@ pub(super) fn deposit_fluid_outputs(
             continue;
         }
         let producer_ids = factory_arrays.fluid_producer_ids(fid);
-        debug_assert_eq!(
+        debug_assert!(
+            producer_ids.len() >= config.fluid_outputs.len(),
+            "fluid producer buffer count ({}) < config entries ({}) for factory {:?}",
             producer_ids.len(),
             config.fluid_outputs.len(),
-            "fluid producer buffer count mismatch for factory {:?}",
             fid
         );
         for (i, req) in config.fluid_outputs.iter().enumerate() {
@@ -1256,10 +1259,11 @@ pub(super) fn consume_fluid_inputs(
             continue;
         }
         let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
-        debug_assert_eq!(
+        debug_assert!(
+            consumer_ids.len() >= config.fluid_inputs.len(),
+            "fluid consumer buffer count ({}) < config entries ({}) for factory {:?}",
             consumer_ids.len(),
             config.fluid_inputs.len(),
-            "fluid consumer buffer count mismatch for factory {:?}",
             fid
         );
         for (i, req) in config.fluid_inputs.iter().enumerate() {

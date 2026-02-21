@@ -19,16 +19,17 @@ use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
     BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryBufferPort,
-    FactoryConfig, FactoryStatus, Recipe, RecipeChangeError, SetRecipeResult,
+    FactoryConfig, FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError,
+    SetRecipeResult,
 };
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, ItemType, PowerNetworkId,
-    RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId,
-    StorageId, Ticks,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, FluidVolume, ItemType,
+    PowerNetworkId, RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef,
+    StationSlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
@@ -1842,16 +1843,43 @@ impl Segment {
         )
     }
 
+    /// Resizes a factory's fluid consumer and producer buffers.
+    ///
+    /// Mirrors `resize_factory_buffers` for fluid buffers. Independent of recipe.
+    ///
+    /// # Errors
+    /// Returns `RecipeChangeError::InvalidFactory` if the factory ID is invalid.
+    pub fn resize_fluid_buffers(
+        &mut self,
+        id: FactoryId,
+        target_consumers: usize,
+        target_producers: usize,
+        consumer_capacity: FluidVolume,
+        producer_capacity: FluidVolume,
+    ) -> Result<FluidBufferResizeResult, RecipeChangeError> {
+        self.factory_arrays.resize_fluid_buffers(
+            id,
+            target_consumers,
+            target_producers,
+            &mut self.fluid_buffers,
+            consumer_capacity,
+            producer_capacity,
+        )
+    }
+
     /// Sets or changes the recipe on a factory.
     ///
-    /// Requires that the factory already has enough input and output buffers
-    /// (via `resize_factory_buffers` or factory creation). Updates buffer filters
-    /// and displaces incompatible items.
+    /// Requires that the factory already has enough input/output buffers and
+    /// fluid consumer/producer buffers (via `resize_factory_buffers` /
+    /// `resize_fluid_buffers` or factory creation). Updates buffer filters,
+    /// fluid buffer properties, and rebuilds fluid config.
     ///
     /// # Errors
     /// - `InvalidFactory` if the factory ID is invalid
     /// - `InsufficientInputBuffers` if not enough input buffers
     /// - `InsufficientOutputBuffers` if not enough output buffers
+    /// - `InsufficientFluidConsumerBuffers` if not enough fluid consumer buffers
+    /// - `InsufficientFluidProducerBuffers` if not enough fluid producer buffers
     pub fn set_factory_recipe(
         &mut self,
         id: FactoryId,
@@ -1863,6 +1891,8 @@ impl Segment {
             recipe,
             ticks_per_cycle,
             &mut self.connection_buffers,
+            &mut self.fluid_buffers,
+            &self.fluid_delivered,
             self.current_tick,
         )?;
         // Wake upstream belts feeding the factory's input buffers.

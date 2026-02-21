@@ -61,8 +61,7 @@ use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
     SlotLimitConfigRegistry, Stack, Storage, StorageMode,
 };
-use crate::production::factory::DisplacedStack;
-use crate::production::factory::FactoryBufferConfig;
+use crate::production::factory::{DisplacedFluid, DisplacedStack, FactoryBufferConfig};
 use crate::production::{BufferParams, FactoryConfig, Recipe, RecipeChangeError};
 use crate::utils::TombstonedArrays;
 use crate::utils::soa_lifecycle::WakeableArrays;
@@ -72,9 +71,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltId, FactoryId, FluidNetworkId, FluidRequirement, ItemBatch, ItemType, NodeId, Power,
-    PowerNetworkId, PowerNodeId, PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId,
-    StationSlotId, StorageId, Ticks,
+    BeltId, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement,
+    FluidVolume, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -579,11 +578,23 @@ pub enum RecipeChangeInfo {
         displaced_inputs: Vec<DisplacedStack>,
         displaced_outputs: Vec<DisplacedStack>,
     },
+    /// Fluid buffers were resized.
+    FluidBufferResize {
+        factory: FactoryId,
+        new_consumers: Vec<FluidConsumerId>,
+        new_producers: Vec<FluidProducerId>,
+        removed_consumers: Vec<FluidConsumerId>,
+        removed_producers: Vec<FluidProducerId>,
+        displaced_consumers: Vec<DisplacedFluid>,
+        displaced_producers: Vec<DisplacedFluid>,
+    },
     /// Recipe was set or changed on a factory.
     Set {
         factory: FactoryId,
         displaced_inputs: Vec<DisplacedStack>,
         displaced_outputs: Vec<DisplacedStack>,
+        displaced_fluid_inputs: Vec<DisplacedFluid>,
+        displaced_fluid_outputs: Vec<DisplacedFluid>,
     },
     /// Recipe was cleared from a factory (buffers preserved).
     Clear { factory: FactoryId },
@@ -976,6 +987,14 @@ pub(crate) enum PendingOperation {
         target_inputs: usize,
         target_outputs: usize,
     },
+    /// Resize fluid consumer/producer buffers to target counts.
+    ResizeFluidBuffers {
+        id: FactoryId,
+        target_consumers: usize,
+        target_producers: usize,
+        consumer_capacity: FluidVolume,
+        producer_capacity: FluidVolume,
+    },
     /// Set or change a recipe on a factory (requires sufficient buffers).
     SetFactoryRecipe {
         id: FactoryId,
@@ -1244,6 +1263,28 @@ impl<'a> SegmentMutation<'a> {
         self
     }
 
+    /// Queues resizing fluid consumer/producer buffers on a factory.
+    ///
+    /// Independent of recipe. Removes buffers from the tail when shrinking,
+    /// appends inert buffers when growing.
+    pub fn resize_fluid_buffers(
+        &mut self,
+        id: FactoryId,
+        target_consumers: usize,
+        target_producers: usize,
+        consumer_capacity: FluidVolume,
+        producer_capacity: FluidVolume,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ResizeFluidBuffers {
+            id,
+            target_consumers,
+            target_producers,
+            consumer_capacity,
+            producer_capacity,
+        });
+        self
+    }
+
     /// Queues clearing a factory's recipe, returning it to idle state.
     ///
     /// Buffers are preserved. Use `resize_factory_buffers` separately to remove them.
@@ -1253,18 +1294,30 @@ impl<'a> SegmentMutation<'a> {
         self
     }
 
-    /// Convenience: resizes buffers to match recipe, then sets recipe.
+    /// Convenience: resizes item and fluid buffers to match recipe, then sets recipe.
     ///
-    /// Equivalent to calling `resize_factory_buffers` followed by `set_factory_recipe`.
+    /// Equivalent to calling `resize_factory_buffers`, `resize_fluid_buffers`,
+    /// then `set_factory_recipe`.
     pub fn set_factory_recipe_with_buffers(
         &mut self,
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: Ticks,
+        consumer_capacity: FluidVolume,
+        producer_capacity: FluidVolume,
     ) -> &mut Self {
         let num_inputs = recipe.input_requirements.len();
         let num_outputs = recipe.output_products.len();
+        let num_fluid_in = recipe.fluid_inputs.len();
+        let num_fluid_out = recipe.fluid_outputs.len();
         self.resize_factory_buffers(id, num_inputs, num_outputs);
+        self.resize_fluid_buffers(
+            id,
+            num_fluid_in,
+            num_fluid_out,
+            consumer_capacity,
+            producer_capacity,
+        );
         self.set_factory_recipe(id, recipe, ticks_per_cycle)
     }
 
@@ -1391,6 +1444,21 @@ impl<'a> SegmentMutation<'a> {
                     target_outputs,
                 } => {
                     recipe_ops.push(RecipeOp::Resize(id, target_inputs, target_outputs));
+                }
+                PendingOperation::ResizeFluidBuffers {
+                    id,
+                    target_consumers,
+                    target_producers,
+                    consumer_capacity,
+                    producer_capacity,
+                } => {
+                    recipe_ops.push(RecipeOp::ResizeFluid(
+                        id,
+                        target_consumers,
+                        target_producers,
+                        consumer_capacity,
+                        producer_capacity,
+                    ));
                 }
                 PendingOperation::SetFactoryRecipe {
                     id,
@@ -1736,11 +1804,58 @@ impl<'a> SegmentMutation<'a> {
                         displaced_outputs: r.displaced_outputs,
                     });
                 }
+                RecipeOp::ResizeFluid(
+                    id,
+                    target_consumers,
+                    target_producers,
+                    consumer_capacity,
+                    producer_capacity,
+                ) => {
+                    // Skip factories that were removed in this same mutation batch
+                    if !segment.factory_arrays().is_valid(id) {
+                        continue;
+                    }
+
+                    // NOTE: No offline reporting here. Resize doesn't change config
+                    // or online state, matching RecipeOp::Resize (item buffers).
+                    // If resize causes the factory to stall (buffer count < config
+                    // entries), batch_exec will naturally transition it offline and
+                    // report the old rates. RecipeOp::Set handles offline reporting
+                    // when the config actually changes.
+
+                    let r = segment
+                        .resize_fluid_buffers(
+                            id,
+                            target_consumers,
+                            target_producers,
+                            consumer_capacity,
+                            producer_capacity,
+                        )
+                        .map_err(|source| MutationError::RecipeOperationFailed {
+                            factory: id,
+                            source,
+                        })?;
+
+                    result
+                        .recipe_changes
+                        .push(RecipeChangeInfo::FluidBufferResize {
+                            factory: id,
+                            new_consumers: r.new_consumers,
+                            new_producers: r.new_producers,
+                            removed_consumers: r.removed_consumers,
+                            removed_producers: r.removed_producers,
+                            displaced_consumers: r.displaced_consumers,
+                            displaced_producers: r.displaced_producers,
+                        });
+                }
                 RecipeOp::Set(id, recipe, ticks_per_cycle) => {
                     // Skip factories that were removed in this same mutation batch
                     if !segment.factory_arrays().is_valid(id) {
                         continue;
                     }
+
+                    // Collect fluid offline reports BEFORE mutation if factory is online
+                    collect_fluid_offline_reports(segment, id, &mut result);
                     let r = segment
                         .set_factory_recipe(id, recipe, ticks_per_cycle)
                         .map_err(|source| MutationError::RecipeOperationFailed {
@@ -1771,6 +1886,8 @@ impl<'a> SegmentMutation<'a> {
                         factory: id,
                         displaced_inputs: r.displaced_inputs,
                         displaced_outputs: r.displaced_outputs,
+                        displaced_fluid_inputs: r.displaced_fluid_inputs,
+                        displaced_fluid_outputs: r.displaced_fluid_outputs,
                     });
                 }
                 RecipeOp::Clear(id) => {
@@ -1778,6 +1895,10 @@ impl<'a> SegmentMutation<'a> {
                     if !segment.factory_arrays().is_valid(id) {
                         continue;
                     }
+
+                    // Collect fluid offline reports BEFORE mutation if factory is online
+                    collect_fluid_offline_reports(segment, id, &mut result);
+
                     segment.clear_factory_recipe(id).map_err(|source| {
                         MutationError::RecipeOperationFailed {
                             factory: id,
@@ -2736,8 +2857,37 @@ enum RemovalOp {
 #[derive(Debug, Clone)]
 enum RecipeOp {
     Resize(FactoryId, usize, usize),
+    ResizeFluid(FactoryId, usize, usize, FluidVolume, FluidVolume),
     Set(FactoryId, Recipe, Ticks),
     Clear(FactoryId),
+}
+
+/// Collects fluid offline reports for a factory's current config before mutation.
+///
+/// If the factory is online and has fluid requirements, this snapshots the old
+/// rates into `result.fluid_consumers_offline` / `fluid_producers_offline`.
+/// The execution path naturally emits online reports with new rates when the
+/// factory next starts a cycle.
+fn collect_fluid_offline_reports(segment: &Segment, id: FactoryId, result: &mut CommitResult) {
+    if !segment.factory_arrays().is_online(id) {
+        return;
+    }
+    let Some(config) = segment.factory_arrays().config(id) else {
+        return;
+    };
+    let tpc = segment.factory_arrays().ticks_per_cycle(id);
+    for req in &config.fluid_inputs {
+        if let Some(network_id) = req.network_id {
+            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc);
+            result.fluid_consumers_offline.push((network_id, rate));
+        }
+    }
+    for req in &config.fluid_outputs {
+        if let Some(network_id) = req.network_id {
+            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc);
+            result.fluid_producers_offline.push((network_id, rate));
+        }
+    }
 }
 
 /// Resolved endpoint action for the two-pass reconnection approach.
