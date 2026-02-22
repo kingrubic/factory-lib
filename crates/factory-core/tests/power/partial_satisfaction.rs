@@ -6,7 +6,7 @@
 //! 3. Power accumulation works correctly over time
 
 use super::super::common::{BeltOrderChecker, run_segment_checked};
-use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry};
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
@@ -404,12 +404,7 @@ fn consumer_without_network_is_no_power() {
     run_segment_checked(&mut segment, &networks, 20);
 
     // Factory should have NoPower status
-    let slot_limit_registry = {
-        let mut r = SlotLimitConfigRegistry::new();
-        r.add(SlotLimitConfig::unlimited());
-        r
-    };
-    let status = segment.factory_status(factory_id, &slot_limit_registry);
+    let status = segment.factory_status(factory_id);
     assert_eq!(
         status,
         Some(FactoryStatus::NoPower),
@@ -491,12 +486,7 @@ fn power_role_none_runs_at_full_speed() {
     run_segment_checked(&mut segment, &networks, 10);
 
     // Factory should NOT be NoPower (it should be producing or waiting for output space)
-    let slot_limit_registry = {
-        let mut r = SlotLimitConfigRegistry::new();
-        r.add(SlotLimitConfig::unlimited());
-        r
-    };
-    let status = segment.factory_status(factory_id, &slot_limit_registry);
+    let status = segment.factory_status(factory_id);
     assert_ne!(
         status,
         Some(FactoryStatus::NoPower),

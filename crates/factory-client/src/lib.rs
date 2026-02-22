@@ -680,24 +680,6 @@ impl ClientSubsystem {
             .set_storage_slot_limit_config_id(storage, config_id)
     }
 
-    /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.
-    ///
-    /// Returns the number of buffers successfully updated, or `None` if the
-    /// segment or factory doesn't exist.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `ports` and `filters` have different lengths.
-    pub fn set_factory_buffer_filters(
-        &mut self,
-        factory: FactoryRef,
-        ports: &[FactoryBufferPort],
-        filters: &[Option<Vec<ItemType>>],
-    ) -> Option<usize> {
-        self.world
-            .set_factory_buffer_filters(factory, ports, filters)
-    }
-
     // === Factory Buffer Access ===
 
     /// Returns per-buffer information for a factory's input and output connections.
@@ -893,7 +875,6 @@ impl ClientSubsystem {
                         segment_id,
                         &segment,
                         segment.current_tick(),
-                        self.world.slot_limit_registry(),
                     );
                 }
             }
@@ -1060,7 +1041,7 @@ impl ClientSubsystem {
 
         if let Some(cache) = self.services.factory_cache_mut(segment_id) {
             let entry = cache.get_or_create(factory_id);
-            entry.sync(factory_id, &segment, tick, self.world.slot_limit_registry());
+            entry.sync(factory_id, &segment, tick);
         }
 
         self.services
@@ -1084,7 +1065,7 @@ impl ClientSubsystem {
         if let Some(cache) = self.services.factory_cache_mut(segment_id) {
             for &id in &observed {
                 let entry = cache.get_or_create(id);
-                entry.sync(id, &segment, tick, self.world.slot_limit_registry());
+                entry.sync(id, &segment, tick);
             }
         }
 
@@ -1182,12 +1163,8 @@ impl ClientSubsystem {
         for (segment_id, entities) in &all_entities_to_sync {
             if let Some(segment_arc) = self.world.segment(*segment_id) {
                 let segment = segment_arc.lock().unwrap();
-                self.services.sync_entities(
-                    entities,
-                    &segment,
-                    segment.current_tick(),
-                    self.world.slot_limit_registry(),
-                );
+                self.services
+                    .sync_entities(entities, &segment, segment.current_tick());
             }
         }
         sync_span.exit();

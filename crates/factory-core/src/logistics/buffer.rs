@@ -27,6 +27,24 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{ItemType, SlotLimitConfigId, StorageId};
 
 // =============================================================================
+// Buffer Filter
+// =============================================================================
+
+/// Filter controlling which item types a buffer accepts.
+///
+/// Under the typed-ports model, each factory buffer is typed to exactly one
+/// item type (matching its recipe slot). Unused buffers reject everything.
+///
+/// 4 bytes (Copy) vs the old `Option<Vec<ItemType>>` (24+ bytes, heap-allocated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferFilter {
+    /// Accepts exactly one item type. Used for recipe-bound ports.
+    Typed(ItemType),
+    /// Rejects all items. Used for unused extra buffers.
+    RejectAll,
+}
+
+// =============================================================================
 // Traits
 // =============================================================================
 
@@ -253,9 +271,10 @@ impl BeltSource for OutputStackBuffer {
 /// Shared state for item buffers.
 /// Both input and output buffers use the same buffering logic.
 ///
-/// The `cached_item_limit` is resolved from `SlotLimitConfig` based on the item type
-/// currently in the buffer. When the buffer is empty, the cached limit reflects the
-/// filter type (for single-type filters) or the config's default limit.
+/// Under typed ports, `cached_item_limit` is resolved once when the filter is set
+/// (to `config.get(item_type)` for `Typed` or `0` for `RejectAll`) and remains
+/// correct as long as the filter doesn't change. No re-resolution needed when
+/// the buffer goes empty.
 ///
 /// This type is `pub` because `InputItemBuffer` and `OutputItemBuffer` implement
 /// `Deref<Target = ItemBufferState>`, but all fields and methods are crate-private.
@@ -263,7 +282,7 @@ impl BeltSource for OutputStackBuffer {
 pub struct ItemBufferState {
     pub(crate) slot_limit_config_id: SlotLimitConfigId,
     pub(crate) cached_item_limit: u16,
-    pub(crate) item_filter: Option<Vec<ItemType>>,
+    pub(crate) filter: BufferFilter,
     pub(crate) buffer: Option<Stack>,
 }
 
@@ -271,29 +290,17 @@ impl ItemBufferState {
     pub(crate) fn new(
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> Self {
-        let cached_item_limit = Self::resolve_limit_from_filter(&item_filter, config);
+        let cached_item_limit = match filter {
+            BufferFilter::Typed(t) => config.get(t),
+            BufferFilter::RejectAll => 0,
+        };
         Self {
             slot_limit_config_id: config_id,
             cached_item_limit,
-            item_filter,
+            filter,
             buffer: None,
-        }
-    }
-
-    /// Resolves the item limit from the filter and config.
-    /// Single-type filter → config.get(type); otherwise → config.default_limit().
-    pub(crate) fn resolve_limit_from_filter(
-        filter: &Option<Vec<ItemType>>,
-        config: &SlotLimitConfig,
-    ) -> u16 {
-        if let Some(f) = filter
-            && f.len() == 1
-        {
-            config.get(f[0])
-        } else {
-            config.default_limit()
         }
     }
 
@@ -302,38 +309,15 @@ impl ItemBufferState {
         self.cached_item_limit = if let Some(stack) = &self.buffer {
             config.get(stack.item_type)
         } else {
-            Self::resolve_limit_from_filter(&self.item_filter, config)
+            match self.filter {
+                BufferFilter::Typed(t) => config.get(t),
+                BufferFilter::RejectAll => 0,
+            }
         };
     }
 
-    /// Ensures the cached item limit is correct for the given item type.
-    /// When the buffer is empty, resolves the limit from config; when non-empty,
-    /// the cached limit already reflects the stored item type.
-    pub(crate) fn ensure_limit_for_item(&mut self, item_type: ItemType, config: &SlotLimitConfig) {
-        if self.buffer.is_none() {
-            self.cached_item_limit = config.get(item_type);
-        }
-    }
-
-    /// Returns the acceptable item count for a specific item type, resolving the
-    /// limit from config when the buffer is empty (cached limit may not match this type).
-    pub(crate) fn max_acceptable_for_item(
-        &self,
-        item_type: ItemType,
-        config: &SlotLimitConfig,
-    ) -> u16 {
-        if let Some(buffer) = &self.buffer {
-            if buffer.item_type != item_type {
-                return 0;
-            }
-            self.cached_item_limit - buffer.item_count
-        } else {
-            config.get(item_type)
-        }
-    }
-
-    pub(crate) fn item_filter(&self) -> Option<&[ItemType]> {
-        self.item_filter.as_deref()
+    pub(crate) fn filter(&self) -> BufferFilter {
+        self.filter
     }
 
     pub(crate) fn buffered_item_count(&self) -> u16 {
@@ -351,25 +335,11 @@ impl ItemBufferState {
         self.buffer.as_ref().map(|stack| stack.item_type)
     }
 
-    pub(crate) fn can_take_item_type(&self, item_type: ItemType) -> bool {
-        if let Some(filter) = &self.item_filter
-            && !filter.contains(&item_type)
-        {
-            return false;
-        }
-
-        if let Some(buffer) = &self.buffer {
-            return buffer.item_type == item_type && buffer.item_count < self.cached_item_limit;
-        }
-
-        true
-    }
-
     pub(crate) fn can_accept_multistack(&self, stack: &MultiStack) -> bool {
-        if let Some(filter) = &self.item_filter
-            && !filter.contains(&stack.item_type)
-        {
-            return false;
+        match self.filter {
+            BufferFilter::RejectAll => return false,
+            BufferFilter::Typed(t) if t != stack.item_type => return false,
+            _ => {}
         }
 
         let stack_items = stack.item_count as u32 * stack.multiplicity;
@@ -412,10 +382,10 @@ impl ItemBufferState {
     }
 
     pub(crate) fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
-        if let Some(filter) = &self.item_filter
-            && !filter.contains(&stack.item_type)
-        {
-            return stack.item_count;
+        match self.filter {
+            BufferFilter::RejectAll => return stack.item_count,
+            BufferFilter::Typed(t) if t != stack.item_type => return stack.item_count,
+            _ => {}
         }
 
         match self.buffer.as_mut() {
@@ -441,10 +411,10 @@ impl ItemBufferState {
     }
 
     pub(crate) fn inc_item_count(&mut self, item_type: ItemType, item_count: u16) -> u16 {
-        if let Some(filter) = &self.item_filter
-            && !filter.contains(&item_type)
-        {
-            return item_count;
+        match self.filter {
+            BufferFilter::RejectAll => return item_count,
+            BufferFilter::Typed(t) if t != item_type => return item_count,
+            _ => {}
         }
 
         let buffer = if let Some(buffer) = self.buffer.as_mut() {
@@ -522,23 +492,34 @@ impl ItemBufferState {
             );
         }
 
-        // 4. Filter enforcement
+        // 4. Filter enforcement: buffer item type must match typed filter
         if let Some(buffer) = &self.buffer
-            && let Some(filter) = &self.item_filter
+            && let BufferFilter::Typed(t) = self.filter
         {
-            debug_assert!(
-                filter.contains(&buffer.item_type),
-                "buffer item_type={} not in filter {:?}",
-                buffer.item_type,
-                filter
+            debug_assert_eq!(
+                buffer.item_type, t,
+                "buffer item_type={} doesn't match filter type {}",
+                buffer.item_type, t
             );
         }
 
-        // 5. Cached limit matches config (same logic as refresh_cached_limit)
+        // 5. RejectAll buffers must be empty
+        if matches!(self.filter, BufferFilter::RejectAll) {
+            debug_assert!(
+                self.buffer.is_none(),
+                "RejectAll buffer contains items: {:?}",
+                self.buffer
+            );
+        }
+
+        // 6. Cached limit matches config
         let expected_limit = if let Some(stack) = &self.buffer {
             config.get(stack.item_type)
         } else {
-            Self::resolve_limit_from_filter(&self.item_filter, config)
+            match self.filter {
+                BufferFilter::Typed(t) => config.get(t),
+                BufferFilter::RejectAll => 0,
+            }
         };
         debug_assert_eq!(
             self.cached_item_limit, expected_limit,
@@ -561,10 +542,10 @@ impl InputItemBuffer {
     pub fn new(
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> Self {
         Self {
-            state: ItemBufferState::new(config_id, config, item_filter),
+            state: ItemBufferState::new(config_id, config, filter),
         }
     }
 
@@ -577,10 +558,10 @@ impl InputItemBuffer {
     pub fn with_buffer(
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
         buffer: Option<Stack>,
     ) -> Self {
-        let mut conn = Self::new(config_id, config, item_filter);
+        let mut conn = Self::new(config_id, config, filter);
         conn.state.buffer = buffer;
         conn
     }
@@ -590,16 +571,39 @@ impl InputItemBuffer {
         self.state.cached_item_limit
     }
 
-    /// Sets the item filter.
-    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
-        self.state.item_filter = filter;
+    /// Sets the buffer filter, displacing any incompatible buffered items.
+    ///
+    /// Returns the displaced stack if the buffer contained items incompatible
+    /// with the new filter (wrong type for `Typed`, or any items for `RejectAll`).
+    pub fn set_filter(&mut self, filter: BufferFilter, config: &SlotLimitConfig) -> Option<Stack> {
+        let displaced = match (&self.state.buffer, filter) {
+            (Some(stack), BufferFilter::Typed(t)) if stack.item_type != t => {
+                self.state.buffer.take()
+            }
+            (Some(_), BufferFilter::RejectAll) => self.state.buffer.take(),
+            _ => None,
+        };
+        self.state.filter = filter;
+        self.state.refresh_cached_limit(config);
+        displaced
+    }
+
+    /// Sets the filter to `RejectAll`, displacing any buffered items.
+    ///
+    /// Convenience method that doesn't require a `SlotLimitConfig` since
+    /// the cached limit for `RejectAll` is always 0.
+    pub fn set_reject_all(&mut self) -> Option<Stack> {
+        let displaced = self.state.buffer.take();
+        self.state.filter = BufferFilter::RejectAll;
+        self.state.cached_item_limit = 0;
+        displaced
     }
 
     // --- Pub wrappers for methods on ItemBufferState needed by external crates ---
 
-    /// Returns the item filter, if any.
-    pub fn item_filter(&self) -> Option<&[ItemType]> {
-        self.state.item_filter()
+    /// Returns the buffer filter.
+    pub fn filter(&self) -> BufferFilter {
+        self.state.filter()
     }
 
     /// Returns the number of items currently buffered.
@@ -683,10 +687,8 @@ impl Buffer for InputItemBuffer {
 impl InputItemBuffer {
     /// Accepts a stack using the cached item limit.
     ///
-    /// **Important**: When the buffer is empty with a multi-type filter, the cached
-    /// limit may not match the incoming item type. Callers must call
-    /// [`ensure_limit_for_item`](Self::ensure_limit_for_item) first, or use
-    /// [`SinkEndpoint`](crate::logistics::SinkEndpoint) which handles this automatically.
+    /// Under typed ports, the cached limit is always correct for the buffer's
+    /// typed item type, so no pre-resolution is needed.
     pub fn try_accept_stack(&mut self, stack: &Stack) -> u16 {
         self.state.try_accept_stack(stack)
     }
@@ -714,12 +716,12 @@ impl OutputItemBuffer {
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
         output_stack_size: u16,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> Self {
         debug_assert!(output_stack_size > 0, "output stack size must be non-zero");
 
         Self {
-            state: ItemBufferState::new(config_id, config, item_filter),
+            state: ItemBufferState::new(config_id, config, filter),
             output_stack_size_override: Some(output_stack_size),
             wake_threshold: None,
         }
@@ -729,10 +731,10 @@ impl OutputItemBuffer {
     pub fn new_with_global(
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> Self {
         Self {
-            state: ItemBufferState::new(config_id, config, item_filter),
+            state: ItemBufferState::new(config_id, config, filter),
             output_stack_size_override: None,
             wake_threshold: None,
         }
@@ -795,10 +797,10 @@ impl OutputItemBuffer {
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
         output_stack_size: u16,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
         buffer: Option<Stack>,
     ) -> Self {
-        let mut conn = Self::new(config_id, config, output_stack_size, item_filter);
+        let mut conn = Self::new(config_id, config, output_stack_size, filter);
         conn.state.buffer = buffer;
         conn
     }
@@ -927,9 +929,29 @@ impl OutputItemBuffer {
         self.state.cached_item_limit
     }
 
-    /// Sets the item filter.
-    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
-        self.state.item_filter = filter;
+    /// Sets the buffer filter, displacing any incompatible buffered items.
+    ///
+    /// Returns the displaced stack if the buffer contained items incompatible
+    /// with the new filter (wrong type for `Typed`, or any items for `RejectAll`).
+    pub fn set_filter(&mut self, filter: BufferFilter, config: &SlotLimitConfig) -> Option<Stack> {
+        let displaced = match (&self.state.buffer, filter) {
+            (Some(stack), BufferFilter::Typed(t)) if stack.item_type != t => {
+                self.state.buffer.take()
+            }
+            (Some(_), BufferFilter::RejectAll) => self.state.buffer.take(),
+            _ => None,
+        };
+        self.state.filter = filter;
+        self.state.refresh_cached_limit(config);
+        displaced
+    }
+
+    /// Sets the filter to `RejectAll`, displacing any buffered items.
+    pub fn set_reject_all(&mut self) -> Option<Stack> {
+        let displaced = self.state.buffer.take();
+        self.state.filter = BufferFilter::RejectAll;
+        self.state.cached_item_limit = 0;
+        displaced
     }
 
     /// Accepts a multi-stack into the buffer. Returns true if successful.
@@ -942,9 +964,9 @@ impl OutputItemBuffer {
         self.state.inc_item_count(item_type, item_count)
     }
 
-    /// Returns the item filter, if any.
-    pub fn item_filter(&self) -> Option<&[ItemType]> {
-        self.state.item_filter()
+    /// Returns the buffer filter.
+    pub fn filter(&self) -> BufferFilter {
+        self.state.filter()
     }
 
     /// Returns the number of items currently buffered.
@@ -1164,9 +1186,9 @@ impl ConnectionBuffer {
     pub fn input_item(
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> Self {
-        Self::InputItem(InputItemBuffer::new(config_id, config, item_filter))
+        Self::InputItem(InputItemBuffer::new(config_id, config, filter))
     }
 
     /// Creates a new output (batching source) buffer.
@@ -1176,17 +1198,11 @@ impl ConnectionBuffer {
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
         output_stack_size: Option<u16>,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> Self {
         match output_stack_size {
-            Some(size) => {
-                Self::OutputItem(OutputItemBuffer::new(config_id, config, size, item_filter))
-            }
-            None => Self::OutputItem(OutputItemBuffer::new_with_global(
-                config_id,
-                config,
-                item_filter,
-            )),
+            Some(size) => Self::OutputItem(OutputItemBuffer::new(config_id, config, size, filter)),
+            None => Self::OutputItem(OutputItemBuffer::new_with_global(config_id, config, filter)),
         }
     }
 
@@ -1307,15 +1323,12 @@ impl ConnectionBuffer {
         }
     }
 
-    /// Sets the item filter on this buffer.
-    ///
-    /// For item buffers (input/output), updates the filter directly.
-    /// For stack buffers (router passthrough), this is a no-op since they don't support filters.
-    pub fn set_item_filter(&mut self, filter: Option<Vec<ItemType>>) {
+    /// Sets the filter to `RejectAll`, displacing any buffered items.
+    pub fn set_reject_all(&mut self) -> Option<Stack> {
         match self {
-            Self::InputItem(b) => b.set_item_filter(filter),
-            Self::OutputItem(b) => b.set_item_filter(filter),
-            Self::InputStack(_) | Self::OutputStack(_) => {}
+            Self::InputItem(b) => b.set_reject_all(),
+            Self::OutputItem(b) => b.set_reject_all(),
+            Self::InputStack(_) | Self::OutputStack(_) => None,
         }
     }
 
@@ -1454,9 +1467,9 @@ impl ConnectionBufferArrays {
         &mut self,
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> ConnectionBufferId {
-        self.allocate(ConnectionBuffer::input_item(config_id, config, item_filter))
+        self.allocate(ConnectionBuffer::input_item(config_id, config, filter))
     }
 
     /// Allocates an output (batching source) buffer.
@@ -1467,13 +1480,13 @@ impl ConnectionBufferArrays {
         config_id: SlotLimitConfigId,
         config: &SlotLimitConfig,
         output_stack_size: Option<u16>,
-        item_filter: Option<Vec<ItemType>>,
+        filter: BufferFilter,
     ) -> ConnectionBufferId {
         self.allocate(ConnectionBuffer::output_item(
             config_id,
             config,
             output_stack_size,
-            item_filter,
+            filter,
         ))
     }
 
@@ -1623,16 +1636,14 @@ impl ConnectionBufferArrays {
         }
     }
 
-    /// Returns the item filter for item buffers.
+    /// Returns the buffer filter for item buffers.
     ///
-    /// Returns `None` in three cases: invalid ID, stack buffer (no filter concept),
-    /// or unfiltered item buffer (`None` = accepts any type). Use [`is_input_item`] /
-    /// [`is_output_item`] to distinguish buffer variants when the distinction matters.
-    pub fn item_filter(&self, id: ConnectionBufferId) -> Option<&[ItemType]> {
+    /// Returns `None` for invalid IDs or stack buffers (no filter concept).
+    pub fn filter(&self, id: ConnectionBufferId) -> Option<BufferFilter> {
         let buf = self.get(id)?;
         match buf {
-            ConnectionBuffer::InputItem(b) => b.item_filter(),
-            ConnectionBuffer::OutputItem(b) => b.item_filter(),
+            ConnectionBuffer::InputItem(b) => Some(b.filter()),
+            ConnectionBuffer::OutputItem(b) => Some(b.filter()),
             ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => None,
         }
     }
@@ -1729,31 +1740,6 @@ impl ConnectionBufferArrays {
     /// Returns the total capacity (including dead slots).
     pub fn capacity(&self) -> usize {
         self.buffers.len()
-    }
-
-    /// Sets item filters on multiple buffers at once.
-    ///
-    /// Takes parallel slices of buffer IDs and filters. The slices must be the
-    /// same length. Invalid buffer IDs are silently skipped. Returns the number
-    /// of buffers successfully updated.
-    pub fn set_buffer_filters(
-        &mut self,
-        ids: &[ConnectionBufferId],
-        filters: &[Option<Vec<ItemType>>],
-    ) -> usize {
-        assert_eq!(
-            ids.len(),
-            filters.len(),
-            "ids and filters must have the same length"
-        );
-        let mut updated = 0;
-        for (id, filter) in ids.iter().zip(filters.iter()) {
-            if let Some(buf) = self.get_mut(*id) {
-                buf.set_item_filter(filter.clone());
-                updated += 1;
-            }
-        }
-        updated
     }
 
     /// Refreshes cached item limits on all live item buffers matching the given config ID.
@@ -1908,8 +1894,11 @@ mod tests {
 
     #[test]
     fn accept_stack_respects_limit_and_type_for_input() {
-        let mut buffer =
-            InputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+        let mut buffer = InputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            BufferFilter::Typed(1),
+        );
 
         let stack_a = sample_stack(1, 6);
         let stack_a_small = sample_stack(1, 4);
@@ -1931,7 +1920,7 @@ mod tests {
             SlotLimitConfigId(0),
             &SlotLimitConfig::new(5),
             3,
-            Some(vec![1]),
+            BufferFilter::Typed(1),
         );
 
         buffer.inc_item_count(1, 2);
@@ -1944,7 +1933,7 @@ mod tests {
         let mut buffer = InputItemBuffer::new(
             SlotLimitConfigId(0),
             &SlotLimitConfig::new(5),
-            Some(vec![1]),
+            BufferFilter::Typed(1),
         );
 
         let leftover = buffer.inc_item_count(2, 3);
@@ -1953,23 +1942,12 @@ mod tests {
     }
 
     #[test]
-    fn can_take_item_type_considers_existing_buffer_type_with_filter() {
-        let mut buffer = OutputItemBuffer::new(
-            SlotLimitConfigId(0),
-            &SlotLimitConfig::new(5),
-            3,
-            Some(vec![1, 2]),
-        );
-        buffer.inc_item_count(1, 2);
-
-        assert!(!buffer.can_take_item_type(2));
-        assert!(buffer.can_take_item_type(1));
-    }
-
-    #[test]
     fn accept_multistack_counts_multiplicity() {
-        let mut buffer =
-            InputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+        let mut buffer = InputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            BufferFilter::Typed(1),
+        );
         let stack = MultiStack::with_multiplicity(1, 2, 3);
 
         assert!(buffer.accept_multistack(&stack));
@@ -1978,8 +1956,12 @@ mod tests {
 
     #[test]
     fn taking_output_consumes_items() {
-        let mut buffer =
-            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::new(6), 2, None);
+        let mut buffer = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(6),
+            2,
+            BufferFilter::Typed(3),
+        );
         buffer.inc_item_count(3, 5);
 
         let first = buffer.take_next_output(2).expect("stack available");
@@ -2004,13 +1986,16 @@ mod tests {
 
         let input_stack_id = buffers.allocate_input_stack();
         let output_stack_id = buffers.allocate_output_stack();
-        let input_item_id =
-            buffers.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+        let input_item_id = buffers.allocate_input_item(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            BufferFilter::RejectAll,
+        );
         let output_item_id = buffers.allocate_output_item(
             SlotLimitConfigId(0),
             &SlotLimitConfig::new(10),
             Some(5),
-            None,
+            BufferFilter::RejectAll,
         );
 
         assert_eq!(buffers.len(), 4);
@@ -2080,8 +2065,11 @@ mod tests {
         let mut buffers = ConnectionBufferArrays::new();
 
         let id1 = buffers.allocate_input_stack();
-        let id2 =
-            buffers.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+        let id2 = buffers.allocate_input_item(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            BufferFilter::RejectAll,
+        );
 
         let (buf1, buf2) = buffers.get_pair_mut(id1, id2);
         assert!(buf1.is_some());
@@ -2125,8 +2113,11 @@ mod tests {
         }
 
         // InputItem works as sink (via inherent method)
-        let input_item_id =
-            buffers.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+        let input_item_id = buffers.allocate_input_item(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            BufferFilter::Typed(1),
+        );
         {
             let buf = buffers.get_mut(input_item_id).unwrap();
             let stack = Stack::new(1, 5);
@@ -2141,7 +2132,7 @@ mod tests {
             SlotLimitConfigId(0),
             &SlotLimitConfig::new(10),
             Some(5),
-            None,
+            BufferFilter::RejectAll,
         );
         {
             let buf = buffers.get_mut(output_item_id).unwrap();

@@ -54,13 +54,7 @@ impl Segment {
 
         match step {
             ExecutionStep::Node(graph_node) => {
-                self.run_graph_node_scalar(
-                    graph_node,
-                    current_tick,
-                    0,
-                    networks,
-                    slot_limit_registry,
-                );
+                self.run_graph_node_scalar(graph_node, current_tick, 0, networks);
             }
             ExecutionStep::Belt(belt_id) => {
                 self.run_belt_scalar(
@@ -81,12 +75,11 @@ impl Segment {
         current_tick: Ticks,
         _order_idx: usize,
         networks: &[&PowerNetwork],
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         let _span = tracing::trace_span!("run_node_scalar").entered();
         match node_id {
             NodeId::Factory(factory_id) => {
-                self.run_factory_scalar(factory_id, current_tick, networks, slot_limit_registry);
+                self.run_factory_scalar(factory_id, current_tick, networks);
             }
             NodeId::Storage(storage_id) => {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
@@ -227,22 +220,6 @@ impl Segment {
             {
                 self.wake_graph_node(node, next_tick);
             }
-
-            // Fallback: output_blocked flag check (rare multi-buffer-same-type case)
-            if result.back_consumed
-                && !result.back_threshold_crossed
-                && let Some(GraphNode::Factory(fid)) = back_space_for_threshold
-                && self.factory_arrays.is_output_blocked(fid)
-            {
-                let cfg_id = self.factory_arrays.slot_limit_config_id(fid);
-                let slot_config = slot_limit_registry.get(cfg_id);
-                if self
-                    .factory_arrays
-                    .has_output_space(fid, &self.connection_buffers, slot_config)
-                {
-                    self.wake_graph_node(GraphNode::Factory(fid), next_tick);
-                }
-            }
         }
     }
 
@@ -309,7 +286,6 @@ impl Segment {
         factory_id: FactoryId,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         use super::batch_exec::{
             collect_fluid_reports_offline, collect_fluid_reports_online, consume_fluid_inputs,
@@ -414,8 +390,6 @@ impl Segment {
 
         // Run factory with power-scaled efficiency
         let power_delivered = self.factory_power_delivered(factory_id);
-        let config_id = self.factory_arrays.slot_limit_config_id(factory_id);
-        let slot_limit_config = slot_limit_registry.get(config_id);
         let produced = self.factory_arrays.run_lazy(
             factory_id,
             current_tick,
@@ -423,7 +397,6 @@ impl Segment {
             power_delivered,
             networks,
             &mut self.connection_buffers,
-            slot_limit_config,
         );
 
         // Deposit fluid outputs if factory completed a cycle
@@ -494,30 +467,17 @@ impl Segment {
         current_tick: Ticks,
         order_idx: usize,
         networks: &[&PowerNetwork],
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         match node {
-            GraphNode::Factory(fid) => self.run_node_scalar(
-                NodeId::Factory(fid),
-                current_tick,
-                order_idx,
-                networks,
-                slot_limit_registry,
-            ),
-            GraphNode::Storage(sid) => self.run_node_scalar(
-                NodeId::Storage(sid),
-                current_tick,
-                order_idx,
-                networks,
-                slot_limit_registry,
-            ),
-            GraphNode::StationSlot(g, s) => self.run_node_scalar(
-                NodeId::StationSlot(g, s),
-                current_tick,
-                order_idx,
-                networks,
-                slot_limit_registry,
-            ),
+            GraphNode::Factory(fid) => {
+                self.run_node_scalar(NodeId::Factory(fid), current_tick, order_idx, networks)
+            }
+            GraphNode::Storage(sid) => {
+                self.run_node_scalar(NodeId::Storage(sid), current_tick, order_idx, networks)
+            }
+            GraphNode::StationSlot(g, s) => {
+                self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx, networks)
+            }
             GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx, current_tick),
         }
     }

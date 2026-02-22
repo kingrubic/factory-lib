@@ -5,7 +5,7 @@
 
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::BeltSource;
-use crate::logistics::buffer::OutputItemBuffer;
+use crate::logistics::buffer::{BufferFilter, OutputItemBuffer};
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{Belt, MultiStack};
 use factory_types::{ITEM_SIZE, SlotLimitConfigId};
@@ -42,7 +42,12 @@ fn shrink_back_preserves_group_size_for_append() {
     belt.sanity_check();
 
     // Now add an item via the connection path — this reads tail group_size
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &SlotLimitConfig::new(10), 1, None);
+    let mut input = OutputItemBuffer::new(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(10),
+        1,
+        BufferFilter::Typed(99),
+    );
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
@@ -83,7 +88,12 @@ fn shrink_back_through_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append should not panic — reads tail group_size
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &SlotLimitConfig::new(10), 1, None);
+    let mut input = OutputItemBuffer::new(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(10),
+        1,
+        BufferFilter::Typed(99),
+    );
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
@@ -124,7 +134,12 @@ fn shrink_back_multistack_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append via connection — reads tail group_size, must not underflow
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &SlotLimitConfig::new(10), 1, None);
+    let mut input = OutputItemBuffer::new(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(10),
+        1,
+        BufferFilter::Typed(99),
+    );
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
@@ -165,7 +180,12 @@ fn shrink_back_partial_multistack_in_group_then_append() {
     belt.sanity_check();
 
     // Append should work — tail is the survivor with group_size=1
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &SlotLimitConfig::new(10), 1, None);
+    let mut input = OutputItemBuffer::new(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(10),
+        1,
+        BufferFilter::Typed(99),
+    );
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
@@ -209,7 +229,12 @@ fn shrink_front_through_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append via connection should work
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &SlotLimitConfig::new(10), 1, None);
+    let mut input = OutputItemBuffer::new(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(10),
+        1,
+        BufferFilter::Typed(99),
+    );
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,
@@ -248,7 +273,12 @@ fn shrink_front_multistack_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append via connection
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &SlotLimitConfig::new(10), 1, None);
+    let mut input = OutputItemBuffer::new(
+        TEST_CONFIG_ID,
+        &SlotLimitConfig::new(10),
+        1,
+        BufferFilter::Typed(99),
+    );
     assert!(input.accept_multistack(&MultiStack::new(99, 1)));
     belt.run_with_endpoints(
         1,

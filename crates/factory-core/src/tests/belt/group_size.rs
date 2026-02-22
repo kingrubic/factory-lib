@@ -7,7 +7,7 @@
 //! always reflect the true group size as items are added.
 
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
-use crate::logistics::buffer::OutputItemBuffer;
+use crate::logistics::buffer::{BufferFilter, OutputItemBuffer};
 use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{Belt, SlotLimitConfig, Stack};
 use factory_types::ITEM_SIZE;
@@ -100,7 +100,8 @@ fn test_potential_underflow_with_stale_group_size() {
     // Now try to use append_stack_from_connection which uses tail group_size
     // If group_size is stale, this might cause issues
     let unlimited = SlotLimitConfig::unlimited();
-    let mut output_conn = OutputItemBuffer::new(SlotLimitConfigId(0), &unlimited, 1, None);
+    let mut output_conn =
+        OutputItemBuffer::new(SlotLimitConfigId(0), &unlimited, 1, BufferFilter::RejectAll);
     output_conn.inc_item_count(50, 5);
 
     // Try to pull items from connection into belt

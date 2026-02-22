@@ -343,7 +343,7 @@ fn compiled_mode_rejects_fluid_factories() {
     let seg_arc = world.segment(segment_id).unwrap();
     let seg = seg_arc.lock().unwrap();
 
-    let result = validate_compilation_eligibility(&seg, world.slot_limit_registry());
+    let result = validate_compilation_eligibility(&seg);
     assert!(
         !result.is_eligible,
         "Segment with fluid factories should not be eligible for compilation"

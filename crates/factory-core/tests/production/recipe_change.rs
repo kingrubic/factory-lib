@@ -9,7 +9,7 @@
 
 use factory_core::fluid::FluidBufferArrays;
 use factory_core::logistics::SlotLimitConfig;
-use factory_core::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
+use factory_core::logistics::buffer::{BufferFilter, ConnectionBufferArrays, ConnectionBufferId};
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
 };
@@ -71,7 +71,7 @@ fn create_factory(
             buffers.allocate_input_item(
                 slot_limit_config_id,
                 &slot_limit_config,
-                Some(vec![req.item_type]),
+                BufferFilter::Typed(req.item_type),
             )
         })
         .collect();
@@ -84,7 +84,7 @@ fn create_factory(
                 slot_limit_config_id,
                 &slot_limit_config,
                 buffer_params.output_stack_size,
-                Some(vec![prod.item_type]),
+                BufferFilter::Typed(prod.item_type),
             )
         })
         .collect();
@@ -119,6 +119,7 @@ fn same_types_preserves_items() {
             recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -161,6 +162,7 @@ fn type_change_displaces_items() {
             new_recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -232,6 +234,7 @@ fn shrinking_removes_buffers() {
             new_recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -290,6 +293,7 @@ fn expanding_recipe_adds_buffers() {
             new_recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -329,6 +333,7 @@ fn invalid_factory_returns_error() {
         recipe,
         10,
         &mut buffers,
+        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -357,6 +362,7 @@ fn empty_buffers_no_displacement() {
             new_recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -393,6 +399,7 @@ fn position_stable_partial_match() {
             new_recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -431,6 +438,7 @@ fn set_recipe_fails_with_insufficient_input_buffers() {
         recipe,
         10,
         &mut buffers,
+        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -460,6 +468,7 @@ fn set_recipe_fails_with_insufficient_output_buffers() {
         recipe,
         10,
         &mut buffers,
+        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -489,6 +498,7 @@ fn set_recipe_allows_extra_buffers() {
         recipe,
         10,
         &mut buffers,
+        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -572,13 +582,17 @@ fn create_factory_with_extra_buffers(
             buffers.allocate_input_item(
                 slot_limit_config_id,
                 &slot_limit_config,
-                Some(vec![req.item_type]),
+                BufferFilter::Typed(req.item_type),
             )
         })
         .collect();
-    // Allocate extra input buffers with None filter (unfiltered)
+    // Allocate extra input buffers with RejectAll filter
     for _ in recipe_inputs..total_inputs {
-        input_ids.push(buffers.allocate_input_item(slot_limit_config_id, &slot_limit_config, None));
+        input_ids.push(buffers.allocate_input_item(
+            slot_limit_config_id,
+            &slot_limit_config,
+            BufferFilter::RejectAll,
+        ));
     }
 
     let mut output_ids: Vec<ConnectionBufferId> = config
@@ -589,17 +603,17 @@ fn create_factory_with_extra_buffers(
                 slot_limit_config_id,
                 &slot_limit_config,
                 buffer_params.output_stack_size,
-                Some(vec![prod.item_type]),
+                BufferFilter::Typed(prod.item_type),
             )
         })
         .collect();
-    // Allocate extra output buffers with None filter (unfiltered)
+    // Allocate extra output buffers with RejectAll filter
     for _ in recipe_outputs..total_outputs {
         output_ids.push(buffers.allocate_output_item(
             slot_limit_config_id,
             &slot_limit_config,
             buffer_params.output_stack_size,
-            None,
+            BufferFilter::RejectAll,
         ));
     }
 
@@ -637,6 +651,7 @@ fn set_recipe_locks_unused_buffers() {
             recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -648,27 +663,33 @@ fn set_recipe_locks_unused_buffers() {
 
     // Verify: used input buffer has correct filter
     let input_ids = factory_arrays.input_buffer_ids(factory_id);
-    assert_eq!(buffers.item_filter(input_ids[0]), Some(&vec![IRON][..]));
+    assert_eq!(
+        buffers.filter(input_ids[0]),
+        Some(BufferFilter::Typed(IRON))
+    );
 
-    // Verify: unused input buffers have empty filter (reject all)
+    // Verify: unused input buffers have RejectAll filter
     for &buf_id in &input_ids[1..] {
         assert_eq!(
-            buffers.item_filter(buf_id),
-            Some(&vec![][..]),
-            "unused input buffer should have empty filter"
+            buffers.filter(buf_id),
+            Some(BufferFilter::RejectAll),
+            "unused input buffer should have RejectAll filter"
         );
     }
 
     // Verify: used output buffer has correct filter
     let output_ids = factory_arrays.output_buffer_ids(factory_id);
-    assert_eq!(buffers.item_filter(output_ids[0]), Some(&vec![PLATE][..]));
+    assert_eq!(
+        buffers.filter(output_ids[0]),
+        Some(BufferFilter::Typed(PLATE))
+    );
 
-    // Verify: unused output buffers have empty filter (reject all)
+    // Verify: unused output buffers have RejectAll filter
     for &buf_id in &output_ids[1..] {
         assert_eq!(
-            buffers.item_filter(buf_id),
-            Some(&vec![][..]),
-            "unused output buffer should have empty filter"
+            buffers.filter(buf_id),
+            Some(BufferFilter::RejectAll),
+            "unused output buffer should have RejectAll filter"
         );
     }
 }
@@ -682,19 +703,35 @@ fn set_recipe_displaces_items_from_unused_buffers() {
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
-    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
-    let factory_id = create_factory_with_extra_buffers(
-        &mut factory_arrays,
-        &mut buffers,
-        config,
-        10,
-        buffer_params,
-        2, // total inputs
-        1, // total outputs
+    let slot_limit_config_id = SlotLimitConfigId(0);
+    let slot_limit_config = SlotLimitConfig::new(10);
+
+    // Allocate buffers: recipe needs 1 input (IRON) + 1 output (PLATE),
+    // plus an extra input allocated as Typed(COPPER) to hold items.
+    let input_id_0 = buffers.allocate_input_item(
+        slot_limit_config_id,
+        &slot_limit_config,
+        BufferFilter::Typed(IRON),
+    );
+    let input_id_1 = buffers.allocate_input_item(
+        slot_limit_config_id,
+        &slot_limit_config,
+        BufferFilter::Typed(COPPER),
+    );
+    let output_id = buffers.allocate_output_item(
+        slot_limit_config_id,
+        &slot_limit_config,
+        buffer_params.output_stack_size,
+        BufferFilter::Typed(PLATE),
     );
 
-    // Put items in the unused input buffer (index 1)
-    let unused_input_id = factory_arrays.input_buffer_ids(factory_id)[1];
+    let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
+    let factory_id = factory_arrays.add_from_config(config, 10, slot_limit_config_id);
+    factory_arrays.set_input_buffer_ids(factory_id, vec![input_id_0, input_id_1]);
+    factory_arrays.set_output_buffer_ids(factory_id, vec![output_id]);
+
+    // Put items in the extra input buffer (index 1, typed COPPER)
+    let unused_input_id = input_id_1;
     buffers.inc_item_count(unused_input_id, COPPER, 3);
 
     // Set recipe (uses only 1 input)
@@ -705,6 +742,7 @@ fn set_recipe_displaces_items_from_unused_buffers() {
             recipe,
             10,
             &mut buffers,
+            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -719,72 +757,8 @@ fn set_recipe_displaces_items_from_unused_buffers() {
 
     // Unused buffer should now be empty with reject-all filter
     assert_eq!(buffers.buffered_item_count(unused_input_id), 0);
-    assert_eq!(buffers.item_filter(unused_input_id), Some(&vec![][..]));
-}
-
-// =========================================================================
-// set_buffer_filters Tests
-// =========================================================================
-
-#[test]
-fn set_buffer_filters_updates_filters() {
-    let mut buffers = ConnectionBufferArrays::new();
-
-    let cfg_id = SlotLimitConfigId(0);
-    let cfg = SlotLimitConfig::new(10);
-    let id1 = buffers.allocate_input_item(cfg_id, &cfg, Some(vec![]));
-    let id2 = buffers.allocate_output_item(cfg_id, &cfg, Some(1), Some(vec![]));
-
-    // Set filters
-    let updated =
-        buffers.set_buffer_filters(&[id1, id2], &[Some(vec![IRON, COPPER]), Some(vec![PLATE])]);
-    assert_eq!(updated, 2);
-
-    // Verify filters were set
-    assert_eq!(buffers.item_filter(id1), Some(&vec![IRON, COPPER][..]));
-    assert_eq!(buffers.item_filter(id2), Some(&vec![PLATE][..]));
-}
-
-#[test]
-fn set_buffer_filters_can_clear_to_unfiltered() {
-    let mut buffers = ConnectionBufferArrays::new();
-
-    let cfg_id = SlotLimitConfigId(0);
-    let cfg = SlotLimitConfig::new(10);
-    let id = buffers.allocate_input_item(cfg_id, &cfg, Some(vec![IRON]));
-
-    // Clear filter to unfiltered (None)
-    let updated = buffers.set_buffer_filters(&[id], &[None]);
-    assert_eq!(updated, 1);
-
-    assert_eq!(buffers.item_filter(id), None);
-}
-
-#[test]
-fn set_buffer_filters_skips_invalid_ids() {
-    let mut buffers = ConnectionBufferArrays::new();
-
-    let cfg_id = SlotLimitConfigId(0);
-    let cfg = SlotLimitConfig::new(10);
-    let valid_id = buffers.allocate_input_item(cfg_id, &cfg, Some(vec![]));
-    let invalid_id = ConnectionBufferId::new(999, 0);
-
-    let updated = buffers.set_buffer_filters(
-        &[valid_id, invalid_id],
-        &[Some(vec![IRON]), Some(vec![COPPER])],
+    assert_eq!(
+        buffers.filter(unused_input_id),
+        Some(BufferFilter::RejectAll)
     );
-    assert_eq!(updated, 1, "only valid buffer should be updated");
-
-    assert_eq!(buffers.item_filter(valid_id), Some(&vec![IRON][..]));
-}
-
-#[test]
-#[should_panic(expected = "ids and filters must have the same length")]
-fn set_buffer_filters_panics_on_length_mismatch() {
-    let mut buffers = ConnectionBufferArrays::new();
-    let cfg_id = SlotLimitConfigId(0);
-    let cfg = SlotLimitConfig::new(10);
-    let id = buffers.allocate_input_item(cfg_id, &cfg, None);
-
-    buffers.set_buffer_filters(&[id], &[Some(vec![IRON]), Some(vec![COPPER])]);
 }

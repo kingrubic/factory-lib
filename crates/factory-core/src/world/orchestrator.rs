@@ -7,7 +7,6 @@ use crate::drone::DroneNetwork;
 use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::execution::{SegmentDependencyGraph, ThreadPool};
 use crate::fluid::{FluidNetwork, FluidNetworkStats};
-use crate::logistics::buffer::ConnectionBufferId;
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -752,50 +751,6 @@ impl World {
             .factory_buffer_info(factory.local)
     }
 
-    /// Sets item filters on multiple buffers in a segment by raw [`ConnectionBufferId`].
-    ///
-    /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs are
-    /// silently skipped. Returns the number of buffers successfully updated,
-    /// or `None` if the segment doesn't exist.
-    ///
-    /// Prefer [`set_factory_buffer_filters`](Self::set_factory_buffer_filters) for
-    /// setting filters on factory buffers by port index.
-    ///
-    /// # Panics
-    /// Panics if `ids` and `filters` have different lengths.
-    pub fn set_buffer_filters(
-        &self,
-        segment: SegmentId,
-        ids: &[ConnectionBufferId],
-        filters: &[Option<Vec<ItemType>>],
-    ) -> Option<usize> {
-        Some(
-            self.segment(segment)?
-                .lock()
-                .unwrap()
-                .set_buffer_filters(ids, filters),
-        )
-    }
-
-    /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.
-    ///
-    /// Returns the number of buffers successfully updated, or `None` if the
-    /// segment or factory doesn't exist.
-    ///
-    /// # Panics
-    /// Panics if `ports` and `filters` have different lengths.
-    pub fn set_factory_buffer_filters(
-        &self,
-        factory: FactoryRef,
-        ports: &[FactoryBufferPort],
-        filters: &[Option<Vec<ItemType>>],
-    ) -> Option<usize> {
-        self.segment(factory.segment)?
-            .lock()
-            .unwrap()
-            .set_factory_buffer_filters(factory.local, ports, filters)
-    }
-
     /// Returns the power network ID for a factory.
     ///
     /// Returns `None` if the segment/factory doesn't exist or factory is unpowered.
@@ -826,7 +781,7 @@ impl World {
         self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_status(factory.local, &self.slot_limit_registry)
+            .factory_status(factory.local)
     }
 
     /// Returns network stats for a factory's power network.

@@ -320,11 +320,10 @@ Buffers are per-belt-connection, not per-recipe-slot:
 - Belt connection = buffer allocation; recipe change = filter update only
 
 **Buffer filters** control which item types a buffer accepts:
-- `None` = unfiltered (accepts any item type)
-- `Some(vec![ItemType])` = whitelist (accepts only listed types)
-- `Some(vec![])` = reject-all (accepts nothing)
+- `BufferFilter::Typed(ItemType)` = accepts only this item type
+- `BufferFilter::RejectAll` = accepts nothing
 
-New buffers default to reject-all. `set_recipe()` opens used buffers to their recipe types and locks unused buffers to reject-all. Use `world.set_buffer_filters()` for manual overrides.
+New buffers default to reject-all. `set_recipe()` opens used buffers to their recipe types and locks unused buffers to reject-all. `clear_recipe()` sets all buffers back to reject-all.
 
 ## Test Organization
 

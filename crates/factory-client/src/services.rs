@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use factory_core::logistics::{Belt, SlotLimitConfigRegistry};
+use factory_core::logistics::Belt;
 use factory_core::world::EntitiesToSync;
 use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, SegmentId, Ticks};
@@ -113,7 +113,6 @@ impl ClientServices {
         entities: &EntitiesToSync,
         segment: &Segment,
         tick: Ticks,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
@@ -123,7 +122,7 @@ impl ClientServices {
         for &id in &entities.factories {
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
-                entry.sync(id, segment, tick, slot_limit_registry);
+                entry.sync(id, segment, tick);
             }
         }
     }
@@ -215,13 +214,7 @@ impl ClientServices {
     /// - Factory caches for factories with satisfaction changes (observed only)
     ///
     /// Call this after `segment.run()` to update all caches in one call.
-    pub fn sync_entities(
-        &mut self,
-        entities: &EntitiesToSync,
-        segment: &Segment,
-        tick: Ticks,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-    ) {
+    pub fn sync_entities(&mut self, entities: &EntitiesToSync, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
 
         // Sync belts
@@ -237,7 +230,7 @@ impl ClientServices {
             for &id in &entities.factories {
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
-                    entry.sync(id, segment, tick, slot_limit_registry);
+                    entry.sync(id, segment, tick);
                     synced.insert(id);
                 }
             }
@@ -246,7 +239,7 @@ impl ClientServices {
             for &id in &entities.satisfaction_changed_factories {
                 if factory_cache.is_observed(id) && !synced.contains(&id) {
                     let entry = factory_cache.get_or_create(id);
-                    entry.sync(id, segment, tick, slot_limit_registry);
+                    entry.sync(id, segment, tick);
                 }
             }
         }
@@ -264,13 +257,12 @@ impl ClientServices {
         segment_id: SegmentId,
         segment: &Segment,
         tick: Ticks,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id)
             && factory_cache.is_observed(factory_id)
         {
             let entry = factory_cache.get_or_create(factory_id);
-            entry.sync(factory_id, segment, tick, slot_limit_registry);
+            entry.sync(factory_id, segment, tick);
         }
     }
 

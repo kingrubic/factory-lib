@@ -27,9 +27,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, FluidVolume, ItemType,
-    PowerNetworkId, RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageId, Ticks,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, FluidVolume, PowerNetworkId,
+    RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId,
+    StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
@@ -880,12 +880,8 @@ impl Segment {
     /// Checks if the segment can be compiled.
     ///
     /// Returns Ok(()) if eligible, or Err with validation errors if not.
-    pub fn can_compile(
-        &self,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> Result<(), Vec<super::validation::ValidationError>> {
-        let eligibility =
-            super::validation::validate_compilation_eligibility(self, slot_limit_registry);
+    pub fn can_compile(&self) -> Result<(), Vec<super::validation::ValidationError>> {
+        let eligibility = super::validation::validate_compilation_eligibility(self);
         if eligibility.is_eligible {
             Ok(())
         } else {
@@ -899,18 +895,14 @@ impl Segment {
     /// externally observable behavior. Internal state is frozen.
     ///
     /// Returns Ok(()) on success, or Err with validation errors if compilation fails.
-    pub fn compile(
-        &mut self,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> Result<(), Vec<super::validation::ValidationError>> {
+    pub fn compile(&mut self) -> Result<(), Vec<super::validation::ValidationError>> {
         // Already compiled?
         if self.is_compiled() {
             return Ok(());
         }
 
         // Validate eligibility
-        let eligibility =
-            super::validation::validate_compilation_eligibility(self, slot_limit_registry);
+        let eligibility = super::validation::validate_compilation_eligibility(self);
         if !eligibility.is_eligible {
             return Err(eligibility.errors);
         }
@@ -1723,11 +1715,7 @@ impl Segment {
     ///
     /// Useful for diagnostics and UI display to show what a factory is doing.
     /// Returns `None` if the factory ID is invalid.
-    pub fn factory_status(
-        &self,
-        factory_id: FactoryId,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> Option<FactoryStatus> {
+    pub fn factory_status(&self, factory_id: FactoryId) -> Option<FactoryStatus> {
         if !self.factory_arrays.is_valid(factory_id) {
             return None;
         }
@@ -1752,13 +1740,10 @@ impl Segment {
         }
 
         // Check I/O using existing classification logic
-        let config_id = self.factory_arrays.slot_limit_config_id(factory_id);
-        let slot_limit_config = slot_limit_registry.get(config_id);
-        if !self.factory_arrays.can_start_cycle_from_config(
-            factory_id,
-            &self.connection_buffers,
-            slot_limit_config,
-        ) {
+        if !self
+            .factory_arrays
+            .can_start_cycle_from_config(factory_id, &self.connection_buffers)
+        {
             // Determine if input or output is the issue
             let output_bufs: Vec<_> = self
                 .factory_arrays
@@ -1885,12 +1870,16 @@ impl Segment {
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
+        let slot_limit_config =
+            slot_limit_registry.get(self.factory_arrays.slot_limit_config_id(id));
         let result = self.factory_arrays.set_recipe(
             id,
             recipe,
             ticks_per_cycle,
             &mut self.connection_buffers,
+            slot_limit_config,
             &mut self.fluid_buffers,
             &self.fluid_delivered,
             self.current_tick,
@@ -1907,89 +1896,53 @@ impl Segment {
 
     /// Clears a factory's recipe, returning it to the no-recipe (idle) state.
     ///
-    /// Does NOT remove buffers or displace items. Buffers and their contents
-    /// are preserved. Use `resize_factory_buffers` separately to remove buffers.
+    /// Sets all factory buffers to reject-all and returns any displaced items.
+    /// Buffers themselves are preserved. Use `resize_factory_buffers` separately
+    /// to remove them.
     ///
     /// # Errors
     /// - `InvalidFactory` if the factory ID is invalid
     /// - `NoRecipeToChange` if the factory has no recipe
-    pub fn clear_factory_recipe(&mut self, id: FactoryId) -> Result<(), RecipeChangeError> {
+    pub fn clear_factory_recipe(
+        &mut self,
+        id: FactoryId,
+    ) -> Result<Vec<DisplacedStack>, RecipeChangeError> {
+        // Collect buffer IDs before clearing (recipe is still available)
+        let input_ids: Vec<_> = self.factory_arrays.input_buffer_ids(id).to_vec();
+        let output_ids: Vec<_> = self.factory_arrays.output_buffer_ids(id).to_vec();
+
         self.factory_arrays.clear_recipe(id)?;
+
+        // Set all buffers to reject-all and collect displaced items
+        let mut displaced = Vec::new();
+        for &buf_id in input_ids.iter().chain(output_ids.iter()) {
+            if let Some(buf) = self.connection_buffers.get_mut(buf_id)
+                && let Some(stack) = buf.set_reject_all()
+            {
+                displaced.push(DisplacedStack {
+                    item_type: stack.item_type,
+                    count: stack.item_count as u32,
+                    buffer_id: buf_id,
+                });
+            }
+        }
+
+        // Wake upstream belts so they observe the filter change
+        if !input_ids.is_empty() {
+            self.wake_belts_feeding_buffers(&input_ids);
+        }
+
         // clear_recipe sets wake_at_tick = TICK_NEVER. Wake the factory once
         // so it appears in EntitiesToSync on the next tick and caches sync.
         // The execution loop skips NoRecipe factories (batch_exec.rs:605),
         // so this is a no-op beyond the cache sync.
         self.factory_arrays.wake(id, self.current_tick + 1);
-        Ok(())
-    }
-
-    /// Sets item filters on multiple buffers at once.
-    ///
-    /// Takes parallel slices of buffer IDs and filters. Invalid buffer IDs are
-    /// silently skipped. Returns the number of buffers successfully updated.
-    ///
-    /// # Panics
-    /// Panics if `ids` and `filters` have different lengths.
-    pub fn set_buffer_filters(
-        &mut self,
-        ids: &[ConnectionBufferId],
-        filters: &[Option<Vec<ItemType>>],
-    ) -> usize {
-        let updated = self.connection_buffers.set_buffer_filters(ids, filters);
-        // Wake upstream belts feeding the changed buffers so they can
-        // retry draining if they were sleeping due to filter rejection.
-        if updated > 0 {
-            self.wake_belts_feeding_buffers(ids);
-        }
-        updated
-    }
-
-    /// Sets item filters on factory buffers identified by [`FactoryBufferPort`]s.
-    ///
-    /// Takes parallel slices of ports and filters. Returns the number of buffers
-    /// successfully updated, or `None` if the factory doesn't exist.
-    ///
-    /// # Panics
-    /// Panics if `ports` and `filters` have different lengths.
-    pub fn set_factory_buffer_filters(
-        &mut self,
-        factory_id: FactoryId,
-        ports: &[FactoryBufferPort],
-        filters: &[Option<Vec<ItemType>>],
-    ) -> Option<usize> {
-        assert_eq!(
-            ports.len(),
-            filters.len(),
-            "ports and filters must have the same length"
-        );
-        if !self.factory_arrays.is_valid(factory_id) {
-            return None;
-        }
-        let ids: Vec<ConnectionBufferId> = ports
-            .iter()
-            .filter_map(|&port| self.factory_arrays.resolve_buffer_port(factory_id, port))
-            .collect();
-        // Build a filtered list of filters matching only resolved ports
-        let resolved_filters: Vec<Option<Vec<ItemType>>> = ports
-            .iter()
-            .zip(filters.iter())
-            .filter_map(|(&port, filter)| {
-                self.factory_arrays.resolve_buffer_port(factory_id, port)?;
-                Some(filter.clone())
-            })
-            .collect();
-        let updated = self
-            .connection_buffers
-            .set_buffer_filters(&ids, &resolved_filters);
-        if updated > 0 {
-            self.wake_belts_feeding_buffers(&ids);
-        }
-        Some(updated)
+        Ok(displaced)
     }
 
     /// Wakes belts whose output endpoint feeds into any of the given buffers.
     ///
-    /// Used when buffer filters change (via `set_buffer_filters` or `set_factory_recipe`)
+    /// Used when buffer filters change (via `set_factory_recipe` or `clear_factory_recipe`)
     /// to unblock belts that were sleeping due to filter rejection.
     fn wake_belts_feeding_buffers(&mut self, buffer_ids: &[ConnectionBufferId]) {
         let next_tick = self.current_tick + 1;
@@ -3013,17 +2966,23 @@ impl Segment {
         match to_node {
             BufferedNodeId::Factory(fid) => {
                 let buffer_ids = self.factory_arrays.input_buffer_ids(fid);
-                if let Some(&buffer_id) = buffer_ids.get(to_input_idx)
-                    && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
-                    && let Some(input_buffer) = buffer.as_input_item_mut()
-                {
-                    // Resolve per-item-type limit before accepting into the buffer
-                    let config = slot_limit_registry.get(input_buffer.slot_limit_config_id);
-                    input_buffer.ensure_limit_for_item(stack.item_type, config);
-                    if input_buffer.try_accept_stack(&stack) == 0 {
-                        // Wake the factory for next tick since it received input
-                        self.factory_arrays.wake(fid, self.current_tick + 1);
-                    }
+                let &buffer_id = buffer_ids.get(to_input_idx).unwrap_or_else(|| {
+                    panic!(
+                        "cross-segment: factory {fid:?} has no input buffer at index {to_input_idx} \
+                         (has {} buffers)",
+                        buffer_ids.len()
+                    )
+                });
+                let buffer = self
+                    .connection_buffers
+                    .get_mut(buffer_id)
+                    .expect("cross-segment: input buffer ID should be valid");
+                let input_buffer = buffer
+                    .as_input_item_mut()
+                    .expect("cross-segment: buffer should be InputItem variant");
+                if input_buffer.try_accept_stack(&stack) == 0 {
+                    // Wake the factory for next tick since it received input
+                    self.factory_arrays.wake(fid, self.current_tick + 1);
                 }
             }
             BufferedNodeId::Storage(sid) => {
@@ -3169,20 +3128,13 @@ fn endpoints_for_graph_edge<'a>(
 
 /// Resolves a connection buffer to a `SinkEndpoint`.
 ///
-/// `InputItem` buffers get the config-aware `ItemBuffer` variant which resolves
-/// per-item-type slot limits automatically. `InputStack` buffers get the simpler
-/// `StackBuffer` variant. Output buffers are never sinks.
+/// `InputItem` buffers get the `ItemBuffer` variant. `InputStack` buffers get
+/// the simpler `StackBuffer` variant. Output buffers are never sinks.
 #[inline]
-fn make_sink_endpoint<'a>(
-    buf: &'a mut ConnectionBuffer,
-    registry: &'a SlotLimitConfigRegistry,
-) -> SinkEndpoint<'a> {
+fn make_sink_endpoint<'a>(buf: &'a mut ConnectionBuffer) -> SinkEndpoint<'a> {
     match buf {
         ConnectionBuffer::InputStack(b) => SinkEndpoint::StackBuffer(b),
-        ConnectionBuffer::InputItem(b) => {
-            let config = registry.get(b.slot_limit_config_id);
-            SinkEndpoint::ItemBuffer { buffer: b, config }
-        }
+        ConnectionBuffer::InputItem(b) => SinkEndpoint::ItemBuffer(b),
         // Output buffers are never sinks
         _ => SinkEndpoint::Disconnected,
     }
@@ -3208,7 +3160,7 @@ fn endpoints_for_buffer_refs<'a>(
             BeltEndpoints {
                 input: source.map(|b| b as &mut dyn BeltSource),
                 output: match sink {
-                    Some(b) => make_sink_endpoint(b, slot_limit_registry),
+                    Some(b) => make_sink_endpoint(b),
                     None => SinkEndpoint::Disconnected,
                 },
                 stack_size_config,
@@ -3246,7 +3198,7 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource);
             let output = match buffers.get_mut(to_id) {
-                Some(b) => make_sink_endpoint(b, slot_limit_registry),
+                Some(b) => make_sink_endpoint(b),
                 None => SinkEndpoint::Disconnected,
             };
             BeltEndpoints {
@@ -3258,7 +3210,7 @@ fn endpoints_for_buffer_refs<'a>(
         // Dangling source (from is None)
         (None, Some(BufferRef::Buffer(to_id))) => {
             let output = match buffers.get_mut(to_id) {
-                Some(b) => make_sink_endpoint(b, slot_limit_registry),
+                Some(b) => make_sink_endpoint(b),
                 None => SinkEndpoint::Disconnected,
             };
             BeltEndpoints {
@@ -3302,6 +3254,7 @@ fn endpoints_for_buffer_refs<'a>(
 #[cfg(test)]
 mod buffer_endpoint_tests {
     use super::*;
+    use crate::logistics::buffer::BufferFilter;
     use crate::logistics::{BufferRef, ConnectionBufferArrays, ConnectionBufferId, Storage};
     use crate::world::graph::{
         GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
@@ -3312,8 +3265,14 @@ mod buffer_endpoint_tests {
         // Test that two buffers can be resolved via endpoints_for_graph_edge
         let mut buffers = ConnectionBufferArrays::new();
         let slot_cfg = SlotLimitConfig::new(10);
-        let from_id = buffers.allocate_output_item(SlotLimitConfigId(0), &slot_cfg, Some(1), None);
-        let to_id = buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, None);
+        let from_id = buffers.allocate_output_item(
+            SlotLimitConfigId(0),
+            &slot_cfg,
+            Some(1),
+            BufferFilter::RejectAll,
+        );
+        let to_id =
+            buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));
@@ -3347,7 +3306,12 @@ mod buffer_endpoint_tests {
         // Test mixed buffer and storage endpoints
         let mut buffers = ConnectionBufferArrays::new();
         let slot_cfg = SlotLimitConfig::new(10);
-        let from_id = buffers.allocate_output_item(SlotLimitConfigId(0), &slot_cfg, Some(1), None);
+        let from_id = buffers.allocate_output_item(
+            SlotLimitConfigId(0),
+            &slot_cfg,
+            Some(1),
+            BufferFilter::RejectAll,
+        );
 
         let storage_id = StorageId::new(0, 0);
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
@@ -3382,7 +3346,8 @@ mod buffer_endpoint_tests {
         // Test storage source to buffer sink
         let mut buffers = ConnectionBufferArrays::new();
         let slot_cfg = SlotLimitConfig::new(10);
-        let to_id = buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, None);
+        let to_id =
+            buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
 
         let storage_id = StorageId::new(0, 0);
         let from_node = GraphNode::Storage(storage_id);
@@ -3526,7 +3491,12 @@ mod buffer_endpoint_tests {
     fn dangling_from_source_resolves_source_only() {
         let mut buffers = ConnectionBufferArrays::new();
         let slot_cfg = SlotLimitConfig::new(10);
-        let from_id = buffers.allocate_output_item(SlotLimitConfigId(0), &slot_cfg, Some(1), None);
+        let from_id = buffers.allocate_output_item(
+            SlotLimitConfigId(0),
+            &slot_cfg,
+            Some(1),
+            BufferFilter::RejectAll,
+        );
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_from_source(
@@ -3554,7 +3524,8 @@ mod buffer_endpoint_tests {
     fn dangling_to_sink_resolves_sink_only() {
         let mut buffers = ConnectionBufferArrays::new();
         let slot_cfg = SlotLimitConfig::new(10);
-        let to_id = buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, None);
+        let to_id =
+            buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
 
         let to_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_to_sink(
@@ -3631,6 +3602,7 @@ mod buffer_endpoint_tests {
 #[cfg(test)]
 mod dangling_wake_tests {
     use super::*;
+    use crate::logistics::buffer::BufferFilter;
     use crate::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Stack};
     use crate::production::FactoryArrays;
     use crate::world::graph::{
@@ -3660,7 +3632,12 @@ mod dangling_wake_tests {
         let edge = match dangling_end {
             "sink" => {
                 // Source connected to factory output, sink dangling
-                let buf_id = buffers.allocate_output_item(config_id, slot_cfg, Some(1), None);
+                let buf_id = buffers.allocate_output_item(
+                    config_id,
+                    slot_cfg,
+                    Some(1),
+                    BufferFilter::RejectAll,
+                );
                 GraphEdge::dangling_from_source(
                     belt_id,
                     GraphEndpoint::new(
@@ -3671,7 +3648,8 @@ mod dangling_wake_tests {
             }
             "source" => {
                 // Source dangling, sink connected to factory input
-                let buf_id = buffers.allocate_input_item(config_id, slot_cfg, None);
+                let buf_id =
+                    buffers.allocate_input_item(config_id, slot_cfg, BufferFilter::RejectAll);
                 GraphEdge::dangling_to_sink(
                     belt_id,
                     GraphEndpoint::new(

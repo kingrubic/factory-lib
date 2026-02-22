@@ -516,25 +516,22 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 - Buffer management and recipe setting are independent operations:
   - `resize_buffers()` allocates/deallocates buffers, returns `BufferResizeResult`
   - `set_recipe()` validates sufficient buffers exist, updates filters, displaces incompatible items, returns `SetRecipeResult`
-  - `clear_recipe()` clears the recipe without touching buffers
-  - `set_buffer_filters()` sets filters on arbitrary buffers by ID (World/Segment level)
+  - `clear_recipe()` clears the recipe and sets all factory buffers to reject-all, returning displaced items
 - Belt connections reference existing factory buffers (at the specified port index)
 - Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
-- Item type matching happens at runtime via iteration (see `can_start_cycle`, `emit_outputs`)
-- Position matters: buffer at index N corresponds to recipe requirement N
+- Each buffer is typed to exactly one item type (typed ports). Buffer N maps 1:1 to recipe slot N
+- Hot-path methods (`can_start_cycle`, `consume_inputs`, `emit_outputs`) use direct indexed access
 
-**Buffer filter semantics:**
-- `None` = unfiltered (accepts any item type)
-- `Some(vec![ItemType])` = whitelist (accepts only listed types)
-- `Some(vec![])` = reject-all (accepts nothing)
+**Buffer filter semantics (typed ports):**
+- `BufferFilter::Typed(ItemType)` = accepts only this item type
+- `BufferFilter::RejectAll` = accepts nothing
 
 **Buffer allocation lifecycle:**
 - **Factory creation**: Allocates buffers with recipe-based filters (or reject-all if no recipe)
 - **Belt connection**: References existing factory buffer at `from_index`/`to_index`
 - **Buffer resize**: `resize_buffers()` grows/shrinks buffer count; new buffers default to reject-all filter. Displaces items from removed buffers, disconnects graph edges referencing removed buffers
 - **Recipe set**: `set_recipe()` validates buffer counts, updates filters on used buffers to match recipe types, sets unused buffers to reject-all, displaces type-incompatible items
-- **Recipe clear**: `clear_recipe()` removes recipe only, buffers, items, and filters remain
-- **Manual filter override**: `world.set_buffer_filters(segment, ids, filters)` sets filters on arbitrary buffers
+- **Recipe clear**: `clear_recipe()` removes recipe, sets all buffers to reject-all, returns displaced items
 
 ## Breaking Changes Policy
 
@@ -666,7 +663,6 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Query factory buffers | factory-client | `client.factory_buffer_info(FactoryRef)` |
 | Push to factory buffer | factory-client | `client.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
 | Pull from factory buffer | factory-client | `client.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
-| Set buffer filters | factory-client | `client.set_buffer_filters(segment, ids, filters)` |
 | Set storage mode | factory-client | `client.set_storage_mode(StorageRef, mode)` |
 | Get slot limit config ID | factory-client | `client.storage_slot_limit_config_id(StorageRef)` |
 | Set slot limit config ID | factory-client | `client.set_storage_slot_limit_config_id(StorageRef, SlotLimitConfigId)` |

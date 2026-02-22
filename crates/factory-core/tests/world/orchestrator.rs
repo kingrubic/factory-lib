@@ -157,8 +157,12 @@ fn factory_wakes_when_power_becomes_available() {
 
     // Allocate buffer for factory output
     let unlimited = SlotLimitConfig::unlimited();
-    let output_buffer_id =
-        buffers.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
+    let output_buffer_id = buffers.allocate_output_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        Some(1),
+        factory_core::logistics::buffer::BufferFilter::Typed(1),
+    );
 
     factory_arrays.add_from_config(
         FactoryConfig {
@@ -349,8 +353,12 @@ fn cross_segment_item_transfer() {
 
     // Allocate connection buffers for factory
     let unlimited = SlotLimitConfig::unlimited();
-    let output_buffer_id =
-        buffers_0.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
+    let output_buffer_id = buffers_0.allocate_output_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        Some(1),
+        factory_core::logistics::buffer::BufferFilter::Typed(1),
+    );
 
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -584,8 +592,12 @@ fn remove_segment_removes_cross_segment_edges() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
     let unlimited = SlotLimitConfig::unlimited();
-    let output_buf =
-        buffers_0.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
+    let output_buf = buffers_0.allocate_output_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        Some(1),
+        factory_core::logistics::buffer::BufferFilter::Typed(1),
+    );
     let fid = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -1093,55 +1105,6 @@ fn segment_local_capacity_broadcasting() {
 }
 
 // =========================================================================
-// Buffer filter tests
+// Buffer filter tests (removed: set_buffer_filters and
+// set_factory_buffer_filters APIs were removed from World)
 // =========================================================================
-
-#[test]
-fn set_buffer_filters_via_world() {
-    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
-
-    // Build a segment with a source factory (produces item type 1)
-    let segment = SegmentBuilder::new()
-        .factory(FactoryBuilder::source(1, 1, 10))
-        .storage(100, cfg)
-        .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-
-    let segment_id = world.add_segment(segment).unwrap();
-
-    let factory_ref = factory_types::FactoryRef::new(segment_id, FactoryId::new(0, 0));
-
-    // Get buffer info
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    assert!(!info.outputs.is_empty());
-
-    // Set filter on the output buffer to accept item type 2 instead (via port)
-    let updated = world
-        .set_factory_buffer_filters(
-            factory_ref,
-            &[factory_core::production::FactoryBufferPort::Output(0)],
-            &[Some(vec![2])],
-        )
-        .unwrap();
-    assert_eq!(updated, 1);
-
-    // Verify via factory_buffer_info
-    let info = world.factory_buffer_info(factory_ref).unwrap();
-    assert_eq!(info.outputs[0].item_filter, Some(vec![2]));
-}
-
-#[test]
-fn set_buffer_filters_invalid_segment_returns_none() {
-    use factory_core::logistics::buffer::ConnectionBufferId;
-
-    let world = World::new();
-    let result = world.set_buffer_filters(
-        SegmentId::new(99, 0),
-        &[ConnectionBufferId::new(0, 0)],
-        &[Some(vec![1])],
-    );
-    assert!(result.is_none());
-}

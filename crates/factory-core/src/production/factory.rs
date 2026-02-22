@@ -201,8 +201,9 @@
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
 use crate::fluid::FluidBufferArrays;
+use crate::logistics::buffer::BufferFilter;
 use crate::logistics::config::SlotLimitConfig;
-use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfigRegistry};
+use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
@@ -230,21 +231,18 @@ pub struct Recipe {
 }
 
 impl Recipe {
-    /// Debug-asserts that no item type appears more than once in `output_products`.
+    /// Asserts that no item type appears more than once in the given batch list.
     ///
-    /// `set_output_wake_thresholds` assumes each output product has a unique
-    /// item type so it can skip the aggregation step. This invariant is
-    /// validated here at recipe construction time.
-    fn debug_assert_unique_output_types(output_products: &[ItemBatch]) {
-        if cfg!(debug_assertions) {
-            for (i, a) in output_products.iter().enumerate() {
-                for b in &output_products[i + 1..] {
-                    debug_assert!(
-                        a.item_type != b.item_type,
-                        "recipe output_products contains duplicate item type {}",
-                        a.item_type,
-                    );
-                }
+    /// Under typed ports, each recipe slot maps 1:1 to a buffer with a unique
+    /// item type. Duplicate types are always a programmer error.
+    pub(crate) fn assert_unique_item_types(batches: &[ItemBatch], label: &str) {
+        for (i, a) in batches.iter().enumerate() {
+            for b in &batches[i + 1..] {
+                assert!(
+                    a.item_type != b.item_type,
+                    "recipe {label} contains duplicate item type {}",
+                    a.item_type,
+                );
             }
         }
     }
@@ -253,8 +251,14 @@ impl Recipe {
     ///
     /// Fluid inputs/outputs default to empty. Use [`Recipe::with_fluids`] for
     /// recipes that also require fluids.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input_requirements` or `output_products` contain duplicate
+    /// item types.
     pub fn new(input_requirements: Vec<ItemBatch>, output_products: Vec<ItemBatch>) -> Self {
-        Self::debug_assert_unique_output_types(&output_products);
+        Self::assert_unique_item_types(&input_requirements, "input_requirements");
+        Self::assert_unique_item_types(&output_products, "output_products");
         Self {
             input_requirements,
             output_products,
@@ -264,13 +268,19 @@ impl Recipe {
     }
 
     /// Creates a recipe with both solid item and fluid requirements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input_requirements` or `output_products` contain duplicate
+    /// item types.
     pub fn with_fluids(
         input_requirements: Vec<ItemBatch>,
         output_products: Vec<ItemBatch>,
         fluid_inputs: Vec<FluidBatch>,
         fluid_outputs: Vec<FluidBatch>,
     ) -> Self {
-        Self::debug_assert_unique_output_types(&output_products);
+        Self::assert_unique_item_types(&input_requirements, "input_requirements");
+        Self::assert_unique_item_types(&output_products, "output_products");
         Self {
             input_requirements,
             output_products,
@@ -691,8 +701,8 @@ pub enum FactoryBufferPort {
 /// configuration of each input/output buffer slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BufferSlotInfo {
-    /// Item types this buffer accepts. `None` means unfiltered.
-    pub item_filter: Option<Vec<ItemType>>,
+    /// The filter applied to this buffer.
+    pub filter: BufferFilter,
     /// The item type currently stored in this buffer, if any.
     pub current_item_type: Option<ItemType>,
     /// Number of items currently in this buffer.
@@ -771,11 +781,6 @@ pub struct FactoryArrays {
     input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
     /// Buffer IDs for output connections (into the shared ConnectionBufferArrays).
     output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
-    /// Whether this factory is idle due to output space and requires the
-    /// `has_output_space` fallback check (multi-buffer-same-type only).
-    /// Not set for the common single-buffer-per-type case (uses per-buffer thresholds).
-    output_blocked: PackedBitmap,
-
     // === COLD PATH (construction, rarely accessed) ===
     /// Factory configurations (input requirements, output production, energy config)
     configs: Vec<FactoryConfig>,
@@ -858,7 +863,6 @@ impl FactoryArrays {
             self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
             self.input_buffer_ids[idx] = Vec::new();
             self.output_buffer_ids[idx] = Vec::new();
-            self.output_blocked.clear_bit(idx);
             self.configs[idx] = config;
             self.slot_limit_config_ids[idx] = slot_limit_config_id;
             self.last_observed_power[idx] = 0;
@@ -881,7 +885,6 @@ impl FactoryArrays {
             self.ticks_per_cycle_stored.push(ticks_per_cycle);
             self.input_buffer_ids.push(Vec::new());
             self.output_buffer_ids.push(Vec::new());
-            self.output_blocked.resize(idx + 1);
             self.configs.push(config);
             self.slot_limit_config_ids.push(slot_limit_config_id);
             self.last_observed_power.push(0);
@@ -909,7 +912,6 @@ impl FactoryArrays {
         let idx = id.idx();
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
-        self.output_blocked.clear_bit(idx);
         self.dead_count += 1;
         self.free_list.push(id.index);
         true
@@ -970,13 +972,6 @@ impl FactoryArrays {
     #[inline]
     pub(crate) fn set_online(&mut self, id: FactoryId, online: bool) {
         self.is_online[id.idx()] = online;
-    }
-
-    /// Returns whether this factory is output-blocked and using the
-    /// `has_output_space` fallback (multi-buffer-same-type case only).
-    #[inline]
-    pub(crate) fn is_output_blocked(&self, id: FactoryId) -> bool {
-        self.output_blocked.get(id.idx())
     }
 
     /// Calculate expected ticks to completion based on remaining work and power satisfaction.
@@ -1210,7 +1205,7 @@ impl FactoryArrays {
             .filter_map(|&buf_id| {
                 let buf = buffers.get(buf_id)?.as_input_item()?;
                 Some(BufferSlotInfo {
-                    item_filter: buf.item_filter().map(|f| f.to_vec()),
+                    filter: buf.filter(),
                     current_item_type: buf.current_item_type(),
                     item_count: buf.buffered_item_count(),
                     capacity: buf.item_limit(),
@@ -1224,7 +1219,7 @@ impl FactoryArrays {
             .filter_map(|&buf_id| {
                 let buf = buffers.get(buf_id)?.as_output_item()?;
                 Some(BufferSlotInfo {
-                    item_filter: buf.item_filter().map(|f| f.to_vec()),
+                    filter: buf.filter(),
                     current_item_type: buf.current_item_type(),
                     item_count: buf.buffered_item_count(),
                     capacity: buf.item_limit(),
@@ -1313,7 +1308,6 @@ impl FactoryArrays {
         network_power_delivered: u64,
         networks: &[&PowerNetwork],
         buffers: &mut ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
     ) -> bool {
         debug_assert!(
             !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty(),
@@ -1350,7 +1344,7 @@ impl FactoryArrays {
 
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
-            self.emit_outputs(id, config.output_products(), buffers, slot_limit_config);
+            self.emit_outputs(id, config.output_products(), buffers);
             self.remaining_ticks_in_cycle[id.idx()] = 0;
             // drain_due_factories already cleared the one-shot wake
             if self.wake_at_tick[id.idx()] > current_tick + 1 {
@@ -1366,7 +1360,7 @@ impl FactoryArrays {
 
             if remaining == 0 {
                 // Cycle completes; push products to outputs
-                self.emit_outputs(id, config.output_products(), buffers, slot_limit_config);
+                self.emit_outputs(id, config.output_products(), buffers);
                 self.remaining_ticks_in_cycle[id.idx()] = 0;
                 // drain_due_factories already cleared the one-shot wake
                 if self.wake_at_tick[id.idx()] > current_tick + 1 {
@@ -1392,7 +1386,6 @@ impl FactoryArrays {
             config.input_requirements(),
             config.output_products(),
             buffers,
-            slot_limit_config,
         ) {
             // Going IDLE - report offline if powered factory was online
             let idx = id.idx();
@@ -1410,20 +1403,9 @@ impl FactoryArrays {
             }
             // Set output wake thresholds if output-blocked (not input-blocked).
             // Input-blocked factories rely on input-side wakes (wake_on_transfer).
-            let inputs_ok = self.has_inputs_available(id, buffers, slot_limit_config);
+            let inputs_ok = self.has_inputs_available(id, buffers);
             if inputs_ok {
-                let needs_fallback = self.set_output_wake_thresholds(
-                    id,
-                    config.output_products(),
-                    buffers,
-                    slot_limit_config,
-                );
-                // Disjoint field: output_blocked vs configs
-                if needs_fallback {
-                    self.output_blocked.set(id.idx());
-                } else {
-                    self.output_blocked.clear_bit(id.idx());
-                }
+                self.set_output_wake_thresholds(id, config.output_products(), buffers);
             }
             // Sleep until woken by input arrival or output drain
             // (drain_due_factories already cleared the one-shot wake)
@@ -1433,7 +1415,6 @@ impl FactoryArrays {
 
         // Clear stale output wake thresholds before starting.
         self.clear_output_wake_thresholds(id, buffers);
-        self.output_blocked.clear_bit(id.idx());
         self.consume_inputs(id, config.input_requirements(), buffers);
 
         // Starting cycle - report online if powered factory was offline
@@ -1458,7 +1439,7 @@ impl FactoryArrays {
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
-            self.emit_outputs(id, config.output_products(), buffers, slot_limit_config);
+            self.emit_outputs(id, config.output_products(), buffers);
             if self.wake_at_tick[id.idx()] > current_tick + 1 {
                 self.wake_at_tick[id.idx()] = current_tick + 1;
             }
@@ -1482,74 +1463,45 @@ impl FactoryArrays {
     /// Checks if a factory can start a new cycle using connection buffers.
     ///
     /// Returns true if inputs are available in connection buffers and outputs have space.
+    /// Under typed ports, buffer N maps directly to recipe slot N (1:1 indexing).
     pub fn can_start_cycle(
         &self,
         id: FactoryId,
         input_requirements: &[ItemBatch],
         output_products: &[ItemBatch],
         buffers: &ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
     ) -> bool {
-        // Get buffer IDs
         let input_ids = self.input_buffer_ids(id);
         let output_ids = self.output_buffer_ids(id);
 
-        // Aggregate requirements by item type
-        let mut required_by_type: [(ItemType, u32); 8] = [(0, 0); 8];
-        let mut required_count = 0usize;
-
-        for req in input_requirements {
-            if let Some(entry) = required_by_type[..required_count]
-                .iter_mut()
-                .find(|(t, _)| *t == req.item_type)
-            {
-                entry.1 += req.quantity;
-            } else if required_count < 8 {
-                required_by_type[required_count] = (req.item_type, req.quantity);
-                required_count += 1;
-            }
-        }
-
-        // Check inputs available
-        for &(item_type, needed) in &required_by_type[..required_count] {
-            let available: u32 = input_ids
-                .iter()
-                .filter_map(|&id| buffers.get(id))
-                .filter_map(|buf| buf.as_input_item())
-                .filter(|c| c.current_item_type() == Some(item_type))
-                .map(|c| c.buffered_item_count() as u32)
-                .sum();
-            if available < needed {
+        // Check each input buffer directly (buffer i = requirement i)
+        for (i, req) in input_requirements.iter().enumerate() {
+            let Some(&buf_id) = input_ids.get(i) else {
+                return false;
+            };
+            let Some(buf) = buffers.get(buf_id) else {
+                return false;
+            };
+            let Some(input) = buf.as_input_item() else {
+                return false;
+            };
+            if (input.buffered_item_count() as u32) < req.quantity {
                 return false;
             }
         }
 
-        // Aggregate output products by item type
-        let mut produced_by_type: [(ItemType, u32); 8] = [(0, 0); 8];
-        let mut produced_count = 0usize;
-
-        for product in output_products {
-            if let Some(entry) = produced_by_type[..produced_count]
-                .iter_mut()
-                .find(|(t, _)| *t == product.item_type)
-            {
-                entry.1 += product.quantity;
-            } else if produced_count < 8 {
-                produced_by_type[produced_count] = (product.item_type, product.quantity);
-                produced_count += 1;
-            }
-        }
-
-        // Check output space (resolves limit from config when buffer is empty)
-        for &(item_type, quantity) in &produced_by_type[..produced_count] {
-            let capacity: u32 = output_ids
-                .iter()
-                .filter_map(|&id| buffers.get(id))
-                .filter_map(|buf| buf.as_output_item())
-                .filter(|c| c.can_take_item_type(item_type))
-                .map(|c| c.max_acceptable_for_item(item_type, slot_limit_config) as u32)
-                .sum();
-            if capacity < quantity {
+        // Check each output buffer directly (buffer i = product i)
+        for (i, product) in output_products.iter().enumerate() {
+            let Some(&buf_id) = output_ids.get(i) else {
+                return false;
+            };
+            let Some(buf) = buffers.get(buf_id) else {
+                return false;
+            };
+            let Some(output) = buf.as_output_item() else {
+                return false;
+            };
+            if (output.max_acceptable_item_count() as u32) < product.quantity {
                 return false;
             }
         }
@@ -1558,6 +1510,8 @@ impl FactoryArrays {
     }
 
     /// Consumes input items from the factory's buffers in the buffer arrays.
+    ///
+    /// Under typed ports, buffer `i` provides items for requirement `i` (direct indexed).
     pub fn consume_inputs(
         &self,
         id: FactoryId,
@@ -1566,40 +1520,25 @@ impl FactoryArrays {
     ) {
         let input_ids = self.input_buffer_ids(id);
 
-        for req in input_requirements {
+        for (i, req) in input_requirements.iter().enumerate() {
+            let Some(&buffer_id) = input_ids.get(i) else {
+                continue;
+            };
+            let Some(buffer) = buffers.get_mut(buffer_id) else {
+                continue;
+            };
+            let Some(connection) = buffer.as_input_item_mut() else {
+                continue;
+            };
+
             let mut remaining = req.quantity;
-            for &buffer_id in input_ids {
-                if remaining == 0 {
+            while remaining > 0 {
+                let chunk = remaining.min(u16::MAX as u32) as u16;
+                let leftover = connection.dec_item_count(chunk);
+                let removed = chunk as u32 - leftover as u32;
+                remaining = remaining.saturating_sub(removed);
+                if leftover > 0 {
                     break;
-                }
-
-                let Some(buffer) = buffers.get_mut(buffer_id) else {
-                    continue;
-                };
-                let Some(connection) = buffer.as_input_item_mut() else {
-                    continue;
-                };
-
-                if connection.current_item_type() != Some(req.item_type) {
-                    continue;
-                }
-
-                let available = connection.buffered_item_count() as u32;
-                if available == 0 {
-                    continue;
-                }
-
-                let mut to_take = available.min(remaining);
-                while to_take > 0 {
-                    let chunk = to_take.min(u16::MAX as u32) as u16;
-                    let leftover = connection.dec_item_count(chunk);
-                    let removed = chunk as u32 - leftover as u32;
-                    remaining = remaining.saturating_sub(removed);
-                    to_take = to_take.saturating_sub(removed);
-
-                    if leftover > 0 {
-                        break;
-                    }
                 }
             }
         }
@@ -1607,70 +1546,45 @@ impl FactoryArrays {
 
     /// Emits output products to the factory's buffers in the buffer arrays.
     ///
-    /// Attempts to emit all products to output buffers. If buffers are full or can't
-    /// accept the item type, output is dropped. Callers that need to guarantee delivery
-    /// should pre-validate with `can_start_cycle`.
-    ///
-    /// Note: Buffer existence and type are validated with debug_asserts (structural errors).
-    /// Capacity and item type acceptance are soft checks (normal runtime conditions).
+    /// Under typed ports, buffer `i` receives product `i` (direct indexed).
+    /// If a buffer is full, output is dropped. Callers that need to guarantee
+    /// delivery should pre-validate with `can_start_cycle`.
     pub fn emit_outputs(
         &self,
         id: FactoryId,
         output_products: &[ItemBatch],
         buffers: &mut ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
     ) {
         let output_ids = self.output_buffer_ids(id);
 
-        for product in output_products {
-            let mut remaining = product.quantity;
-            for &buffer_id in output_ids {
-                if remaining == 0 {
-                    break;
-                }
+        for (i, product) in output_products.iter().enumerate() {
+            let Some(&buffer_id) = output_ids.get(i) else {
+                continue;
+            };
+            let Some(buffer) = buffers.get_mut(buffer_id) else {
+                debug_assert!(false, "buffer {buffer_id:?} should exist");
+                continue;
+            };
+            let Some(connection) = buffer.as_output_item_mut() else {
+                debug_assert!(false, "buffer should be output type");
+                continue;
+            };
 
-                // Debug: verify buffer exists. Release: skip if missing.
-                let buffer = buffers.get_mut(buffer_id);
-                debug_assert!(buffer.is_some(), "buffer {buffer_id:?} should exist");
-                let Some(buffer) = buffer else { continue };
-
-                // Debug: verify is output type. Release: skip if wrong type.
-                let connection = buffer.as_output_item_mut();
-                debug_assert!(connection.is_some(), "buffer should be output type");
-                let Some(connection) = connection else {
-                    continue;
-                };
-
-                // Skip buffers that can't accept this item type (normal condition)
-                if !connection.can_take_item_type(product.item_type) {
-                    continue;
-                }
-
-                connection.ensure_limit_for_item(product.item_type, slot_limit_config);
-
-                // Skip full buffers (normal condition)
-                let capacity = connection.max_acceptable_item_count() as u32;
-                if capacity == 0 {
-                    continue;
-                }
-
-                let mut to_give = remaining.min(capacity);
-                while to_give > 0 {
-                    let chunk = to_give.min(u16::MAX as u32) as u16;
-                    let leftover = connection.inc_item_count(product.item_type, chunk);
-                    let added = chunk as u32 - leftover as u32;
-                    remaining = remaining.saturating_sub(added);
-                    to_give = to_give.saturating_sub(added);
-
-                    if leftover > 0 {
-                        break;
-                    }
-                }
+            let capacity = connection.max_acceptable_item_count() as u32;
+            if capacity == 0 {
+                continue;
             }
 
-            // Note: remaining > 0 means some output couldn't be delivered.
-            // This is normal for CycleCompleting factories - they'll be IOBlocked next tick.
-            let _ = id; // Suppress unused warning in release
+            let mut remaining = product.quantity.min(capacity);
+            while remaining > 0 {
+                let chunk = remaining.min(u16::MAX as u32) as u16;
+                let leftover = connection.inc_item_count(product.item_type, chunk);
+                let added = chunk as u32 - leftover as u32;
+                remaining = remaining.saturating_sub(added);
+                if leftover > 0 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1789,23 +1703,23 @@ impl FactoryArrays {
         let config_id = buffer_config.slot_limit_config_id;
 
         // Extract recipe-based filter info before consuming config
-        let input_filters: Vec<Option<Vec<ItemType>>> = config
+        let input_filters: Vec<BufferFilter> = config
             .recipe
             .as_ref()
             .map(|r| {
                 r.input_requirements
                     .iter()
-                    .map(|req| Some(vec![req.item_type]))
+                    .map(|req| BufferFilter::Typed(req.item_type))
                     .collect()
             })
             .unwrap_or_default();
-        let output_filters: Vec<Option<Vec<ItemType>>> = config
+        let output_filters: Vec<BufferFilter> = config
             .recipe
             .as_ref()
             .map(|r| {
                 r.output_products
                     .iter()
-                    .map(|prod| Some(vec![prod.item_type]))
+                    .map(|prod| BufferFilter::Typed(prod.item_type))
                     .collect()
             })
             .unwrap_or_default();
@@ -1922,7 +1836,8 @@ impl FactoryArrays {
 
         // Grow input buffers (append new with reject-all filter)
         while self.input_buffer_ids[idx].len() < target_inputs {
-            let new_id = buffers.allocate_input_item(config_id, slot_limit_config, Some(vec![]));
+            let new_id =
+                buffers.allocate_input_item(config_id, slot_limit_config, BufferFilter::RejectAll);
             self.input_buffer_ids[idx].push(new_id);
             result.new_input_buffers.push(new_id);
         }
@@ -1951,7 +1866,7 @@ impl FactoryArrays {
                 config_id,
                 slot_limit_config,
                 buffer_params.output_stack_size,
-                Some(vec![]),
+                BufferFilter::RejectAll,
             );
             self.output_buffer_ids[idx].push(new_id);
             result.new_output_buffers.push(new_id);
@@ -2098,6 +2013,7 @@ impl FactoryArrays {
         recipe: Recipe,
         ticks_per_cycle: Ticks,
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
         fluid_buffers: &mut FluidBufferArrays,
         fluid_delivered: &[u64],
         current_tick: Ticks,
@@ -2105,6 +2021,11 @@ impl FactoryArrays {
         if !self.is_valid(id) {
             return Err(RecipeChangeError::InvalidFactory);
         }
+
+        // Revalidate uniqueness (fields are public, so callers may bypass constructors)
+        Recipe::assert_unique_item_types(&recipe.input_requirements, "input_requirements");
+        Recipe::assert_unique_item_types(&recipe.output_products, "output_products");
+
         let idx = id.idx();
 
         // Validate sufficient item buffers
@@ -2147,7 +2068,7 @@ impl FactoryArrays {
 
         let mut result = SetRecipeResult::default();
 
-        // Update input buffer filters and displace incompatible items
+        // Update input buffer filters (set_filter displaces incompatible items)
         for (slot_idx, req) in recipe.input_requirements.iter().enumerate() {
             let buffer_id = self.input_buffer_ids[idx][slot_idx];
             let buf = buffers
@@ -2156,25 +2077,18 @@ impl FactoryArrays {
                 .as_input_item_mut()
                 .expect("input buffer");
 
-            // Displace items if type changed
-            if let Some(current_type) = buf.current_item_type()
-                && current_type != req.item_type
+            if let Some(stack) =
+                buf.set_filter(BufferFilter::Typed(req.item_type), slot_limit_config)
             {
-                let count = buf.buffered_item_count();
-                if count > 0 {
-                    result.displaced_inputs.push(DisplacedStack {
-                        item_type: current_type,
-                        count: count as u32,
-                        buffer_id,
-                    });
-                    buf.dec_item_count(count);
-                }
+                result.displaced_inputs.push(DisplacedStack {
+                    item_type: stack.item_type,
+                    count: stack.item_count as u32,
+                    buffer_id,
+                });
             }
-
-            buf.set_item_filter(Some(vec![req.item_type]));
         }
 
-        // Update output buffer filters and displace incompatible items
+        // Update output buffer filters (set_filter displaces incompatible items)
         for (slot_idx, product) in recipe.output_products.iter().enumerate() {
             let buffer_id = self.output_buffer_ids[idx][slot_idx];
             let buf = buffers
@@ -2183,25 +2097,18 @@ impl FactoryArrays {
                 .as_output_item_mut()
                 .expect("output buffer");
 
-            // Displace items if type changed
-            if let Some(current_type) = buf.current_item_type()
-                && current_type != product.item_type
+            if let Some(stack) =
+                buf.set_filter(BufferFilter::Typed(product.item_type), slot_limit_config)
             {
-                let count = buf.buffered_item_count();
-                if count > 0 {
-                    result.displaced_outputs.push(DisplacedStack {
-                        item_type: current_type,
-                        count: count as u32,
-                        buffer_id,
-                    });
-                    buf.dec_item_count(count);
-                }
+                result.displaced_outputs.push(DisplacedStack {
+                    item_type: stack.item_type,
+                    count: stack.item_count as u32,
+                    buffer_id,
+                });
             }
-
-            buf.set_item_filter(Some(vec![product.item_type]));
         }
 
-        // Lock out unused input buffers by setting empty filter (reject everything)
+        // Lock out unused input buffers (set_reject_all displaces any items)
         for slot_idx in need_inputs..have_inputs {
             let buffer_id = self.input_buffer_ids[idx][slot_idx];
             let buf = buffers
@@ -2210,23 +2117,16 @@ impl FactoryArrays {
                 .as_input_item_mut()
                 .expect("input buffer");
 
-            // Displace any items in unused buffers
-            if let Some(current_type) = buf.current_item_type() {
-                let count = buf.buffered_item_count();
-                if count > 0 {
-                    result.displaced_inputs.push(DisplacedStack {
-                        item_type: current_type,
-                        count: count as u32,
-                        buffer_id,
-                    });
-                    buf.dec_item_count(count);
-                }
+            if let Some(stack) = buf.set_reject_all() {
+                result.displaced_inputs.push(DisplacedStack {
+                    item_type: stack.item_type,
+                    count: stack.item_count as u32,
+                    buffer_id,
+                });
             }
-
-            buf.set_item_filter(Some(vec![]));
         }
 
-        // Lock out unused output buffers by setting empty filter (reject everything)
+        // Lock out unused output buffers (set_reject_all displaces any items)
         for slot_idx in need_outputs..have_outputs {
             let buffer_id = self.output_buffer_ids[idx][slot_idx];
             let buf = buffers
@@ -2235,20 +2135,13 @@ impl FactoryArrays {
                 .as_output_item_mut()
                 .expect("output buffer");
 
-            // Displace any items in unused buffers
-            if let Some(current_type) = buf.current_item_type() {
-                let count = buf.buffered_item_count();
-                if count > 0 {
-                    result.displaced_outputs.push(DisplacedStack {
-                        item_type: current_type,
-                        count: count as u32,
-                        buffer_id,
-                    });
-                    buf.dec_item_count(count);
-                }
+            if let Some(stack) = buf.set_reject_all() {
+                result.displaced_outputs.push(DisplacedStack {
+                    item_type: stack.item_type,
+                    count: stack.item_count as u32,
+                    buffer_id,
+                });
             }
-
-            buf.set_item_filter(Some(vec![]));
         }
 
         // =====================================================================
@@ -2551,7 +2444,6 @@ impl FactoryArrays {
         &self,
         fid: FactoryId,
         buffers: &ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
     ) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
@@ -2562,7 +2454,6 @@ impl FactoryArrays {
             config.input_requirements(),
             config.output_products(),
             buffers,
-            slot_limit_config,
         )
     }
 
@@ -2570,12 +2461,7 @@ impl FactoryArrays {
     ///
     /// Returns false for factories with no recipe configured.
     /// Used by the streaming pipeline to gate emission independently of input checks.
-    pub fn has_output_space(
-        &self,
-        fid: FactoryId,
-        buffers: &ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
-    ) -> bool {
+    pub fn has_output_space(&self, fid: FactoryId, buffers: &ConnectionBufferArrays) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
             None => return false,
@@ -2583,25 +2469,14 @@ impl FactoryArrays {
         if config.is_no_recipe() {
             return false;
         }
-        self.can_start_cycle(
-            fid,
-            &[],
-            config.output_products(),
-            buffers,
-            slot_limit_config,
-        )
+        self.can_start_cycle(fid, &[], config.output_products(), buffers)
     }
 
     /// Check if input buffers have sufficient items for this factory's recipe.
     ///
     /// Returns false for factories with no recipe configured.
     /// Used by the streaming pipeline to gate consumption independently of output checks.
-    pub fn has_inputs_available(
-        &self,
-        fid: FactoryId,
-        buffers: &ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
-    ) -> bool {
+    pub fn has_inputs_available(&self, fid: FactoryId, buffers: &ConnectionBufferArrays) -> bool {
         let config = match self.config(fid) {
             Some(c) => c,
             None => return false,
@@ -2609,97 +2484,50 @@ impl FactoryArrays {
         if config.is_no_recipe() {
             return false;
         }
-        self.can_start_cycle(
-            fid,
-            config.input_requirements(),
-            &[],
-            buffers,
-            slot_limit_config,
-        )
+        self.can_start_cycle(fid, config.input_requirements(), &[], buffers)
     }
 
     // === Output Wake Threshold API ===
 
     /// Sets wake thresholds on output buffers for an output-blocked factory.
     ///
-    /// For each output item type with a deficit (space < needed):
-    /// - Single buffer per type (common): sets `wake_threshold = limit - needed` on that buffer.
-    /// - Multiple buffers per type (rare): returns `true` so the caller can set
-    ///   the `output_blocked` flag for `has_output_space` fallback.
-    ///
-    /// Takes `&self` (not `&mut self`) so callers can hold a shared borrow on
-    /// `self.configs` simultaneously. The caller is responsible for setting
-    /// `self.output_blocked` based on the return value.
-    ///
-    /// Returns `true` if the fallback `output_blocked` flag should be set.
+    /// Under typed ports, each product maps to exactly one buffer (1:1).
+    /// Sets `wake_threshold = limit - needed` on each buffer with a deficit.
     pub(crate) fn set_output_wake_thresholds(
         &self,
         id: FactoryId,
         output_products: &[ItemBatch],
         buffers: &mut ConnectionBufferArrays,
-        slot_limit_config: &SlotLimitConfig,
-    ) -> bool {
+    ) {
         let output_ids = self.output_buffer_ids(id);
-        if output_ids.is_empty() {
-            return false;
-        }
 
-        let mut needs_fallback = false;
+        for (i, product) in output_products.iter().enumerate() {
+            let Some(&buf_id) = output_ids.get(i) else {
+                continue;
+            };
+            let Some(buf) = buffers.get(buf_id) else {
+                continue;
+            };
+            let Some(output) = buf.as_output_item() else {
+                continue;
+            };
 
-        for product in output_products {
-            let item_type = product.item_type;
-            let needed = product.quantity;
-            // Find output buffers that accept this type and compute available space
-            let mut matching_buffer: Option<ConnectionBufferId> = None;
-            let mut matching_count = 0u32;
-            let mut total_space = 0u32;
-
-            for &buf_id in output_ids {
-                let Some(buf) = buffers.get(buf_id) else {
-                    continue;
-                };
-                let Some(output) = buf.as_output_item() else {
-                    continue;
-                };
-                if !output.can_take_item_type(item_type) {
-                    continue;
-                }
-                matching_count += 1;
-                total_space += output.max_acceptable_for_item(item_type, slot_limit_config) as u32;
-                if matching_count == 1 {
-                    matching_buffer = Some(buf_id);
-                }
-            }
-
-            if total_space >= needed {
-                // No deficit for this type — don't set threshold
+            let space = output.max_acceptable_item_count() as u32;
+            if space >= product.quantity {
                 continue;
             }
 
-            if matching_count == 1 {
-                // Common case: single buffer for this type.
-                // threshold = limit - needed: wake when count drops to this level.
-                let buf_id = matching_buffer.unwrap();
-                let buf = buffers.get(buf_id).unwrap().as_output_item().unwrap();
-                // Compute the type-resolved limit: space + current count
-                let space = buf.max_acceptable_for_item(item_type, slot_limit_config) as u32;
-                let current = buf.buffered_item_count() as u32;
-                let limit = space + current;
-                let threshold = limit.saturating_sub(needed) as u16;
-                buffers
-                    .get_mut(buf_id)
-                    .unwrap()
-                    .as_output_item_mut()
-                    .unwrap()
-                    .set_wake_threshold(Some(threshold));
-            } else {
-                // Rare case: multiple buffers for same type. Can't express aggregate
-                // deficit as individual thresholds. Fall back to has_output_space check.
-                needs_fallback = true;
-            }
+            // threshold = limit - needed: wake when count drops to this level
+            let current = output.buffered_item_count() as u32;
+            let limit = space + current;
+            let threshold = limit.saturating_sub(product.quantity) as u16;
+            buffers
+                .get_mut(buf_id)
+                .unwrap()
+                .as_output_item_mut()
+                .unwrap()
+                .set_wake_threshold(Some(threshold));
         }
-
-        needs_fallback
     }
 
     /// Clears wake thresholds from all output buffers of a factory.
@@ -2708,7 +2536,6 @@ impl FactoryArrays {
     /// the factory will emit new outputs into the buffers).
     ///
     /// Takes `&self` so callers can hold other borrows on disjoint fields.
-    /// The caller is responsible for clearing `self.output_blocked` separately.
     pub(crate) fn clear_output_wake_thresholds(
         &self,
         id: FactoryId,
@@ -2724,46 +2551,28 @@ impl FactoryArrays {
     }
 
     /// Sets output wake thresholds for a batch of output-blocked factories.
-    ///
-    /// Safe to call on factories that are fluid-output-blocked but
-    /// not item-output-blocked — no thresholds will be set if there are no
-    /// item deficits.
     pub(crate) fn set_output_wake_thresholds_batch(
-        &mut self,
+        &self,
         ids: &[FactoryId],
         buffers: &mut ConnectionBufferArrays,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         for &fid in ids {
-            let slot_config_id = self.slot_limit_config_id(fid);
-            let slot_config = slot_limit_registry.get(slot_config_id);
             let config = match self.configs.get(fid.idx()) {
                 Some(c) => c,
                 None => continue,
             };
-            let needs_fallback = self.set_output_wake_thresholds(
-                fid,
-                config.output_products(),
-                buffers,
-                slot_config,
-            );
-            if needs_fallback {
-                self.output_blocked.set(fid.idx());
-            } else {
-                self.output_blocked.clear_bit(fid.idx());
-            }
+            self.set_output_wake_thresholds(fid, config.output_products(), buffers);
         }
     }
 
     /// Clears output wake thresholds for a batch of factories about to start.
     pub(crate) fn clear_output_wake_thresholds_batch(
-        &mut self,
+        &self,
         ids: &[FactoryId],
         buffers: &mut ConnectionBufferArrays,
     ) {
         for &fid in ids {
             self.clear_output_wake_thresholds(fid, buffers);
-            self.output_blocked.clear_bit(fid.idx());
         }
     }
 
@@ -3039,7 +2848,6 @@ impl FactoryArrays {
         factories: &[FactoryId],
         current_tick: Ticks,
         buffers: &mut ConnectionBufferArrays,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Vec<FactoryId> {
         let _span = tracing::trace_span!("emit_outputs_batch").entered();
         let mut produced = Vec::with_capacity(factories.len());
@@ -3049,8 +2857,7 @@ impl FactoryArrays {
             let _scalar_span = tracing::trace_span!("scalar_emit_outputs").entered();
             for &fid in factories {
                 if let Some(config) = self.config(fid) {
-                    let slot_limit_config = slot_limit_registry.get(self.slot_limit_config_id(fid));
-                    self.emit_outputs(fid, config.output_products(), buffers, slot_limit_config);
+                    self.emit_outputs(fid, config.output_products(), buffers);
                     produced.push(fid);
                 }
             }
@@ -3186,12 +2993,6 @@ impl FactoryArrays {
             self.is_alive.len() >= len,
             "is_alive bitmap too small: len()={}, arrays.len()={}",
             self.is_alive.len(),
-            len
-        );
-        debug_assert!(
-            self.output_blocked.len() >= len,
-            "output_blocked bitmap too small: len()={}, arrays.len()={}",
-            self.output_blocked.len(),
             len
         );
 
@@ -3848,11 +3649,12 @@ pub(crate) mod tests {
 
         let config = SlotLimitConfig::new(1);
         // Allocate output buffer with capacity 1 (from config)
-        let output_buf = buffers.allocate_output_item(TEST_CONFIG_ID, &config, Some(1), None);
+        let output_buf =
+            buffers.allocate_output_item(TEST_CONFIG_ID, &config, Some(1), BufferFilter::Typed(1));
         arrays.set_output_buffer_ids(fid, vec![output_buf]);
 
         // Empty buffer → has space
-        assert!(arrays.has_output_space(fid, &buffers, &config));
+        assert!(arrays.has_output_space(fid, &buffers));
 
         // Fill buffer → no space
         buffers
@@ -3861,7 +3663,7 @@ pub(crate) mod tests {
             .as_output_item_mut()
             .unwrap()
             .inc_item_count(1, 1);
-        assert!(!arrays.has_output_space(fid, &buffers, &config));
+        assert!(!arrays.has_output_space(fid, &buffers));
     }
 
     #[test]
@@ -3889,11 +3691,12 @@ pub(crate) mod tests {
         );
 
         let config = test_slot_limit_config();
-        let input_buf = buffers.allocate_input_item(TEST_CONFIG_ID, &config, Some(vec![1]));
+        let input_buf =
+            buffers.allocate_input_item(TEST_CONFIG_ID, &config, BufferFilter::Typed(1));
         arrays.set_input_buffer_ids(fid, vec![input_buf]);
 
         // No inputs → false
-        assert!(!arrays.has_inputs_available(fid, &buffers, &config));
+        assert!(!arrays.has_inputs_available(fid, &buffers));
 
         // Add inputs → true
         buffers
@@ -3902,7 +3705,7 @@ pub(crate) mod tests {
             .as_input_item_mut()
             .unwrap()
             .inc_item_count(1, 2);
-        assert!(arrays.has_inputs_available(fid, &buffers, &config));
+        assert!(arrays.has_inputs_available(fid, &buffers));
     }
 
     #[test]

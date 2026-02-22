@@ -57,6 +57,7 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
+use crate::logistics::buffer::BufferFilter;
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
     SlotLimitConfigRegistry, Stack, Storage, StorageMode,
@@ -72,8 +73,8 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltId, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement,
-    FluidVolume, ItemBatch, ItemType, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
+    FluidVolume, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole, RouterId,
+    SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -596,8 +597,11 @@ pub enum RecipeChangeInfo {
         displaced_fluid_inputs: Vec<DisplacedFluid>,
         displaced_fluid_outputs: Vec<DisplacedFluid>,
     },
-    /// Recipe was cleared from a factory (buffers preserved).
-    Clear { factory: FactoryId },
+    /// Recipe was cleared from a factory (buffers preserved, set to reject-all).
+    Clear {
+        factory: FactoryId,
+        displaced: Vec<DisplacedStack>,
+    },
 }
 
 // =============================================================================
@@ -757,8 +761,8 @@ pub struct FactorySpec {
     /// Output stack size override.
     /// `Some(n)` = local override per buffer; `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u32>,
-    /// Per-input filters. If None, no filter. If Some, length must match num_inputs.
-    pub input_filters: Option<Vec<Option<Vec<ItemType>>>>,
+    /// Per-input filters. If None, derive from recipe. If Some, length must match num_inputs.
+    pub input_filters: Option<Vec<BufferFilter>>,
     /// Fluid inputs consumed per production cycle.
     pub fluid_inputs: Vec<FluidRequirement>,
     /// Fluid outputs produced per production cycle.
@@ -832,7 +836,7 @@ impl FactorySpec {
     }
 
     /// Sets per-input filters.
-    pub fn with_input_filters(mut self, filters: Vec<Option<Vec<ItemType>>>) -> Self {
+    pub fn with_input_filters(mut self, filters: Vec<BufferFilter>) -> Self {
         self.input_filters = Some(filters);
         self
     }
@@ -1511,7 +1515,7 @@ impl<'a> SegmentMutation<'a> {
                         segment.connection_buffers_mut().allocate_input_item(
                             spec.slot_limit_config_id,
                             slot_limit_config,
-                            Some(vec![]),
+                            BufferFilter::RejectAll,
                         )
                     })
                     .collect();
@@ -1533,7 +1537,7 @@ impl<'a> SegmentMutation<'a> {
                             spec.slot_limit_config_id,
                             slot_limit_config,
                             spec.output_stack_size.map(|s| s as u16),
-                            Some(vec![]),
+                            BufferFilter::RejectAll,
                         )
                     })
                     .collect();
@@ -1865,7 +1869,7 @@ impl<'a> SegmentMutation<'a> {
                     // Collect fluid offline reports BEFORE mutation if factory is online
                     collect_fluid_offline_reports(segment, id, &mut result);
                     let r = segment
-                        .set_factory_recipe(id, recipe, ticks_per_cycle)
+                        .set_factory_recipe(id, recipe, ticks_per_cycle, registry)
                         .map_err(|source| MutationError::RecipeOperationFailed {
                             factory: id,
                             source,
@@ -1907,15 +1911,28 @@ impl<'a> SegmentMutation<'a> {
                     // Collect fluid offline reports BEFORE mutation if factory is online
                     collect_fluid_offline_reports(segment, id, &mut result);
 
-                    segment.clear_factory_recipe(id).map_err(|source| {
+                    let displaced = segment.clear_factory_recipe(id).map_err(|source| {
                         MutationError::RecipeOperationFailed {
                             factory: id,
                             source,
                         }
                     })?;
-                    result
-                        .recipe_changes
-                        .push(RecipeChangeInfo::Clear { factory: id });
+
+                    // Add displaced items to loss report
+                    for ds in &displaced {
+                        result.item_loss.factory_buffers.push((
+                            id,
+                            vec![Stack {
+                                item_type: ds.item_type,
+                                item_count: ds.count as u16,
+                            }],
+                        ));
+                    }
+
+                    result.recipe_changes.push(RecipeChangeInfo::Clear {
+                        factory: id,
+                        displaced,
+                    });
                 }
             }
         }
@@ -2755,9 +2772,11 @@ fn allocate_buffer_for_node(
                     .map(|c| c.slot_limit_config_id)
                     .unwrap_or(SlotLimitConfigId(0));
                 let config = registry.get(config_id);
-                let id = segment
-                    .connection_buffers_mut()
-                    .allocate_input_item(config_id, config, None);
+                let id = segment.connection_buffers_mut().allocate_input_item(
+                    config_id,
+                    config,
+                    BufferFilter::RejectAll,
+                );
                 BufferRef::Buffer(id)
             }
             NodeId::Router(_) => {
@@ -2788,7 +2807,7 @@ fn allocate_buffer_for_node(
                     config_id,
                     config,
                     Some(DEFAULT_OUTPUT_STACK_SIZE),
-                    None,
+                    BufferFilter::RejectAll,
                 );
                 BufferRef::Buffer(id)
             }

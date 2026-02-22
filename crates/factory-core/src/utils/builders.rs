@@ -4,7 +4,9 @@
 //! use the `World` API to add segments and `World::mutate_segment` to modify
 //! segment internals.
 
-use crate::logistics::buffer::{BufferRef, ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::buffer::{
+    BufferFilter, BufferRef, ConnectionBufferArrays, ConnectionBufferId,
+};
 use crate::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry};
 use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
 use crate::power::PowerNetwork;
@@ -263,7 +265,7 @@ impl FactoryBuilder {
             Some(
                 self.inputs
                     .iter()
-                    .map(|&(item_type, _)| Some(vec![item_type]))
+                    .map(|&(item_type, _)| BufferFilter::Typed(item_type))
                     .collect(),
             )
         };
@@ -1538,41 +1540,52 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
     let buffer_config = SlotLimitConfig::unlimited();
     let mut pool = ConnectionBufferArrays::new();
 
-    // First pass: collect counts for each factory (to avoid borrow issues)
-    let counts: Vec<_> = (0..factory_arrays.len())
+    // First pass: collect recipe info for each factory (to avoid borrow issues)
+    let factory_info: Vec<_> = (0..factory_arrays.len())
         .map(|idx| {
             let fid = FactoryId::new(idx as u32, 0);
             factory_arrays
                 .config(fid)
                 .map(|config| {
-                    (
-                        fid,
-                        config
-                            .recipe
-                            .as_ref()
-                            .map_or(0, |r| r.input_requirements.len()),
-                        config
-                            .recipe
-                            .as_ref()
-                            .map_or(0, |r| r.output_products.len()),
-                    )
+                    let inputs: Vec<ItemType> = config.recipe.as_ref().map_or(vec![], |r| {
+                        r.input_requirements.iter().map(|b| b.item_type).collect()
+                    });
+                    let outputs: Vec<ItemType> = config.recipe.as_ref().map_or(vec![], |r| {
+                        r.output_products.iter().map(|b| b.item_type).collect()
+                    });
+                    (fid, inputs, outputs)
                 })
-                .unwrap_or((fid, 0, 0))
+                .unwrap_or((fid, vec![], vec![]))
         })
         .collect();
 
     // Second pass: allocate pool buffers and set IDs
-    for (fid, input_count, output_count) in counts {
-        if output_count > 0 {
-            let output_buffer_ids: Vec<_> = (0..output_count)
-                .map(|_| pool.allocate_output_item(TEST_CONFIG_ID, &buffer_config, Some(1), None))
+    for (fid, inputs, outputs) in factory_info {
+        if !outputs.is_empty() {
+            let output_buffer_ids: Vec<_> = outputs
+                .iter()
+                .map(|&item_type| {
+                    pool.allocate_output_item(
+                        TEST_CONFIG_ID,
+                        &buffer_config,
+                        Some(1),
+                        BufferFilter::Typed(item_type),
+                    )
+                })
                 .collect();
             factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
         }
 
-        if input_count > 0 {
-            let input_buffer_ids: Vec<_> = (0..input_count)
-                .map(|_| pool.allocate_input_item(TEST_CONFIG_ID, &buffer_config, None))
+        if !inputs.is_empty() {
+            let input_buffer_ids: Vec<_> = inputs
+                .iter()
+                .map(|&item_type| {
+                    pool.allocate_input_item(
+                        TEST_CONFIG_ID,
+                        &buffer_config,
+                        BufferFilter::Typed(item_type),
+                    )
+                })
                 .collect();
             factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
         }

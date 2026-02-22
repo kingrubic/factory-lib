@@ -140,11 +140,9 @@ fn belt_sleeps_on_filter_rejection() {
         .connect_factories(0, 0, 1, 0)
         .build();
 
-    // Clear sink recipe and set reject-all filter
+    // Clear sink recipe (also sets buffers to reject-all)
     let sink_id = FactoryId::new(1, 0);
     segment.clear_factory_recipe(sink_id).unwrap();
-    let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
-    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Run until source produces items and they pile up on the belt
     run_segment_checked(&mut segment, &[], 50);
@@ -383,11 +381,10 @@ fn filter_mutation_wakes_blocked_belt() {
         .connect_factories(0, 0, 1, 0)
         .build();
 
-    // Clear sink recipe and set reject-all filter
+    // Clear sink recipe (also sets buffers to reject-all)
     let sink_id = FactoryId::new(1, 0);
     segment.clear_factory_recipe(sink_id).unwrap();
     let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
-    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Run until items pile up
     run_segment_checked(&mut segment, &[], 50);
@@ -403,26 +400,37 @@ fn filter_mutation_wakes_blocked_belt() {
     let wake_before = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
     assert_eq!(
         wake_before, TICK_NEVER,
-        "Belt should be sleeping (TICK_NEVER) before filter change"
+        "Belt should be sleeping (TICK_NEVER) before recipe set"
     );
 
-    // Verify buffer is empty before filter change
+    // Verify buffer is empty before recipe set
     let buffer_count_before = segment
         .connection_buffers()
         .buffered_item_count(input_buffer_id);
     assert_eq!(
         buffer_count_before, 0,
-        "Sink input buffer should be empty before filter change"
+        "Sink input buffer should be empty before recipe set"
     );
 
-    // Change filter to accept ITEM_A (via set_buffer_filters on segment)
-    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![ITEM_A])]);
+    // Set recipe on sink (changes filter from reject-all to Typed and wakes belt)
+    let sink_recipe = Recipe::new(
+        vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+        vec![],
+    );
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.set_factory_recipe(sink_id, sink_recipe, 5);
+        mutation.commit().unwrap();
+    }
 
     // Belt should now be scheduled to wake
     let wake_after = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
     assert_ne!(
         wake_after, TICK_NEVER,
-        "Belt should be scheduled to wake after filter change"
+        "Belt should be scheduled to wake after recipe set"
     );
 
     // Run more ticks — items should drain from belt into buffer
@@ -434,7 +442,7 @@ fn filter_mutation_wakes_blocked_belt() {
         .buffered_item_count(input_buffer_id);
     assert!(
         buffer_count_after > 0,
-        "Sink input buffer should have items after filter opened and belt woke. \
+        "Sink input buffer should have items after recipe set and belt woke. \
          buffer_count={buffer_count_after}"
     );
 }
@@ -457,11 +465,9 @@ fn recipe_change_wakes_blocked_belt() {
         .connect_factories(0, 0, 1, 0)
         .build();
 
-    // Clear sink recipe and set reject-all filter
+    // Clear sink recipe (also sets buffers to reject-all)
     let sink_id = FactoryId::new(1, 0);
     segment.clear_factory_recipe(sink_id).unwrap();
-    let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
-    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Run until items pile up on belt
     run_segment_checked(&mut segment, &[], 50);
@@ -533,11 +539,9 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
         .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(2560, belt_speed))
         .build_with_registry(&registry);
 
-    // Clear sink recipe and set reject-all filter so items can't exit belt.
+    // Clear sink recipe (also sets buffers to reject-all) so items can't exit belt.
     let sink_id = FactoryId::new(1, 0);
     segment.clear_factory_recipe(sink_id).unwrap();
-    let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
-    segment.set_buffer_filters(&[input_buffer_id], &[Some(vec![])]);
 
     // Phase 1: Run until items pile up on belt and belt sleeps.
     // Must use the limited registry so the source factory stalls when its output buffer fills.

@@ -11,6 +11,7 @@ mod common;
 
 use common::{BeltOrderChecker, empty_segment, run_checked, run_segment_checked};
 
+use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Stack, StackSizeConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::mutation::{
@@ -33,7 +34,7 @@ fn test_factory_spec_with_output_stack_size() {
 #[test]
 fn test_factory_spec_with_input_filters() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let filters = vec![Some(vec![1, 2, 3]), None];
+    let filters = vec![BufferFilter::Typed(1), BufferFilter::RejectAll];
     let spec =
         FactorySpec::simple(vec![], vec![], 10, 2, 1, cfg).with_input_filters(filters.clone());
     assert_eq!(spec.input_filters, Some(filters));
@@ -588,7 +589,7 @@ fn test_create_no_recipe_factory() {
     use factory_core::production::FactoryStatus;
     use factory_types::PowerRole;
 
-    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory without a recipe
@@ -611,7 +612,7 @@ fn test_create_no_recipe_factory() {
 
     // Factory should report NoRecipe status
     assert_eq!(
-        segment.factory_status(factory_id, &registry),
+        segment.factory_status(factory_id),
         Some(FactoryStatus::NoRecipe)
     );
 }
@@ -735,7 +736,7 @@ fn test_clear_factory_recipe_via_mutation() {
         // Check recipe change was reported
         assert_eq!(result.recipe_changes.len(), 1);
         match &result.recipe_changes[0] {
-            RecipeChangeInfo::Clear { factory } => {
+            RecipeChangeInfo::Clear { factory, .. } => {
                 assert_eq!(*factory, factory_id);
             }
             _ => panic!("Expected RecipeChangeInfo::Clear"),

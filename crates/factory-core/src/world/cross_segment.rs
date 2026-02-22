@@ -4,6 +4,7 @@
 //! segments, enabling items to flow from one segment to another.
 
 use crate::execution::{BufferedNodeId, CrossSegmentEdge};
+use crate::logistics::buffer::BufferFilter;
 use crate::world::graph::GraphNode;
 use factory_types::{CrossSegmentEdgeId, SegmentId};
 
@@ -206,9 +207,11 @@ impl World {
                 let config_id = segment.factory_arrays().slot_limit_config_id(fid);
                 let config = self.slot_limit_registry().get(config_id);
                 for _ in 0..buffers_needed {
-                    let buffer_id = segment
-                        .connection_buffers_mut()
-                        .allocate_input_item(config_id, config, None);
+                    let buffer_id = segment.connection_buffers_mut().allocate_input_item(
+                        config_id,
+                        config,
+                        BufferFilter::RejectAll,
+                    );
                     segment
                         .factory_arrays_mut()
                         .add_input_buffer_id(fid, buffer_id);

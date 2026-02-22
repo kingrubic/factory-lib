@@ -148,7 +148,6 @@ impl Segment {
                         batch,
                         ctx.current_tick,
                         ctx.networks,
-                        ctx.slot_limit_registry,
                         ctx.due_factory_set,
                     );
                 }
@@ -199,7 +198,6 @@ impl Segment {
                             batch,
                             ctx.current_tick,
                             ctx.networks,
-                            ctx.slot_limit_registry,
                             ctx.due_factory_set,
                         );
                     }
@@ -472,7 +470,6 @@ impl Segment {
 
         let next_tick = current_tick + 1;
         let mut wake_targets: Vec<GraphNode> = Vec::with_capacity(results.len() * 3);
-        let mut output_blocked_checks: Vec<FactoryId> = Vec::new();
 
         // Phase 2: Collapse wake scheduling, mark_computed, and wake-target extraction
         {
@@ -513,26 +510,6 @@ impl Segment {
                 {
                     wake_targets.push(node);
                 }
-                // Fallback: output_blocked flag check (rare multi-buffer-same-type)
-                if result.back_consumed
-                    && !result.back_threshold_crossed
-                    && let Some(GraphNode::Factory(fid)) = cache.wake_on_back_space
-                    && self.factory_arrays.is_output_blocked(fid)
-                {
-                    output_blocked_checks.push(fid);
-                }
-            }
-        }
-
-        // Process deferred output_blocked fallback checks
-        for fid in output_blocked_checks {
-            let cfg_id = self.factory_arrays.slot_limit_config_id(fid);
-            let slot_config = slot_limit_registry.get(cfg_id);
-            if self
-                .factory_arrays
-                .has_output_space(fid, &self.connection_buffers, slot_config)
-            {
-                wake_targets.push(GraphNode::Factory(fid));
             }
         }
 
@@ -608,7 +585,6 @@ impl Segment {
         batch: &BatchGroup<FactoryId>,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        slot_limit_registry: &SlotLimitConfigRegistry,
         due_factory_set: &FixedBitSet,
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
@@ -739,15 +715,10 @@ impl Segment {
         self.batch_metrics.factories_no_power += no_power.len() as u64;
 
         // === Phase 2: Process completing factories (emit → try consume) ===
-        let mut result = self.process_completing_factories(
-            &completing_this_tick,
-            current_tick,
-            slot_limit_registry,
-        );
+        let mut result = self.process_completing_factories(&completing_this_tick, current_tick);
 
         // === Phase 2b: Process already-idle factories (skip emit → try consume) ===
-        let idle_result =
-            self.process_idle_factories(&already_idle, current_tick, slot_limit_registry);
+        let idle_result = self.process_idle_factories(&already_idle, current_tick);
         result.merge(idle_result);
 
         self.batch_metrics.factories_emitted += result.emitted.len() as u64;
@@ -929,7 +900,6 @@ impl Segment {
         &mut self,
         completing: &[FactoryId],
         current_tick: Ticks,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> CompletedFactoriesResult {
         let _span = tracing::trace_span!("process_completing_factories").entered();
 
@@ -950,14 +920,10 @@ impl Segment {
         let mut output_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in completing {
-            let config_id = self.factory_arrays.slot_limit_config_id(fid);
-            let slot_limit_config = slot_limit_registry.get(config_id);
             // has_output_space returns false for NoRecipe, so they land in output_blocked
-            let item_output_ok = self.factory_arrays.has_output_space(
-                fid,
-                &self.connection_buffers,
-                slot_limit_config,
-            );
+            let item_output_ok = self
+                .factory_arrays
+                .has_output_space(fid, &self.connection_buffers);
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
             if item_output_ok && fluid_output_ok {
@@ -971,11 +937,8 @@ impl Segment {
         // Safe for fluid-only blocks: set_output_wake_thresholds only sets thresholds
         // for item types with deficits, so fluid-blocked factories get no thresholds.
         if !output_blocked.is_empty() {
-            self.factory_arrays.set_output_wake_thresholds_batch(
-                &output_blocked,
-                &mut self.connection_buffers,
-                slot_limit_registry,
-            );
+            self.factory_arrays
+                .set_output_wake_thresholds_batch(&output_blocked, &mut self.connection_buffers);
         }
 
         // Step B: Emit outputs for factories with space (items + fluids)
@@ -984,7 +947,6 @@ impl Segment {
                 &can_emit,
                 current_tick,
                 &mut self.connection_buffers,
-                slot_limit_registry,
             )
         } else {
             Vec::new()
@@ -997,13 +959,9 @@ impl Segment {
         let mut input_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in &emitted {
-            let config_id = self.factory_arrays.slot_limit_config_id(fid);
-            let slot_limit_config = slot_limit_registry.get(config_id);
-            let item_input_ok = self.factory_arrays.has_inputs_available(
-                fid,
-                &self.connection_buffers,
-                slot_limit_config,
-            );
+            let item_input_ok = self
+                .factory_arrays
+                .has_inputs_available(fid, &self.connection_buffers);
             let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
             if item_input_ok && fluid_input_ok {
                 can_start.push(fid);
@@ -1049,7 +1007,6 @@ impl Segment {
         &mut self,
         idle_factories: &[FactoryId],
         current_tick: Ticks,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> CompletedFactoriesResult {
         let _span = tracing::trace_span!("process_idle_factories").entered();
 
@@ -1070,13 +1027,9 @@ impl Segment {
         let mut still_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in idle_factories {
-            let config_id = self.factory_arrays.slot_limit_config_id(fid);
-            let slot_limit_config = slot_limit_registry.get(config_id);
-            let item_ok = self.factory_arrays.can_start_cycle_from_config(
-                fid,
-                &self.connection_buffers,
-                slot_limit_config,
-            );
+            let item_ok = self
+                .factory_arrays
+                .can_start_cycle_from_config(fid, &self.connection_buffers);
             let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
@@ -1091,11 +1044,8 @@ impl Segment {
         // Safe for input-blocked or fluid-blocked factories: set_output_wake_thresholds
         // only sets thresholds for item types with actual deficits.
         if !still_blocked.is_empty() {
-            self.factory_arrays.set_output_wake_thresholds_batch(
-                &still_blocked,
-                &mut self.connection_buffers,
-                slot_limit_registry,
-            );
+            self.factory_arrays
+                .set_output_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
         }
 
         // Clear stale output wake thresholds before starting

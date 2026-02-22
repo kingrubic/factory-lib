@@ -1,6 +1,7 @@
 //! Integration tests for offline client mode.
 
 use factory_client::{ClientOutput, ClientSubsystem, RenderTick, SlotLimitConfig};
+use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 
 fn slot_cfg(client: &mut ClientSubsystem, limit: u16) -> SlotLimitConfigId {
@@ -2596,66 +2597,6 @@ fn factory_buffer_push_out_of_range_port() {
     assert!(result.is_none());
 }
 
-/// set_factory_buffer_filters works through the client API.
-#[test]
-fn set_factory_buffer_filters_via_client() {
-    use factory_client::FactoryBufferPort;
-    use factory_core::logistics::Stack;
-    use factory_core::world::mutation::FactorySpec;
-    use factory_types::{FactoryRef, ItemBatch};
-
-    let mut client = ClientSubsystem::new_offline();
-    let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, empty_segment()).unwrap();
-
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
-
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
-        .unwrap();
-    let factory_ref = FactoryRef::new(segment_id, factory_id);
-
-    // Change input filter to accept item type 99 instead
-    let updated = client
-        .set_factory_buffer_filters(
-            factory_ref,
-            &[FactoryBufferPort::Input(0)],
-            &[Some(vec![99])],
-        )
-        .unwrap();
-    assert_eq!(updated, 1);
-
-    // Old item type should be rejected
-    let leftover = client
-        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 5))
-        .unwrap();
-    assert_eq!(leftover, 5, "item type 1 should be rejected by new filter");
-
-    // New item type should be accepted
-    let leftover = client
-        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(99, 3))
-        .unwrap();
-    assert_eq!(leftover, 0, "item type 99 should be accepted");
-}
-
 // =========================================================================
 // Buffer Cache Observation Tests
 // =========================================================================
@@ -2802,8 +2743,8 @@ fn factory_slot_reuse_buffer_correctness() {
 
     // Verify B's buffer info reflects the NEW recipe (item 10/20, not 1/2)
     let info = client.factory_buffer_info(factory_b_ref).unwrap();
-    assert_eq!(info.inputs[0].item_filter, Some(vec![10]));
-    assert_eq!(info.outputs[0].item_filter, Some(vec![20]));
+    assert_eq!(info.inputs[0].filter, BufferFilter::Typed(10));
+    assert_eq!(info.outputs[0].filter, BufferFilter::Typed(20));
 
     // Push new item type to B should succeed
     let leftover = client
@@ -2989,13 +2930,13 @@ fn factory_buffer_slot_info_returns_correct_port() {
         .unwrap();
     assert_eq!(slot0.item_count, 5);
     assert_eq!(slot0.current_item_type, Some(1));
-    assert_eq!(slot0.item_filter, Some(vec![1]));
+    assert_eq!(slot0.filter, BufferFilter::Typed(1));
 
     let slot1 = client
         .factory_buffer_slot_info(factory_ref, FactoryBufferPort::Input(1))
         .unwrap();
     assert_eq!(slot1.item_count, 0);
-    assert_eq!(slot1.item_filter, Some(vec![2]));
+    assert_eq!(slot1.filter, BufferFilter::Typed(2));
 
     // Out of range returns None
     assert!(

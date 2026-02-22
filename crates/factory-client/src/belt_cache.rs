@@ -510,6 +510,7 @@ impl LocalBeltCache {
 mod tests {
     use super::*;
     use factory_core::logistics::SlotLimitConfig;
+    use factory_core::logistics::buffer::BufferFilter;
     use factory_types::{ITEM_SIZE, SlotLimitConfigId};
 
     fn make_test_belt() -> Belt {
@@ -1235,17 +1236,11 @@ mod tests {
 
         // Run with an output sink to drain items from front
         let slot_limit = SlotLimitConfig::unlimited();
-        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
+        let mut output =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::Typed(1));
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(
-                None,
-                SinkEndpoint::ItemBuffer {
-                    buffer: &mut output,
-                    config: &slot_limit,
-                },
-                &config,
-            ),
+            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
         );
 
         let consumed = belt.last_run_front_consumed();
@@ -1277,8 +1272,12 @@ mod tests {
         entry.sync(&belt, 101);
 
         // Now feed items via an input source
-        let mut input =
-            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::unlimited(), 1, None);
+        let mut input = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::unlimited(),
+            1,
+            BufferFilter::Typed(42),
+        );
         assert!(input.accept_multistack(&MultiStack::new(42, 3)));
 
         belt.run_with_endpoints(
@@ -1319,8 +1318,12 @@ mod tests {
         entry.sync(&belt, 101);
 
         // Feed items and run
-        let mut input =
-            OutputItemBuffer::new(SlotLimitConfigId(0), &SlotLimitConfig::unlimited(), 1, None);
+        let mut input = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::unlimited(),
+            1,
+            BufferFilter::Typed(1),
+        );
         assert!(input.accept_multistack(&MultiStack::new(1, 3)));
 
         belt.run_with_endpoints(
@@ -1430,18 +1433,12 @@ mod tests {
         // Drain items in batches — each run removes some from front
         let mut tick = 101;
         let slot_limit = SlotLimitConfig::unlimited();
-        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
+        let mut output =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::Typed(1));
         while entry.num_stacks() > 2 {
             belt.run_with_endpoints(
                 1,
-                BeltEndpoints::new(
-                    None,
-                    SinkEndpoint::ItemBuffer {
-                        buffer: &mut output,
-                        config: &slot_limit,
-                    },
-                    &config,
-                ),
+                BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
             );
             entry.sync(&belt, tick);
             tick += 1;
@@ -1479,17 +1476,11 @@ mod tests {
 
         // Drain 1 item from front
         let slot_limit = SlotLimitConfig::unlimited();
-        let mut output = InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, None);
+        let mut output =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::Typed(1));
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(
-                None,
-                SinkEndpoint::ItemBuffer {
-                    buffer: &mut output,
-                    config: &slot_limit,
-                },
-                &config,
-            ),
+            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
         );
         entry.sync(&belt, 101);
 

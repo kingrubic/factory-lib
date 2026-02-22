@@ -10,6 +10,7 @@
 
 use super::super::common::run_checked_multi;
 use factory_core::execution::BufferedNodeId;
+use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
@@ -34,7 +35,7 @@ fn cross_segment_factory_to_factory() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -70,13 +71,16 @@ fn cross_segment_factory_to_factory() {
     let mut factory_arrays_1 = FactoryArrays::new();
     let mut buffers_1 = ConnectionBufferArrays::new();
 
-    let input_buffer_id =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+    let input_buffer_id = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(1),
+    );
     let output_buffer_id_1 = buffers_1.allocate_output_item(
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(2),
     );
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
@@ -176,8 +180,11 @@ fn cross_segment_storage_to_factory() {
     let mut factory_arrays_1 = FactoryArrays::new();
     let mut buffers_1 = ConnectionBufferArrays::new();
 
-    let input_buffer_id =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+    let input_buffer_id = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(1),
+    );
     let fid_sink = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -351,7 +358,7 @@ fn cross_segment_multi_input_factory() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -392,7 +399,7 @@ fn cross_segment_multi_input_factory() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(2),
     );
     let fid_local_source = factory_arrays_1.add_from_config(
         FactoryConfig {
@@ -415,15 +422,21 @@ fn cross_segment_multi_input_factory() {
     factory_arrays_1.set_output_buffer_ids(fid_local_source, vec![local_output_buffer]);
 
     // Dual-input processor: needs type 1 (from cross-segment) and type 2 (local)
-    let input_buffer_0 =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None); // For type 1 (cross-segment)
-    let input_buffer_1 =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None); // For type 2 (local)
+    let input_buffer_0 = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(1),
+    ); // For type 1 (cross-segment)
+    let input_buffer_1 = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(2),
+    ); // For type 2 (local)
     let processor_output = buffers_1.allocate_output_item(
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(3),
     );
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
@@ -516,13 +529,13 @@ fn cross_segment_diamond_dependency() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let output_buffer_1 = buffers_0.allocate_output_item(
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(2),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -680,7 +693,7 @@ fn cross_segment_linear_chain() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -716,13 +729,16 @@ fn cross_segment_linear_chain() {
     let mut factory_arrays_1 = FactoryArrays::new();
     let mut buffers_1 = ConnectionBufferArrays::new();
 
-    let input_buffer_1 =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+    let input_buffer_1 = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(1),
+    );
     let output_buffer_1 = buffers_1.allocate_output_item(
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(2),
     );
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
@@ -826,13 +842,13 @@ fn cross_segment_fanout() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let output_buffer_1 = buffers_0.allocate_output_item(
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(2),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -965,7 +981,7 @@ fn cross_segment_powered_factory() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -1055,7 +1071,7 @@ fn cross_segment_wake_propagation() {
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(1),
     );
     let fid_source = factory_arrays_0.add_from_config(
         FactoryConfig {
@@ -1091,13 +1107,16 @@ fn cross_segment_wake_propagation() {
     let mut factory_arrays_1 = FactoryArrays::new();
     let mut buffers_1 = ConnectionBufferArrays::new();
 
-    let input_buffer_id =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+    let input_buffer_id = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(1),
+    );
     let output_buffer_id_1 = buffers_1.allocate_output_item(
         SlotLimitConfigId(0),
         &SlotLimitConfig::new(10),
         Some(1),
-        None,
+        BufferFilter::Typed(2),
     );
     let fid_processor = factory_arrays_1.add_from_config(
         FactoryConfig {
@@ -1203,8 +1222,11 @@ fn cross_segment_bidirectional() {
     let mut factory_arrays_0 = FactoryArrays::new();
     let mut buffers_0 = ConnectionBufferArrays::new();
 
-    let input_buffer_0 =
-        buffers_0.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+    let input_buffer_0 = buffers_0.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(2),
+    );
     let fid_sink_0 = factory_arrays_0.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(
@@ -1242,8 +1264,11 @@ fn cross_segment_bidirectional() {
     let mut factory_arrays_1 = FactoryArrays::new();
     let mut buffers_1 = ConnectionBufferArrays::new();
 
-    let input_buffer_1 =
-        buffers_1.allocate_input_item(SlotLimitConfigId(0), &SlotLimitConfig::new(10), None);
+    let input_buffer_1 = buffers_1.allocate_input_item(
+        SlotLimitConfigId(0),
+        &SlotLimitConfig::new(10),
+        BufferFilter::Typed(1),
+    );
     let fid_sink_1 = factory_arrays_1.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(

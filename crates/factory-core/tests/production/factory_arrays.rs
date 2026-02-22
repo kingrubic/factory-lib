@@ -4,6 +4,7 @@
 //! including cycle completion, I/O blocking, and batch operations.
 
 use factory_core::fluid::FluidBufferArrays;
+use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfig};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::{
@@ -67,13 +68,17 @@ fn sample_factory(
 
     // Allocate connection buffers
     let slot_config = SlotLimitConfig::new(10);
-    let input_buf = fixture
-        .buffers
-        .allocate_input_item(SlotLimitConfigId(0), &slot_config, None);
-    let output_buf =
-        fixture
-            .buffers
-            .allocate_output_item(SlotLimitConfigId(0), &slot_config, Some(3), None);
+    let input_buf = fixture.buffers.allocate_input_item(
+        SlotLimitConfigId(0),
+        &slot_config,
+        BufferFilter::Typed(INPUT_TYPE),
+    );
+    let output_buf = fixture.buffers.allocate_output_item(
+        SlotLimitConfigId(0),
+        &slot_config,
+        Some(3),
+        BufferFilter::Typed(OUTPUT_TYPE),
+    );
 
     // Set buffer IDs on factory
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
@@ -86,7 +91,6 @@ fn sample_factory(
 fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
     // Cumulative power at 100% = tick * POWER_SCALE
     let power_delivered = tick * POWER_SCALE;
-    let config = SlotLimitConfig::unlimited();
     fixture.arrays.run_lazy(
         id,
         tick,
@@ -94,7 +98,6 @@ fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
         power_delivered,
         &[], // networks - empty for tests without power generation
         &mut fixture.buffers,
-        &config,
     );
 }
 
@@ -114,11 +117,9 @@ fn stalls_without_inputs_or_outputs() {
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
     assert!(fixture.buffers.is_empty_buffer(output_buf));
 
-    // Add inputs but limit output capacity so we cannot start.
+    // Add inputs but fill output buffer so we cannot start (need 3 output slots, only 2 free).
     fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 2);
-    fixture
-        .buffers
-        .set_buffer_filters(&[output_buf], &[Some(vec![99])]); // disallow output type
+    fixture.buffers.inc_item_count(output_buf, OUTPUT_TYPE, 8); // limit=10, need 3, only 2 free
 
     // Wake factory to process
     fixture.arrays.wake(fid, 1);
@@ -127,8 +128,8 @@ fn stalls_without_inputs_or_outputs() {
         run_tick(&mut fixture, fid, tick);
     }
     assert_eq!(fixture.arrays.remaining_ticks_in_cycle(fid), 0);
-    assert_eq!(fixture.buffers.buffered_item_count(input_buf), 2);
-    assert!(fixture.buffers.is_empty_buffer(output_buf));
+    assert_eq!(fixture.buffers.buffered_item_count(input_buf), 2); // inputs not consumed
+    assert_eq!(fixture.buffers.buffered_item_count(output_buf), 8); // output unchanged
 }
 
 #[test]
@@ -189,45 +190,26 @@ fn has_output_space_with_fixture() {
     let mut fixture = TestFixture::new();
     let (fid, _, output_buf) = sample_factory(&mut fixture, 10);
 
-    let config = SlotLimitConfig::unlimited();
-
     // Output buffer starts empty → has space
-    assert!(
-        fixture
-            .arrays
-            .has_output_space(fid, &fixture.buffers, &config)
-    );
+    assert!(fixture.arrays.has_output_space(fid, &fixture.buffers));
 
     // Fill the output buffer → no space
     // OUTPUT_TYPE and capacity depend on the fixture setup
     fixture.buffers.inc_item_count(output_buf, OUTPUT_TYPE, 20); // Fill to capacity
-    assert!(
-        !fixture
-            .arrays
-            .has_output_space(fid, &fixture.buffers, &config)
-    );
+    assert!(!fixture.arrays.has_output_space(fid, &fixture.buffers));
 }
 
 #[test]
 fn has_inputs_available_with_fixture() {
     let mut fixture = TestFixture::new();
     let (fid, input_buf, _) = sample_factory(&mut fixture, 10);
-    let config = SlotLimitConfig::unlimited();
 
     // No inputs → false
-    assert!(
-        !fixture
-            .arrays
-            .has_inputs_available(fid, &fixture.buffers, &config)
-    );
+    assert!(!fixture.arrays.has_inputs_available(fid, &fixture.buffers));
 
     // Add inputs → true
     fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 2);
-    assert!(
-        fixture
-            .arrays
-            .has_inputs_available(fid, &fixture.buffers, &config)
-    );
+    assert!(fixture.arrays.has_inputs_available(fid, &fixture.buffers));
 }
 
 // =========================================================================
@@ -305,6 +287,7 @@ fn set_recipe_activates_factory() {
         recipe,
         10,
         &mut fixture.buffers,
+        &SlotLimitConfig::unlimited(),
         &mut fixture.fluid_buffers,
         &[],
         100,
@@ -342,6 +325,7 @@ fn set_recipe_on_factory_with_recipe_succeeds() {
         recipe,
         10,
         &mut fixture.buffers,
+        &SlotLimitConfig::unlimited(),
         &mut fixture.fluid_buffers,
         &[],
         100,
@@ -434,6 +418,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
             recipe,
             10,
             &mut fixture.buffers,
+            &SlotLimitConfig::unlimited(),
             &mut fixture.fluid_buffers,
             &[],
             100,
@@ -503,14 +488,14 @@ fn buffer_info_returns_filter_and_contents() {
     let input_buf = fixture.buffers.allocate_input_item(
         SlotLimitConfigId(0),
         &input_slot_config,
-        Some(vec![INPUT_TYPE]),
+        BufferFilter::Typed(INPUT_TYPE),
     );
     let output_slot_config = SlotLimitConfig::new(30);
     let output_buf = fixture.buffers.allocate_output_item(
         SlotLimitConfigId(0),
         &output_slot_config,
         Some(5),
-        Some(vec![OUTPUT_TYPE]),
+        BufferFilter::Typed(OUTPUT_TYPE),
     );
 
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
@@ -523,14 +508,14 @@ fn buffer_info_returns_filter_and_contents() {
 
     // Check input slot
     assert_eq!(info.inputs.len(), 1);
-    assert_eq!(info.inputs[0].item_filter, Some(vec![INPUT_TYPE]));
+    assert_eq!(info.inputs[0].filter, BufferFilter::Typed(INPUT_TYPE));
     assert_eq!(info.inputs[0].current_item_type, Some(INPUT_TYPE));
     assert_eq!(info.inputs[0].item_count, 7);
     assert_eq!(info.inputs[0].capacity, 20);
 
     // Check output slot
     assert_eq!(info.outputs.len(), 1);
-    assert_eq!(info.outputs[0].item_filter, Some(vec![OUTPUT_TYPE]));
+    assert_eq!(info.outputs[0].filter, BufferFilter::Typed(OUTPUT_TYPE));
     assert_eq!(info.outputs[0].current_item_type, None);
     assert_eq!(info.outputs[0].item_count, 0);
     assert_eq!(info.outputs[0].capacity, 30);
@@ -543,13 +528,13 @@ fn buffer_info_unfiltered_buffers() {
 
     let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
 
-    // sample_factory allocates with None filter
+    // sample_factory allocates with Typed filters
     assert_eq!(info.inputs.len(), 1);
-    assert_eq!(info.inputs[0].item_filter, None);
+    assert_eq!(info.inputs[0].filter, BufferFilter::Typed(INPUT_TYPE));
     assert_eq!(info.inputs[0].item_count, 0);
 
     assert_eq!(info.outputs.len(), 1);
-    assert_eq!(info.outputs[0].item_filter, None);
+    assert_eq!(info.outputs[0].filter, BufferFilter::Typed(OUTPUT_TYPE));
     assert_eq!(info.outputs[0].item_count, 0);
 }
 
@@ -608,13 +593,13 @@ fn buffer_info_reflects_recipe_filter_change() {
     let input_buf = fixture.buffers.allocate_input_item(
         SlotLimitConfigId(0),
         &slot_config,
-        Some(vec![INPUT_TYPE]),
+        BufferFilter::Typed(INPUT_TYPE),
     );
     let output_buf = fixture.buffers.allocate_output_item(
         SlotLimitConfigId(0),
         &slot_config,
         Some(3),
-        Some(vec![OUTPUT_TYPE]),
+        BufferFilter::Typed(OUTPUT_TYPE),
     );
     fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
     fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
@@ -639,6 +624,7 @@ fn buffer_info_reflects_recipe_filter_change() {
             new_recipe,
             10,
             &mut fixture.buffers,
+            &slot_config,
             &mut fixture.fluid_buffers,
             &[],
             0,
@@ -646,6 +632,6 @@ fn buffer_info_reflects_recipe_filter_change() {
         .unwrap();
 
     let info = fixture.arrays.buffer_info(fid, &fixture.buffers).unwrap();
-    assert_eq!(info.inputs[0].item_filter, Some(vec![new_item]));
-    assert_eq!(info.outputs[0].item_filter, Some(vec![new_output]));
+    assert_eq!(info.inputs[0].filter, BufferFilter::Typed(new_item));
+    assert_eq!(info.outputs[0].filter, BufferFilter::Typed(new_output));
 }

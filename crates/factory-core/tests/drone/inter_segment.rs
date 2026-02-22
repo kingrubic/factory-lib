@@ -155,15 +155,38 @@ fn build_producer_segment_with_supplier(
     let unlimited = SlotLimitConfig::unlimited();
 
     // Source 1 output → Processor input 0
-    let src1_out = pool.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
-    let proc_in0 = pool.allocate_input_item(SlotLimitConfigId(0), &unlimited, None);
+    let src1_out = pool.allocate_output_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        Some(1),
+        factory_core::logistics::buffer::BufferFilter::Typed(input1),
+    );
+    let proc_in0 = pool.allocate_input_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        factory_core::logistics::buffer::BufferFilter::Typed(input1),
+    );
 
     // Source 2 output → Processor input 1
-    let src2_out = pool.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
-    let proc_in1 = pool.allocate_input_item(SlotLimitConfigId(0), &unlimited, None);
+    let src2_out = pool.allocate_output_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        Some(1),
+        factory_core::logistics::buffer::BufferFilter::Typed(input2),
+    );
+    let proc_in1 = pool.allocate_input_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        factory_core::logistics::buffer::BufferFilter::Typed(input2),
+    );
 
     // Processor output → Storage
-    let proc_out = pool.allocate_output_item(SlotLimitConfigId(0), &unlimited, Some(1), None);
+    let proc_out = pool.allocate_output_item(
+        SlotLimitConfigId(0),
+        &unlimited,
+        Some(1),
+        factory_core::logistics::buffer::BufferFilter::Typed(output),
+    );
 
     // Set factory buffer IDs
     factory_arrays.set_output_buffer_ids(factory_0, vec![src1_out]);

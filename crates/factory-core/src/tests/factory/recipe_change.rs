@@ -1,5 +1,6 @@
 use crate::fluid::FluidBufferArrays;
 use crate::logistics::ConnectionBufferArrays;
+use crate::logistics::buffer::BufferFilter;
 use crate::logistics::config::SlotLimitConfig;
 use crate::production::factory::DisplacedFluidSource;
 use crate::production::{FactoryArrays, Recipe, RecipeChangeError};
@@ -39,9 +40,13 @@ fn mid_cycle_resets_progress_on_recipe_change() {
     // Allocate buffers manually
     let factory_id = factory_arrays.add_from_config(config, 100, TEST_CONFIG_ID);
     let input_buf =
-        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, Some(vec![INPUT_TYPE]));
-    let output_buf =
-        buffers.allocate_output_item(TEST_CONFIG_ID, &slot_limit, None, Some(vec![OUTPUT_TYPE]));
+        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(INPUT_TYPE));
+    let output_buf = buffers.allocate_output_item(
+        TEST_CONFIG_ID,
+        &slot_limit,
+        None,
+        BufferFilter::Typed(OUTPUT_TYPE),
+    );
     factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf]);
     factory_arrays.set_output_buffer_ids(factory_id, vec![output_buf]);
 
@@ -55,6 +60,7 @@ fn mid_cycle_resets_progress_on_recipe_change() {
             recipe,
             100,
             &mut buffers,
+            &slot_limit,
             &mut fluid_buffers,
             &[],
             0,
@@ -127,6 +133,7 @@ fn fluid_type_change_displaces_consumer() {
             new_recipe,
             60,
             &mut buffers,
+            &SlotLimitConfig::unlimited(),
             &mut fluid_buffers,
             &[],
             0,
@@ -200,6 +207,7 @@ fn fluid_type_change_displaces_producer() {
             new_recipe,
             60,
             &mut buffers,
+            &SlotLimitConfig::unlimited(),
             &mut fluid_buffers,
             &[],
             0,
@@ -270,6 +278,7 @@ fn same_fluid_type_preserves_level() {
             new_recipe,
             60,
             &mut buffers,
+            &SlotLimitConfig::unlimited(),
             &mut fluid_buffers,
             &[],
             0,
@@ -315,9 +324,13 @@ fn resize_below_active_recipe_rejected_items() {
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
     let input_buf =
-        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, Some(vec![INPUT_TYPE]));
-    let output_buf =
-        buffers.allocate_output_item(TEST_CONFIG_ID, &slot_limit, None, Some(vec![OUTPUT_TYPE]));
+        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(INPUT_TYPE));
+    let output_buf = buffers.allocate_output_item(
+        TEST_CONFIG_ID,
+        &slot_limit,
+        None,
+        BufferFilter::Typed(OUTPUT_TYPE),
+    );
     factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf]);
     factory_arrays.set_output_buffer_ids(factory_id, vec![output_buf]);
 
