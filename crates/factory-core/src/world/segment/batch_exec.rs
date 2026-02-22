@@ -453,6 +453,25 @@ impl Segment {
                         .check_and_clear_output_wake_threshold(buf_id);
                 }
 
+                // Check input buffer wake threshold (buffer still in cache from belt push).
+                if result.transferred
+                    && let Some(BufferRef::Buffer(buf_id)) = to_buf
+                {
+                    match self
+                        .connection_buffers
+                        .check_and_clear_input_wake_threshold(buf_id)
+                    {
+                        Some(true) => {
+                            result.front_has_threshold = true;
+                            result.front_threshold_crossed = true;
+                        }
+                        Some(false) => {
+                            result.front_has_threshold = true;
+                        }
+                        None => {}
+                    }
+                }
+
                 self.belt_io_results.push((belt_id, result));
             }
 
@@ -487,11 +506,14 @@ impl Segment {
                     .get(belt_id.idx())
                     .copied()
                     .unwrap_or_default();
+                // Transfer wake: suppress when input threshold is active
                 if result.transferred
+                    && !result.front_has_threshold
                     && let Some(node) = cache.wake_on_transfer
                 {
                     wake_targets.push(node);
                 }
+                // Item newly at front: always wake (rare state transition)
                 if result.item_newly_at_front
                     && let Some(node) = cache.wake_on_front_item
                 {
@@ -507,6 +529,14 @@ impl Segment {
                 if result.back_threshold_crossed
                     && !result.space_newly_at_back
                     && let Some(node) = cache.wake_on_back_space
+                {
+                    wake_targets.push(node);
+                }
+                // Threshold-based input wake.
+                // Skip if item_newly_at_front already woke the same node above.
+                if result.front_threshold_crossed
+                    && !result.item_newly_at_front
+                    && let Some(node) = cache.wake_on_transfer
                 {
                     wake_targets.push(node);
                 }
@@ -970,10 +1000,18 @@ impl Segment {
             }
         }
 
-        // Step D: Clear stale output wake thresholds, consume inputs, start new cycle
+        // Set input wake thresholds on input-blocked factories.
+        if !input_blocked.is_empty() {
+            self.factory_arrays
+                .set_input_wake_thresholds_batch(&input_blocked, &mut self.connection_buffers);
+        }
+
+        // Step D: Clear stale wake thresholds, consume inputs, start new cycle
         if !can_start.is_empty() {
             self.factory_arrays
                 .clear_output_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
+            self.factory_arrays
+                .clear_input_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
         }
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(
@@ -1040,18 +1078,21 @@ impl Segment {
             }
         }
 
-        // Set output wake thresholds on blocked factories.
-        // Safe for input-blocked or fluid-blocked factories: set_output_wake_thresholds
-        // only sets thresholds for item types with actual deficits.
+        // Set wake thresholds on blocked factories.
+        // Safe for mixed blocks: each method only sets thresholds for actual deficits.
         if !still_blocked.is_empty() {
             self.factory_arrays
                 .set_output_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
+            self.factory_arrays
+                .set_input_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
         }
 
-        // Clear stale output wake thresholds before starting
+        // Clear stale wake thresholds before starting
         if !can_start.is_empty() {
             self.factory_arrays
                 .clear_output_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
+            self.factory_arrays
+                .clear_input_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
         }
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(

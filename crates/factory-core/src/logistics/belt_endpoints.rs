@@ -144,6 +144,12 @@ pub struct BeltRunResult {
     /// Whether the source buffer's wake threshold was crossed (one-shot).
     /// Set externally after belt execution by checking the source buffer.
     pub back_threshold_crossed: bool,
+    /// Whether the sink buffer has an active input wake threshold.
+    /// When true, `transferred`-based wakes are suppressed in favor of threshold-based wakes.
+    pub front_has_threshold: bool,
+    /// Whether the sink buffer's input wake threshold was crossed (one-shot).
+    /// Set externally after belt execution by checking the sink buffer.
+    pub front_threshold_crossed: bool,
 }
 
 // ============================================================================

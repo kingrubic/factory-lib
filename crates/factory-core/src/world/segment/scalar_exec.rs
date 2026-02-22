@@ -144,6 +144,25 @@ impl Segment {
                 .check_and_clear_output_wake_threshold(buf_id);
         }
 
+        // Check input buffer wake threshold (buffer still in cache from belt push)
+        if result.transferred
+            && let Some(BufferRef::Buffer(buf_id)) = to_buf
+        {
+            match self
+                .connection_buffers
+                .check_and_clear_input_wake_threshold(buf_id)
+            {
+                Some(true) => {
+                    result.front_has_threshold = true;
+                    result.front_threshold_crossed = true;
+                }
+                Some(false) => {
+                    result.front_has_threshold = true;
+                }
+                None => {}
+            }
+        }
+
         self.belt_sleep_arrays.reschedule_after_execution(
             belt_id,
             result.wake_at_tick,
@@ -155,7 +174,8 @@ impl Segment {
         let wake_targets = graph_edge_idx
             .and_then(|idx| self.graph_edges.get(idx))
             .map(|edge| {
-                let downstream = if result.transferred {
+                // Transfer wake: suppress when input threshold is active
+                let downstream = if result.transferred && !result.front_has_threshold {
                     edge.to.as_ref().map(|e| e.node())
                 } else {
                     None
@@ -176,13 +196,32 @@ impl Segment {
                 } else {
                     None
                 };
-                (downstream, front_item, back_space, back_space_for_threshold)
+                // Extract wake_on_transfer for input threshold wakes
+                let front_for_threshold = if result.front_threshold_crossed {
+                    edge.to.as_ref().map(|e| e.node())
+                } else {
+                    None
+                };
+                (
+                    downstream,
+                    front_item,
+                    back_space,
+                    back_space_for_threshold,
+                    front_for_threshold,
+                )
             });
 
-        if let Some((downstream, front_item, back_space, back_space_for_threshold)) = wake_targets {
+        if let Some((
+            downstream,
+            front_item,
+            back_space,
+            back_space_for_threshold,
+            front_for_threshold,
+        )) = wake_targets
+        {
             let next_tick = current_tick + 1;
 
-            // If transferred items, wake downstream consumer
+            // If transferred items (no input threshold active), wake downstream consumer
             if let Some(node) = downstream {
                 match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
@@ -192,7 +231,7 @@ impl Segment {
                 }
             }
 
-            // If item newly at front, also wake downstream
+            // If item newly at front, always wake downstream (rare state transition)
             if let Some(node) = front_item {
                 match node {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
@@ -217,6 +256,14 @@ impl Segment {
             if result.back_threshold_crossed
                 && !result.space_newly_at_back
                 && let Some(node) = back_space_for_threshold
+            {
+                self.wake_graph_node(node, next_tick);
+            }
+
+            // Threshold-based input wake.
+            // Skip if item_newly_at_front already woke the same node above.
+            if let Some(node) = front_for_threshold
+                && !result.item_newly_at_front
             {
                 self.wake_graph_node(node, next_tick);
             }

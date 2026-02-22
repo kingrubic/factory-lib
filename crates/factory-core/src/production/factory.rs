@@ -1401,20 +1401,20 @@ impl FactoryArrays {
                     }
                 }
             }
-            // Set output wake thresholds if output-blocked (not input-blocked).
-            // Input-blocked factories rely on input-side wakes (wake_on_transfer).
-            let inputs_ok = self.has_inputs_available(id, buffers);
-            if inputs_ok {
-                self.set_output_wake_thresholds(id, config.output_products(), buffers);
-            }
+            // Set wake thresholds on both sides. Each method only sets thresholds
+            // for buffers with actual deficits, so calling both is safe and covers
+            // double-blocked factories in one pass (consistent with batch path).
+            self.set_output_wake_thresholds(id, config.output_products(), buffers);
+            self.set_input_wake_thresholds(id, config.input_requirements(), buffers);
             // Sleep until woken by input arrival or output drain
             // (drain_due_factories already cleared the one-shot wake)
             self.remaining_ticks_in_cycle[id.idx()] = 0;
             return false;
         }
 
-        // Clear stale output wake thresholds before starting.
+        // Clear stale wake thresholds before starting.
         self.clear_output_wake_thresholds(id, buffers);
+        self.clear_input_wake_thresholds(id, buffers);
         self.consume_inputs(id, config.input_requirements(), buffers);
 
         // Starting cycle - report online if powered factory was offline
@@ -2573,6 +2573,93 @@ impl FactoryArrays {
     ) {
         for &fid in ids {
             self.clear_output_wake_thresholds(fid, buffers);
+        }
+    }
+
+    // === Input Wake Threshold API ===
+
+    /// Sets wake thresholds on input buffers for an input-starved factory.
+    ///
+    /// Under typed ports, each requirement maps to exactly one buffer (1:1).
+    /// Sets `wake_threshold = needed` on each input buffer with a deficit.
+    pub(crate) fn set_input_wake_thresholds(
+        &self,
+        id: FactoryId,
+        input_requirements: &[ItemBatch],
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        let input_ids = self.input_buffer_ids(id);
+
+        for (i, req) in input_requirements.iter().enumerate() {
+            let Some(&buf_id) = input_ids.get(i) else {
+                continue;
+            };
+            let Some(buf) = buffers.get(buf_id) else {
+                continue;
+            };
+            let Some(input) = buf.as_input_item() else {
+                continue;
+            };
+
+            let current = input.buffered_item_count() as u32;
+            if current >= req.quantity {
+                continue; // Already has enough
+            }
+
+            // threshold = needed: wake when count reaches this level
+            let threshold = req.quantity as u16;
+            buffers
+                .get_mut(buf_id)
+                .unwrap()
+                .as_input_item_mut()
+                .unwrap()
+                .set_wake_threshold(Some(threshold));
+        }
+    }
+
+    /// Clears wake thresholds from all input buffers of a factory.
+    ///
+    /// Called when a factory starts a cycle (thresholds are stale once
+    /// the factory will consume inputs from the buffers).
+    ///
+    /// Takes `&self` so callers can hold other borrows on disjoint fields.
+    pub(crate) fn clear_input_wake_thresholds(
+        &self,
+        id: FactoryId,
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        for &buf_id in self.input_buffer_ids(id) {
+            if let Some(buf) = buffers.get_mut(buf_id)
+                && let Some(input) = buf.as_input_item_mut()
+            {
+                input.clear_wake_threshold();
+            }
+        }
+    }
+
+    /// Sets input wake thresholds for a batch of input-starved factories.
+    pub(crate) fn set_input_wake_thresholds_batch(
+        &self,
+        ids: &[FactoryId],
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        for &fid in ids {
+            let config = match self.configs.get(fid.idx()) {
+                Some(c) => c,
+                None => continue,
+            };
+            self.set_input_wake_thresholds(fid, config.input_requirements(), buffers);
+        }
+    }
+
+    /// Clears input wake thresholds for a batch of factories about to start.
+    pub(crate) fn clear_input_wake_thresholds_batch(
+        &self,
+        ids: &[FactoryId],
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        for &fid in ids {
+            self.clear_input_wake_thresholds(fid, buffers);
         }
     }
 

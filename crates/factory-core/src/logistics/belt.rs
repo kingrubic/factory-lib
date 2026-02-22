@@ -260,6 +260,8 @@ impl BeltStateSnapshot {
             output_blocked: belt.output_blocked,
             back_consumed: belt.last_run_back_added > 0,
             back_threshold_crossed: false, // Set externally after buffer check
+            front_has_threshold: false,    // Set externally after buffer check
+            front_threshold_crossed: false, // Set externally after buffer check
         }
     }
 }

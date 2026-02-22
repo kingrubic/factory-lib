@@ -536,6 +536,10 @@ impl ItemBufferState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InputItemBuffer {
     state: ItemBufferState,
+    /// When `Some(n)`, the owning factory should be woken when buffered item count
+    /// reaches or exceeds `n`. One-shot: cleared when the threshold fires.
+    /// Set by factory idle logic when input-starved; checked after belt pushes items.
+    wake_threshold: Option<u16>,
 }
 
 impl InputItemBuffer {
@@ -546,6 +550,7 @@ impl InputItemBuffer {
     ) -> Self {
         Self {
             state: ItemBufferState::new(config_id, config, filter),
+            wake_threshold: None,
         }
     }
 
@@ -564,6 +569,24 @@ impl InputItemBuffer {
         let mut conn = Self::new(config_id, config, filter);
         conn.state.buffer = buffer;
         conn
+    }
+
+    /// Returns the wake threshold, if set.
+    pub(crate) fn wake_threshold(&self) -> Option<u16> {
+        self.wake_threshold
+    }
+
+    /// Sets the wake threshold.
+    ///
+    /// When `Some(n)`, belt wake processing should wake the owning factory when
+    /// this buffer's item count reaches or exceeds `n`.
+    pub(crate) fn set_wake_threshold(&mut self, threshold: Option<u16>) {
+        self.wake_threshold = threshold;
+    }
+
+    /// Clears the wake threshold (sets to `None`).
+    pub(crate) fn clear_wake_threshold(&mut self) {
+        self.wake_threshold = None;
     }
 
     /// Returns the maximum number of items this buffer can hold (cached).
@@ -585,6 +608,7 @@ impl InputItemBuffer {
         };
         self.state.filter = filter;
         self.state.refresh_cached_limit(config);
+        self.wake_threshold = None; // Stale after filter change
         displaced
     }
 
@@ -596,6 +620,7 @@ impl InputItemBuffer {
         let displaced = self.state.buffer.take();
         self.state.filter = BufferFilter::RejectAll;
         self.state.cached_item_limit = 0;
+        self.wake_threshold = None; // Stale after filter change
         displaced
     }
 
@@ -1562,6 +1587,26 @@ impl ConnectionBufferArrays {
             return true;
         }
         false
+    }
+
+    /// Checks if the input buffer at `id` has crossed its wake threshold.
+    ///
+    /// Returns:
+    /// - `None`: no threshold was set (caller should use normal wake behavior)
+    /// - `Some(false)`: threshold is active but not yet crossed (suppress wake)
+    /// - `Some(true)`: threshold crossed and cleared (fire wake)
+    pub(crate) fn check_and_clear_input_wake_threshold(
+        &mut self,
+        id: ConnectionBufferId,
+    ) -> Option<bool> {
+        let input = self.get_mut(id)?.as_input_item_mut()?;
+        let threshold = input.wake_threshold()?;
+        if input.buffered_item_count() >= threshold {
+            input.clear_wake_threshold();
+            Some(true)
+        } else {
+            Some(false)
+        }
     }
 
     /// Gets mutable references to two distinct buffers simultaneously.
