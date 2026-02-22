@@ -3,7 +3,7 @@
 //! Demonstrates a factory network with power requirements:
 //! - Source → Splitter Router → 4 Powered Transformers → Merger Router → Sink
 //! - Passive power generator providing energy to the transformers
-//! - 60 Hz engine tick rate
+//! - 32 Hz engine tick rate
 //! - Configurable client refresh rate using RenderTick interpolation
 //!
 //! This example shows how to use the power node API through ClientSubsystem.
@@ -19,7 +19,7 @@ use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkId, Segme
 use factory_client::{ClientSubsystem, FactoryStatus};
 
 /// Simulation tick rate (Hz).
-const TICK_RATE: u64 = 60;
+const TICK_RATE: u64 = 32;
 
 /// Item types.
 const ITEM_A: u16 = 1; // Raw material
@@ -71,7 +71,7 @@ fn main() {
 
     // Build the segment with powered factories attached to the power node
     let segment = SegmentBuilder::new()
-        // Factory 0: Source (produces 1 item A every 60 ticks = 1/sec)
+        // Factory 0: Source (produces 1 item A every 32 ticks = 1/sec)
         .factory(FactoryBuilder::source(ITEM_A, 1, TICK_RATE))
         // Factories 1-4: Powered Transformers (A→B, 240 ticks each = 0.25/sec throughput)
         .factory(
@@ -90,7 +90,7 @@ fn main() {
             FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], TICK_RATE * 4)
                 .with_power_consumer(power_node_id, POWER_PER_TRANSFORMER),
         )
-        // Factory 5: Sink (consumes 1 item B every 60 ticks = 1/sec)
+        // Factory 5: Sink (consumes 1 item B every 32 ticks = 1/sec)
         .factory(FactoryBuilder::sink(vec![(ITEM_B, 1)], TICK_RATE))
         // Router 0: Splitter (Source → 4 transformers, round-robin)
         .splitter(Endpoint::factory(0), 0, (1..=4).map(Endpoint::factory))
@@ -127,7 +127,7 @@ fn main() {
     loop {
         let now = Instant::now();
 
-        // Run simulation at 60 Hz
+        // Run simulation at 32 Hz
         while now >= next_tick {
             client.tick();
             tick_count += 1;

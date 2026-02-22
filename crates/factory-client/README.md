@@ -17,7 +17,7 @@ let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
 // Build and add a segment
 let segment = SegmentBuilder::new()
-    .factory(FactoryBuilder::source(1, 2, 60))  // Produce item type 1 every 60 ticks
+    .factory(FactoryBuilder::source(1, 2, 32))  // Produce item type 1 every 32 ticks
     .storage(1000, cfg)
     .connect_factory_to_storage(0, 0)
     .build_with_world(client.world());
@@ -25,7 +25,7 @@ let segment_id = client.add_segment(segment)?;
 
 // Game loop
 loop {
-    // Run simulation tick (60 TPS)
+    // Run simulation tick (32 TPS)
     client.tick();
 
     // Render with sub-tick interpolation

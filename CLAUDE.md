@@ -199,7 +199,7 @@ let network_id = client.add_power_network(network)?;
 
 // Game loop
 loop {
-    // Run one tick (60 TPS)
+    // Run one tick (32 TPS)
     let outputs = client.tick();
 
     // Render with interpolation
