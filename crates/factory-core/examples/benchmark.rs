@@ -18,7 +18,6 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
@@ -510,36 +509,6 @@ fn main() {
         &world,
     );
     let seg_3_id = world.add_segment(segment_3).unwrap();
-
-    // Add cross-segment edges
-    for pipeline_idx in 0..config.num_producers {
-        let storage_id = factory_types::StorageId::new(pipeline_idx as u32, 0);
-        let merger_id = FactoryId::new(pipeline_idx as u32, 0);
-
-        // Segment 1 storage -> Segment 3 merger input 0
-        world
-            .connect_segments(
-                seg_1_id,
-                BufferedNodeId::Storage(storage_id),
-                0,
-                seg_3_id,
-                BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
-                0,
-            )
-            .unwrap();
-
-        // Segment 2 storage -> Segment 3 merger input 1
-        world
-            .connect_segments(
-                seg_2_id,
-                BufferedNodeId::Storage(storage_id),
-                0,
-                seg_3_id,
-                BufferedNodeId::Factory(factory_types::FactoryId::new(merger_id.index, 0)),
-                1,
-            )
-            .unwrap();
-    }
 
     let total_factories = seg1_factories + seg2_factories + seg3_factories;
     let total_belts =

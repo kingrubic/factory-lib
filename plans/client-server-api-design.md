@@ -28,7 +28,7 @@ impl World {
 
     // Segment management
     pub fn add_segment(&mut self, segment: Segment) -> SegmentId;
-    pub fn remove_segment(&mut self, id: SegmentId) -> Option<Vec<Stack>>;
+    pub fn remove_segment(&mut self, id: SegmentId) -> bool;
     pub fn mutate_segment<F>(&mut self, id: SegmentId, f: F) -> Option<Result<CommitResult, MutationError>>;
 
     // Power networks

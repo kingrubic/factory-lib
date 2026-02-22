@@ -321,9 +321,6 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `factory_cache(segment)` | Get factory cache (read-only) |
 | `factory_cache_mut(segment)` | Get factory cache (mutable) |
 | `add_drone_network()` | Add drone network |
-| `connect_segments(...)` | Connect segments via cross-segment edge |
-| `disconnect_segments(edge_id)` | Disconnect cross-segment edge |
-| `wave_count()` | Number of execution waves |
 
 ### ClientServices Methods
 

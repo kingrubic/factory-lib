@@ -112,18 +112,15 @@ pub use factory_core::world::{AddSegmentError, InsertError};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use factory_core::execution::BufferedNodeId;
 use factory_core::logistics::StorageMode;
 use factory_core::power::PowerNetwork;
-use factory_core::world::CrossSegmentError;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, FluidNetworkId,
-    FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId,
-    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
-    TransportCostConfigId,
+    Coordinates, DroneNetworkId, FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidType,
+    FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef,
+    SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
 };
 use tracing::info;
 
@@ -949,15 +946,16 @@ impl ClientSubsystem {
 
     /// Removes a segment from the world.
     ///
-    /// Clears all render caches for the segment, removes cross-segment edges,
-    /// and unregisters factory power consumers from power networks.
+    /// Clears all render caches for the segment and unregisters factory power
+    /// consumers from power networks.
     ///
-    /// Returns any items that were in transit on removed cross-segment edges,
-    /// or `None` if the segment doesn't exist.
-    pub fn remove_segment(&mut self, segment_id: SegmentId) -> Option<Vec<Stack>> {
-        let result = self.world.remove_segment(segment_id)?;
+    /// Returns `true` if the segment was removed, `false` if it didn't exist.
+    pub fn remove_segment(&mut self, segment_id: SegmentId) -> bool {
+        if !self.world.remove_segment(segment_id) {
+            return false;
+        }
         self.services.remove_segment(segment_id);
-        Some(result)
+        true
     }
 
     // === Drone Network Management ===
@@ -987,42 +985,6 @@ impl ClientSubsystem {
     /// Sets coordinates for a drone station.
     pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
         self.world.set_station_coords(station, coords);
-    }
-
-    // === Cross-Segment Edges ===
-
-    /// Connects a node output in one segment to a node input in another segment.
-    ///
-    /// Returns the edge ID, or an error if the output/input is already connected.
-    pub fn connect_segments(
-        &mut self,
-        from_segment: SegmentId,
-        from_node: BufferedNodeId,
-        from_output_idx: usize,
-        to_segment: SegmentId,
-        to_node: BufferedNodeId,
-        to_input_idx: usize,
-    ) -> Result<CrossSegmentEdgeId, CrossSegmentError> {
-        self.world.connect_segments(
-            from_segment,
-            from_node,
-            from_output_idx,
-            to_segment,
-            to_node,
-            to_input_idx,
-        )
-    }
-
-    /// Disconnects a cross-segment edge.
-    pub fn disconnect_segments(&mut self, edge_id: CrossSegmentEdgeId) {
-        self.world.disconnect_segments(edge_id);
-    }
-
-    // === Execution ===
-
-    /// Returns the number of execution waves (for parallel scheduling).
-    pub fn wave_count(&mut self) -> usize {
-        self.world.wave_count()
     }
 
     // === Private Implementation ===

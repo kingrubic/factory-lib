@@ -52,13 +52,6 @@ fn parallel_segments_produce_identical_results_per_tick() {
     let seg_0_id = world.add_segment(segment_0).unwrap();
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    // Verify wave count - independent segments should be in wave 0
-    assert_eq!(
-        world.wave_count(),
-        1,
-        "Independent segments should all be in a single wave"
-    );
-
     // Run 100 ticks, verifying per-tick equivalence
     let mut checker = BeltOrderChecker::from_world(&world, &[seg_0_id, seg_1_id]);
     for tick in 0..100 {

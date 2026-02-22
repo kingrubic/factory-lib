@@ -56,7 +56,7 @@ tests/
 ├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
 ├── power/               # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
-├── world/               # World orchestration (cross_segment, orchestrator)
+├── world/               # World orchestration (orchestrator)
 └── *.rs                 # Entry point files declaring submodules
 ```
 
@@ -420,7 +420,7 @@ This models factory game logistics inspired by Satisfactory's splitter-based ite
 - **`logistics`**: Item transport primitives (belts, connections, routers, storage)
 - **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
-- **`execution`**: Lazy evaluation (sleep/wake), wave-based parallel execution, batch scheduling
+- **`execution`**: Lazy evaluation (sleep/wake), parallel execution, batch scheduling
 - **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program)
 - **`world`**: Segment orchestration and high-level simulation scheduling
 - **`utils`**: Utility builders and test helpers
@@ -669,7 +669,6 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Add slot limit config | factory-client | `client.add_slot_limit_config(SlotLimitConfig)` |
 | Get stack size config | factory-client | `client.stack_size_config()` / `client.stack_size_config_mut()` |
 | Add drone network | factory-client | `client.add_drone_network()` |
-| Connect segments | factory-client | `client.connect_segments(...)` |
 | Query router topology | factory-client | `client.router_info(RouterRef)` |
 | Render belt items | factory-client | `client.belt_cache_mut(seg)` |
 | Render factories | factory-client | `client.factory_cache_mut(seg)` |

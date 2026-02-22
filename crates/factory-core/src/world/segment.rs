@@ -2,7 +2,7 @@ use crate::drone::SegmentDroneState;
 use crate::drone::station::StationConfig;
 use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
-    BatchType, BufferedNodeId, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
+    BatchType, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
 use crate::fluid::FluidBufferArrays;
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
@@ -2948,96 +2948,6 @@ impl Segment {
     /// Returns a reference to the batch schedule.
     pub fn batch_schedule(&self) -> &BatchSchedule {
         &self.batch_schedule
-    }
-
-    // === Cross-Segment Item Transfer Methods ===
-
-    /// Accepts items from a cross-segment edge into an input connection.
-    ///
-    /// Called by World when transferring items from a source segment to this
-    /// destination segment via a cross-segment edge.
-    pub fn accept_cross_segment_input(
-        &mut self,
-        to_node: BufferedNodeId,
-        to_input_idx: usize,
-        stack: crate::logistics::Stack,
-        slot_limit_registry: &SlotLimitConfigRegistry,
-    ) {
-        match to_node {
-            BufferedNodeId::Factory(fid) => {
-                let buffer_ids = self.factory_arrays.input_buffer_ids(fid);
-                let &buffer_id = buffer_ids.get(to_input_idx).unwrap_or_else(|| {
-                    panic!(
-                        "cross-segment: factory {fid:?} has no input buffer at index {to_input_idx} \
-                         (has {} buffers)",
-                        buffer_ids.len()
-                    )
-                });
-                let buffer = self
-                    .connection_buffers
-                    .get_mut(buffer_id)
-                    .expect("cross-segment: input buffer ID should be valid");
-                let input_buffer = buffer
-                    .as_input_item_mut()
-                    .expect("cross-segment: buffer should be InputItem variant");
-                if input_buffer.try_accept_stack(&stack) == 0 {
-                    // Wake the factory for next tick since it received input
-                    self.factory_arrays.wake(fid, self.current_tick + 1);
-                }
-            }
-            BufferedNodeId::Storage(sid) => {
-                if let Some(storage) = self.storages.get_mut(sid.idx()) {
-                    let config = slot_limit_registry.get(storage.slot_limit_config_id());
-                    storage.push(stack.item_type, stack.item_count, config);
-                }
-            }
-        }
-    }
-
-    /// Takes output from a node for transfer to another segment via a cross-segment edge.
-    ///
-    /// Called by World when collecting items from this source segment for transfer
-    /// to a destination segment via a cross-segment edge.
-    ///
-    /// Returns `Some(stack)` if items were available, `None` otherwise.
-    pub fn take_cross_segment_output(
-        &mut self,
-        from_node: BufferedNodeId,
-        from_output_idx: usize,
-        stack_size_config: &StackSizeConfig,
-    ) -> Option<crate::logistics::Stack> {
-        match from_node {
-            BufferedNodeId::Factory(fid) => {
-                let buffer_ids = self.factory_arrays.output_buffer_ids(fid);
-                if let Some(&buffer_id) = buffer_ids.get(from_output_idx)
-                    && let Some(buffer) = self.connection_buffers.get_mut(buffer_id)
-                    && let Some(output_buffer) = buffer.as_output_item_mut()
-                {
-                    let stack_size = output_buffer.resolve_stack_size(stack_size_config);
-                    if let Some(multi_stack) = output_buffer.take_output_stack(stack_size) {
-                        // Convert MultiStack to Stack for cross-segment transfer
-                        return Some(multi_stack.to_stack());
-                    }
-                }
-                None
-            }
-            BufferedNodeId::Storage(sid) => {
-                if let Some(storage) = self.storages.get_mut(sid.idx()) {
-                    let override_size = storage.output_stack_size_override().unwrap_or(1);
-                    let config = if storage.output_stack_size_override().is_some() {
-                        None
-                    } else {
-                        Some(stack_size_config)
-                    };
-                    let stacks = storage.pull_with_config(1, override_size, config);
-                    if let Some(first) = stacks.into_iter().next() {
-                        // Convert MultiStack to Stack for cross-segment transfer
-                        return Some(first.to_stack());
-                    }
-                }
-                None
-            }
-        }
     }
 }
 

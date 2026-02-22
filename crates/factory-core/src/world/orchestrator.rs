@@ -5,7 +5,7 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
-use crate::execution::{SegmentDependencyGraph, ThreadPool};
+use crate::execution::ThreadPool;
 use crate::fluid::{FluidNetwork, FluidNetworkStats};
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -18,10 +18,10 @@ use crate::power::{
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
-    Coordinates, CrossSegmentEdgeId, DroneNetworkId, FactoryId, FactoryRef, FluidConsumerId,
-    FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId,
-    PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StorageRef, Ticks, TransportCostConfigId,
+    Coordinates, DroneNetworkId, FactoryId, FactoryRef, FluidConsumerId, FluidNetworkId, FluidRate,
+    FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    TransportCostConfigId,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -85,11 +85,7 @@ impl std::error::Error for AddSegmentError {}
 /// Execution order per tick:
 /// 1. Generate power from all networks
 /// 2. Distribute power to segment-local buffers
-/// 3. Run all segments (potentially in parallel waves)
-///
-/// Segments can be connected via cross-segment edges (belt connections).
-/// Connected segments must run in dependency order (waves), while unconnected
-/// segments can run fully in parallel.
+/// 3. Run all segments (in parallel when thread pool is available)
 ///
 /// Uses HashMap storage for sparse/non-contiguous IDs (supports client-side
 /// sync with server-assigned IDs).
@@ -138,8 +134,6 @@ pub struct World {
     next_fluid_network_id: usize,
     next_drone_network_id: usize,
 
-    // Parallel execution
-    pub(super) dependency_graph: SegmentDependencyGraph,
     /// Thread pool for parallel execution.
     pub(super) pool: ThreadPool,
 }
@@ -173,7 +167,6 @@ impl World {
             next_power_network_id: 0,
             next_fluid_network_id: 0,
             next_drone_network_id: 0,
-            dependency_graph: SegmentDependencyGraph::new(),
             pool: ThreadPool::new(effective_count),
         }
     }
@@ -305,7 +298,6 @@ impl World {
         // Insert segment
         self.segments.insert(id, Arc::new(Mutex::new(segment)));
         self.segment_ids_cache.insert(id);
-        self.dependency_graph.invalidate();
 
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
@@ -1305,21 +1297,6 @@ impl World {
         )
     }
 
-    /// Returns the count of cross-segment edges with pending items.
-    /// Used for debugging.
-    pub fn cross_segment_transit_item_count(&self) -> usize {
-        self.dependency_graph
-            .edges()
-            .filter(|e| e.has_pending_items())
-            .count()
-    }
-
-    /// Returns the total number of cross-segment edges.
-    /// Used for debugging.
-    pub fn cross_segment_edge_count(&self) -> usize {
-        self.dependency_graph.edges().count()
-    }
-
     /// Wakes all factories on a power network across all segments when a network's
     /// satisfaction transitions from 0 to >0.
     fn broadcast_power_wake(&self, network_id: PowerNetworkId) {
@@ -1468,8 +1445,6 @@ impl World {
         self.slot_limit_registry.set(id, config)
     }
 
-    // Cross-segment connection methods are in cross_segment.rs
-
     // -------------------------------------------------------------------------
     // Segment Mutation
     // -------------------------------------------------------------------------
@@ -1536,37 +1511,13 @@ impl World {
     /// Removes a segment from the world.
     ///
     /// This also:
-    /// - Removes all cross-segment edges connected to this segment
     /// - Unregisters factory power consumers from power networks
     /// - Reports online power generators as going offline
     ///
-    /// # Returns
-    /// - `Some(items_lost)` containing any items that were in transit on removed edges
-    /// - `None` if the segment ID is invalid
-    pub fn remove_segment(&mut self, segment: SegmentId) -> Option<Vec<crate::logistics::Stack>> {
+    /// Returns `true` if the segment was removed, `false` if it didn't exist.
+    pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         if !self.segments.contains_key(&segment) {
-            return None;
-        }
-
-        // Collect items from cross-segment edges connected to this segment
-        let mut lost_items = Vec::new();
-        let mut edges_to_remove = Vec::new();
-
-        for idx in 0..self.dependency_graph.edge_slot_count() {
-            let edge_id = CrossSegmentEdgeId(idx);
-            if let Some(edge) = self.dependency_graph.edge(edge_id)
-                && (edge.from_segment == segment || edge.to_segment == segment)
-            {
-                edges_to_remove.push(edge_id);
-            }
-        }
-
-        // Remove edges and collect transit items (tombstoning preserves other IDs)
-        for edge_id in edges_to_remove {
-            if let Some(edge) = self.dependency_graph.edge_mut(edge_id) {
-                lost_items.extend(edge.drain_items());
-            }
-            self.dependency_graph.remove_edge(edge_id);
+            return false;
         }
 
         // Report power offline for mid-cycle factories (both consumers and producers)
@@ -1598,20 +1549,7 @@ impl World {
         self.segments.remove(&segment);
         self.segment_ids_cache.remove(&segment);
 
-        // Invalidate dependency graph (will be recomputed on next access)
-        self.dependency_graph.invalidate();
-
-        Some(lost_items)
-    }
-
-    /// Returns the number of execution waves.
-    ///
-    /// Segments in the same wave can run in parallel. Call after adding all
-    /// segments and connections to get the final wave count.
-    pub fn wave_count(&mut self) -> usize {
-        self.dependency_graph
-            .ensure_computed(&self.segment_ids_cache);
-        self.dependency_graph.wave_count()
+        true
     }
 
     // -------------------------------------------------------------------------
@@ -1696,7 +1634,7 @@ impl World {
         //
         // Parallel mode (current): Drone networks run first, then segments.
         //   - Drone networks process serially within a single job
-        //   - Segments run in wave order (parallel within waves, serial across waves)
+        //   - All segments run in parallel via thread pool
         //   - Station slots are NOT in segment execution_order; drone IPC uses queues
         //
         // =====================================================================
@@ -1744,8 +1682,7 @@ impl World {
     /// - **Drone network phase**: Runs as a single pool job and completes before
     ///   segments (execute_batch waits for completion). Individual networks process
     ///   serially within that job.
-    /// - **Segment phase**: Runs in wave order. Segments within a wave execute in
-    ///   parallel via pool.execute_batch. Cross-segment edges create wave barriers.
+    /// - **Segment phase**: All segments execute in parallel via pool.execute_batch.
     ///
     /// Station slots are NOT part of segment execution_order. Drone logistics are
     /// handled separately: segments drain incoming queues before running, and
@@ -1802,7 +1739,7 @@ impl World {
         }));
         drone_network_span.exit();
 
-        // Run segment phase (this uses the pool internally for wave parallelism)
+        // Run segment phase (uses the pool for parallel execution)
         self.run_segments_phase_parallel(&satisfactions, &power_delivered, results);
 
         // Return the drone network results
@@ -1814,7 +1751,7 @@ impl World {
             .expect("drone result should be set")
     }
 
-    /// Runs the segment phase with parallel wave execution.
+    /// Runs all segments, using the thread pool for parallelism when available.
     ///
     /// Results are collected into `results` for each segment that runs.
     fn run_segments_phase_parallel(
@@ -1825,7 +1762,7 @@ impl World {
     ) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
-        // Collect fluid data once (reused across all waves)
+        // Collect fluid data once
         let fluid_satisfactions = self.collect_fluid_satisfactions();
         let fluid_delivered = self.collect_fluid_delivered();
         let fluid_pool_drain_rates = self.collect_fluid_pool_drain_rates();
@@ -1839,84 +1776,73 @@ impl World {
             segment.drain_drone_returns();
         }
 
-        // 2. Run segments in wave order
-        self.dependency_graph
-            .ensure_computed(&self.segment_ids_cache);
-        let waves: Vec<Vec<SegmentId>> = self.dependency_graph.waves().to_vec();
+        // 2. Run all segments
+        let all_segments: Vec<SegmentId> = self.segment_ids_cache.iter().copied().collect();
 
-        for wave in waves {
-            // Transfer items from previous waves
-            self.transfer_cross_segment_items(&wave);
-
-            // Run segments in wave using parallel execution
-            if self.is_parallel() && wave.len() > 1 {
-                self.run_wave_with_pool(
-                    &wave,
-                    satisfactions,
-                    power_delivered,
-                    &fluid_satisfactions,
-                    &fluid_delivered,
-                    &fluid_pool_drain_rates,
-                    results,
-                );
-            } else {
-                // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
-                // Factories use network_id.0 as an index into the networks slice,
-                // so arbitrary HashMap iteration order would map to wrong networks.
-                let dummy_power = PowerNetwork::new();
-                let network_guards: Vec<_> = self
-                    .power_networks
-                    .iter()
-                    .map(|(&id, n)| (id.0, n.read().unwrap()))
-                    .collect();
-                let max_idx = satisfactions.len();
-                let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
-                for (id, guard) in &network_guards {
-                    if *id < max_idx {
-                        network_refs[*id] = &**guard;
-                    }
-                }
-
-                // Lock all fluid networks indexed by FluidNetworkId
-                let dummy_fluid = FluidNetwork::new(0);
-                let fluid_guards: Vec<_> = self
-                    .fluid_networks
-                    .iter()
-                    .map(|(&id, n)| (id.0, n.read().unwrap()))
-                    .collect();
-                let fluid_max_idx = fluid_satisfactions.len();
-                let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
-                for (id, guard) in &fluid_guards {
-                    if *id < fluid_max_idx {
-                        fluid_refs[*id] = &**guard;
-                    }
-                }
-
-                let slot_limit_registry = &self.slot_limit_registry;
-                for seg_id in &wave {
-                    if let Some(segment_arc) = self.segments.get(seg_id) {
-                        let mut segment = segment_arc.lock().unwrap();
-                        let entities_to_sync = Self::prepare_and_run_segment(
-                            &mut segment,
-                            satisfactions,
-                            power_delivered,
-                            &network_refs,
-                            &fluid_satisfactions,
-                            &fluid_delivered,
-                            &fluid_pool_drain_rates,
-                            &fluid_refs,
-                            &self.stack_size_config,
-                            slot_limit_registry,
-                        );
-                        let _span =
-                            trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
-                        results.lock().unwrap().insert(*seg_id, entities_to_sync);
-                    }
+        if self.is_parallel() && all_segments.len() > 1 {
+            self.run_wave_with_pool(
+                &all_segments,
+                satisfactions,
+                power_delivered,
+                &fluid_satisfactions,
+                &fluid_delivered,
+                &fluid_pool_drain_rates,
+                results,
+            );
+        } else {
+            // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
+            // Factories use network_id.0 as an index into the networks slice,
+            // so arbitrary HashMap iteration order would map to wrong networks.
+            let dummy_power = PowerNetwork::new();
+            let network_guards: Vec<_> = self
+                .power_networks
+                .iter()
+                .map(|(&id, n)| (id.0, n.read().unwrap()))
+                .collect();
+            let max_idx = satisfactions.len();
+            let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
+            for (id, guard) in &network_guards {
+                if *id < max_idx {
+                    network_refs[*id] = &**guard;
                 }
             }
 
-            // Collect outputs from this wave
-            self.collect_cross_segment_outputs(&wave);
+            // Lock all fluid networks indexed by FluidNetworkId
+            let dummy_fluid = FluidNetwork::new(0);
+            let fluid_guards: Vec<_> = self
+                .fluid_networks
+                .iter()
+                .map(|(&id, n)| (id.0, n.read().unwrap()))
+                .collect();
+            let fluid_max_idx = fluid_satisfactions.len();
+            let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
+            for (id, guard) in &fluid_guards {
+                if *id < fluid_max_idx {
+                    fluid_refs[*id] = &**guard;
+                }
+            }
+
+            let slot_limit_registry = &self.slot_limit_registry;
+            for seg_id in &all_segments {
+                if let Some(segment_arc) = self.segments.get(seg_id) {
+                    let mut segment = segment_arc.lock().unwrap();
+                    let entities_to_sync = Self::prepare_and_run_segment(
+                        &mut segment,
+                        satisfactions,
+                        power_delivered,
+                        &network_refs,
+                        &fluid_satisfactions,
+                        &fluid_delivered,
+                        &fluid_pool_drain_rates,
+                        &fluid_refs,
+                        &self.stack_size_config,
+                        slot_limit_registry,
+                    );
+                    let _span =
+                        trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
+                    results.lock().unwrap().insert(*seg_id, entities_to_sync);
+                }
+            }
         }
 
         // 3. Generate outgoing messages
@@ -1927,7 +1853,7 @@ impl World {
         }
     }
 
-    /// Runs a wave of segments in parallel using the thread pool.
+    /// Runs segments in parallel using the thread pool.
     ///
     /// Each job takes read locks on all power networks for atomic fuel capacity
     /// updates. Since these are read locks, multiple segments can access the
@@ -2123,8 +2049,6 @@ impl World {
 
         entities
     }
-
-    // transfer_cross_segment_items and collect_cross_segment_outputs are in cross_segment.rs
 
     // -------------------------------------------------------------------------
     // Power Network Updates

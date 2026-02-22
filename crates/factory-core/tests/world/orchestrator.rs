@@ -3,7 +3,6 @@
 //! Tests World-level functionality:
 //! - Segment execution with and without power
 //! - Factory power stalls and wake behavior
-//! - Wave scheduling for independent segments
 //! - Segment mutation API
 //! - Segment removal
 //! - Power network query methods
@@ -11,8 +10,7 @@
 
 use super::super::common::{run_checked, run_checked_multi};
 use factory_core::drone::station::{StationConfig, StationSlotConfig};
-use factory_core::execution::BufferedNodeId;
-use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
+use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
@@ -23,7 +21,7 @@ use factory_core::world::mutation::FactorySpec;
 use factory_core::world::segment::Segment;
 use factory_types::{
     Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, PowerRole,
-    SegmentId, SlotLimitConfigId, StationSlotId, StorageId, TICK_NEVER,
+    SegmentId, SlotLimitConfigId, StationSlotId, TICK_NEVER,
 };
 
 // =========================================================================
@@ -266,210 +264,6 @@ fn factory_wakes_when_power_becomes_available() {
 }
 
 // =========================================================================
-// Wave scheduling tests
-// =========================================================================
-
-#[test]
-fn independent_segments_run_in_same_wave() {
-    let mut world = World::new();
-
-    // Create two independent segments with factories
-    let mut factory_arrays_0 = FactoryArrays::new();
-    factory_arrays_0.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-            )),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1,
-        SlotLimitConfigId(0),
-    );
-
-    let mut factory_arrays_1 = FactoryArrays::new();
-    factory_arrays_1.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 2,
-                }],
-            )),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1,
-        SlotLimitConfigId(0),
-    );
-
-    let segment_0 = Segment::new(
-        vec![],
-        factory_arrays_0,
-        RouterArrays::new(),
-        vec![],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
-    let segment_1 = Segment::new(
-        vec![],
-        factory_arrays_1,
-        RouterArrays::new(),
-        vec![],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
-
-    world.add_segment(segment_0).unwrap();
-    world.add_segment(segment_1).unwrap();
-
-    // No cross-segment connections, should be one wave
-    assert_eq!(
-        world.wave_count(),
-        1,
-        "Independent segments should be in same wave"
-    );
-}
-
-#[test]
-fn cross_segment_item_transfer() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
-
-    // Segment 0: Factory that produces item type 1
-    let mut factory_arrays_0 = FactoryArrays::new();
-    let mut buffers_0 = ConnectionBufferArrays::new();
-
-    // Allocate connection buffers for factory
-    let unlimited = SlotLimitConfig::unlimited();
-    let output_buffer_id = buffers_0.allocate_output_item(
-        SlotLimitConfigId(0),
-        &unlimited,
-        Some(1),
-        factory_core::logistics::buffer::BufferFilter::Typed(1),
-    );
-
-    let fid = factory_arrays_0.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 5,
-                }],
-            )),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1,
-        SlotLimitConfigId(0),
-    );
-    factory_arrays_0.set_output_buffer_ids(fid, vec![output_buffer_id]);
-
-    let segment_0 = Segment::new(
-        vec![],
-        factory_arrays_0,
-        RouterArrays::new(),
-        vec![],
-        buffers_0,
-        vec![],
-    );
-    let segment_0_id = world.add_segment(segment_0).unwrap();
-
-    // Segment 1: Storage to receive items
-    let storage = Storage::new(100, cfg);
-    let segment_1 = Segment::new(
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![storage],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
-    let segment_1_id = world.add_segment(segment_1).unwrap();
-
-    // Connect factory output (segment 0) to storage input (segment 1)
-    let _edge_id = world
-        .connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0, // output index 0
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0, // input index 0
-        )
-        .unwrap();
-
-    // Verify wave computation: segment 1 depends on segment 0
-    assert_eq!(world.wave_count(), 2, "Should have 2 waves");
-
-    // With atomic emit+start, a 1-tick cycle needs 2 ticks:
-    // Tick 0: Factory starts, remaining = 1
-    // Tick 1: Factory emits 5 items, 1 is delivered to storage (wave 0 runs before wave 1)
-    world.run();
-    world.run();
-
-    // Factory output should have 4 items buffered (5 produced, 1 transferred)
-    {
-        let segment_lock = world.segment(segment_0_id).unwrap();
-        let segment = segment_lock.lock().unwrap();
-        let fid = FactoryId::new(0, 0);
-        let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
-        assert_eq!(
-            segment
-                .connection_buffers()
-                .buffered_item_count(output_buffer_id),
-            4,
-            "Factory output should have 4 items (5 produced, 1 transferred)"
-        );
-    }
-
-    // Storage should have 1 item (cross-segment transfer via wave ordering)
-    assert_eq!(
-        world
-            .segment(segment_1_id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .storages()[0]
-            .total_item_count(),
-        1,
-        "Storage should have received 1 item via cross-segment transfer"
-    );
-
-    // Run more ticks to transfer remaining items
-    run_checked_multi(&mut world, &[segment_0_id, segment_1_id], 4);
-
-    // After 5 ticks total: factory produces 5 items per tick = 25 items produced
-    // Each tick transfers 1 item = 5 items transferred
-    assert_eq!(
-        world
-            .segment(segment_1_id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .storages()[0]
-            .total_item_count(),
-        5,
-        "Storage should have received 5 items after 5 ticks"
-    );
-}
-
-// =========================================================================
 // Segment mutation tests
 // =========================================================================
 
@@ -567,8 +361,7 @@ fn remove_segment_removes_from_world() {
     );
 
     // Remove segment
-    let lost_items = world.remove_segment(segment);
-    assert!(lost_items.is_some());
+    assert!(world.remove_segment(segment));
 
     // Segment should no longer exist
     assert!(world.segment(segment).is_none());
@@ -579,91 +372,7 @@ fn remove_segment_removes_from_world() {
 fn remove_segment_invalid_id_returns_none() {
     let mut world = World::new();
 
-    let result = world.remove_segment(SegmentId::new(999, 0));
-    assert!(result.is_none());
-}
-
-#[test]
-fn remove_segment_removes_cross_segment_edges() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
-
-    // Segment 0: Factory that produces items
-    let mut factory_arrays_0 = FactoryArrays::new();
-    let mut buffers_0 = ConnectionBufferArrays::new();
-    let unlimited = SlotLimitConfig::unlimited();
-    let output_buf = buffers_0.allocate_output_item(
-        SlotLimitConfigId(0),
-        &unlimited,
-        Some(1),
-        factory_core::logistics::buffer::BufferFilter::Typed(1),
-    );
-    let fid = factory_arrays_0.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 5,
-                }],
-            )),
-            power_role: PowerRole::None,
-            power_node_id: None,
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1,
-        SlotLimitConfigId(0),
-    );
-    factory_arrays_0.set_output_buffer_ids(fid, vec![output_buf]);
-
-    let segment_0 = Segment::new(
-        vec![],
-        factory_arrays_0,
-        RouterArrays::new(),
-        vec![],
-        buffers_0,
-        vec![],
-    );
-    let segment_0_id = world.add_segment(segment_0).unwrap();
-
-    // Segment 1: Storage to receive items
-    let storage = Storage::new(100, cfg);
-    let segment_1 = Segment::new(
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![storage],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
-    let segment_1_id = world.add_segment(segment_1).unwrap();
-
-    // Connect factory output (segment 0) to storage input (segment 1)
-    world
-        .connect_segments(
-            segment_0_id,
-            BufferedNodeId::Factory(FactoryId::new(0, 0)),
-            0,
-            segment_1_id,
-            BufferedNodeId::Storage(StorageId::new(0, 0)),
-            0,
-        )
-        .unwrap();
-
-    // Verify edge exists
-    assert_eq!(world.cross_segment_edge_count(), 1);
-    assert_eq!(world.wave_count(), 2);
-
-    // Remove segment 0
-    world.remove_segment(segment_0_id);
-
-    // Edge should be removed
-    assert_eq!(world.cross_segment_edge_count(), 0);
-
-    // Only one wave now (only segment 1 remains with content)
-    assert_eq!(world.wave_count(), 1);
+    assert!(!world.remove_segment(SegmentId::new(999, 0)));
 }
 
 #[test]

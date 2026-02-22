@@ -339,7 +339,7 @@ tests/
 ├── logistics/        # Belt + buffer interactions (backpressure, routers, dangling belts)
 ├── power/            # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/       # Factory + buffer chains (recipe change, stress test)
-├── world/            # World orchestration (cross-segment, orchestrator)
+├── world/            # World orchestration (orchestrator)
 ├── mutation_coverage.rs
 ├── validation_coverage.rs
 └── full_factory_manifold.rs
