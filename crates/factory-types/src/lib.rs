@@ -77,6 +77,24 @@ macro_rules! define_generational_id {
             pub const fn generation(&self) -> u32 {
                 self.generation
             }
+
+            /// Sentinel value representing "no ID" / "not assigned".
+            pub const NONE: Self = Self {
+                index: u32::MAX,
+                generation: u32::MAX,
+            };
+
+            /// Returns `true` if this is the sentinel "none" value.
+            #[inline]
+            pub const fn is_none(self) -> bool {
+                self.index == u32::MAX
+            }
+
+            /// Converts to `Option`, returning `None` for the sentinel value.
+            #[inline]
+            pub const fn to_option(self) -> Option<Self> {
+                if self.is_none() { None } else { Some(self) }
+            }
         }
     };
     ($name:ident, ord) => {
@@ -121,6 +139,24 @@ macro_rules! define_generational_id {
             pub const fn generation(&self) -> u32 {
                 self.generation
             }
+
+            /// Sentinel value representing "no ID" / "not assigned".
+            pub const NONE: Self = Self {
+                index: u32::MAX,
+                generation: u32::MAX,
+            };
+
+            /// Returns `true` if this is the sentinel "none" value.
+            #[inline]
+            pub const fn is_none(self) -> bool {
+                self.index == u32::MAX
+            }
+
+            /// Converts to `Option`, returning `None` for the sentinel value.
+            #[inline]
+            pub const fn to_option(self) -> Option<Self> {
+                if self.is_none() { None } else { Some(self) }
+            }
         }
     };
 }
@@ -152,6 +188,23 @@ macro_rules! define_simple_id {
             RkyvSerialize,
         )]
         pub struct $name(pub $inner);
+
+        impl $name {
+            /// Sentinel value representing "no ID" / "not assigned".
+            pub const NONE: Self = Self(<$inner>::MAX);
+
+            /// Returns `true` if this is the sentinel "none" value.
+            #[inline]
+            pub const fn is_none(self) -> bool {
+                self.0 == <$inner>::MAX
+            }
+
+            /// Converts to `Option`, returning `None` for the sentinel value.
+            #[inline]
+            pub const fn to_option(self) -> Option<Self> {
+                if self.is_none() { None } else { Some(self) }
+            }
+        }
     };
 }
 
@@ -308,6 +361,24 @@ impl SegmentId {
     #[inline]
     pub const fn idx(&self) -> usize {
         self.index as usize
+    }
+
+    /// Sentinel value representing "no segment" / "not assigned".
+    pub const NONE: Self = Self {
+        index: u16::MAX,
+        generation: u16::MAX,
+    };
+
+    /// Returns `true` if this is the sentinel "none" value.
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.index == u16::MAX
+    }
+
+    /// Converts to `Option`, returning `None` for the sentinel value.
+    #[inline]
+    pub const fn to_option(self) -> Option<Self> {
+        if self.is_none() { None } else { Some(self) }
     }
 }
 

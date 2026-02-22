@@ -21,20 +21,24 @@ pub enum PowerConsumerType {
 /// Factories no longer use power buffers; they use network satisfaction directly.
 #[derive(Default, PartialEq)]
 pub struct StationPowerBuffers {
+    // === HOT PATH (fill_station_buffers — every tick) ===
     /// Current energy in each station's buffer (Joules).
     energy_buffers: Vec<Energy>,
     /// Maximum capacity per station.
     energy_capacities: Vec<Energy>,
-    /// Which power network each station belongs to (None = no power).
-    network_ids: Vec<Option<PowerNetworkId>>,
-    /// Station IDs for wake event routing.
-    consumer_types: Vec<PowerConsumerType>,
+    /// Which power network each station belongs to.
+    /// Uses `PowerNetworkId::NONE` for stations with no power.
+    network_ids: Vec<PowerNetworkId>,
     /// Tracks which stations are waiting for power (couldn't consume last tick).
     waiting_for_power: Vec<bool>,
     /// Fractional energy accumulator for each station. Tracks sub-unit remainder
     /// from `capacity * satisfaction / (10 * POWER_SCALE)` across ticks, preventing
     /// truncation dead zones for small capacities or partial satisfaction.
     energy_remainder: Vec<u32>,
+
+    // === WARM PATH (wake event routing) ===
+    /// Station IDs for wake event routing.
+    consumer_types: Vec<PowerConsumerType>,
 }
 
 impl StationPowerBuffers {
@@ -60,7 +64,8 @@ impl StationPowerBuffers {
         let id = PowerConsumerId(self.energy_buffers.len());
         self.energy_buffers.push(0);
         self.energy_capacities.push(buffer_capacity);
-        self.network_ids.push(network_id);
+        self.network_ids
+            .push(network_id.unwrap_or(PowerNetworkId::NONE));
         self.consumer_types
             .push(PowerConsumerType::Station(station_id));
         self.waiting_for_power.push(false);
@@ -77,7 +82,10 @@ impl StationPowerBuffers {
 
     /// Returns the power network ID for a consumer.
     pub fn network_id(&self, id: PowerConsumerId) -> Option<PowerNetworkId> {
-        self.network_ids.get(id.0).copied().flatten()
+        self.network_ids
+            .get(id.0)
+            .copied()
+            .and_then(PowerNetworkId::to_option)
     }
 
     /// Consume a variable amount of energy from a consumer's buffer.
@@ -129,9 +137,10 @@ impl StationPowerBuffers {
         let mut woken_consumers = Vec::new();
 
         for i in 0..self.network_ids.len() {
-            let Some(network_id) = self.network_ids[i] else {
+            let network_id = self.network_ids[i];
+            if network_id.is_none() {
                 continue;
-            };
+            }
 
             let satisfaction = satisfactions.get(network_id.0).copied().unwrap_or(0);
             if satisfaction == 0 {

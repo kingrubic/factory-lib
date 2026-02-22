@@ -731,14 +731,17 @@ pub struct StationArrays {
     /// Drone network membership.
     network_ids: Vec<DroneNetworkId>,
     /// Bound segment for belt integration.
-    segment_ids: Vec<Option<SegmentId>>,
+    /// Uses `SegmentId::NONE` when not bound.
+    segment_ids: Vec<SegmentId>,
     /// Segment-local power consumer ID (set when bound to a segment).
-    power_consumer_ids: Vec<Option<PowerConsumerId>>,
+    /// Uses `PowerConsumerId::NONE` when not bound.
+    power_consumer_ids: Vec<PowerConsumerId>,
     /// Current energy buffer for drone trips (deprecated - will be removed when
     /// scheduling uses segment power buffers).
     energy_buffers: Vec<Energy>,
     /// Power network for energy distribution.
-    power_network_ids: Vec<Option<PowerNetworkId>>,
+    /// Uses `PowerNetworkId::NONE` when not assigned.
+    power_network_ids: Vec<PowerNetworkId>,
 
     // === COLD PATH (configuration) ===
     /// Station configurations.
@@ -783,10 +786,10 @@ impl StationArrays {
         self.slot_states.add_station(slot_count);
         self.coordinates.push(coordinates);
         self.network_ids.push(network_id);
-        self.segment_ids.push(None);
-        self.power_consumer_ids.push(None);
+        self.segment_ids.push(SegmentId::NONE);
+        self.power_consumer_ids.push(PowerConsumerId::NONE);
         self.energy_buffers.push(0);
-        self.power_network_ids.push(None);
+        self.power_network_ids.push(PowerNetworkId::NONE);
         self.configs.push(config);
 
         id
@@ -795,26 +798,29 @@ impl StationArrays {
     /// Sets the power consumer ID for a station (called when bound to segment).
     pub fn set_power_consumer_id(&mut self, id: StationId, consumer_id: PowerConsumerId) {
         if let Some(slot) = self.power_consumer_ids.get_mut(id.0) {
-            *slot = Some(consumer_id);
+            *slot = consumer_id;
         }
     }
 
     /// Returns the power consumer ID for a station.
     pub fn power_consumer_id(&self, id: StationId) -> Option<PowerConsumerId> {
-        self.power_consumer_ids.get(id.0).copied().flatten()
+        self.power_consumer_ids
+            .get(id.0)
+            .copied()
+            .and_then(PowerConsumerId::to_option)
     }
 
     /// Binds a station to a segment for belt integration.
     pub fn bind_to_segment(&mut self, id: StationId, segment: SegmentId) {
         if let Some(slot) = self.segment_ids.get_mut(id.0) {
-            *slot = Some(segment);
+            *slot = segment;
         }
     }
 
     /// Sets the power network for a station.
     pub fn set_power_network(&mut self, id: StationId, network_id: PowerNetworkId) {
         if let Some(slot) = self.power_network_ids.get_mut(id.0) {
-            *slot = Some(network_id);
+            *slot = network_id;
         }
     }
 
@@ -1016,7 +1022,10 @@ impl StationArrays {
 
     /// Returns the bound segment ID for a station.
     pub fn segment(&self, id: StationId) -> Option<SegmentId> {
-        self.segment_ids.get(id.0).copied().flatten()
+        self.segment_ids
+            .get(id.0)
+            .copied()
+            .and_then(SegmentId::to_option)
     }
 
     /// Returns the current energy buffer level.
@@ -1050,7 +1059,10 @@ impl StationArrays {
 
     /// Returns the power network ID for a station.
     pub fn power_network_id(&self, id: StationId) -> Option<PowerNetworkId> {
-        self.power_network_ids.get(id.0).copied().flatten()
+        self.power_network_ids
+            .get(id.0)
+            .copied()
+            .and_then(PowerNetworkId::to_option)
     }
 
     /// Calculates local distance between two stations.

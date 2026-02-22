@@ -29,20 +29,24 @@ use factory_types::{
 /// into the network pool.
 #[derive(Default, Debug, PartialEq)]
 pub struct FluidBufferArrays {
-    // === Consumer (input) buffers ===
+    // === Consumer (input) buffers — HOT PATH (flush_consumers, predict_fill_ticks) ===
     consumer_levels: Vec<FluidVolume>,
     consumer_capacities: Vec<FluidVolume>,
     consumer_volume_per_cycle: Vec<FluidVolume>,
     consumer_ticks_per_cycle: Vec<Ticks>,
-    consumer_network_ids: Vec<Option<FluidNetworkId>>,
+    /// Uses `FluidNetworkId::NONE` when not connected to a network.
+    consumer_network_ids: Vec<FluidNetworkId>,
     consumer_last_observed_delivery: Vec<u64>,
     consumer_fluid_types: Vec<FluidType>,
+
+    // === Consumer (input) buffers — COLD PATH (setup/teardown only) ===
     consumer_owners: Vec<Option<FactoryId>>,
 
-    // === Producer (output) buffers ===
+    // === Producer (output) buffers — WARM PATH (drain_producer_buffers) ===
     producer_levels: Vec<FluidVolume>,
     producer_capacities: Vec<FluidVolume>,
-    producer_network_ids: Vec<Option<FluidNetworkId>>,
+    /// Uses `FluidNetworkId::NONE` when not connected to a network.
+    producer_network_ids: Vec<FluidNetworkId>,
     producer_fluid_types: Vec<FluidType>,
 }
 
@@ -73,7 +77,8 @@ impl FluidBufferArrays {
         self.consumer_capacities.push(capacity);
         self.consumer_volume_per_cycle.push(volume_per_cycle);
         self.consumer_ticks_per_cycle.push(ticks_per_cycle);
-        self.consumer_network_ids.push(network_id);
+        self.consumer_network_ids
+            .push(network_id.unwrap_or(FluidNetworkId::NONE));
         self.consumer_last_observed_delivery.push(0);
         self.consumer_fluid_types.push(fluid_type);
         self.consumer_owners.push(None);
@@ -102,7 +107,7 @@ impl FluidBufferArrays {
 
     /// Returns the network ID for a consumer buffer.
     pub fn consumer_network_id(&self, id: FluidConsumerId) -> Option<FluidNetworkId> {
-        self.consumer_network_ids[id.0]
+        self.consumer_network_ids[id.0].to_option()
     }
 
     /// Returns true if the consumer buffer has at least `amount` fluid.
@@ -163,7 +168,7 @@ impl FluidBufferArrays {
         id: FluidConsumerId,
         network_id: Option<FluidNetworkId>,
     ) {
-        self.consumer_network_ids[id.0] = network_id;
+        self.consumer_network_ids[id.0] = network_id.unwrap_or(FluidNetworkId::NONE);
     }
 
     /// Sets the fluid type of a producer buffer.
@@ -177,14 +182,15 @@ impl FluidBufferArrays {
         id: FluidProducerId,
         network_id: Option<FluidNetworkId>,
     ) {
-        self.producer_network_ids[id.0] = network_id;
+        self.producer_network_ids[id.0] = network_id.unwrap_or(FluidNetworkId::NONE);
     }
 
     /// Syncs a consumer buffer's `last_observed_delivery` to the current network
     /// delivery counter, preventing historical backfill when a buffer is activated
     /// or changes network.
     pub fn sync_consumer_delivery(&mut self, id: FluidConsumerId, fluid_delivered: &[u64]) {
-        if let Some(network_id) = self.consumer_network_ids[id.0] {
+        let network_id = self.consumer_network_ids[id.0];
+        if !network_id.is_none() {
             let delivered = fluid_delivered.get(network_id.0).copied().unwrap_or(0);
             self.consumer_last_observed_delivery[id.0] = delivered;
         }
@@ -229,14 +235,14 @@ impl FluidBufferArrays {
     /// After tombstoning, the buffer is inert: `flush_consumers` skips it
     /// (network_id is None), and it holds no fluid.
     pub fn tombstone_consumer(&mut self, id: FluidConsumerId) {
-        self.consumer_network_ids[id.0] = None;
+        self.consumer_network_ids[id.0] = FluidNetworkId::NONE;
         self.consumer_levels[id.0] = 0;
         self.consumer_owners[id.0] = None;
     }
 
     /// Tombstones a producer buffer: clears its network and level.
     pub fn tombstone_producer(&mut self, id: FluidProducerId) {
-        self.producer_network_ids[id.0] = None;
+        self.producer_network_ids[id.0] = FluidNetworkId::NONE;
         self.producer_levels[id.0] = 0;
     }
 
@@ -252,9 +258,10 @@ impl FluidBufferArrays {
     pub fn flush_consumers(&mut self, consumer_ids: &[FluidConsumerId], fluid_delivered: &[u64]) {
         for &cid in consumer_ids {
             let i = cid.0;
-            let Some(network_id) = self.consumer_network_ids[i] else {
+            let network_id = self.consumer_network_ids[i];
+            if network_id.is_none() {
                 continue;
-            };
+            }
 
             let delivered = fluid_delivered.get(network_id.0).copied().unwrap_or(0);
             let last_observed = self.consumer_last_observed_delivery[i];
@@ -302,7 +309,10 @@ impl FluidBufferArrays {
 
         for &cid in consumer_ids {
             let i = cid.0;
-            let network_id = self.consumer_network_ids[i]?;
+            let network_id = self.consumer_network_ids[i];
+            if network_id.is_none() {
+                return None;
+            }
             let satisfaction = fluid_satisfactions.get(network_id.0).copied().unwrap_or(0);
             if satisfaction == 0 {
                 return None;
@@ -341,7 +351,8 @@ impl FluidBufferArrays {
         let id = FluidProducerId(self.producer_levels.len());
         self.producer_levels.push(0);
         self.producer_capacities.push(capacity);
-        self.producer_network_ids.push(network_id);
+        self.producer_network_ids
+            .push(network_id.unwrap_or(FluidNetworkId::NONE));
         self.producer_fluid_types.push(fluid_type);
         id
     }
@@ -368,7 +379,7 @@ impl FluidBufferArrays {
 
     /// Returns the network ID for a producer buffer.
     pub fn producer_network_id(&self, id: FluidProducerId) -> Option<FluidNetworkId> {
-        self.producer_network_ids[id.0]
+        self.producer_network_ids[id.0].to_option()
     }
 
     /// Returns true if the producer buffer has space for `amount` fluid.
@@ -407,7 +418,10 @@ impl FluidBufferArrays {
 
             // Space deficit: how much the pool needs to drain for this producer
             let deficit = vpc - available_space;
-            let network_id = self.producer_network_ids[i]?;
+            let network_id = self.producer_network_ids[i];
+            if network_id.is_none() {
+                return None;
+            }
             let drain_rate = fluid_pool_drain_rates
                 .get(network_id.0)
                 .copied()
@@ -455,9 +469,10 @@ impl FluidBufferArrays {
                 continue;
             }
 
-            let Some(network_id) = self.producer_network_ids[i] else {
+            let network_id = self.producer_network_ids[i];
+            if network_id.is_none() {
                 continue;
-            };
+            }
 
             drained.push((FluidProducerId(i), network_id, level));
             self.producer_levels[i] = 0;

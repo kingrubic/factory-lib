@@ -507,6 +507,7 @@ pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 - **Compile-time checking**: Prefer compile-time over runtime checks (avoid `RefCell`)
 - **Safe borrowing**: Use `split_at_mut` for multiple mutable references, or use disjoint field borrows, never `unsafe`
 - **Data-oriented design**: Keep systems modular; `World` orchestrates phases but doesn't absorb all storage
+- **Sentinel values over `Option` in SoA arrays**: Never use `Vec<Option<T>>` in SoA types — `Option<T>` doubles the width of small types (e.g., `Option<usize>` = 16 bytes vs 8 bytes), wasting cache lines across thousands of entities. Use sentinel constants instead (e.g., `PowerNetworkId::NONE`). All ID types provide `NONE`, `is_none()`, and `to_option()`. Public API methods may still accept/return `Option<T>` — the sentinel is an internal storage detail. `Option` is fine for cold-path SoA fields and non-SoA fields where there's no multiplicative cache pressure.
 
 ## Buffer Design
 
