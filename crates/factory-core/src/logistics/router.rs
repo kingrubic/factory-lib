@@ -1026,13 +1026,13 @@ impl RouterArrays {
                     if Self::try_assign_buffer_to_priority(pool, &stack, priority_outputs) {
                         routed_any = true;
                         *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
-                        break;
                     } else {
                         Self::put_to_input_buffer(pool, input_conn, stack);
-                        break;
+                        break; // all priority outputs full
                     }
+                } else {
+                    *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
                 }
-                *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
             }
         }
 
@@ -1044,13 +1044,13 @@ impl RouterArrays {
                     if Self::try_assign_buffer_rr(pool, &stack, rr_outputs, output_rr_idx) {
                         routed_any = true;
                         *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
-                        break;
                     } else {
                         Self::put_to_input_buffer(pool, input_conn, stack);
-                        break;
+                        break; // all RR outputs full
                     }
+                } else {
+                    *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
                 }
-                *input_rr_idx = (*input_rr_idx + 1) % rr_inputs.len();
             }
         }
 

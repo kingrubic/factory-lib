@@ -154,14 +154,9 @@ fn smelter_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
 }
 
 fn plate_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
-    // 3 input connections, each receiving 1 ingot from a different smelter
-    // Total: 3 ingots → 2 plates
-    FactoryBuilder::processor(
-        vec![(IRON_INGOT, 1), (IRON_INGOT, 1), (IRON_INGOT, 1)],
-        vec![(IRON_PLATE, 2)],
-        CYCLE_TICKS,
-    )
-    .with_power_consumer(power_node_id, ENERGY_PER_TICK)
+    // 3 ingots → 2 plates
+    FactoryBuilder::processor(vec![(IRON_INGOT, 3)], vec![(IRON_PLATE, 2)], CYCLE_TICKS)
+        .with_power_consumer(power_node_id, ENERGY_PER_TICK)
 }
 
 fn rod_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
@@ -175,18 +170,9 @@ fn screw_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
 }
 
 fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
-    // 3 plate inputs (2 plates each from 3 plate constructors = 6 plates)
-    // 3 screw inputs (4 screws each from 3 screw constructors = 12 screws)
-    // Total: 6 plates + 12 screws → 1 RIP
+    // 6 plates + 12 screws → 1 RIP
     FactoryBuilder::processor(
-        vec![
-            (IRON_PLATE, 2),
-            (IRON_PLATE, 2),
-            (IRON_PLATE, 2),
-            (SCREW, 4),
-            (SCREW, 4),
-            (SCREW, 4),
-        ],
+        vec![(IRON_PLATE, 6), (SCREW, 12)],
         vec![(REINFORCED_IRON_PLATE, 1)],
         CYCLE_TICKS,
     )
@@ -194,14 +180,13 @@ fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
 }
 
 fn mf_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
-    // 3 RIP inputs (1 RIP each from 3 RIP assemblers = 3 RIP)
-    // 12 rod inputs (1 rod each from 12 rod constructors = 12 rods)
-    // Total: 3 RIP + 12 rods → 2 MF
-    let mut inputs = vec![(REINFORCED_IRON_PLATE, 1); 3];
-    inputs.extend(vec![(IRON_ROD, 1); 12]);
-
-    FactoryBuilder::processor(inputs, vec![(MODULAR_FRAME, 2)], CYCLE_TICKS)
-        .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
+    // 3 RIP + 12 rods → 2 MF
+    FactoryBuilder::processor(
+        vec![(REINFORCED_IRON_PLATE, 3), (IRON_ROD, 12)],
+        vec![(MODULAR_FRAME, 2)],
+        CYCLE_TICKS,
+    )
+    .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
 }
 
 // === Segment Building ===
@@ -303,15 +288,13 @@ fn build_segment(
         ));
     }
 
-    // Connect plates router to all plate constructor inputs (3 inputs each)
+    // Connect plates router to all plate constructor inputs
     for &plate_idx in &plate_constructors {
-        for input_idx in 0..3 {
-            builder = builder.edge(EdgeSpec::from_router(
-                router_ingot_to_plates,
-                RouterPortKind::RoundRobin,
-                Endpoint::factory_port(plate_idx, input_idx),
-            ));
-        }
+        builder = builder.edge(EdgeSpec::from_router(
+            router_ingot_to_plates,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory(plate_idx),
+        ));
     }
 
     // Connect remaining smelters to ingot→rods router (Router 1)
@@ -366,15 +349,13 @@ fn build_segment(
         ));
     }
 
-    // Connect MF rod router to MF assembler rod inputs (12 inputs each, indices 3..15)
+    // Connect MF rod router to MF assembler rod inputs (port 1)
     for &mf_idx in &mf_assemblers {
-        for input_idx in 3..15 {
-            builder = builder.edge(EdgeSpec::from_router(
-                router_rods_to_mf,
-                RouterPortKind::RoundRobin,
-                Endpoint::factory_port(mf_idx, input_idx),
-            ));
-        }
+        builder = builder.edge(EdgeSpec::from_router(
+            router_rods_to_mf,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(mf_idx, 1),
+        ));
     }
 
     // === Router 4: Plate Constructors → RIP Assemblers ===
@@ -387,15 +368,13 @@ fn build_segment(
         ));
     }
 
-    // Connect plates router to RIP assembler plate inputs (3 inputs each, indices 0,1,2)
+    // Connect plates router to RIP assembler plate inputs (port 0)
     for &rip_idx in &rip_assemblers {
-        for input_idx in 0..3 {
-            builder = builder.edge(EdgeSpec::from_router(
-                router_plates_to_rip,
-                RouterPortKind::RoundRobin,
-                Endpoint::factory_port(rip_idx, input_idx),
-            ));
-        }
+        builder = builder.edge(EdgeSpec::from_router(
+            router_plates_to_rip,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory(rip_idx),
+        ));
     }
 
     // === Router 5: Screw Constructors → RIP Assemblers ===
@@ -408,15 +387,13 @@ fn build_segment(
         ));
     }
 
-    // Connect screws router to RIP assembler screw inputs (3 inputs each, indices 3,4,5)
+    // Connect screws router to RIP assembler screw inputs (port 1)
     for &rip_idx in &rip_assemblers {
-        for input_offset in 0..3 {
-            builder = builder.edge(EdgeSpec::from_router(
-                router_screws_to_rip,
-                RouterPortKind::RoundRobin,
-                Endpoint::factory_port(rip_idx, 3 + input_offset),
-            ));
-        }
+        builder = builder.edge(EdgeSpec::from_router(
+            router_screws_to_rip,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory_port(rip_idx, 1),
+        ));
     }
 
     // === Router 6: RIP Assemblers → MF Assemblers ===
@@ -429,15 +406,13 @@ fn build_segment(
         ));
     }
 
-    // Connect RIP router to MF assembler RIP inputs (3 inputs each, indices 0,1,2)
+    // Connect RIP router to MF assembler RIP inputs (port 0)
     for &mf_idx in &mf_assemblers {
-        for input_idx in 0..3 {
-            builder = builder.edge(EdgeSpec::from_router(
-                router_rip_to_mf,
-                RouterPortKind::RoundRobin,
-                Endpoint::factory_port(mf_idx, input_idx),
-            ));
-        }
+        builder = builder.edge(EdgeSpec::from_router(
+            router_rip_to_mf,
+            RouterPortKind::RoundRobin,
+            Endpoint::factory(mf_idx),
+        ));
     }
 
     // === Connect MF assemblers to storage ===
