@@ -1404,6 +1404,7 @@ impl<'a> SegmentMutation<'a> {
         let mut recipe_ops = Vec::new();
         let mut belt_modifications = Vec::new();
         let mut routers_to_wake: Vec<RouterId> = Vec::new();
+        let mut factories_to_wake: Vec<FactoryId> = Vec::new();
 
         for op in pending {
             match op {
@@ -1684,6 +1685,13 @@ impl<'a> SegmentMutation<'a> {
             let from_resolved =
                 resolve_belt_endpoint(segment, &spec.from, &result, false, registry)?;
             let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true, registry)?;
+
+            // Track source-side factories for waking (may be output-blocked and sleeping)
+            if let Some((ref from_handle, _)) = from_resolved
+                && let GraphNode::Factory(fid) = from_handle.node
+            {
+                factories_to_wake.push(fid);
+            }
 
             let graph_edge = match (from_resolved, to_resolved) {
                 (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => GraphEdge::new(
@@ -2485,6 +2493,15 @@ impl<'a> SegmentMutation<'a> {
                 routers_to_wake.push(*router_id);
             }
 
+            // Track source-side factories for waking (may be output-blocked and sleeping)
+            if let ResolvedEndpoint::ConnectBuffered {
+                node_id: NodeId::Factory(fid),
+                ..
+            } = &resolved.from
+            {
+                factories_to_wake.push(*fid);
+            }
+
             // Wake belt so it resumes execution
             let next_tick = segment.current_tick + 1;
             segment
@@ -2497,6 +2514,11 @@ impl<'a> SegmentMutation<'a> {
             let next_tick = segment.current_tick + 1;
             for router_id in &routers_to_wake {
                 segment.router_arrays_mut().wake(*router_id, next_tick);
+            }
+            // Wake factories whose output buffers got new belt connections.
+            // They may be sleeping (output-blocked) and need to re-evaluate.
+            for factory_id in &factories_to_wake {
+                segment.factory_arrays_mut().wake(*factory_id, next_tick);
             }
         }
 

@@ -4,7 +4,7 @@
 //! for cache-efficient parallel processing.
 
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
-use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::{BufferRef, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
@@ -443,7 +443,18 @@ impl Segment {
                     None => continue,
                 };
 
-                let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
+                let mut result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
+
+                // Check output buffer wake threshold (buffer still in cache from belt pull).
+                // endpoints was consumed by run_lazy, releasing connection_buffers borrow.
+                if result.back_consumed
+                    && let Some(BufferRef::Buffer(buf_id)) = from_buf
+                {
+                    result.back_threshold_crossed = self
+                        .connection_buffers
+                        .check_and_clear_output_wake_threshold(buf_id);
+                }
+
                 self.belt_io_results.push((belt_id, result));
             }
 
@@ -461,6 +472,7 @@ impl Segment {
 
         let next_tick = current_tick + 1;
         let mut wake_targets: Vec<GraphNode> = Vec::with_capacity(results.len() * 3);
+        let mut output_blocked_checks: Vec<FactoryId> = Vec::new();
 
         // Phase 2: Collapse wake scheduling, mark_computed, and wake-target extraction
         {
@@ -493,6 +505,34 @@ impl Segment {
                 {
                     wake_targets.push(node);
                 }
+                // Threshold-based output wake (common case, O(1)).
+                // Skip if space_newly_at_back already woke the same node above.
+                if result.back_threshold_crossed
+                    && !result.space_newly_at_back
+                    && let Some(node) = cache.wake_on_back_space
+                {
+                    wake_targets.push(node);
+                }
+                // Fallback: output_blocked flag check (rare multi-buffer-same-type)
+                if result.back_consumed
+                    && !result.back_threshold_crossed
+                    && let Some(GraphNode::Factory(fid)) = cache.wake_on_back_space
+                    && self.factory_arrays.is_output_blocked(fid)
+                {
+                    output_blocked_checks.push(fid);
+                }
+            }
+        }
+
+        // Process deferred output_blocked fallback checks
+        for fid in output_blocked_checks {
+            let cfg_id = self.factory_arrays.slot_limit_config_id(fid);
+            let slot_config = slot_limit_registry.get(cfg_id);
+            if self
+                .factory_arrays
+                .has_output_space(fid, &self.connection_buffers, slot_config)
+            {
+                wake_targets.push(GraphNode::Factory(fid));
             }
         }
 
@@ -927,6 +967,17 @@ impl Segment {
             }
         }
 
+        // Set output wake thresholds on output-blocked factories.
+        // Safe for fluid-only blocks: set_output_wake_thresholds only sets thresholds
+        // for item types with deficits, so fluid-blocked factories get no thresholds.
+        if !output_blocked.is_empty() {
+            self.factory_arrays.set_output_wake_thresholds_batch(
+                &output_blocked,
+                &mut self.connection_buffers,
+                slot_limit_registry,
+            );
+        }
+
         // Step B: Emit outputs for factories with space (items + fluids)
         let emitted = if !can_emit.is_empty() {
             self.factory_arrays.emit_outputs_batch(
@@ -961,7 +1012,11 @@ impl Segment {
             }
         }
 
-        // Step D: Consume inputs and start new cycle (items + fluids)
+        // Step D: Clear stale output wake thresholds, consume inputs, start new cycle
+        if !can_start.is_empty() {
+            self.factory_arrays
+                .clear_output_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
+        }
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(
                 &can_start,
@@ -1032,6 +1087,22 @@ impl Segment {
             }
         }
 
+        // Set output wake thresholds on blocked factories.
+        // Safe for input-blocked or fluid-blocked factories: set_output_wake_thresholds
+        // only sets thresholds for item types with actual deficits.
+        if !still_blocked.is_empty() {
+            self.factory_arrays.set_output_wake_thresholds_batch(
+                &still_blocked,
+                &mut self.connection_buffers,
+                slot_limit_registry,
+            );
+        }
+
+        // Clear stale output wake thresholds before starting
+        if !can_start.is_empty() {
+            self.factory_arrays
+                .clear_output_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
+        }
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(
                 &can_start,

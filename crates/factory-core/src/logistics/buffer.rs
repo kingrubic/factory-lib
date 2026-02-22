@@ -702,6 +702,10 @@ pub struct OutputItemBuffer {
     /// Local override for output stack size.
     /// `Some(n)` = use this fixed value; `None` = use global `StackSizeConfig`.
     output_stack_size_override: Option<u16>,
+    /// When `Some(n)`, the owning factory should be woken when buffered item count
+    /// drops to or below `n`. One-shot: cleared when the threshold fires.
+    /// Set by factory idle logic when output-blocked; checked after belt pulls items.
+    wake_threshold: Option<u16>,
 }
 
 impl OutputItemBuffer {
@@ -717,6 +721,7 @@ impl OutputItemBuffer {
         Self {
             state: ItemBufferState::new(config_id, config, item_filter),
             output_stack_size_override: Some(output_stack_size),
+            wake_threshold: None,
         }
     }
 
@@ -729,6 +734,7 @@ impl OutputItemBuffer {
         Self {
             state: ItemBufferState::new(config_id, config, item_filter),
             output_stack_size_override: None,
+            wake_threshold: None,
         }
     }
 
@@ -744,6 +750,24 @@ impl OutputItemBuffer {
             debug_assert!(s > 0, "output stack size must be non-zero");
         }
         self.output_stack_size_override = size;
+    }
+
+    /// Returns the wake threshold, if set.
+    pub(crate) fn wake_threshold(&self) -> Option<u16> {
+        self.wake_threshold
+    }
+
+    /// Sets the wake threshold.
+    ///
+    /// When `Some(n)`, belt wake processing should wake the owning factory when
+    /// this buffer's item count drops to or below `n`.
+    pub(crate) fn set_wake_threshold(&mut self, threshold: Option<u16>) {
+        self.wake_threshold = threshold;
+    }
+
+    /// Clears the wake threshold (sets to `None`).
+    pub(crate) fn clear_wake_threshold(&mut self) {
+        self.wake_threshold = None;
     }
 
     /// Resolves the output stack size: local override, or per-item from config.
@@ -1500,6 +1524,31 @@ impl ConnectionBufferArrays {
     /// Gets a mutable reference to a buffer as a BeltSource.
     pub fn source_mut(&mut self, id: ConnectionBufferId) -> Option<&mut dyn BeltSource> {
         self.get_mut(id).map(|b| b as &mut dyn BeltSource)
+    }
+
+    /// Checks if the output buffer at `id` has crossed its wake threshold.
+    ///
+    /// If the buffer is an output item buffer with a threshold set and its current
+    /// item count is at or below the threshold, clears the threshold (one-shot)
+    /// and returns `true`. Returns `false` in all other cases.
+    pub(crate) fn check_and_clear_output_wake_threshold(&mut self, id: ConnectionBufferId) -> bool {
+        let buffer = match self.get_mut(id) {
+            Some(b) => b,
+            None => return false,
+        };
+        let output = match buffer.as_output_item_mut() {
+            Some(o) => o,
+            None => return false,
+        };
+        let threshold = match output.wake_threshold() {
+            Some(t) => t,
+            None => return false,
+        };
+        if output.buffered_item_count() <= threshold {
+            output.clear_wake_threshold();
+            return true;
+        }
+        false
     }
 
     /// Gets mutable references to two distinct buffers simultaneously.

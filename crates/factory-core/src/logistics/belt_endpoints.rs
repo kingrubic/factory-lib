@@ -139,6 +139,11 @@ pub struct BeltRunResult {
     /// When true, `wake_at_tick` is set to `TICK_NEVER` so the belt sleeps
     /// until event-woken rather than busy-waiting.
     pub output_blocked: bool,
+    /// Whether items were pulled from the source (back) buffer this tick.
+    pub back_consumed: bool,
+    /// Whether the source buffer's wake threshold was crossed (one-shot).
+    /// Set externally after belt execution by checking the source buffer.
+    pub back_threshold_crossed: bool,
 }
 
 // ============================================================================

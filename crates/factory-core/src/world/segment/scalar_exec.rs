@@ -4,7 +4,7 @@
 //! when batch execution is not applicable.
 
 use crate::execution::ExecutionStep;
-use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
+use crate::logistics::{BufferRef, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
@@ -140,7 +140,16 @@ impl Segment {
             None => return,
         };
 
-        let result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
+        let mut result = belt.run_lazy(endpoints, current_tick, last_computed_tick);
+
+        // Check output buffer wake threshold (buffer still in cache from belt pull)
+        if result.back_consumed
+            && let Some(BufferRef::Buffer(buf_id)) = from_buf
+        {
+            result.back_threshold_crossed = self
+                .connection_buffers
+                .check_and_clear_output_wake_threshold(buf_id);
+        }
 
         self.belt_sleep_arrays.reschedule_after_execution(
             belt_id,
@@ -168,10 +177,16 @@ impl Segment {
                 } else {
                     None
                 };
-                (downstream, front_item, back_space)
+                // Extract wake_on_back_space for threshold/fallback wakes
+                let back_space_for_threshold = if result.back_consumed {
+                    edge.wake_on_back_space()
+                } else {
+                    None
+                };
+                (downstream, front_item, back_space, back_space_for_threshold)
             });
 
-        if let Some((downstream, front_item, back_space)) = wake_targets {
+        if let Some((downstream, front_item, back_space, back_space_for_threshold)) = wake_targets {
             let next_tick = current_tick + 1;
 
             // If transferred items, wake downstream consumer
@@ -201,6 +216,31 @@ impl Segment {
                         self.wake_graph_node(node, next_tick);
                     }
                     GraphNode::StationSlot(_, _) => {} // Handled at World level
+                }
+            }
+
+            // Threshold-based output wake (common case, O(1)).
+            // Skip if space_newly_at_back already woke the same node above.
+            if result.back_threshold_crossed
+                && !result.space_newly_at_back
+                && let Some(node) = back_space_for_threshold
+            {
+                self.wake_graph_node(node, next_tick);
+            }
+
+            // Fallback: output_blocked flag check (rare multi-buffer-same-type case)
+            if result.back_consumed
+                && !result.back_threshold_crossed
+                && let Some(GraphNode::Factory(fid)) = back_space_for_threshold
+                && self.factory_arrays.is_output_blocked(fid)
+            {
+                let cfg_id = self.factory_arrays.slot_limit_config_id(fid);
+                let slot_config = slot_limit_registry.get(cfg_id);
+                if self
+                    .factory_arrays
+                    .has_output_space(fid, &self.connection_buffers, slot_config)
+                {
+                    self.wake_graph_node(GraphNode::Factory(fid), next_tick);
                 }
             }
         }

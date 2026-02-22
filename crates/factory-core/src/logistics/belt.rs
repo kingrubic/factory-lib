@@ -258,6 +258,8 @@ impl BeltStateSnapshot {
             item_newly_at_front: !self.had_front_item && has_front_item,
             space_newly_at_back: !self.had_back_space && has_back_space,
             output_blocked: belt.output_blocked,
+            back_consumed: belt.last_run_back_added > 0,
+            back_threshold_crossed: false, // Set externally after buffer check
         }
     }
 }

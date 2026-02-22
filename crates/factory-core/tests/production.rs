@@ -11,4 +11,5 @@ mod production {
     mod simple_chain;
     mod streaming_pipeline;
     mod stress_test;
+    mod wake_gap;
 }
