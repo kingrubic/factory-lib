@@ -9,7 +9,7 @@ use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
 
-use factory_types::{BeltId, FactoryId, FluidVolume, PowerRole, RouterId, StorageId, Ticks};
+use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, Ticks};
 use fixedbitset::FixedBitSet;
 
 use super::Segment;
@@ -1250,9 +1250,9 @@ pub(super) fn has_fluid_output_space(
         fid
     );
     config.fluid_outputs.iter().enumerate().all(|(i, req)| {
-        producer_ids.get(i).is_some_and(|&pid| {
-            fluid_buffers.producer_has_space(pid, req.volume_per_cycle as FluidVolume)
-        })
+        producer_ids
+            .get(i)
+            .is_some_and(|&pid| fluid_buffers.producer_has_space(pid, req.volume_per_cycle))
     })
 }
 
@@ -1279,9 +1279,9 @@ pub(super) fn has_fluid_inputs(
         fid
     );
     config.fluid_inputs.iter().enumerate().all(|(i, req)| {
-        consumer_ids.get(i).is_some_and(|&cid| {
-            fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle as FluidVolume)
-        })
+        consumer_ids
+            .get(i)
+            .is_some_and(|&cid| fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle))
     })
 }
 
@@ -1309,7 +1309,7 @@ pub(super) fn deposit_fluid_outputs(
         );
         for (i, req) in config.fluid_outputs.iter().enumerate() {
             if let Some(&pid) = producer_ids.get(i) {
-                fluid_buffers.deposit_to_producer(pid, req.volume_per_cycle as FluidVolume);
+                fluid_buffers.deposit_to_producer(pid, req.volume_per_cycle);
             }
         }
     }
@@ -1339,7 +1339,7 @@ pub(super) fn consume_fluid_inputs(
         );
         for (i, req) in config.fluid_inputs.iter().enumerate() {
             if let Some(&cid) = consumer_ids.get(i) {
-                fluid_buffers.consume_from_consumer(cid, req.volume_per_cycle as FluidVolume);
+                fluid_buffers.consume_from_consumer(cid, req.volume_per_cycle);
             }
         }
     }

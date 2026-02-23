@@ -208,9 +208,9 @@ use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    FactoryId, FluidBatch, FluidConsumerId, FluidProducerId, FluidRequirement, FluidType,
-    FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, SlotLimitConfigId,
-    TICK_NEVER, Ticks,
+    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidProducerId, FluidRequirement,
+    FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole,
+    SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 
 /// A factory's production recipe - what it consumes and produces per cycle.
@@ -1850,8 +1850,8 @@ impl FactoryArrays {
         target_consumers: usize,
         target_producers: usize,
         fluid_buffers: &mut FluidBufferArrays,
-        consumer_capacity: FluidVolume,
-        producer_capacity: FluidVolume,
+        consumer_capacity: CompactFluidVolume,
+        producer_capacity: CompactFluidVolume,
     ) -> Result<FluidBufferResizeResult, RecipeChangeError> {
         if !self.is_valid(id) {
             return Err(RecipeChangeError::InvalidFactory);
@@ -2126,7 +2126,7 @@ impl FactoryArrays {
                 fluid_buffers.deactivate_consumer(cid);
             }
             fluid_buffers.set_consumer_fluid_type(cid, batch.fluid_type);
-            fluid_buffers.set_consumer_volume_per_cycle(cid, batch.volume_per_cycle as FluidVolume);
+            fluid_buffers.set_consumer_volume_per_cycle(cid, batch.volume_per_cycle);
             fluid_buffers.set_consumer_ticks_per_cycle(cid, ticks_per_cycle);
             // Sync delivery to prevent historical backfill
             fluid_buffers.sync_consumer_delivery(cid, fluid_delivered);

@@ -72,9 +72,10 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId,
-    FluidRequirement, FluidVolume, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId,
-    PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId,
+    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidConsumerId,
+    FluidNetworkId, FluidProducerId, FluidRequirement, ItemBatch, NodeId, Power, PowerNetworkId,
+    PowerNodeId, PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId,
+    StorageId,
 };
 use std::collections::HashMap;
 
@@ -996,8 +997,8 @@ pub(crate) enum PendingOperation {
         id: FactoryId,
         target_consumers: usize,
         target_producers: usize,
-        consumer_capacity: FluidVolume,
-        producer_capacity: FluidVolume,
+        consumer_capacity: CompactFluidVolume,
+        producer_capacity: CompactFluidVolume,
     },
     /// Set or change a recipe on a factory (requires sufficient buffers).
     SetFactoryRecipe {
@@ -1276,8 +1277,8 @@ impl<'a> SegmentMutation<'a> {
         id: FactoryId,
         target_consumers: usize,
         target_producers: usize,
-        consumer_capacity: FluidVolume,
-        producer_capacity: FluidVolume,
+        consumer_capacity: CompactFluidVolume,
+        producer_capacity: CompactFluidVolume,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ResizeFluidBuffers {
             id,
@@ -1307,8 +1308,8 @@ impl<'a> SegmentMutation<'a> {
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: u16,
-        consumer_capacity: FluidVolume,
-        producer_capacity: FluidVolume,
+        consumer_capacity: CompactFluidVolume,
+        producer_capacity: CompactFluidVolume,
     ) -> &mut Self {
         let num_inputs = recipe.input_requirements.len();
         let num_outputs = recipe.output_products.len();
@@ -1560,8 +1561,8 @@ impl<'a> SegmentMutation<'a> {
                     .map(|req| {
                         segment.fluid_buffers_mut().add_consumer(
                             req.network_id,
-                            req.buffer_capacity as FluidVolume,
-                            req.volume_per_cycle as FluidVolume,
+                            req.buffer_capacity,
+                            req.volume_per_cycle,
                             spec.ticks_per_cycle,
                             req.fluid_type,
                         )
@@ -1597,7 +1598,7 @@ impl<'a> SegmentMutation<'a> {
                     .map(|req| {
                         segment.fluid_buffers_mut().add_producer(
                             req.network_id,
-                            req.buffer_capacity as FluidVolume,
+                            req.buffer_capacity,
                             req.volume_per_cycle,
                             req.fluid_type,
                         )
@@ -2904,7 +2905,13 @@ enum RemovalOp {
 #[derive(Debug, Clone)]
 enum RecipeOp {
     Resize(FactoryId, usize, usize),
-    ResizeFluid(FactoryId, usize, usize, FluidVolume, FluidVolume),
+    ResizeFluid(
+        FactoryId,
+        usize,
+        usize,
+        CompactFluidVolume,
+        CompactFluidVolume,
+    ),
     Set(FactoryId, Recipe, u16),
     Clear(FactoryId),
 }

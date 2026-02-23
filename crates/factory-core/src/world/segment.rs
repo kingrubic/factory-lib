@@ -28,9 +28,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, FluidVolume, PowerNetworkId,
-    RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId,
-    StorageId, Ticks,
+    BeltId, CompactFluidVolume, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId,
+    PowerNetworkId, RouterId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef,
+    StationSlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::{HashMap, HashSet};
@@ -1894,8 +1894,8 @@ impl Segment {
         id: FactoryId,
         target_consumers: usize,
         target_producers: usize,
-        consumer_capacity: FluidVolume,
-        producer_capacity: FluidVolume,
+        consumer_capacity: CompactFluidVolume,
+        producer_capacity: CompactFluidVolume,
     ) -> Result<FluidBufferResizeResult, RecipeChangeError> {
         self.factory_arrays.resize_fluid_buffers(
             id,

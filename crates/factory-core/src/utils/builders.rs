@@ -18,9 +18,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::Segment;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, FactoryId, FluidNetworkId, FluidRequirement, FluidType,
-    ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
-    SlotLimitConfigId, StorageId,
+    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidNetworkId,
+    FluidRequirement, FluidType, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId,
+    PowerNodeId, PowerRole, SegmentId, SlotLimitConfigId, StorageId,
 };
 
 // =============================================================================
@@ -167,8 +167,8 @@ impl FactoryBuilder {
     pub fn with_fluid_input(
         mut self,
         fluid_type: FluidType,
-        volume_per_cycle: u16,
-        buffer_capacity: u16,
+        volume_per_cycle: CompactFluidVolume,
+        buffer_capacity: CompactFluidVolume,
         network_id: FluidNetworkId,
     ) -> Self {
         self.fluid_inputs.push(FluidRequirement {
@@ -184,8 +184,8 @@ impl FactoryBuilder {
     pub fn with_fluid_output(
         mut self,
         fluid_type: FluidType,
-        volume_per_cycle: u16,
-        buffer_capacity: u16,
+        volume_per_cycle: CompactFluidVolume,
+        buffer_capacity: CompactFluidVolume,
         network_id: FluidNetworkId,
     ) -> Self {
         self.fluid_outputs.push(FluidRequirement {

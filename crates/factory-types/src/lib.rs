@@ -326,7 +326,7 @@ pub struct ItemBatch {
 )]
 pub struct FluidBatch {
     pub fluid_type: FluidType,
-    pub volume_per_cycle: u16,
+    pub volume_per_cycle: CompactFluidVolume,
 }
 
 // =============================================================================
@@ -592,6 +592,14 @@ pub enum PoweredEntityId {
 /// u32 gives a max of ~4.29 billion mB (~4.29 million buckets).
 pub type FluidVolume = u32;
 
+/// Compact fluid volume for per-factory SoA buffers (millibuckets, u16).
+///
+/// Same unit as [`FluidVolume`] but uses u16 for cache efficiency in
+/// per-entity SoA arrays. Max ~65 535 mB (~65.5 buckets per buffer).
+/// The wider [`FluidVolume`] (u32) is used for network-level pool
+/// operations where individual buffer values can sum beyond u16::MAX.
+pub type CompactFluidVolume = u16;
+
 /// Fluid flow rate in millibuckets per tick (mB/tick).
 pub type FluidRate = u32;
 
@@ -613,8 +621,8 @@ define_simple_id!(FluidProducerId, u32);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FluidRequirement {
     pub fluid_type: FluidType,
-    pub volume_per_cycle: u16,
-    pub buffer_capacity: u16,
+    pub volume_per_cycle: CompactFluidVolume,
+    pub buffer_capacity: CompactFluidVolume,
     pub network_id: Option<FluidNetworkId>,
 }
 
