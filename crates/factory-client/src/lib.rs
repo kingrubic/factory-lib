@@ -99,8 +99,9 @@ pub use factory_core::logistics::{
     StackSizeConfig,
 };
 pub use factory_core::power::{
-    NetworkStats, PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
-    PowerDisconnectionMutationResult, PowerNodeError,
+    EnergyBufferError, EnergyBufferInfo, NetworkStats, PowerAttachResult,
+    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
+    PowerNodeError,
 };
 pub use factory_core::production::{
     BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
@@ -118,9 +119,10 @@ use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    Coordinates, DroneNetworkId, FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidType,
-    FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef,
-    SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
+    Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidNetworkId,
+    FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId,
+    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    TransportCostConfigId,
 };
 use tracing::info;
 
@@ -834,6 +836,45 @@ impl ClientSubsystem {
     ) -> Option<()> {
         self.world
             .remove_passive_generator(network_id, output_per_tick)
+    }
+
+    // === Energy Buffer Management ===
+
+    /// Creates a new energy buffer with the given capacity (Joules).
+    /// Starts empty and unattached.
+    pub fn add_energy_buffer(&mut self, capacity: Energy) -> EnergyBufferId {
+        self.world.add_energy_buffer(capacity)
+    }
+
+    /// Removes an energy buffer. If attached, detaches first.
+    /// Returns the buffer's final state, or `None` if not found.
+    pub fn remove_energy_buffer(&mut self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
+        self.world.remove_energy_buffer(id)
+    }
+
+    /// Attaches an energy buffer to a power node.
+    pub fn attach_energy_buffer(
+        &mut self,
+        id: EnergyBufferId,
+        node: PowerNodeId,
+    ) -> Result<(), EnergyBufferError> {
+        self.world.attach_energy_buffer(id, node)
+    }
+
+    /// Detaches an energy buffer from its power node.
+    /// Returns the retained charge, or `None` if not found/not attached.
+    pub fn detach_energy_buffer(&mut self, id: EnergyBufferId) -> Option<Energy> {
+        self.world.detach_energy_buffer(id)
+    }
+
+    /// Returns info about an energy buffer.
+    pub fn energy_buffer_info(&self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
+        self.world.energy_buffer_info(id)
+    }
+
+    /// Returns the current charge of an energy buffer.
+    pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<Energy> {
+        self.world.energy_buffer_charge(id)
     }
 
     /// Syncs a single factory's cache entry with up-to-date satisfaction values.

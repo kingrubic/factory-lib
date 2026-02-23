@@ -14,7 +14,7 @@
 //! online/offline when starting/ending cycles. The network tracks their theoretical
 //! max supply separately from the actual online capacity.
 
-use factory_types::{Power, Ticks};
+use factory_types::{Energy, Power, Ticks};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
@@ -79,6 +79,14 @@ pub struct PowerNetwork {
     /// Atomic because report_capacity_online/offline use &self.
     /// Recalculation only happens in update() when this is set.
     dirty: AtomicBool,
+
+    // === Energy Buffer Pool ===
+    /// Current energy stored in the pool (Joules).
+    /// Surplus production fills this; deficit consumption drains it.
+    pool_level: Energy,
+
+    /// Maximum pool capacity (Joules). Sum of all attached buffer capacities.
+    pool_capacity: Energy,
 }
 
 impl PowerNetwork {
@@ -96,6 +104,8 @@ impl PowerNetwork {
             online_fuel_capacity: AtomicU64::new(0),
             online_consumption: AtomicU64::new(0),
             dirty: AtomicBool::new(true), // Start dirty to ensure first update() recalculates
+            pool_level: 0,
+            pool_capacity: 0,
         }
     }
 
@@ -136,9 +146,9 @@ impl PowerNetwork {
 
     /// Updates the power network for the current tick.
     ///
-    /// If the dirty flag is set (production or consumption changed), recalculates
-    /// the satisfaction ratio. Otherwise, just updates the current tick for
-    /// power delivery tracking.
+    /// Advances the energy buffer pool by the net production/consumption rate,
+    /// then recalculates satisfaction if dirty or if the pool crossed a boundary
+    /// (empty ↔ non-empty) that changes the satisfaction regime.
     ///
     /// Call this once per tick during the power phase.
     pub fn update(&mut self, current_tick: Ticks) {
@@ -149,7 +159,17 @@ impl PowerNetwork {
 
         self.current_tick = current_tick;
 
-        if self.dirty.load(Ordering::Acquire) {
+        // Track pool state before advancing
+        let pool_was_empty = self.pool_level == 0;
+
+        // Advance pool by net surplus/deficit
+        self.update_pool();
+
+        // Check if pool crossed a boundary that changes satisfaction regime
+        let pool_is_empty = self.pool_level == 0;
+        let pool_boundary_crossed = pool_was_empty != pool_is_empty;
+
+        if self.dirty.load(Ordering::Acquire) || pool_boundary_crossed {
             self.recalculate_satisfaction();
             self.dirty.store(false, Ordering::Release);
         }
@@ -298,7 +318,94 @@ impl PowerNetwork {
         self.theoretical_fuel_supply
     }
 
+    // === Energy Buffer Pool ===
+
+    /// Adds buffer capacity to the network's pool.
+    pub fn add_buffer_capacity(&mut self, capacity: Energy) {
+        self.pool_capacity += capacity;
+    }
+
+    /// Removes buffer capacity from the network's pool.
+    ///
+    /// If `pool_level` exceeds the new capacity, it is clamped down. In practice
+    /// this branch should never fire when callers withdraw the buffer's
+    /// proportional energy share via `remove_buffer_energy` first — the
+    /// proportional withdrawal is mathematically guaranteed to leave
+    /// `pool_level <= remaining capacity`. The clamp is retained as a safety net.
+    pub fn remove_buffer_capacity(&mut self, capacity: Energy) {
+        self.pool_capacity = self.pool_capacity.saturating_sub(capacity);
+        if self.pool_level > self.pool_capacity {
+            let was_nonzero = self.pool_level > 0;
+            self.pool_level = self.pool_capacity;
+            // Clamping may drain pool to zero → brownout regime change
+            if was_nonzero && self.pool_level == 0 {
+                self.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Adds energy directly to the pool (e.g., attaching a charged buffer).
+    ///
+    /// Clamped to pool capacity.
+    pub fn add_buffer_energy(&mut self, amount: Energy) {
+        let was_empty = self.pool_level == 0;
+        self.pool_level = (self.pool_level + amount).min(self.pool_capacity);
+        // Pool going from empty to non-empty ends brownout
+        if was_empty && self.pool_level > 0 {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Removes energy from the pool (e.g., detaching a buffer with proportional charge).
+    ///
+    /// Clamped to `pool_level`. In practice the `amount` is a proportional share
+    /// (`pool_level * buf_capacity / pool_capacity`) which is always `<= pool_level`,
+    /// so the clamp should never fire. Returns the amount actually removed.
+    pub fn remove_buffer_energy(&mut self, amount: Energy) -> Energy {
+        let removed = amount.min(self.pool_level);
+        self.pool_level -= removed;
+        // Pool draining to zero → brownout regime change
+        if removed > 0 && self.pool_level == 0 {
+            self.dirty.store(true, Ordering::Release);
+        }
+        removed
+    }
+
+    /// Returns the current pool level (Joules).
+    pub fn pool_level(&self) -> Energy {
+        self.pool_level
+    }
+
+    /// Returns the maximum pool capacity (Joules).
+    pub fn pool_capacity(&self) -> Energy {
+        self.pool_capacity
+    }
+
     // === Internal ===
+
+    /// Advances pool level by the net production/consumption rate.
+    ///
+    /// Power rates are integer watts (Joules per tick), so no fractional
+    /// accumulator is needed (unlike FluidNetwork which uses scaled rates).
+    fn update_pool(&mut self) {
+        if self.pool_capacity == 0 {
+            return;
+        }
+
+        let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
+        let total_prod = self.passive_supply + online_fuel;
+        let active_consumption = self.online_consumption.load(Ordering::Acquire);
+
+        if total_prod >= active_consumption {
+            // Surplus: fill pool
+            let surplus = total_prod - active_consumption;
+            self.pool_level = (self.pool_level + surplus).min(self.pool_capacity);
+        } else {
+            // Deficit: drain pool
+            let deficit = active_consumption - total_prod;
+            self.pool_level = self.pool_level.saturating_sub(deficit);
+        }
+    }
 
     /// Recalculates satisfaction ratio from production and consumption.
     ///
@@ -325,13 +432,16 @@ impl PowerNetwork {
         let active_consumption = self.online_consumption.load(Ordering::Acquire);
 
         if total_prod == 0 && active_consumption == 0 {
-            // Empty network (no generators, no active consumers) = 0% satisfaction
-            self.current_satisfaction = 0;
+            // Empty network: 100% if pool has energy, 0% otherwise
+            self.current_satisfaction = if self.pool_level > 0 { POWER_SCALE } else { 0 };
         } else if active_consumption == 0 {
             // Has production but no active consumption = 100% satisfaction
             self.current_satisfaction = POWER_SCALE;
+        } else if self.pool_level > 0 || total_prod >= active_consumption {
+            // Pool draining or production meets/exceeds consumption = 100%
+            self.current_satisfaction = POWER_SCALE;
         } else {
-            // satisfaction = (production << 10) / consumption, clamped to 1024
+            // Pool empty and consumption > production: brownout
             self.current_satisfaction =
                 ((total_prod << POWER_SHIFT) / active_consumption).min(POWER_SCALE);
         }
@@ -627,5 +737,267 @@ mod tests {
         // Unregister another
         network.unregister_fuel_generator(500);
         assert_eq!(network.theoretical_fuel_supply(), 100);
+    }
+
+    // =========================================================================
+    // Energy Buffer Pool Tests
+    // =========================================================================
+
+    #[test]
+    fn pool_fills_with_surplus_production() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_passive_generator(200);
+        network.report_consumer_online(100);
+
+        // Surplus = 100/tick. Each update() advances pool by one tick.
+        network.update(1);
+        assert_eq!(network.pool_level(), 100);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        network.update(2);
+        assert_eq!(network.pool_level(), 200);
+    }
+
+    #[test]
+    fn pool_drains_with_deficit_consumption() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_buffer_energy(5000);
+        network.add_passive_generator(50);
+        network.report_consumer_online(100);
+
+        // Deficit = 50/tick. Pool drains but satisfaction stays at 100%
+        network.update(1);
+        assert_eq!(network.pool_level(), 4950);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn brownout_when_pool_empty() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        // Pool starts empty, no buffer energy added
+        network.add_passive_generator(50);
+        network.report_consumer_online(100);
+
+        // update(0): dirty=true → recalculate. Pool empty + deficit → brownout (50%)
+        network.update(0);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+
+        // update(1): pool still 0, no boundary cross, not dirty → satisfaction unchanged
+        network.update(1);
+        assert_eq!(network.pool_level(), 0);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn regime_transition_draining_to_empty_to_brownout() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_buffer_energy(100);
+        network.add_passive_generator(50);
+        network.report_consumer_online(100);
+
+        // Deficit = 50/tick. Pool = 100. Will last 2 ticks.
+        network.update(1);
+        assert_eq!(network.pool_level(), 50);
+        assert_eq!(network.satisfaction(), POWER_SCALE); // Pool still has energy
+
+        network.update(2);
+        assert_eq!(network.pool_level(), 0);
+        // Pool just emptied → brownout
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn pool_capped_at_capacity() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(100);
+        network.add_buffer_energy(90);
+        network.add_passive_generator(50);
+        // No consumers, so all surplus goes to pool
+        network.update(0);
+
+        network.update(1);
+        // 90 + 50 = 140, capped at 100
+        assert_eq!(network.pool_level(), 100);
+    }
+
+    #[test]
+    fn pool_floors_at_zero() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_buffer_energy(10);
+        network.report_consumer_online(100);
+        network.update(0);
+
+        network.update(1);
+        // 10 - 100 = -90, floored at 0
+        assert_eq!(network.pool_level(), 0);
+    }
+
+    #[test]
+    fn no_pool_advancement_when_zero_capacity() {
+        // When no buffers are attached, pool mechanics are completely skipped
+        let mut network = PowerNetwork::new();
+        network.add_passive_generator(100);
+        network.report_consumer_online(100);
+
+        network.update(0);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+        assert_eq!(network.pool_level(), 0);
+        assert_eq!(network.pool_capacity(), 0);
+
+        // Surplus production doesn't create phantom pool level
+        network.report_consumer_offline(100);
+        network.update(1);
+        assert_eq!(network.pool_level(), 0);
+    }
+
+    #[test]
+    fn add_remove_buffer_capacity() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(500);
+        network.add_buffer_capacity(300);
+        assert_eq!(network.pool_capacity(), 800);
+
+        network.remove_buffer_capacity(200);
+        assert_eq!(network.pool_capacity(), 600);
+    }
+
+    #[test]
+    fn remove_capacity_clamps_pool_level() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(1000);
+        network.add_buffer_energy(800);
+
+        network.remove_buffer_capacity(500);
+        assert_eq!(network.pool_capacity(), 500);
+        assert_eq!(network.pool_level(), 500); // Clamped
+    }
+
+    #[test]
+    fn add_buffer_energy_clamps_to_capacity() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(100);
+        network.add_buffer_energy(200);
+        assert_eq!(network.pool_level(), 100); // Clamped to capacity
+    }
+
+    #[test]
+    fn remove_buffer_energy_returns_actual() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(1000);
+        network.add_buffer_energy(50);
+
+        let removed = network.remove_buffer_energy(200);
+        assert_eq!(removed, 50); // Only 50 available
+        assert_eq!(network.pool_level(), 0);
+    }
+
+    #[test]
+    fn power_delivered_correct_with_pool_transition() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_buffer_energy(100);
+        network.add_passive_generator(50);
+        network.report_consumer_online(100);
+
+        // Each update() advances pool by one tick of deficit (50/tick).
+        // - update(1): dirty=true, recalculate.
+        //   Flush: elapsed=1, power_delivered += 0*1=0 (initial sat=0). last_delivery=1.
+        //   Pool: 100-50=50. pool>0 → satisfaction=1024.
+        network.update(1);
+        assert_eq!(network.satisfaction(), POWER_SCALE); // Pool covers deficit
+
+        // - update(2): pool 50→0. Boundary crossed → recalculate.
+        //   Flush: elapsed=1, power_delivered += 1024*1=1024. last_delivery=2.
+        //   Pool empty, cons>prod → satisfaction=512.
+        network.update(2);
+        assert_eq!(network.pool_level(), 0);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+
+        // - update(3-5): pool stays 0. No boundary cross, not dirty.
+        network.update(3);
+        network.update(4);
+        network.update(5);
+
+        // power_delivered(5) = 1024 + 512*(5-2) = 1024 + 1536 = 2560
+        assert_eq!(network.power_delivered(5), 1024 + 3 * (POWER_SCALE / 2));
+    }
+
+    #[test]
+    fn empty_network_with_pool_has_full_satisfaction() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(1000);
+        network.add_buffer_energy(500);
+        // No producers, no consumers, but pool has energy
+        network.update(1);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn existing_behavior_preserved_without_buffers() {
+        // Verify all existing behavior is unchanged when pool_capacity=0
+        let mut network = PowerNetwork::new();
+        network.add_passive_generator(100);
+        network.report_consumer_online(200);
+        network.update(1);
+        // 100/200 = 50% (no pool to cover deficit)
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    // =========================================================================
+    // Dirty Flag Propagation Tests
+    // =========================================================================
+
+    #[test]
+    fn add_buffer_energy_sets_dirty_when_pool_was_empty() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(1000);
+        // Initial update: dirty=true → recalculate (empty network = 0%)
+        network.update(0);
+        assert_eq!(network.satisfaction(), 0);
+
+        // Add energy between ticks: pool 0→500 → should set dirty
+        network.add_buffer_energy(500);
+
+        // Next update should recalculate: empty network with pool energy = 100%
+        network.update(1);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn remove_buffer_energy_sets_dirty_when_pool_drains() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(1000);
+        network.add_buffer_energy(500);
+        // Initial update: pool has energy, empty network → 100%
+        network.update(0);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        // Remove all energy between ticks: pool 500→0 → should set dirty
+        network.remove_buffer_energy(500);
+
+        // Next update: empty network, pool empty → 0%
+        network.update(1);
+        assert_eq!(network.satisfaction(), 0);
+    }
+
+    #[test]
+    fn remove_buffer_capacity_clamp_sets_dirty_when_pool_drains() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(1000);
+        network.add_buffer_energy(500);
+        network.update(0);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        // Reduce capacity to 0 → clamps pool to 0 → should set dirty
+        network.remove_buffer_capacity(1000);
+        assert_eq!(network.pool_level(), 0);
+
+        network.update(1);
+        assert_eq!(network.satisfaction(), 0);
     }
 }

@@ -65,6 +65,18 @@ impl DisconnectionResult {
     }
 }
 
+/// Result of removing a power node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRemovalResult {
+    /// The network the removed node was on before removal.
+    pub old_network: PowerNetworkId,
+    /// Network IDs assigned to the surviving connected components.
+    /// Empty if the removed node had no adjacent nodes (singleton).
+    /// One element if removal didn't split anything.
+    /// Multiple elements if the node was a bridge and removal split the graph.
+    pub resulting_networks: Vec<PowerNetworkId>,
+}
+
 /// Internal node data.
 #[derive(Debug, Clone)]
 struct PowerNode {
@@ -122,11 +134,19 @@ impl PowerNodeGraph {
 
     /// Remove a power node and all its connections.
     /// Attached entities are detached. May cause network splits.
-    pub fn remove_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
+    ///
+    /// Returns the old network and the list of new network IDs assigned to
+    /// surviving connected components (empty if the node was a singleton).
+    pub fn remove_node(
+        &mut self,
+        node_id: PowerNodeId,
+    ) -> Result<NodeRemovalResult, PowerNodeError> {
         let node = self
             .nodes
             .remove(&node_id)
             .ok_or(PowerNodeError::NodeNotFound(node_id))?;
+
+        let old_network = node.network;
 
         // Remove entity mappings
         for entity in &node.attached_entities {
@@ -140,13 +160,18 @@ impl PowerNodeGraph {
             }
         }
 
-        // If the node had connections, we may have split the network
-        // Recompute connected components for all affected nodes
-        if !node.connections.is_empty() {
-            self.recompute_networks_for_components(&node.connections);
-        }
+        // If the node had connections, we may have split the network.
+        // Recompute connected components for all affected nodes.
+        let resulting_networks = if !node.connections.is_empty() {
+            self.recompute_networks_for_components_returning_ids(&node.connections)
+        } else {
+            Vec::new()
+        };
 
-        Ok(())
+        Ok(NodeRemovalResult {
+            old_network,
+            resulting_networks,
+        })
     }
 
     /// Connect two power nodes. If they were in different networks, the networks merge.
@@ -399,7 +424,11 @@ impl PowerNodeGraph {
     }
 
     /// Recompute network assignments for multiple disconnected components.
-    fn recompute_networks_for_components(&mut self, seed_nodes: &HashSet<PowerNodeId>) {
+    /// Returns the newly assigned network IDs.
+    fn recompute_networks_for_components_returning_ids(
+        &mut self,
+        seed_nodes: &HashSet<PowerNodeId>,
+    ) -> Vec<PowerNetworkId> {
         let mut visited = HashSet::new();
         let mut components = Vec::new();
 
@@ -411,6 +440,7 @@ impl PowerNodeGraph {
         }
 
         // Assign network IDs to each component
+        let mut new_ids = Vec::with_capacity(components.len());
         for component in components {
             let network_id = PowerNetworkId(self.next_network_id as u32);
             self.next_network_id += 1;
@@ -420,7 +450,9 @@ impl PowerNodeGraph {
                     node.network = network_id;
                 }
             }
+            new_ids.push(network_id);
         }
+        new_ids
     }
 }
 

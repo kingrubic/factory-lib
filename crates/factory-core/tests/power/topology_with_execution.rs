@@ -663,15 +663,13 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     );
 }
 
-/// Removing a node with the generator should cause remaining nodes to get
-/// new network IDs with no generators.
+/// Removing a node should properly reconcile the surviving network.
 ///
-/// Note: `remove_power_node` does NOT sync factory configs, so the factory
-/// retains a stale reference to the old network. The old PowerNetwork object
-/// still exists with cached satisfaction, allowing the factory to continue
-/// producing. This documents the current behavior gap.
+/// The passive generator was registered on the network (not a specific node),
+/// so the surviving component inherits the generator. The factory on node_b
+/// gets remapped to the new network and continues producing at full power.
 #[test]
-fn remove_node_with_generator_factory_retains_stale_satisfaction() {
+fn remove_node_surviving_network_inherits_generator() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -699,29 +697,26 @@ fn remove_node_with_generator_factory_retains_stale_satisfaction() {
         .unwrap();
     assert!(items_before > 0, "Factory should be producing");
 
-    // Remove node_a (which has the generator)
+    // Remove node_a → node_b's network inherits the old PowerNetwork
     world.remove_power_node(node_a).unwrap();
 
-    // Node B gets a new network ID with no generators
     let net_b = world.network_for_node(node_b).unwrap();
-    assert_ne!(net_b, network, "Node B should be on a new network");
+    assert_ne!(net_b, network, "Node B should be on a new network ID");
 
     // Run more ticks
     run_checked(&mut world, segment_id, 30);
 
-    // The new network for node_b has no generators → 0% satisfaction
+    // The surviving network inherits the passive generator → full satisfaction
     let sat_b = world.power_satisfaction(net_b);
-    assert_eq!(sat_b, 0, "New network B should have 0% (no generator)");
+    assert_eq!(sat_b, 1024, "Surviving network inherits generator");
 
-    // However, the factory's config still references the OLD network, which
-    // still has its PowerNetwork object with 200W generation. The factory
-    // continues producing using the stale satisfaction value.
+    // Factory continues producing
     let items_after = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
         .unwrap();
     assert!(
         items_after > items_before,
-        "Factory continues producing due to stale network config (known behavior gap in remove_power_node)"
+        "Factory continues producing on surviving network"
     );
 }
 

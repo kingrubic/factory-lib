@@ -464,6 +464,7 @@ define_simple_id!(SlotLimitConfigId, u32);
 define_simple_id!(PowerNetworkId, u32);
 define_simple_id!(PowerNodeId, u32);
 define_simple_id!(PowerConsumerId, u32);
+define_simple_id!(EnergyBufferId, u32);
 
 // =============================================================================
 // Power Role

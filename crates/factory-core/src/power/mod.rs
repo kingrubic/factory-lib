@@ -18,9 +18,42 @@ pub mod node_graph;
 
 pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
-pub use node_graph::{ConnectionResult, DisconnectionResult, PowerNodeError, PowerNodeGraph};
+pub use node_graph::{
+    ConnectionResult, DisconnectionResult, NodeRemovalResult, PowerNodeError, PowerNodeGraph,
+};
 
-use factory_types::{FactoryRef, Power, PowerNetworkId, PoweredEntityId};
+use factory_types::{
+    Energy, EnergyBufferId, FactoryRef, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
+};
+
+/// Error types for energy buffer operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnergyBufferError {
+    /// The buffer ID does not exist.
+    BufferNotFound(EnergyBufferId),
+    /// The power node does not exist.
+    NodeNotFound(PowerNodeId),
+    /// The buffer is already attached to a power node.
+    AlreadyAttached,
+}
+
+impl std::fmt::Display for EnergyBufferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnergyBufferError::BufferNotFound(id) => {
+                write!(f, "energy buffer {:?} not found", id)
+            }
+            EnergyBufferError::NodeNotFound(id) => {
+                write!(f, "power node {:?} not found", id)
+            }
+            EnergyBufferError::AlreadyAttached => {
+                write!(f, "energy buffer is already attached to a power node")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EnergyBufferError {}
 
 /// Result of attaching a powered entity to a power node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +91,19 @@ pub struct PowerDisconnectionMutationResult {
     pub affected_factories: Vec<FactoryRef>,
 }
 
+/// Information about an energy buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnergyBufferInfo {
+    /// Maximum energy capacity (Joules).
+    pub capacity: Energy,
+    /// Current charge level (Joules).
+    pub charge: Energy,
+    /// Power node this buffer is attached to, if any.
+    pub node: Option<PowerNodeId>,
+    /// Network this buffer is on (derived from node), if any.
+    pub network: Option<PowerNetworkId>,
+}
+
 /// Statistics for a power network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkStats {
@@ -69,6 +115,10 @@ pub struct NetworkStats {
     pub consumption: Power,
     /// Theoretical max capacity (passive + all fuel generator supply).
     pub capacity: Power,
+    /// Current energy pool level from attached buffers (Joules).
+    pub pool_level: Energy,
+    /// Maximum energy pool capacity from attached buffers (Joules).
+    pub pool_capacity: Energy,
 }
 
 impl NetworkStats {
@@ -104,6 +154,8 @@ mod tests {
             production: 100,
             consumption: 100,
             capacity: 100,
+            pool_level: 0,
+            pool_capacity: 0,
         };
         assert!((stats.satisfaction_percent() - 1.0).abs() < f32::EPSILON);
     }
@@ -115,6 +167,8 @@ mod tests {
             production: 50,
             consumption: 100,
             capacity: 100,
+            pool_level: 0,
+            pool_capacity: 0,
         };
         assert!((stats.satisfaction_percent() - 0.5).abs() < f32::EPSILON);
     }
@@ -126,6 +180,8 @@ mod tests {
             production: 100,
             consumption: 100,
             capacity: 100,
+            pool_level: 0,
+            pool_capacity: 0,
         };
         assert!(stats.is_full_power());
     }
@@ -137,6 +193,8 @@ mod tests {
             production: 99,
             consumption: 100,
             capacity: 100,
+            pool_level: 0,
+            pool_capacity: 0,
         };
         assert!(!stats.is_full_power());
     }
@@ -148,6 +206,8 @@ mod tests {
             production: 50,
             consumption: 100,
             capacity: 100,
+            pool_level: 0,
+            pool_capacity: 0,
         };
         assert_eq!(stats.deficit(), 50);
         assert_eq!(stats.surplus(), 0);
@@ -160,6 +220,8 @@ mod tests {
             production: 150,
             consumption: 100,
             capacity: 200,
+            pool_level: 0,
+            pool_capacity: 0,
         };
         assert_eq!(stats.deficit(), 0);
         assert_eq!(stats.surplus(), 50);
