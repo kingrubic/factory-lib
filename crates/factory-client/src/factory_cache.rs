@@ -30,9 +30,9 @@ pub struct FactoryCacheEntry {
 
     // Base values at sync (copied from FactoryArrays)
     /// Remaining ticks in cycle at sync time.
-    remaining_at_sync: Ticks,
+    remaining_at_sync: u16,
     /// Total ticks per production cycle.
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
     /// Current factory status (producing, waiting for inputs, etc.).
     status: FactoryStatus,
     /// Power satisfaction ratio (0-1024 scale, 1024 = 100%).
@@ -72,7 +72,7 @@ impl FactoryCacheEntry {
         self.sync_tick = tick;
         self.remaining_at_sync = segment
             .factory_arrays()
-            .remaining_ticks_in_cycle(factory_id);
+            .remaining_ticks_in_cycle(factory_id) as u16;
         self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(factory_id);
 
         let status_from_segment = segment.factory_status(factory_id);
@@ -151,7 +151,7 @@ impl FactoryCacheEntry {
     }
 
     /// Returns the total ticks per production cycle.
-    pub fn ticks_per_cycle(&self) -> Ticks {
+    pub fn ticks_per_cycle(&self) -> u16 {
         self.ticks_per_cycle
     }
 }

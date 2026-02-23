@@ -20,7 +20,7 @@ use crate::world::segment::Segment;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, FluidNetworkId, FluidRequirement, FluidType,
     ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
-    SlotLimitConfigId, StorageId, Ticks,
+    SlotLimitConfigId, StorageId,
 };
 
 // =============================================================================
@@ -35,8 +35,8 @@ pub struct FactoryBuilder {
     pub inputs: Vec<(ItemType, u16)>,
     /// Items produced per cycle: `Vec<(item_type, u32)>`
     pub outputs: Vec<(ItemType, u16)>,
-    /// Ticks per production cycle
-    pub cycle_ticks: Ticks,
+    /// Ticks per production cycle (u16: max 65535 ticks).
+    pub cycle_ticks: u16,
     /// Output stack size override. `None` = use global `StackSizeConfig`.
     pub output_stack_size: Option<u16>,
     /// Number of output connections (default: 1 if has outputs, 0 otherwise)
@@ -57,7 +57,7 @@ pub struct FactoryBuilder {
 
 impl FactoryBuilder {
     /// Creates a source factory (no inputs, single output type).
-    pub fn source(output_type: ItemType, quantity: u16, cycle_ticks: Ticks) -> Self {
+    pub fn source(output_type: ItemType, quantity: u16, cycle_ticks: u16) -> Self {
         Self {
             inputs: vec![],
             outputs: vec![(output_type, quantity)],
@@ -77,7 +77,7 @@ impl FactoryBuilder {
     pub fn processor(
         inputs: Vec<(ItemType, u16)>,
         outputs: Vec<(ItemType, u16)>,
-        cycle_ticks: Ticks,
+        cycle_ticks: u16,
     ) -> Self {
         Self {
             inputs,
@@ -95,7 +95,7 @@ impl FactoryBuilder {
     }
 
     /// Creates a sink factory (consumes inputs, no outputs).
-    pub fn sink(inputs: Vec<(ItemType, u16)>, cycle_ticks: Ticks) -> Self {
+    pub fn sink(inputs: Vec<(ItemType, u16)>, cycle_ticks: u16) -> Self {
         Self {
             inputs,
             outputs: vec![],
@@ -1151,7 +1151,7 @@ pub fn source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
@@ -1178,7 +1178,7 @@ pub fn sink_factory(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
@@ -1207,7 +1207,7 @@ pub fn processor_factory(
     input_qty: u16,
     output_type: ItemType,
     output_qty: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
@@ -1237,7 +1237,7 @@ pub fn powered_source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
@@ -1266,7 +1266,7 @@ pub fn powered_sink_factory(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
@@ -1297,7 +1297,7 @@ pub fn source_factory_dual_output(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
@@ -1329,7 +1329,7 @@ pub fn processor_factory_dual_input(
     input1_type: ItemType,
     input2_type: ItemType,
     output_type: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
@@ -1372,7 +1372,7 @@ pub fn fuel_generator(
     arrays: &mut FactoryArrays,
     fuel_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     watts: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
@@ -1605,7 +1605,7 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
 /// Source factory produces `output_type` with quantity 1 every `cycle_ticks`.
 pub fn source_to_storage_segment(
     output_type: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     storage_capacity: u32,
     config_id: SlotLimitConfigId,
 ) -> Segment {
@@ -1630,7 +1630,7 @@ pub fn source_to_storage_segment(
 /// Sink factory consumes `input_type` with quantity 1 every `cycle_ticks`.
 pub fn storage_to_sink_segment(
     input_type: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     storage_capacity: u32,
     config_id: SlotLimitConfigId,
 ) -> Segment {
@@ -1655,7 +1655,7 @@ pub fn storage_to_sink_segment(
 pub fn chain_segment(
     raw_type: ItemType,
     product_type: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     config_id: SlotLimitConfigId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();

@@ -5,7 +5,7 @@
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
-use factory_types::{ItemType, Power, PowerNodeId, SlotLimitConfigId, Ticks};
+use factory_types::{ItemType, Power, PowerNodeId, SlotLimitConfigId};
 
 /// Builds a production chain segment with two sources feeding two processors.
 ///
@@ -20,7 +20,7 @@ pub fn build_dual_source_dual_processor_segment(
     item_a: ItemType,
     item_b: ItemType,
     item_c: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     watts: Power,
     power_node_id: PowerNodeId,
     cfg: SlotLimitConfigId,

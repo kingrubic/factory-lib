@@ -37,10 +37,12 @@ pub struct FluidBufferArrays {
     consumer_levels: Vec<u16>,
     consumer_capacities: Vec<u16>,
     consumer_volume_per_cycle: Vec<u16>,
-    consumer_ticks_per_cycle: Vec<Ticks>,
+    consumer_ticks_per_cycle: Vec<u16>,
     /// Uses `FluidNetworkId::NONE` when not connected to a network.
     consumer_network_ids: Vec<FluidNetworkId>,
-    consumer_last_observed_delivery: Vec<u64>,
+    /// Cumulative delivery counter (low 32 bits). Uses wrapping arithmetic
+    /// to track delta from network's u64 `fluid_delivered` counter.
+    consumer_last_observed_delivery: Vec<u32>,
     consumer_fluid_types: Vec<FluidType>,
     /// Wake threshold: factory should wake when `level >= threshold`.
     /// Sentinel `THRESHOLD_NONE` (u16::MAX) = no threshold set.
@@ -82,7 +84,7 @@ impl FluidBufferArrays {
         network_id: Option<FluidNetworkId>,
         capacity: FluidVolume,
         volume_per_cycle: FluidVolume,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         fluid_type: FluidType,
     ) -> FluidConsumerId {
         let id = FluidConsumerId(self.consumer_levels.len() as u32);
@@ -147,7 +149,7 @@ impl FluidBufferArrays {
     /// Sets the last observed delivery for a consumer buffer.
     ///
     /// Called during initialization to sync buffer with network's current delivery.
-    pub fn set_consumer_last_observed_delivery(&mut self, id: FluidConsumerId, delivered: u64) {
+    pub fn set_consumer_last_observed_delivery(&mut self, id: FluidConsumerId, delivered: u32) {
         self.consumer_last_observed_delivery[id.0 as usize] = delivered;
     }
 
@@ -191,7 +193,7 @@ impl FluidBufferArrays {
     }
 
     /// Sets the ticks per cycle for a consumer buffer.
-    pub fn set_consumer_ticks_per_cycle(&mut self, id: FluidConsumerId, tpc: Ticks) {
+    pub fn set_consumer_ticks_per_cycle(&mut self, id: FluidConsumerId, tpc: u16) {
         self.consumer_ticks_per_cycle[id.0 as usize] = tpc;
     }
 
@@ -228,7 +230,7 @@ impl FluidBufferArrays {
                 .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
-            self.consumer_last_observed_delivery[id.0 as usize] = delivered;
+            self.consumer_last_observed_delivery[id.0 as usize] = delivered as u32;
         }
     }
 
@@ -304,13 +306,16 @@ impl FluidBufferArrays {
                 continue;
             }
 
-            let delivered = fluid_delivered
+            // Truncate network's u64 delivered counter to u32 — wrapping subtraction
+            // gives the correct delta as long as the gap between flushes is < u32::MAX
+            // delivery units (guaranteed: factories flush on wake, typically every 1-1000 ticks).
+            let delivered_lo = fluid_delivered
                 .get(network_id.0 as usize)
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or(0) as u32;
             let last_observed = self.consumer_last_observed_delivery[i];
 
-            let delta = delivered.saturating_sub(last_observed);
+            let delta = delivered_lo.wrapping_sub(last_observed) as u64;
             if delta == 0 {
                 continue;
             }
@@ -329,8 +334,10 @@ impl FluidBufferArrays {
             // Only advance last_observed by the delivery units actually consumed.
             // The remainder stays in the delta for next flush, preventing precision
             // loss when vpc < tpc (sub-1 mB/tick rates).
+            // consumed_delivery <= delta <= u32::MAX, safe to truncate
             let consumed_delivery = fill as u128 * divisor as u128 / vpc as u128;
-            self.consumer_last_observed_delivery[i] = last_observed + consumed_delivery as u64;
+            self.consumer_last_observed_delivery[i] =
+                last_observed.wrapping_add(consumed_delivery as u32);
 
             let capacity = self.consumer_capacities[i];
             self.consumer_levels[i] =
@@ -686,7 +693,7 @@ mod tests {
 
     // Helper: vpc=100 over tpc=10 ticks gives 10 mB/tick effective rate at 100%.
     const VPC_10: FluidVolume = 100; // volume_per_cycle
-    const TPC_10: Ticks = 10; // ticks_per_cycle (100/10 = 10 mB/tick)
+    const TPC_10: u16 = 10; // ticks_per_cycle (100/10 = 10 mB/tick)
 
     #[test]
     fn add_consumer_creates_empty_buffer() {

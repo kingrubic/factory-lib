@@ -43,15 +43,15 @@ use factory_core::world::graph::{
 use factory_core::world::segment::Segment;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemType, PowerNodeId, SegmentId,
-    SlotLimitConfigId, StorageId, Ticks,
+    SlotLimitConfigId, StorageId,
 };
 
 // Configuration constants
 const NUM_PRODUCERS: usize = 50;
 const NUM_LAYERS: usize = 10;
-const PRODUCER_CYCLE_TICKS: Ticks = 10;
-const PROCESSOR_CYCLE_TICKS: Ticks = 10;
-const ENDGAME_CYCLE_TICKS: Ticks = 15;
+const PRODUCER_CYCLE_TICKS: u16 = 10;
+const PROCESSOR_CYCLE_TICKS: u16 = 10;
+const ENDGAME_CYCLE_TICKS: u16 = 15;
 const ENERGY_PER_TICK: u64 = 100;
 const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 30;
 
@@ -72,7 +72,7 @@ fn add_linear_processor(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
     output_type: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     power_node_id: PowerNodeId,
 ) -> FactoryId {
     let config =
@@ -89,7 +89,7 @@ fn add_multi_input_processor(
     input_quantities: &[u16],
     output_type: ItemType,
     output_quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     power_node_id: PowerNodeId,
 ) -> FactoryId {
     let inputs: Vec<(ItemType, u16)> = input_types

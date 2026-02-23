@@ -19,7 +19,7 @@ use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkId, Segme
 use factory_client::{ClientSubsystem, FactoryStatus};
 
 /// Simulation tick rate (Hz).
-const TICK_RATE: u32 = 32;
+const TICK_RATE: u16 = 32;
 
 /// Item types.
 const ITEM_A: u16 = 1; // Raw material

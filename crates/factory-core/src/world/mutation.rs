@@ -74,7 +74,7 @@ use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId,
     FluidRequirement, FluidVolume, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId,
-    PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
+    PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId,
 };
 use std::collections::HashMap;
 
@@ -750,8 +750,8 @@ pub struct FactorySpec {
     /// Normally set by World during power node attachment, but can be set
     /// explicitly for tests that bypass World.add_segment().
     pub network_id: Option<PowerNetworkId>,
-    /// Ticks per production cycle (must be >= 1). Ignored if no recipe.
-    pub ticks_per_cycle: Ticks,
+    /// Ticks per production cycle (must be >= 1, u16: max 65535). Ignored if no recipe.
+    pub ticks_per_cycle: u16,
     /// Number of input connection slots.
     pub num_inputs: usize,
     /// Number of output connection slots.
@@ -774,7 +774,7 @@ impl FactorySpec {
     pub fn simple(
         input_requirements: Vec<ItemBatch>,
         output_products: Vec<ItemBatch>,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         num_inputs: usize,
         num_outputs: usize,
         slot_limit_config_id: SlotLimitConfigId,
@@ -1003,7 +1003,7 @@ pub(crate) enum PendingOperation {
     SetFactoryRecipe {
         id: FactoryId,
         recipe: Recipe,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
     },
     /// Clear a factory's recipe (returns it to idle state, preserves buffers).
     ClearFactoryRecipe { id: FactoryId },
@@ -1257,7 +1257,7 @@ impl<'a> SegmentMutation<'a> {
         &mut self,
         id: FactoryId,
         recipe: Recipe,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
     ) -> &mut Self {
         self.pending.push(PendingOperation::SetFactoryRecipe {
             id,
@@ -1306,7 +1306,7 @@ impl<'a> SegmentMutation<'a> {
         &mut self,
         id: FactoryId,
         recipe: Recipe,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         consumer_capacity: FluidVolume,
         producer_capacity: FluidVolume,
     ) -> &mut Self {
@@ -1583,7 +1583,7 @@ impl<'a> SegmentMutation<'a> {
                             .unwrap_or(0);
                         segment
                             .fluid_buffers_mut()
-                            .set_consumer_last_observed_delivery(cid, delivered);
+                            .set_consumer_last_observed_delivery(cid, delivered as u32);
                     }
                 }
                 segment
@@ -2904,7 +2904,7 @@ enum RemovalOp {
 enum RecipeOp {
     Resize(FactoryId, usize, usize),
     ResizeFluid(FactoryId, usize, usize, FluidVolume, FluidVolume),
-    Set(FactoryId, Recipe, Ticks),
+    Set(FactoryId, Recipe, u16),
     Clear(FactoryId),
 }
 

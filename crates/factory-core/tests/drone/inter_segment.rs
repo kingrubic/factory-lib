@@ -22,7 +22,7 @@ use factory_core::world::segment::Segment;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkId, PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId,
-    StationSlotId, StorageId, Ticks,
+    StationSlotId, StorageId,
 };
 
 // Item type constants
@@ -34,7 +34,7 @@ const ITEM_E: ItemType = 5;
 const ITEM_F: ItemType = 6;
 
 // Factory timing
-const CYCLE_TICKS: Ticks = 5;
+const CYCLE_TICKS: u16 = 5;
 const ENERGY_PER_TICK: u64 = 100;
 
 /// Power node + network pair for a segment.
@@ -54,7 +54,7 @@ fn add_source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u16,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     energy_per_tick: u64,
     power_node_id: PowerNodeId,
 ) -> FactoryId {
@@ -70,7 +70,7 @@ fn add_processor_factory(
     input1_type: ItemType,
     input2_type: ItemType,
     output_type: ItemType,
-    cycle_ticks: Ticks,
+    cycle_ticks: u16,
     energy_per_tick: u64,
     power_node_id: PowerNodeId,
 ) -> FactoryId {

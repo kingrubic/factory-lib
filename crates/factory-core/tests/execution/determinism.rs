@@ -21,9 +21,9 @@ const GENERATOR_POWER_OUTPUT: u64 = 1000;
 const FACTORY_ENERGY_PER_TICK: u64 = 50;
 
 // Timing
-const GENERATOR_CYCLE_TICKS: u32 = 10;
-const FUEL_FACTORY_CYCLE_TICKS: u32 = 8;
-const PROCESSOR_CYCLE_TICKS: u32 = 5;
+const GENERATOR_CYCLE_TICKS: u16 = 10;
+const FUEL_FACTORY_CYCLE_TICKS: u16 = 8;
+const PROCESSOR_CYCLE_TICKS: u16 = 5;
 
 /// Helper to build a complex segment with fuel generators, factories, and routers.
 fn build_complex_segment(
@@ -360,7 +360,7 @@ fn factory_satisfaction_uses_network_id_from_builder() {
 
     let segment = SegmentBuilder::new()
         .factory(
-            FactoryBuilder::source(PRODUCT, 1, 5)
+            FactoryBuilder::source(PRODUCT, 1, 5u16)
                 .with_power_consumer(power_node_id, 50)
                 .with_network_id(network_id),
         )

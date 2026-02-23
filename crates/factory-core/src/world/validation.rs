@@ -803,7 +803,7 @@ fn compute_belt_capacity(segment: &Segment, belt_id: BeltId) -> ThroughputRate {
 // =============================================================================
 
 /// Computes the LCM of all factory cycle times.
-pub fn compute_lcm_cycle(ticks_per_cycle: impl Iterator<Item = Ticks>) -> Ticks {
+pub fn compute_lcm_cycle(ticks_per_cycle: impl Iterator<Item = u16>) -> Ticks {
     // Widen to u64 for intermediate LCM computation to avoid overflow,
     // then saturate back to Ticks (u32).
     let result = ticks_per_cycle.fold(

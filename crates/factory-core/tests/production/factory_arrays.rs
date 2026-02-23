@@ -42,7 +42,7 @@ impl TestFixture {
 /// Returns (factory_id, input_buffer_id, output_buffer_id).
 fn sample_factory(
     fixture: &mut TestFixture,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {
         recipe: Some(Recipe::new(

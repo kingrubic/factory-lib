@@ -17,7 +17,7 @@ use factory_core::world::World;
 use factory_types::{StorageId, StorageRef};
 
 // Factory timing
-const CYCLE_TICKS: u32 = 5;
+const CYCLE_TICKS: u16 = 5;
 const ENERGY_PER_TICK: u64 = 100;
 
 #[test]

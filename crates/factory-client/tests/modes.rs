@@ -167,7 +167,7 @@ fn belt_observation_sees_items_moving() {
     use factory_core::utils::builders::EdgeSpec;
 
     // Source produces 1 item (type 1) every 3 ticks
-    let cycle_ticks: u32 = 3;
+    let cycle_ticks: u16 = 3;
     let belt_slots = 5;
 
     let mut client = ClientSubsystem::new_offline();
@@ -318,7 +318,7 @@ fn belt_observation_sees_items_moving() {
 fn belt_observation_shows_backup_when_full() {
     use factory_core::utils::builders::EdgeSpec;
 
-    let cycle_ticks: u32 = 2;
+    let cycle_ticks: u16 = 2;
     let belt_slots = 5;
 
     let mut client = ClientSubsystem::new_offline();
@@ -468,7 +468,7 @@ fn factory_stalls_when_belt_backed_up() {
     use factory_core::utils::builders::EdgeSpec;
 
     // Very fast production (1 tick cycle) with very short belt
-    let cycle_ticks: u32 = 1;
+    let cycle_ticks: u16 = 1;
     let belt_slots = 3;
 
     let mut client = ClientSubsystem::new_offline();
@@ -902,7 +902,7 @@ fn factory_status_source_in_cycle() {
     use factory_types::FactoryId;
 
     // Source produces 1 item every 10 ticks (long enough to reliably observe InCycle)
-    let cycle_ticks: u32 = 10;
+    let cycle_ticks: u16 = 10;
 
     let mut client = ClientSubsystem::new_offline();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());

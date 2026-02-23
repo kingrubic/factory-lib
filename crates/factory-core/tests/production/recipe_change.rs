@@ -13,7 +13,7 @@ use factory_core::logistics::buffer::{BufferFilter, ConnectionBufferArrays, Conn
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
 };
-use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, SlotLimitConfigId, Ticks};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, SlotLimitConfigId};
 
 // Item type constants
 const IRON: ItemType = 1;
@@ -58,7 +58,7 @@ fn create_factory(
     factory_arrays: &mut FactoryArrays,
     buffers: &mut ConnectionBufferArrays,
     config: FactoryConfig,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
     buffer_params: BufferParams,
 ) -> FactoryId {
     let slot_limit_config_id = SlotLimitConfigId(0);
@@ -564,7 +564,7 @@ fn create_factory_with_extra_buffers(
     factory_arrays: &mut FactoryArrays,
     buffers: &mut ConnectionBufferArrays,
     config: FactoryConfig,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
     buffer_params: BufferParams,
     total_inputs: usize,
     total_outputs: usize,

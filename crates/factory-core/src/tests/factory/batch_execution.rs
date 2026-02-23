@@ -5,7 +5,7 @@ use crate::power::POWER_SCALE;
 use crate::production::FactoryArrays;
 use crate::production::factory::tests::sample_factory_legacy;
 use crate::utils::WakeableArrays;
-use factory_types::{FactoryId, ItemType, SlotLimitConfigId, Ticks};
+use factory_types::{FactoryId, ItemType, SlotLimitConfigId};
 
 const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
@@ -15,7 +15,7 @@ const OUTPUT_TYPE: ItemType = 2;
 fn sample_factory_with_buffers(
     arrays: &mut FactoryArrays,
     buffers: &mut ConnectionBufferArrays,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
 ) -> FactoryId {
     let fid = sample_factory_legacy(arrays, ticks_per_cycle);
     let input_buf = buffers.allocate_input_item(

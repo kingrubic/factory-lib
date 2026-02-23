@@ -13,7 +13,7 @@ use factory_types::{FactoryId, FactoryRef, ItemType};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
-const CYCLE_TICKS: u32 = 5;
+const CYCLE_TICKS: u16 = 5;
 
 /// Helper: creates a world with a processor factory (ITEM_A → ITEM_B)
 /// and returns (world, segment_id, factory_ref).
@@ -194,7 +194,7 @@ fn push_wakes_factory_to_start_cycle() {
         .unwrap();
 
     // Run enough ticks for the factory to complete a cycle
-    run_checked(&mut world, segment_id, CYCLE_TICKS + 2);
+    run_checked(&mut world, segment_id, u32::from(CYCLE_TICKS) + 2);
 
     // Output buffer should have produced items
     let info = world.factory_buffer_info(factory_ref).unwrap();
@@ -223,7 +223,7 @@ fn pull_from_output_wakes_factory_to_resume() {
     run_checked(
         &mut world,
         segment_id,
-        (CYCLE_TICKS + 1) * output_capacity as u32,
+        (u32::from(CYCLE_TICKS) + 1) * output_capacity as u32,
     );
 
     // Output should be full (or near full)
@@ -250,7 +250,7 @@ fn pull_from_output_wakes_factory_to_resume() {
         .unwrap();
 
     // Run more ticks — factory should resume producing
-    run_checked(&mut world, segment_id, CYCLE_TICKS + 2);
+    run_checked(&mut world, segment_id, u32::from(CYCLE_TICKS) + 2);
 
     let info = world.factory_buffer_info(factory_ref).unwrap();
     assert!(

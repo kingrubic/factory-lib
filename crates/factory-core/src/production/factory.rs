@@ -534,6 +534,8 @@ pub enum RecipeChangeError {
         /// Number of fluid producer buffers the recipe requires.
         need: usize,
     },
+    /// `ticks_per_cycle` must be >= 1.
+    ZeroTicksPerCycle,
     /// Cannot shrink buffers below what the active recipe requires.
     ///
     /// Clear or change the recipe first, then resize.
@@ -572,6 +574,7 @@ impl std::fmt::Display for RecipeChangeError {
                     "insufficient fluid producer buffers: have {have}, need {need}"
                 )
             }
+            Self::ZeroTicksPerCycle => write!(f, "ticks_per_cycle must be >= 1"),
             Self::ResizeBelowActiveRecipe {
                 buffer_kind,
                 target,
@@ -630,9 +633,9 @@ impl FactoryBufferConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FactoryState {
     /// Ticks remaining until current production cycle completes.
-    pub remaining_ticks: Ticks,
+    pub remaining_ticks: u16,
     /// Total ticks for one complete production cycle.
-    pub ticks_per_cycle: Ticks,
+    pub ticks_per_cycle: u16,
     /// Whether this factory is currently mid-cycle and participating in power network.
     /// For producers: contributing to network capacity. For consumers: drawing from network.
     pub is_online: bool,
@@ -670,9 +673,9 @@ pub struct ObservedFactoryState {
     /// Factory ID for correlation with rendering entities.
     pub factory_id: FactoryId,
     /// Remaining ticks until current production cycle completes.
-    pub remaining_ticks: Ticks,
+    pub remaining_ticks: u16,
     /// Total ticks for one complete production cycle.
-    pub ticks_per_cycle: Ticks,
+    pub ticks_per_cycle: u16,
     /// Production progress as a ratio in [0.0, 1.0].
     pub progress: f32,
     /// Whether this factory is currently mid-cycle and participating in power network.
@@ -756,10 +759,10 @@ pub struct FactoryArrays {
     last_computed_tick: Vec<Ticks>,
 
     // === WARM PATH (cycle start/complete) ===
-    /// Full ticks_per_cycle value for each factory.
+    /// Full ticks_per_cycle value for each factory (u16: max 65535 ticks ≈ 34 min at 32 TPS).
     /// At cycle start, we use `ticks_per_cycle - 1` for remaining (accounting for
     /// the fact that emit and start happen on separate ticks normally).
-    ticks_per_cycle_stored: Vec<Ticks>,
+    ticks_per_cycle_stored: Vec<u16>,
     /// Buffer IDs for input connections (into the shared ConnectionBufferArrays).
     /// Used for optimized endpoint resolution and future parallel execution.
     input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
@@ -827,7 +830,7 @@ impl FactoryArrays {
     fn add(
         &mut self,
         config: FactoryConfig,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         slot_limit_config_id: SlotLimitConfigId,
     ) -> FactoryId {
         assert!(
@@ -978,7 +981,7 @@ impl FactoryArrays {
 
     /// Returns the ticks per cycle for a factory (user-facing value).
     #[inline]
-    pub fn ticks_per_cycle(&self, id: FactoryId) -> Ticks {
+    pub fn ticks_per_cycle(&self, id: FactoryId) -> u16 {
         self.ticks_per_cycle_stored[id.idx()]
     }
 
@@ -1036,7 +1039,7 @@ impl FactoryArrays {
             return None;
         }
         Some(FactoryState {
-            remaining_ticks: self.remaining_ticks_in_cycle(id),
+            remaining_ticks: self.remaining_ticks_in_cycle(id) as u16,
             ticks_per_cycle: self.ticks_per_cycle(id),
             is_online: self.is_online(id),
         })
@@ -1090,7 +1093,7 @@ impl FactoryArrays {
             return None;
         }
 
-        let remaining = self.remaining_ticks_in_cycle(id);
+        let remaining = self.remaining_ticks_in_cycle(id) as u16;
         let ticks_per_cycle = self.ticks_per_cycle(id);
 
         // Compute progress
@@ -1405,7 +1408,7 @@ impl FactoryArrays {
         // Note: Caller (Segment) is responsible for waking upstream belts
 
         // Use full ticks_per_cycle (atomic emit+start semantics)
-        remaining = self.ticks_per_cycle(id);
+        remaining = self.ticks_per_cycle(id) as Ticks;
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
@@ -1573,7 +1576,7 @@ impl FactoryArrays {
     pub fn add_from_config(
         &mut self,
         config: FactoryConfig,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         slot_limit_config_id: SlotLimitConfigId,
     ) -> FactoryId {
         self.add(config, ticks_per_cycle, slot_limit_config_id)
@@ -1648,7 +1651,7 @@ impl FactoryArrays {
     pub fn add_with_buffers(
         &mut self,
         config: FactoryConfig,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         buffer_config: FactoryBufferConfig,
         slot_limit_config: &SlotLimitConfig,
         buffers: &mut ConnectionBufferArrays,
@@ -1965,7 +1968,7 @@ impl FactoryArrays {
         &mut self,
         id: FactoryId,
         recipe: Recipe,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         buffers: &mut ConnectionBufferArrays,
         slot_limit_config: &SlotLimitConfig,
         fluid_buffers: &mut FluidBufferArrays,
@@ -1974,6 +1977,10 @@ impl FactoryArrays {
     ) -> Result<SetRecipeResult, RecipeChangeError> {
         if !self.is_valid(id) {
             return Err(RecipeChangeError::InvalidFactory);
+        }
+
+        if ticks_per_cycle == 0 {
+            return Err(RecipeChangeError::ZeroTicksPerCycle);
         }
 
         // Revalidate uniqueness (fields are public, so callers may bypass constructors)
@@ -3078,7 +3085,7 @@ impl FactoryArrays {
             self.consume_inputs(fid, config.input_requirements(), buffers);
 
             // Start cycle - always use full ticks_per_cycle (atomic emit+start)
-            let remaining = self.ticks_per_cycle(fid);
+            let remaining = self.ticks_per_cycle(fid) as Ticks;
             self.set_remaining_ticks_in_cycle(fid, remaining);
             started.push(fid);
             started_indices.push(fid.idx());
@@ -3187,7 +3194,7 @@ impl FactoryArrays {
         for idx in self.is_alive.iter_set_bits() {
             // 5a. remaining_ticks_in_cycle <= ticks_per_cycle
             debug_assert!(
-                self.remaining_ticks_in_cycle[idx] <= self.ticks_per_cycle_stored[idx],
+                self.remaining_ticks_in_cycle[idx] <= self.ticks_per_cycle_stored[idx] as Ticks,
                 "factory[{}]: remaining_ticks={} > ticks_per_cycle={}",
                 idx,
                 self.remaining_ticks_in_cycle[idx],
@@ -3325,7 +3332,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_factory_legacy(
         arrays: &mut FactoryArrays,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
     ) -> FactoryId {
         arrays.add_from_config(
             FactoryConfig {

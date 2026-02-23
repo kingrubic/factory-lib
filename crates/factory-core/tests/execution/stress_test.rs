@@ -19,11 +19,11 @@ use factory_core::world::graph::{
 use factory_core::world::segment::Segment;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SlotLimitConfigId,
-    StorageId, Ticks,
+    StorageId,
 };
 
 const NUM_PRODUCERS: usize = 50;
-const CYCLE_TICKS: Ticks = 10;
+const CYCLE_TICKS: u16 = 10;
 const SIMULATION_TICKS: u32 = 2500;
 const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 

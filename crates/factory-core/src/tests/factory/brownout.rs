@@ -3,9 +3,7 @@ use crate::logistics::{Buffer, ConnectionBufferArrays, ConnectionBufferId, SlotL
 use crate::power::{POWER_SCALE, PowerNetwork};
 use crate::production::{FactoryArrays, FactoryConfig, Recipe};
 use crate::utils::WakeableArrays;
-use factory_types::{
-    FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerRole, SlotLimitConfigId, Ticks,
-};
+use factory_types::{FactoryId, ItemBatch, ItemType, PowerNetworkId, PowerRole, SlotLimitConfigId};
 
 const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
@@ -28,7 +26,7 @@ impl TestFixture {
 
 fn sample_factory(
     fixture: &mut TestFixture,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {
         recipe: Some(Recipe::new(
@@ -69,7 +67,7 @@ fn sample_factory(
 
 fn consumer_factory(
     fixture: &mut TestFixture,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
     watts: u64,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {
@@ -111,7 +109,7 @@ fn consumer_factory(
 
 fn producer_factory(
     fixture: &mut TestFixture,
-    ticks_per_cycle: Ticks,
+    ticks_per_cycle: u16,
     watts: u64,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {

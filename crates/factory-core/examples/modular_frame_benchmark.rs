@@ -23,7 +23,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId, Ticks};
+use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId};
 
 // === Item Types ===
 
@@ -37,7 +37,7 @@ const MODULAR_FRAME: ItemType = 7;
 
 // === Recipe Constants ===
 
-const CYCLE_TICKS: Ticks = 10;
+const CYCLE_TICKS: u16 = 10;
 const ENERGY_PER_TICK: u64 = 100;
 const NUM_SEGMENTS: usize = 10;
 

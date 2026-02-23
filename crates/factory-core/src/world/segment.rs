@@ -1214,7 +1214,7 @@ impl Segment {
                 }
 
                 // Start new cycle
-                let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid);
+                let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid) as Ticks;
                 self.factory_arrays
                     .set_remaining_ticks_in_cycle(fid, ticks_per_cycle);
             }
@@ -1820,7 +1820,7 @@ impl Segment {
     pub fn add_factory_with_buffers(
         &mut self,
         config: FactoryConfig,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         buffer_config: FactoryBufferConfig,
         slot_limit_config: &SlotLimitConfig,
     ) -> FactoryId {
@@ -1899,7 +1899,7 @@ impl Segment {
         &mut self,
         id: FactoryId,
         recipe: Recipe,
-        ticks_per_cycle: Ticks,
+        ticks_per_cycle: u16,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
         let slot_limit_config =

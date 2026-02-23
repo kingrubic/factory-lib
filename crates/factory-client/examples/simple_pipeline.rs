@@ -17,7 +17,7 @@ use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId};
 use factory_client::{ClientSubsystem, FactoryStatus, RenderTick};
 
 /// Simulation tick rate (Hz).
-const TICK_RATE: u32 = 32;
+const TICK_RATE: u16 = 32;
 
 /// Item types.
 const ITEM_A: u16 = 1; // Raw material
@@ -130,7 +130,7 @@ fn main() {
             last_stats = now;
 
             // Run for 10 seconds then exit
-            if tick_count >= TICK_RATE * 10 {
+            if tick_count >= u32::from(TICK_RATE) * 10 {
                 println!(
                     "\nExample complete. Ran for 10 seconds ({} ticks).",
                     tick_count
@@ -164,7 +164,7 @@ fn print_stats(client: &ClientSubsystem, segment_id: SegmentId, tick: u32) {
     }
 
     let elapsed_secs = tick as f64 / TICK_RATE as f64;
-    let source_produced = tick / TICK_RATE;
+    let source_produced = tick / u32::from(TICK_RATE);
 
     println!(
         "t={:.1}s (tick {}): factories={}, belts={} | in_cycle={}, waiting={} | ~{} produced",

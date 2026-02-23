@@ -661,24 +661,25 @@ fn test_validate_compilation_eligibility_empty_segment() {
 
 #[test]
 fn test_compute_lcm_cycle_single_value() {
-    let lcm_result = factory_core::world::validation::compute_lcm_cycle(vec![10].into_iter());
+    let lcm_result = factory_core::world::validation::compute_lcm_cycle(vec![10u16].into_iter());
     assert_eq!(lcm_result, 10);
 }
 
 #[test]
 fn test_compute_lcm_cycle_multiple_values() {
-    let lcm_result = factory_core::world::validation::compute_lcm_cycle(vec![4, 6, 8].into_iter());
+    let lcm_result =
+        factory_core::world::validation::compute_lcm_cycle(vec![4u16, 6, 8].into_iter());
     assert_eq!(lcm_result, 24);
 }
 
 #[test]
 fn test_compute_lcm_cycle_empty() {
-    let lcm_result = factory_core::world::validation::compute_lcm_cycle(std::iter::empty::<u32>());
+    let lcm_result = factory_core::world::validation::compute_lcm_cycle(std::iter::empty::<u16>());
     assert_eq!(lcm_result, 1);
 }
 
 #[test]
 fn test_compute_lcm_cycle_with_zero() {
-    let lcm_result = factory_core::world::validation::compute_lcm_cycle(vec![0, 10].into_iter());
+    let lcm_result = factory_core::world::validation::compute_lcm_cycle(vec![0u16, 10].into_iter());
     assert_eq!(lcm_result, 10); // Zero should be skipped
 }
