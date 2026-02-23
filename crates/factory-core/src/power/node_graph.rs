@@ -102,10 +102,10 @@ impl PowerNodeGraph {
     /// Add a new power node. Returns the node ID.
     /// The node is created in its own singleton network.
     pub fn add_node(&mut self) -> PowerNodeId {
-        let node_id = PowerNodeId(self.next_node_id);
+        let node_id = PowerNodeId(self.next_node_id as u32);
         self.next_node_id += 1;
 
-        let network_id = PowerNetworkId(self.next_network_id);
+        let network_id = PowerNetworkId(self.next_network_id as u32);
         self.next_network_id += 1;
 
         self.nodes.insert(
@@ -258,7 +258,7 @@ impl PowerNodeGraph {
 
             // Assign new network IDs
             let network_a = self.nodes.get(&a).unwrap().network; // Keep original for component A
-            let network_b = PowerNetworkId(self.next_network_id); // New network for component B
+            let network_b = PowerNetworkId(self.next_network_id as u32); // New network for component B
             self.next_network_id += 1;
 
             // Update component B nodes
@@ -412,7 +412,7 @@ impl PowerNodeGraph {
 
         // Assign network IDs to each component
         for component in components {
-            let network_id = PowerNetworkId(self.next_network_id);
+            let network_id = PowerNetworkId(self.next_network_id as u32);
             self.next_network_id += 1;
 
             for node_id in component {

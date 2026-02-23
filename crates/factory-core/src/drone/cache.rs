@@ -20,7 +20,7 @@ use factory_types::{Coordinates, Energy, ItemType, StationRef, StationSlotId, Ti
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CachedCapacity {
     /// Quantity available at this supplier slot.
-    pub available: u32,
+    pub available: u16,
     /// Supplier station's coordinates (for distance calculation).
     pub coordinates: Coordinates,
     /// Tick when this capacity was cached.
@@ -67,7 +67,7 @@ impl SupplierCache {
     pub fn find_supplier(
         &self,
         item_type: ItemType,
-        min_qty: u32,
+        min_qty: u16,
         demander_coords: Coordinates,
     ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
         let mut best: Option<(StationRef, StationSlotId, &CachedCapacity, f32)> = None;
@@ -113,7 +113,7 @@ impl SupplierCache {
     pub fn find_supplier_any_dimension(
         &self,
         item_type: ItemType,
-        min_qty: u32,
+        min_qty: u16,
         demander_coords: Coordinates,
     ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
         // First, try same-warp-position suppliers (prefer regular transport)
@@ -157,7 +157,7 @@ impl SupplierCache {
     pub fn find_suppliers_sorted(
         &self,
         item_type: ItemType,
-        min_qty: u32,
+        min_qty: u16,
         demander_coords: Coordinates,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         let mut results: Vec<_> = self
@@ -193,7 +193,7 @@ impl SupplierCache {
     pub fn find_push_suppliers(
         &self,
         item_type: ItemType,
-        min_qty: u32,
+        min_qty: u16,
         demander_coords: Coordinates,
         min_energy_needed: impl Fn(TransportDistance) -> Energy,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
@@ -240,7 +240,7 @@ impl SupplierCache {
     pub fn find_push_suppliers_any_dimension(
         &self,
         item_type: ItemType,
-        min_qty: u32,
+        min_qty: u16,
         demander_coords: Coordinates,
         min_energy_needed: impl Fn(TransportDistance) -> Energy,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
@@ -322,7 +322,7 @@ impl SupplierCache {
         item_type: ItemType,
         supplier: StationRef,
         slot_id: StationSlotId,
-        quantity: u32,
+        quantity: u16,
     ) {
         let key = (item_type, supplier, slot_id);
         if let Some(capacity) = self.entries.get_mut(&key) {
@@ -374,7 +374,7 @@ mod tests {
         supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
-        available: u32,
+        available: u16,
         coordinates: Coordinates,
         tick: Ticks,
     ) -> CapacityUpdate {
@@ -658,7 +658,7 @@ mod tests {
         supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
-        available: u32,
+        available: u16,
         coordinates: Coordinates,
         tick: Ticks,
         available_warp_drones: u16,

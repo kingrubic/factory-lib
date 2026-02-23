@@ -42,8 +42,8 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, FactoryId, ITEM_SIZE, ItemType, PowerNodeId, SegmentId, SlotLimitConfigId, StorageId,
-    Ticks,
+    BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemType, PowerNodeId, SegmentId,
+    SlotLimitConfigId, StorageId, Ticks,
 };
 
 // Configuration constants
@@ -53,7 +53,7 @@ const PRODUCER_CYCLE_TICKS: Ticks = 10;
 const PROCESSOR_CYCLE_TICKS: Ticks = 10;
 const ENDGAME_CYCLE_TICKS: Ticks = 15;
 const ENERGY_PER_TICK: u64 = 100;
-const BELT_LENGTH: u32 = ITEM_SIZE * 30;
+const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 30;
 
 /// Creates a producer factory that requires no inputs and produces one output type.
 fn add_producer(
@@ -86,13 +86,13 @@ fn add_linear_processor(
 fn add_multi_input_processor(
     arrays: &mut FactoryArrays,
     input_types: &[ItemType],
-    input_quantities: &[u32],
+    input_quantities: &[u16],
     output_type: ItemType,
-    output_quantity: u32,
+    output_quantity: u16,
     cycle_ticks: Ticks,
     power_node_id: PowerNodeId,
 ) -> FactoryId {
-    let inputs: Vec<(ItemType, u32)> = input_types
+    let inputs: Vec<(ItemType, u16)> = input_types
         .iter()
         .zip(input_quantities.iter())
         .map(|(&t, &q)| (t, q))
@@ -180,7 +180,7 @@ fn build_linear_pipeline_segment(
     let total_belts = NUM_PRODUCERS * (NUM_LAYERS + 1);
 
     let belts: Vec<Belt> = (0..total_belts)
-        .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
+        .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE as BeltSpeed))
         .collect();
 
     // One storage per pipeline to capture items
@@ -402,7 +402,7 @@ fn build_merging_segment(
     let total_belts = 50 + 5 + 1;
 
     let belts: Vec<Belt> = (0..total_belts)
-        .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE))
+        .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE as BeltSpeed))
         .collect();
 
     let storage = Storage::new(10000, slot_limit_config);

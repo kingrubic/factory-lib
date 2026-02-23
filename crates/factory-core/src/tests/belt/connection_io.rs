@@ -8,7 +8,7 @@ use crate::logistics::buffer::BeltSource;
 use crate::logistics::buffer::{BufferFilter, InputItemBuffer, OutputItemBuffer};
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{Belt, MultiStack, Stack};
-use factory_types::{ITEM_SIZE, SlotLimitConfigId};
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, SlotLimitConfigId};
 
 const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
@@ -28,16 +28,16 @@ impl BeltSource for MultiTypeSource {
     }
 }
 
-fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-    Belt::new(slots * ITEM_SIZE, speed)
+fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
+    Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
 }
 
 fn sample_stack(item_type: u16) -> Stack {
     Stack::new(item_type, 1)
 }
 
-fn slot_distance(slots: u32) -> u32 {
-    slots * ITEM_SIZE
+fn slot_distance(slots: u32) -> BeltDistance {
+    (slots * ITEM_SIZE) as BeltDistance
 }
 
 // =========================================================================
@@ -52,7 +52,7 @@ fn slot_distance(slots: u32) -> u32 {
 fn empty_belt_drain_preserves_invariants() {
     let config = StackSizeConfig::default();
 
-    let mut belt = belt_with_slots(30, ITEM_SIZE); // 30 slots at speed=ITEM_SIZE
+    let mut belt = belt_with_slots(30, ITEM_SIZE as BeltSpeed); // 30 slots at speed=ITEM_SIZE
 
     // Verify initial state: empty belt has front = back = length
     assert!(belt.is_empty());
@@ -94,7 +94,7 @@ fn input_connection_places_items_at_back_not_front() {
     let config = StackSizeConfig::default();
 
     // Create a 10-slot belt with speed = ITEM_SIZE (1 slot per tick)
-    let mut belt = belt_with_slots(10, ITEM_SIZE);
+    let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     let mut connection = OutputItemBuffer::new(
         TEST_CONFIG_ID,
         &SlotLimitConfig::new(10),
@@ -151,11 +151,11 @@ fn input_connection_matches_add_item_placement() {
     let config = StackSizeConfig::default();
 
     // Belt 1: add item via add_item
-    let mut belt_add = belt_with_slots(10, ITEM_SIZE);
+    let mut belt_add = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     assert!(belt_add.add_item(sample_stack(42)));
 
     // Belt 2: add item via input connection
-    let mut belt_conn = belt_with_slots(10, ITEM_SIZE);
+    let mut belt_conn = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     let mut connection = OutputItemBuffer::new(
         TEST_CONFIG_ID,
         &SlotLimitConfig::new(10),
@@ -192,7 +192,7 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     let config = StackSizeConfig::default();
 
     // Create an empty belt
-    let mut belt = belt_with_slots(5, ITEM_SIZE);
+    let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
 
     // Initial state: empty belt has front = back = length
     assert_eq!(belt.empty_space_front(), belt.length());
@@ -220,8 +220,8 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     // - back space = 0 (item is at the back entrance)
     assert_eq!(belt.item_count(), 1, "should have 1 item");
     assert_eq!(
-        belt.empty_space_front(),
-        belt.length() - ITEM_SIZE,
+        belt.empty_space_front() as u32,
+        belt.length() as u32 - ITEM_SIZE,
         "front space should be length - item_size"
     );
     assert_eq!(
@@ -231,8 +231,8 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     );
 
     // Verify invariant: front + items + back = length
-    let total = belt.empty_space_front() + ITEM_SIZE + belt.empty_space_back();
-    assert_eq!(total, belt.length(), "belt invariant violated");
+    let total = belt.empty_space_front() as u32 + ITEM_SIZE + belt.empty_space_back() as u32;
+    assert_eq!(total, belt.length() as u32, "belt invariant violated");
 
     #[cfg(feature = "sanity-check")]
     belt.sanity_check();
@@ -244,7 +244,7 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
 fn empty_belt_multi_stack_input_updates_front_space() {
     let config = StackSizeConfig::default();
 
-    let mut belt = belt_with_slots(8, ITEM_SIZE);
+    let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
     let mut connection = OutputItemBuffer::new(
         TEST_CONFIG_ID,
         &SlotLimitConfig::new(10),
@@ -266,14 +266,14 @@ fn empty_belt_multi_stack_input_updates_front_space() {
 
     assert_eq!(belt.item_count(), 2, "should insert two items in one run");
     assert_eq!(
-        belt.empty_space_front(),
-        belt.length() - (2 * ITEM_SIZE),
+        belt.empty_space_front() as u32,
+        belt.length() as u32 - (2 * ITEM_SIZE),
         "front space should shrink by both inserted items"
     );
     assert_eq!(belt.empty_space_back(), 0);
 
-    let total = belt.empty_space_front() + (2 * ITEM_SIZE) + belt.empty_space_back();
-    assert_eq!(total, belt.length(), "belt invariant violated");
+    let total = belt.empty_space_front() as u32 + (2 * ITEM_SIZE) + belt.empty_space_back() as u32;
+    assert_eq!(total, belt.length() as u32, "belt invariant violated");
 
     #[cfg(feature = "sanity-check")]
     belt.sanity_check();
@@ -292,9 +292,9 @@ fn partial_drain_updates_front_space() {
     // Belt: 3 slots (384 length), item with mult=2 at front, 1 slot of back space
     let mut belt = Belt::with_state(
         slot_distance(3),                                     // length = 3 slots
-        ITEM_SIZE,                                            // speed = 1 slot/tick
-        0,         // empty_space_front = 0 (item at front)
-        ITEM_SIZE, // empty_space_back = 1 slot
+        ITEM_SIZE as BeltSpeed,                               // speed = 1 slot/tick
+        0,                         // empty_space_front = 0 (item at front)
+        ITEM_SIZE as BeltDistance, // empty_space_back = 1 slot
         vec![(MultiStack::with_multiplicity(1, 1, 2), None)], // mult=2 item at front
     );
 
@@ -304,7 +304,10 @@ fn partial_drain_updates_front_space() {
     let item_count_before = belt.item_count();
     assert_eq!(item_count_before, 2, "should have 2 items at front");
     assert_eq!(front_before, 0, "item should be at front");
-    assert_eq!(back_before, ITEM_SIZE, "should have 1 slot of back space");
+    assert_eq!(
+        back_before, ITEM_SIZE as BeltDistance,
+        "should have 1 slot of back space"
+    );
 
     // Create an output that accepts only 1 item
     let slot_limit = SlotLimitConfig::new(1);
@@ -326,8 +329,8 @@ fn partial_drain_updates_front_space() {
     // Front space should have increased by ITEM_SIZE (gap for next item to traverse)
     let front_after = belt.empty_space_front();
     assert_eq!(
-        front_after,
-        front_before + ITEM_SIZE,
+        front_after as u32,
+        front_before as u32 + ITEM_SIZE,
         "front space should increase when partial drain creates gap"
     );
 
@@ -340,10 +343,10 @@ fn partial_drain_updates_front_space() {
 
     // Verify invariant holds: front + items + back = length
     let items_space = item_count_after as u32 * ITEM_SIZE;
-    let total = front_after + items_space + belt.empty_space_back();
+    let total = front_after as u32 + items_space + belt.empty_space_back() as u32;
     assert_eq!(
         total,
-        belt.length(),
+        belt.length() as u32,
         "belt invariant violated after partial drain"
     );
 
@@ -361,7 +364,7 @@ fn belt_stalls_when_output_full() {
     let config = StackSizeConfig::default();
 
     // Create a belt with 5 slots
-    let mut belt = belt_with_slots(5, ITEM_SIZE);
+    let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
 
     // Add an item and run it to the front
     assert!(belt.add_item(sample_stack(1)));
@@ -403,7 +406,7 @@ fn multiple_items_back_up_behind_stalled_front() {
     let config = StackSizeConfig::default();
 
     // Create a 10-slot belt
-    let mut belt = belt_with_slots(10, ITEM_SIZE);
+    let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     // OutputItemBuffer can only hold one item type, so use same type for all items
     // Pre-fill with 10 items of type 42
     let mut input = OutputItemBuffer::new(
@@ -452,8 +455,8 @@ fn multiple_items_back_up_behind_stalled_front() {
 
     // Back space should be belt length minus occupied slots
     assert_eq!(
-        belt.empty_space_back(),
-        belt.length() - (item_count as u32 * ITEM_SIZE),
+        belt.empty_space_back() as u32,
+        belt.length() as u32 - (item_count as u32 * ITEM_SIZE),
         "back space should be remaining unoccupied space"
     );
 
@@ -655,7 +658,7 @@ fn normal_speed_belt_unaffected() {
     // Output: 4 items at front, speed=ITEM_SIZE
     let mut belt = Belt::with_state(
         slot_distance(4),
-        ITEM_SIZE,
+        ITEM_SIZE as BeltSpeed,
         0,
         0,
         vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
@@ -678,7 +681,7 @@ fn normal_speed_belt_unaffected() {
 
     // Input: empty belt, speed=ITEM_SIZE
     // Tick 1: 1 immediate + 1 from distance = 2 items. Then 1/tick after.
-    let mut belt = belt_with_slots(4, ITEM_SIZE);
+    let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
     let mut input = OutputItemBuffer::new(
         TEST_CONFIG_ID,
         &SlotLimitConfig::new(100),
@@ -912,7 +915,7 @@ fn slow_belt_end_to_end() {
 fn steady_state_throughput_full_speed() {
     let config = StackSizeConfig::default();
 
-    let mut belt = belt_with_slots(10, ITEM_SIZE);
+    let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     let slot_limit = SlotLimitConfig::new(200);
     let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(42));
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 150)));
@@ -1067,7 +1070,7 @@ fn steady_state_throughput_slow_belt() {
 fn one_slot_belt_passthrough() {
     let config = StackSizeConfig::default();
 
-    let mut belt = belt_with_slots(1, ITEM_SIZE);
+    let mut belt = belt_with_slots(1, ITEM_SIZE as BeltSpeed);
     let slot_limit = SlotLimitConfig::new(100);
     let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(42));
     assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 30)));
@@ -1143,7 +1146,7 @@ fn simultaneous_io_drains_and_fills() {
     // 1 empty slot at back.
     let mut belt = Belt::with_state(
         slot_distance(4),
-        ITEM_SIZE,
+        ITEM_SIZE as BeltSpeed,
         0,                // item at front
         slot_distance(1), // 1 empty slot at back
         vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
@@ -1196,7 +1199,7 @@ fn nearly_full_belt_accepts_exactly_one() {
     // 10-slot belt, 9 items packed at front, 1 slot free at back.
     let mut belt = Belt::with_state(
         slot_distance(10),
-        ITEM_SIZE,
+        ITEM_SIZE as BeltSpeed,
         0,                // item at front
         slot_distance(1), // 1 empty slot at back
         vec![(MultiStack::with_multiplicity(1, 1, 9), None)],
@@ -1246,7 +1249,7 @@ fn mixed_stacks_from_source_placed_correctly() {
     // Use with_state to set up a belt with an item partway through.
     let mut belt = Belt::with_state(
         slot_distance(10),
-        ITEM_SIZE,
+        ITEM_SIZE as BeltSpeed,
         slot_distance(3), // item is 3 slots from front
         slot_distance(6), // 6 slots of back space (room for our 3 items)
         vec![(MultiStack::new(99, 1), None)],
@@ -1310,7 +1313,7 @@ fn mixed_stacks_from_source_placed_correctly() {
     // Items pulled from source should be contiguous (no gap between A and B)
     assert_eq!(
         b_pos - last_a_pos,
-        ITEM_SIZE,
+        ITEM_SIZE as BeltDistance,
         "B should be exactly ITEM_SIZE behind last A (adjacent)"
     );
 

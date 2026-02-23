@@ -9,13 +9,13 @@ use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
 };
-use factory_types::{ITEM_SIZE, ItemBatch, StorageRef};
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemBatch, StorageRef};
 
 /// Helper: create source factory → belt (given speed/length) → storage via
 /// the mutation API.  Returns (world, segment_id, storage_id).
 fn setup_source_belt_storage(
-    belt_speed: u32,
-    belt_slots: u32,
+    belt_speed: BeltSpeed,
+    belt_slots: BeltDistance,
 ) -> (World, factory_types::SegmentId, factory_types::StorageId) {
     let mut world = World::new();
     let segment_id = world.add_segment(empty_segment()).unwrap();
@@ -41,7 +41,7 @@ fn setup_source_belt_storage(
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE * belt_slots,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots,
                 belt_speed,
             });
         })
@@ -161,7 +161,7 @@ fn mutation_api_half_speed_belt_drain_rate() {
 /// Traversal: 9 ticks. After priming, exactly 1 item drains per tick.
 #[test]
 fn mutation_api_full_speed_belt_drain_rate() {
-    let (mut world, seg, store) = setup_source_belt_storage(ITEM_SIZE, 10);
+    let (mut world, seg, store) = setup_source_belt_storage(ITEM_SIZE as BeltSpeed, 10);
 
     // Phase 1 — priming: items traverse 9 slots at speed=ITEM_SIZE ≈ 9 ticks.
     run_checked(&mut world, seg, 8);

@@ -90,7 +90,7 @@ fn sample_factory(
 /// Helper to run a factory for one tick using run_lazy at 100% power.
 fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
     // Cumulative power at 100% = tick * POWER_SCALE
-    let power_delivered = tick * POWER_SCALE;
+    let power_delivered = tick as u64 * POWER_SCALE;
     fixture.arrays.run_lazy(
         id,
         tick,

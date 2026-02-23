@@ -349,18 +349,18 @@ mod tests {
     use crate::logistics::belt_endpoints::{BeltAdvanceResult, BeltClassificationResult};
     use crate::logistics::{Belt, Stack};
     use crate::utils::WakeableArrays;
-    use factory_types::ITEM_SIZE;
+    use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE};
 
-    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-        Belt::new(slots * ITEM_SIZE, speed)
+    fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
+        Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
     }
 
     #[test]
     fn classify_batch_groups_by_state() {
         let mut belts = vec![
-            belt_with_slots(10, ITEM_SIZE), // Empty, no input -> empty_no_input
-            belt_with_slots(10, ITEM_SIZE), // Empty, has input -> empty_with_input
-            belt_with_slots(10, ITEM_SIZE), // Has items, no endpoints -> can_advance
+            belt_with_slots(10, ITEM_SIZE as BeltSpeed), // Empty, no input -> empty_no_input
+            belt_with_slots(10, ITEM_SIZE as BeltSpeed), // Empty, has input -> empty_with_input
+            belt_with_slots(10, ITEM_SIZE as BeltSpeed), // Has items, no endpoints -> can_advance
         ];
         assert!(belts[2].add_item(Stack::new(1, 1)));
 
@@ -393,7 +393,7 @@ mod tests {
     fn classify_batch_classifies_all_provided_belts() {
         // classify_batch now assumes the caller has pre-filtered to due belts.
         // It classifies ALL provided belts regardless of wake status.
-        let belts = vec![belt_with_slots(10, ITEM_SIZE)];
+        let belts = vec![belt_with_slots(10, ITEM_SIZE as BeltSpeed)];
         let mut arrays = BeltSleepArrays::new();
         arrays.add();
         arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Belt is sleeping
@@ -488,10 +488,10 @@ mod tests {
         // Should be classified as NeedsEndpointRun so it can continue
         // pulling items from its source until completely full.
         let belt = Belt::with_state(
-            ITEM_SIZE * 5, // 5 slots
-            ITEM_SIZE,
+            (ITEM_SIZE * 5) as BeltDistance, // 5 slots
+            ITEM_SIZE as BeltSpeed,
             0,                                   // empty_space_front = 0 (item at front)
-            ITEM_SIZE * 4,                       // empty_space_back = 4 slots free
+            (ITEM_SIZE * 4) as BeltDistance,     // empty_space_back = 4 slots free
             vec![(MultiStack::new(1, 1), None)], // 1 item at front
         );
 
@@ -527,10 +527,10 @@ mod tests {
 
         // Belt with item at front, no input, no output — truly stalled.
         let belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            (ITEM_SIZE * 5) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0, // item at front
-            ITEM_SIZE * 4,
+            (ITEM_SIZE * 4) as BeltDistance,
             vec![(MultiStack::new(1, 1), None)],
         );
 

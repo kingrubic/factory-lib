@@ -20,9 +20,9 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, PowerNetworkId,
-    PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId,
-    Ticks,
+    BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
+    PowerNetworkId, PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId,
+    StationSlotId, StorageId, Ticks,
 };
 
 // Item type constants
@@ -53,7 +53,7 @@ struct WarpDroneConfig {
 fn add_source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
     energy_per_tick: u64,
     power_node_id: PowerNodeId,
@@ -106,7 +106,7 @@ fn build_producer_segment_with_supplier(
     output: ItemType,
     power: PowerSetup,
     station_coords: Coordinates,
-    initial_items: u32,
+    initial_items: u16,
     cfg: SlotLimitConfigId,
 ) -> Segment {
     let mut factory_arrays = FactoryArrays::new();
@@ -144,7 +144,7 @@ fn build_producer_segment_with_supplier(
 
     // Create belts
     let belts: Vec<Belt> = (0..3)
-        .map(|_| Belt::new(ITEM_SIZE * 4, ITEM_SIZE))
+        .map(|_| Belt::new(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed))
         .collect();
 
     // Create storage for produced items
@@ -531,7 +531,7 @@ fn build_push_supplier_segment(
     item_type: ItemType,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
-    initial_items: u32,
+    initial_items: u16,
     num_drones: u16,
     drone_network: DroneNetworkId,
 ) -> Segment {
@@ -608,7 +608,7 @@ fn build_demander_segment_with_capacity(
     network_id: PowerNetworkId,
     item_type: ItemType,
     coords: Coordinates,
-    slot_capacity: u32,
+    slot_capacity: u16,
     num_drones: u16,
     drone_network: DroneNetworkId,
 ) -> Segment {
@@ -639,7 +639,7 @@ fn get_station_slot_items(
     segment_id: SegmentId,
     station_idx: u32,
     slot_idx: usize,
-) -> u32 {
+) -> u16 {
     world
         .segment(segment_id)
         .unwrap()
@@ -1594,7 +1594,7 @@ fn production_to_drone_to_consumption_chain() {
             .add_items(
                 SegmentLocalStationId(0),
                 StationSlotId(0),
-                storage_items.min(20),
+                storage_items.min(20) as u16,
             );
     }
 
@@ -1707,7 +1707,7 @@ fn build_warp_supplier_segment(
     item_type: ItemType,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
-    initial_items: u32,
+    initial_items: u16,
     drones: WarpDroneConfig,
     drone_network: DroneNetworkId,
 ) -> Segment {
@@ -2345,7 +2345,7 @@ fn build_warp_push_supplier_segment(
     item_type: ItemType,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
-    initial_items: u32,
+    initial_items: u16,
     drones: WarpDroneConfig,
     drone_network: DroneNetworkId,
 ) -> Segment {

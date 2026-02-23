@@ -130,9 +130,9 @@ pub struct World {
 
     // ID generation for auto-assignment (server use)
     next_segment: usize,
-    next_power_network_id: usize,
-    next_fluid_network_id: usize,
-    next_drone_network_id: usize,
+    next_power_network_id: u32,
+    next_fluid_network_id: u32,
+    next_drone_network_id: u32,
 
     /// Thread pool for parallel execution.
     pub(super) pool: ThreadPool,
@@ -286,9 +286,12 @@ impl World {
         let fluid_delivered = self.collect_fluid_delivered();
         segment.set_fluid_delivered(&fluid_delivered);
         for i in 0..segment.fluid_buffers().consumer_count() {
-            let cid = FluidConsumerId(i);
+            let cid = FluidConsumerId(i as u32);
             if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
-                let delivered = fluid_delivered.get(network_id.0).copied().unwrap_or(0);
+                let delivered = fluid_delivered
+                    .get(network_id.0 as usize)
+                    .copied()
+                    .unwrap_or(0);
                 segment
                     .fluid_buffers_mut()
                     .set_consumer_last_observed_delivery(cid, delivered);
@@ -827,9 +830,10 @@ impl World {
     /// `POWER_SCALE` (100%) as a default.
     pub fn collect_network_satisfactions(&self) -> Vec<u64> {
         let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
-        let mut satisfactions: Vec<u64> = vec![crate::power::POWER_SCALE; max_network_id + 1];
+        let mut satisfactions: Vec<u64> =
+            vec![crate::power::POWER_SCALE; max_network_id as usize + 1];
         for (&id, network) in &self.power_networks {
-            satisfactions[id.0] = network.read().unwrap().satisfaction();
+            satisfactions[id.0 as usize] = network.read().unwrap().satisfaction();
         }
         satisfactions
     }
@@ -1062,9 +1066,9 @@ impl World {
         let Some(max_id) = max_id else {
             return Vec::new();
         };
-        let mut satisfactions = vec![crate::fluid::FLUID_SCALE; max_id + 1];
+        let mut satisfactions = vec![crate::fluid::FLUID_SCALE; max_id as usize + 1];
         for (&id, network) in &self.fluid_networks {
-            satisfactions[id.0] = network.read().unwrap().satisfaction();
+            satisfactions[id.0 as usize] = network.read().unwrap().satisfaction();
         }
         satisfactions
     }
@@ -1079,9 +1083,9 @@ impl World {
             return Vec::new();
         };
         let current_tick = self.current_tick;
-        let mut delivered = vec![0u64; max_id + 1];
+        let mut delivered = vec![0u64; max_id as usize + 1];
         for (&id, network) in &self.fluid_networks {
-            delivered[id.0] = network.read().unwrap().fluid_delivered(current_tick);
+            delivered[id.0 as usize] = network.read().unwrap().fluid_delivered(current_tick);
         }
         delivered
     }
@@ -1095,9 +1099,9 @@ impl World {
         let Some(max_id) = max_id else {
             return Vec::new();
         };
-        let mut rates = vec![0u64; max_id + 1];
+        let mut rates = vec![0u64; max_id as usize + 1];
         for (&id, network) in &self.fluid_networks {
-            rates[id.0] = network.read().unwrap().pool_net_drain_rate();
+            rates[id.0 as usize] = network.read().unwrap().pool_net_drain_rate();
         }
         rates
     }
@@ -1705,9 +1709,9 @@ impl World {
 
         // Collect cumulative power delivered for exact power accounting
         let current_tick = self.current_tick;
-        let mut power_delivered: Vec<u64> = vec![0; max_network_id + 1];
+        let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
         for (&id, network) in &self.power_networks {
-            power_delivered[id.0] = network.write().unwrap().power_delivered(current_tick);
+            power_delivered[id.0 as usize] = network.write().unwrap().power_delivered(current_tick);
         }
 
         // Clone Arcs for parallel access - collect in ID order for deterministic iteration
@@ -1797,7 +1801,7 @@ impl World {
             let network_guards: Vec<_> = self
                 .power_networks
                 .iter()
-                .map(|(&id, n)| (id.0, n.read().unwrap()))
+                .map(|(&id, n)| (id.0 as usize, n.read().unwrap()))
                 .collect();
             let max_idx = satisfactions.len();
             let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
@@ -1812,7 +1816,7 @@ impl World {
             let fluid_guards: Vec<_> = self
                 .fluid_networks
                 .iter()
-                .map(|(&id, n)| (id.0, n.read().unwrap()))
+                .map(|(&id, n)| (id.0 as usize, n.read().unwrap()))
                 .collect();
             let fluid_max_idx = fluid_satisfactions.len();
             let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
@@ -1884,12 +1888,12 @@ impl World {
         let networks: Vec<_> = self
             .power_networks
             .iter()
-            .map(|(&id, arc)| (id.0, arc.clone()))
+            .map(|(&id, arc)| (id.0 as usize, arc.clone()))
             .collect();
         let fluid_nets: Vec<_> = self
             .fluid_networks
             .iter()
-            .map(|(&id, arc)| (id.0, arc.clone()))
+            .map(|(&id, arc)| (id.0 as usize, arc.clone()))
             .collect();
 
         let stack_size_config: Arc<StackSizeConfig> = Arc::new(self.stack_size_config.clone());
@@ -2006,7 +2010,7 @@ impl World {
         // isn't silently lost.
         let drained = segment.fluid_buffers_mut().drain_producer_buffers();
         for (producer_id, network_id, volume) in &drained {
-            if let Some(network) = fluid_networks.get(network_id.0) {
+            if let Some(network) = fluid_networks.get(network_id.0 as usize) {
                 let overflow = network.deposit(*volume);
                 if overflow > 0 {
                     segment
@@ -2028,7 +2032,7 @@ impl World {
         // Process deferred fluid reports (online/offline)
         let fluid_reports = segment.drain_fluid_reports();
         for report in fluid_reports {
-            if let Some(network) = fluid_networks.get(report.network_id.0) {
+            if let Some(network) = fluid_networks.get(report.network_id.0 as usize) {
                 use super::segment::FluidReportKind;
                 match report.kind {
                     FluidReportKind::ConsumptionOnline => {

@@ -16,7 +16,7 @@ pub struct ExternalOutput {
     /// The item type produced by this output.
     pub item_type: ItemType,
     /// Quantity produced per cycle.
-    pub quantity: u32,
+    pub quantity: u16,
 }
 
 /// External connection from storage to a factory input.
@@ -27,7 +27,7 @@ pub struct ExternalInput {
     /// The item type consumed by this input.
     pub item_type: ItemType,
     /// Quantity consumed per cycle.
-    pub quantity: u32,
+    pub quantity: u16,
 }
 
 /// Snapshot of router state for restoration on decompile.

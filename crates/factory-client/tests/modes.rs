@@ -10,7 +10,7 @@ fn slot_cfg(client: &mut ClientSubsystem, limit: u16) -> SlotLimitConfigId {
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
-use factory_types::{BeltId, ITEM_SIZE, SegmentId, SlotLimitConfigId};
+use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId};
 
 /// Extract the entities to sync map from ClientOutput::TickCompleted.
 fn extract_entities(
@@ -167,7 +167,7 @@ fn belt_observation_sees_items_moving() {
     use factory_core::utils::builders::EdgeSpec;
 
     // Source produces 1 item (type 1) every 3 ticks
-    let cycle_ticks: u64 = 3;
+    let cycle_ticks: u32 = 3;
     let belt_slots = 5;
 
     let mut client = ClientSubsystem::new_offline();
@@ -176,7 +176,10 @@ fn belt_observation_sees_items_moving() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         .storage(100, cfg)
-        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots, ITEM_SIZE))
+        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(
+            ITEM_SIZE as BeltDistance * belt_slots,
+            ITEM_SIZE as BeltSpeed,
+        ))
         .build_with_world(client.world());
 
     // Verify the segment is properly constructed
@@ -190,7 +193,7 @@ fn belt_observation_sees_items_moving() {
     let belt_id = BeltId::new(0, 0);
 
     // Helper to get current belt display (interpolated cache state)
-    let get_display = |client: &mut ClientSubsystem, tick: u64| -> String {
+    let get_display = |client: &mut ClientSubsystem, tick: u32| -> String {
         let belt_cache = client.services_mut().belt_cache_mut(segment_id).unwrap();
         let state = belt_cache.get_mut(belt_id).unwrap();
         state.distances(RenderTick::at_tick(tick));
@@ -315,7 +318,7 @@ fn belt_observation_sees_items_moving() {
 fn belt_observation_shows_backup_when_full() {
     use factory_core::utils::builders::EdgeSpec;
 
-    let cycle_ticks: u64 = 2;
+    let cycle_ticks: u32 = 2;
     let belt_slots = 5;
 
     let mut client = ClientSubsystem::new_offline();
@@ -327,9 +330,10 @@ fn belt_observation_shows_backup_when_full() {
         // Storage with capacity of only 2 items - will fill quickly
         .storage(2, config_id)
         // Short belt: 5 slots
-        .edge(
-            EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
-        )
+        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(
+            ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+        ))
         .build_with_world(client.world());
 
     let segment_id = SegmentId::new(0, 0);
@@ -464,7 +468,7 @@ fn factory_stalls_when_belt_backed_up() {
     use factory_core::utils::builders::EdgeSpec;
 
     // Very fast production (1 tick cycle) with very short belt
-    let cycle_ticks: u64 = 1;
+    let cycle_ticks: u32 = 1;
     let belt_slots = 3;
 
     let mut client = ClientSubsystem::new_offline();
@@ -474,9 +478,10 @@ fn factory_stalls_when_belt_backed_up() {
         .factory(FactoryBuilder::source(1, 1, cycle_ticks))
         // Tiny storage - fills immediately
         .storage(1, config_id)
-        .edge(
-            EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * belt_slots as u32, ITEM_SIZE),
-        )
+        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(
+            ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+        ))
         .build_with_world(client.world());
 
     let segment_id = SegmentId::new(0, 0);
@@ -613,10 +618,10 @@ fn stalled_belt_interpolation_no_jitter() {
     // Create a 5-slot belt with items stalled at the front
     // Layout: [item at front, item at slot 1, empty, empty, empty]
     let belt = Belt::with_state(
-        ITEM_SIZE * 5, // length = 5 slots
-        ITEM_SIZE,     // speed = 1 slot per tick
-        0,             // empty_space_front = 0 (first item AT front)
-        ITEM_SIZE * 3, // empty_space_back = 3 slots empty at back
+        ITEM_SIZE as BeltDistance * 5, // length = 5 slots
+        ITEM_SIZE as BeltSpeed,        // speed = 1 slot per tick
+        0,                             // empty_space_front = 0 (first item AT front)
+        ITEM_SIZE as BeltDistance * 3, // empty_space_back = 3 slots empty at back
         vec![
             (MultiStack::new(1, 1), Some(0)), // Item type 1 at front, gap=0 to next
             (MultiStack::new(1, 1), None),    // Item type 1 right behind it (backed up)
@@ -624,7 +629,7 @@ fn stalled_belt_interpolation_no_jitter() {
     );
 
     let belt_id = BeltId::new(0, 0);
-    let sync_tick: u64 = 100;
+    let sync_tick: u32 = 100;
 
     // Create cache and sync the belt
     let mut cache = factory_client::LocalBeltCache::new();
@@ -738,7 +743,7 @@ fn belt_with_source_no_sink_fills_and_stalls() {
 
     let config = StackSizeConfig::default();
     // Create a 5-slot belt with no sink
-    let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+    let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed);
     let belt_id = BeltId::new(0, 0);
 
     use factory_core::logistics::Stack;
@@ -775,7 +780,7 @@ fn belt_with_source_no_sink_fills_and_stalls() {
     assert!(!added, "should not be able to add to full belt");
 
     // Sync to cache and verify positions at sync tick
-    let sync_tick: u64 = 100;
+    let sync_tick: u32 = 100;
     let mut cache = factory_client::LocalBeltCache::new();
     cache.sync(belt_id, &belt, sync_tick);
 
@@ -853,8 +858,8 @@ fn slow_belt_backup_maintains_invariants() {
     use factory_core::utils::builders::EdgeSpec;
 
     // Slow belt configuration
-    const BELT_LENGTH: u32 = ITEM_SIZE * 10; // 10 slots = 1280 units
-    const BELT_SPEED: u32 = 4; // Very slow: 4 units/tick (vs ITEM_SIZE = 128)
+    const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 10; // 10 slots = 1280 units
+    const BELT_SPEED: BeltSpeed = 4; // Very slow: 4 units/tick (vs ITEM_SIZE = 128)
     const ITEM_TYPE: u16 = 1;
 
     // Source produces slightly faster than sink consumes
@@ -897,7 +902,7 @@ fn factory_status_source_in_cycle() {
     use factory_types::FactoryId;
 
     // Source produces 1 item every 10 ticks (long enough to reliably observe InCycle)
-    let cycle_ticks: u64 = 10;
+    let cycle_ticks: u32 = 10;
 
     let mut client = ClientSubsystem::new_offline();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -1177,7 +1182,10 @@ fn factory_status_processor_transitions() {
         .factory(FactoryBuilder::processor(vec![(1, 1)], vec![(2, 1)], 3))
         .storage(100, cfg)
         // Belt from source to processor
-        .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(ITEM_SIZE * 5, ITEM_SIZE))
+        .edge(
+            EdgeSpec::factory_to_factory(0, 0, 1, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+        )
         .edge(EdgeSpec::factory_to_storage(1, 0))
         .build_with_world(client.world());
 
@@ -1565,7 +1573,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE * 4,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: 1,
             });
         })
@@ -1687,8 +1695,8 @@ fn belt_cache_reflects_drain_rate_full_speed() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE * 10,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 10,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1794,7 +1802,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE * 4,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: 128,
             });
         })
@@ -1885,7 +1893,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE * 4,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: 128,
             });
         })
@@ -1928,7 +1936,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     // Now extend the dangling back end
     client
         .mutate_segment(segment_id, |mutation| {
-            mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
+            mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
         })
         .unwrap()
         .unwrap();
@@ -1952,7 +1960,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     };
     assert_eq!(
         length_after,
-        length_before + ITEM_SIZE,
+        length_before + ITEM_SIZE as BeltDistance,
         "belt should be extended by one ITEM_SIZE"
     );
 }
@@ -1995,8 +2003,8 @@ fn belt_cache_after_belt_removal() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -2071,8 +2079,8 @@ fn factory_cache_after_factory_removal() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -2156,8 +2164,8 @@ fn belt_cache_after_reconnect_edge() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage_a),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -2407,8 +2415,8 @@ fn belt_cache_after_shrink_belt() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE * 10,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 10,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -2434,7 +2442,7 @@ fn belt_cache_after_shrink_belt() {
     // Shrink by 3 slots
     let shrink_result = client
         .mutate_segment(segment_id, |mutation| {
-            mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 3);
+            mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 3);
         })
         .unwrap()
         .unwrap();
@@ -2457,7 +2465,7 @@ fn belt_cache_after_shrink_belt() {
     client.tick();
 
     // Belt cache distances should all be within the new (shorter) belt length
-    let new_length = ITEM_SIZE * 7; // 10 - 3 = 7 slots
+    let new_length = ITEM_SIZE * 7; // 10 - 3 = 7 slots (u32 for comparison with cache distances)
     let tick = client.current_tick();
     let cache = client.belt_cache_mut(segment_id).expect("cache exists");
     if let Some(entry) = cache.get_mut(belt_id) {

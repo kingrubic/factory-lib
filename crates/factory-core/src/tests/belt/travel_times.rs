@@ -7,7 +7,7 @@
 use crate::logistics::belt_endpoints::BeltEndpoints;
 use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{Belt, Stack};
-use factory_types::ITEM_SIZE;
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, Ticks};
 
 /// Helper to create a test stack with a given item type
 fn test_stack(item_type: u16) -> Stack {
@@ -15,10 +15,10 @@ fn test_stack(item_type: u16) -> Stack {
 }
 
 /// Helper to calculate expected travel time for an item to reach the front
-fn expected_travel_ticks(belt_length: u32, belt_speed: u32) -> u64 {
+fn expected_travel_ticks(belt_length: u32, belt_speed: BeltSpeed) -> Ticks {
     // Item needs to travel (belt_length - ITEM_SIZE) to reach the front
     let travel_distance = belt_length - ITEM_SIZE;
-    (travel_distance.div_ceil(belt_speed)) as u64
+    travel_distance.div_ceil(belt_speed as u32) as Ticks
 }
 
 #[test]
@@ -26,7 +26,7 @@ fn travel_time_multiple_items_speed_64() {
     let config = StackSizeConfig::default();
 
     // Test multiple items on same belt don't affect each other's travel time
-    let mut belt = Belt::new(ITEM_SIZE * 20, 64);
+    let mut belt = Belt::new((ITEM_SIZE * 20) as BeltDistance, 64);
 
     // Add first item
     assert!(belt.add_item(test_stack(10)));
@@ -76,23 +76,23 @@ fn travel_time_comparison_different_speeds() {
     // Demonstrate that higher speed = faster travel time
 
     // Speed 1 belt
-    let mut belt_slow = Belt::new(ITEM_SIZE * 10, 1);
+    let mut belt_slow = Belt::new((ITEM_SIZE * 10) as BeltDistance, 1);
     assert!(belt_slow.add_item(test_stack(1)));
     let ticks_slow = expected_travel_ticks(ITEM_SIZE * 10, 1);
     belt_slow.run_with_endpoints(ticks_slow, BeltEndpoints::disconnected(&config));
     assert_eq!(belt_slow.empty_space_front(), 0);
 
     // Speed 64 belt (64x faster)
-    let mut belt_medium = Belt::new(ITEM_SIZE * 10, 64);
+    let mut belt_medium = Belt::new((ITEM_SIZE * 10) as BeltDistance, 64);
     assert!(belt_medium.add_item(test_stack(2)));
     let ticks_medium = expected_travel_ticks(ITEM_SIZE * 10, 64);
     belt_medium.run_with_endpoints(ticks_medium, BeltEndpoints::disconnected(&config));
     assert_eq!(belt_medium.empty_space_front(), 0);
 
     // Speed 128 belt (128x faster than speed 1)
-    let mut belt_fast = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+    let mut belt_fast = Belt::new((ITEM_SIZE * 10) as BeltDistance, ITEM_SIZE as BeltSpeed);
     assert!(belt_fast.add_item(test_stack(3)));
-    let ticks_fast = expected_travel_ticks(ITEM_SIZE * 10, ITEM_SIZE);
+    let ticks_fast = expected_travel_ticks(ITEM_SIZE * 10, ITEM_SIZE as BeltSpeed);
     belt_fast.run_with_endpoints(ticks_fast, BeltEndpoints::disconnected(&config));
     assert_eq!(belt_fast.empty_space_front(), 0);
 
@@ -114,27 +114,27 @@ fn travel_time_exact_calculations() {
 
     struct TestCase {
         slots: u32,
-        speed: u32,
-        expected_ticks: u64,
+        speed: BeltSpeed,
+        expected_ticks: Ticks,
     }
 
     let test_cases = [
         // Short belt, full speed
         TestCase {
             slots: 2,
-            speed: ITEM_SIZE,
+            speed: ITEM_SIZE as BeltSpeed,
             expected_ticks: 1,
         },
         // Medium belt, full speed
         TestCase {
             slots: 5,
-            speed: ITEM_SIZE,
+            speed: ITEM_SIZE as BeltSpeed,
             expected_ticks: 4,
         },
         // 10 slots at various speeds
         TestCase {
             slots: 10,
-            speed: ITEM_SIZE,
+            speed: ITEM_SIZE as BeltSpeed,
             expected_ticks: 9,
         },
         TestCase {
@@ -161,7 +161,7 @@ fn travel_time_exact_calculations() {
         // Large belt, full speed
         TestCase {
             slots: 50,
-            speed: ITEM_SIZE,
+            speed: ITEM_SIZE as BeltSpeed,
             expected_ticks: 49,
         },
         // Long belt, slowest speed (stress test)
@@ -173,7 +173,10 @@ fn travel_time_exact_calculations() {
     ];
 
     for (idx, test_case) in test_cases.iter().enumerate() {
-        let mut belt = Belt::new(ITEM_SIZE * test_case.slots, test_case.speed);
+        let mut belt = Belt::new(
+            (ITEM_SIZE * test_case.slots) as BeltDistance,
+            test_case.speed,
+        );
         assert!(belt.add_item(test_stack((idx + 1) as u16)));
 
         let expected = expected_travel_ticks(ITEM_SIZE * test_case.slots, test_case.speed);
@@ -200,7 +203,7 @@ fn travel_time_with_item_removal() {
     let config = StackSizeConfig::default();
 
     // Test that removing items doesn't affect travel time of remaining items
-    let mut belt = Belt::new(ITEM_SIZE * 15, 64);
+    let mut belt = Belt::new((ITEM_SIZE * 15) as BeltDistance, 64);
 
     // Add three items with spacing
     assert!(belt.add_item(test_stack(1)));

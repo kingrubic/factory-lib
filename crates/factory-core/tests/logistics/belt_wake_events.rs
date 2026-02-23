@@ -18,7 +18,7 @@ use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_types::{FactoryId, ITEM_SIZE, ItemBatch, TICK_NEVER};
+use factory_types::{BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, TICK_NEVER};
 
 // =========================================================================
 // Belt Sleeps When Output-Blocked by Full Storage
@@ -68,16 +68,16 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
 
             // Belt 1: middle → dest
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -209,16 +209,16 @@ fn storage_empty_to_non_empty_wakes_downstream() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
 
             // Belt 1: middle → dest
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -321,16 +321,16 @@ fn storage_full_to_non_full_wakes_upstream() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(bottleneck, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
 
             // Belt 1: bottleneck → dest
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(bottleneck, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -531,7 +531,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     let config = StackSizeConfig::default();
     let mut registry = factory_core::logistics::SlotLimitConfigRegistry::new();
     registry.add(factory_core::logistics::SlotLimitConfig::new(10));
-    let belt_speed = 64u32;
+    let belt_speed: BeltSpeed = 64;
 
     let mut segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5))
@@ -604,7 +604,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     let cumulative: Vec<u32> = front_consumed_per_tick
         .iter()
         .scan(0u32, |acc, &x| {
-            *acc += x;
+            *acc += x as u32;
             Some(*acc)
         })
         .collect();
@@ -685,8 +685,8 @@ fn factory_consumes_wakes_upstream_belt() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0, 0), 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -770,16 +770,16 @@ fn router_consumes_wakes_upstream_belt() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
                 to: BeltEndpointRef::pending_router_priority(router),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
 
             // Belt 1: router output → dest
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_router_priority(router),
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -852,8 +852,8 @@ fn belt_sleeps_on_full_factory_buffer() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
                 to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0, 0), 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()

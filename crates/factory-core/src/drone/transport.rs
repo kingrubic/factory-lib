@@ -212,7 +212,7 @@ impl TransportCostConfigRegistry {
 
     /// Registers a config and returns its ID.
     pub fn add(&mut self, config: TransportCostConfig) -> TransportCostConfigId {
-        let id = TransportCostConfigId(self.configs.len());
+        let id = TransportCostConfigId(self.configs.len() as u32);
         self.configs.push(config);
         id
     }
@@ -220,7 +220,7 @@ impl TransportCostConfigRegistry {
     /// Returns a reference to the config, or `None` if the ID is invalid.
     #[inline]
     pub fn try_get(&self, id: TransportCostConfigId) -> Option<&TransportCostConfig> {
-        self.configs.get(id.0)
+        self.configs.get(id.0 as usize)
     }
 
     /// Returns a reference to the config for the given ID.
@@ -231,13 +231,13 @@ impl TransportCostConfigRegistry {
     #[inline]
     pub fn get(&self, id: TransportCostConfigId) -> &TransportCostConfig {
         self.configs
-            .get(id.0)
+            .get(id.0 as usize)
             .expect("TransportCostConfigId not found in registry — stale or invalid ID")
     }
 
     /// Replaces the config at `id` with `config`. Returns `true` if the ID was valid.
     pub fn set(&mut self, id: TransportCostConfigId, config: TransportCostConfig) -> bool {
-        if let Some(slot) = self.configs.get_mut(id.0) {
+        if let Some(slot) = self.configs.get_mut(id.0 as usize) {
             *slot = config;
             true
         } else {

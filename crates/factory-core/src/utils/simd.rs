@@ -297,7 +297,7 @@ pub const POWER_SHIFT: u32 = 10;
 /// `power_delivered` is uniform within a network batch, enabling broadcast SIMD.
 #[inline]
 pub fn batch_power_accounting(
-    remaining: &mut [u64],
+    remaining: &mut [u32],
     last_observed: &mut [u64],
     indices: &[usize],
     power_delivered: u64,
@@ -318,7 +318,7 @@ pub fn batch_power_accounting(
 /// Scalar implementation of batch power accounting.
 #[inline]
 pub fn batch_power_accounting_scalar(
-    remaining: &mut [u64],
+    remaining: &mut [u32],
     last_observed: &mut [u64],
     indices: &[usize],
     power_delivered: u64,
@@ -338,7 +338,7 @@ pub fn batch_power_accounting_scalar(
         );
         let power_received = power_delivered - last;
         let work_done = power_received >> POWER_SHIFT;
-        remaining[idx] = remaining[idx].saturating_sub(work_done);
+        remaining[idx] = (remaining[idx] as u64).saturating_sub(work_done) as u32;
         last_observed[idx] = power_delivered;
     }
 }
@@ -346,7 +346,7 @@ pub fn batch_power_accounting_scalar(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn batch_power_accounting_avx2(
-    remaining: &mut [u64],
+    remaining: &mut [u32],
     last_observed: &mut [u64],
     indices: &[usize],
     power_delivered: u64,
@@ -383,13 +383,13 @@ unsafe fn batch_power_accounting_avx2(
         };
         let last_vec = _mm256_set_epi64x(lo3 as i64, lo2 as i64, lo1 as i64, lo0 as i64);
 
-        // Gather remaining values
+        // Gather remaining values (u32 → u64 widen)
         let (r0, r1, r2, r3) = unsafe {
             (
-                *remaining.get_unchecked(idx0),
-                *remaining.get_unchecked(idx1),
-                *remaining.get_unchecked(idx2),
-                *remaining.get_unchecked(idx3),
+                *remaining.get_unchecked(idx0) as u64,
+                *remaining.get_unchecked(idx1) as u64,
+                *remaining.get_unchecked(idx2) as u64,
+                *remaining.get_unchecked(idx3) as u64,
             )
         };
         let rem_vec = _mm256_set_epi64x(r3 as i64, r2 as i64, r1 as i64, r0 as i64);
@@ -407,15 +407,15 @@ unsafe fn batch_power_accounting_avx2(
         let underflow = _mm256_cmpgt_epi64(work_done, rem_vec);
         let new_remaining = _mm256_blendv_epi8(subtracted, zero, underflow);
 
-        // Extract and scatter remaining values
+        // Extract and scatter remaining values (u64 → u32 narrow)
         let mut out_rem = [0u64; 4];
         unsafe { _mm256_storeu_si256(out_rem.as_mut_ptr() as *mut __m256i, new_remaining) };
 
         unsafe {
-            *remaining.get_unchecked_mut(idx0) = out_rem[0];
-            *remaining.get_unchecked_mut(idx1) = out_rem[1];
-            *remaining.get_unchecked_mut(idx2) = out_rem[2];
-            *remaining.get_unchecked_mut(idx3) = out_rem[3];
+            *remaining.get_unchecked_mut(idx0) = out_rem[0] as u32;
+            *remaining.get_unchecked_mut(idx1) = out_rem[1] as u32;
+            *remaining.get_unchecked_mut(idx2) = out_rem[2] as u32;
+            *remaining.get_unchecked_mut(idx3) = out_rem[3] as u32;
 
             // Scatter power_delivered to last_observed (uniform value)
             *last_observed.get_unchecked_mut(idx0) = power_delivered;
@@ -445,7 +445,7 @@ unsafe fn batch_power_accounting_avx2(
         let work_done = power_received >> POWER_SHIFT;
         unsafe {
             let rem = remaining.get_unchecked_mut(idx);
-            *rem = rem.saturating_sub(work_done);
+            *rem = (*rem as u64).saturating_sub(work_done) as u32;
             *last_observed.get_unchecked_mut(idx) = power_delivered;
         }
         i += 1;
@@ -481,10 +481,10 @@ pub const POWER_SCALE: u64 = 1 << POWER_SHIFT;
 /// Number of factories that had their wake time updated.
 #[inline]
 pub fn batch_compute_wake_times(
-    remaining: &[u64],
-    wake_at_tick: &mut [u64],
+    remaining: &[u32],
+    wake_at_tick: &mut [u32],
     indices: &[usize],
-    current_tick: u64,
+    current_tick: u32,
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
@@ -500,10 +500,10 @@ pub fn batch_compute_wake_times(
 /// Scalar implementation of batch wake time computation.
 #[inline]
 pub fn batch_compute_wake_times_scalar(
-    remaining: &[u64],
-    wake_at_tick: &mut [u64],
+    remaining: &[u32],
+    wake_at_tick: &mut [u32],
     indices: &[usize],
-    current_tick: u64,
+    current_tick: u32,
 ) -> usize {
     let mut updated = 0;
 
@@ -523,7 +523,7 @@ pub fn batch_compute_wake_times_scalar(
 
         // Schedule wake at current_tick + remaining (assumes full power)
         // At partial power, factory will wake early and recalculate
-        wake_at_tick[idx] = current_tick + rem;
+        wake_at_tick[idx] = current_tick.saturating_add(rem);
         updated += 1;
     }
 
@@ -533,10 +533,10 @@ pub fn batch_compute_wake_times_scalar(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn batch_compute_wake_times_avx2(
-    remaining: &[u64],
-    wake_at_tick: &mut [u64],
+    remaining: &[u32],
+    wake_at_tick: &mut [u32],
     indices: &[usize],
-    current_tick: u64,
+    current_tick: u32,
 ) -> usize {
     use std::arch::x86_64::*;
 
@@ -544,7 +544,7 @@ unsafe fn batch_compute_wake_times_avx2(
     let lanes = 4usize;
     let mut updated = 0;
 
-    // Broadcast current_tick to all lanes
+    // Broadcast current_tick to all lanes (widen to u64 for SIMD)
     let tick_vec = _mm256_set1_epi64x(current_tick as i64);
 
     let mut i = 0;
@@ -559,13 +559,13 @@ unsafe fn batch_compute_wake_times_avx2(
             )
         };
 
-        // Safety: caller guarantees valid indices
+        // Safety: caller guarantees valid indices (u32 → u64 widen)
         let (r0, r1, r2, r3) = unsafe {
             (
-                *remaining.get_unchecked(idx0),
-                *remaining.get_unchecked(idx1),
-                *remaining.get_unchecked(idx2),
-                *remaining.get_unchecked(idx3),
+                *remaining.get_unchecked(idx0) as u64,
+                *remaining.get_unchecked(idx1) as u64,
+                *remaining.get_unchecked(idx2) as u64,
+                *remaining.get_unchecked(idx3) as u64,
             )
         };
         let rem_vec = _mm256_set_epi64x(r3 as i64, r2 as i64, r1 as i64, r0 as i64);
@@ -578,23 +578,23 @@ unsafe fn batch_compute_wake_times_avx2(
         // Safety: out is properly aligned and sized
         unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, wake_vec) };
 
-        // Scatter to wake_at_tick, skipping if remaining == 0
+        // Scatter to wake_at_tick (u64 → u32 narrow), skipping if remaining == 0
         // Safety: caller guarantees valid indices
         unsafe {
             if r0 > 0 {
-                *wake_at_tick.get_unchecked_mut(idx0) = out[0];
+                *wake_at_tick.get_unchecked_mut(idx0) = out[0] as u32;
                 updated += 1;
             }
             if r1 > 0 {
-                *wake_at_tick.get_unchecked_mut(idx1) = out[1];
+                *wake_at_tick.get_unchecked_mut(idx1) = out[1] as u32;
                 updated += 1;
             }
             if r2 > 0 {
-                *wake_at_tick.get_unchecked_mut(idx2) = out[2];
+                *wake_at_tick.get_unchecked_mut(idx2) = out[2] as u32;
                 updated += 1;
             }
             if r3 > 0 {
-                *wake_at_tick.get_unchecked_mut(idx3) = out[3];
+                *wake_at_tick.get_unchecked_mut(idx3) = out[3] as u32;
                 updated += 1;
             }
         }
@@ -611,7 +611,7 @@ unsafe fn batch_compute_wake_times_avx2(
             let rem = unsafe { *remaining.get_unchecked(idx) };
             if rem > 0 {
                 // Safety: just checked idx < wake_at_tick.len()
-                unsafe { *wake_at_tick.get_unchecked_mut(idx) = current_tick + rem };
+                unsafe { *wake_at_tick.get_unchecked_mut(idx) = current_tick.saturating_add(rem) };
                 updated += 1;
             }
         }
@@ -643,11 +643,11 @@ unsafe fn batch_compute_wake_times_avx2(
 /// Number of factories that had their wake time updated.
 #[inline]
 pub fn batch_compute_wake_times_variable(
-    remaining: &[u64],
-    wake_at_tick: &mut [u64],
+    remaining: &[u32],
+    wake_at_tick: &mut [u32],
     indices: &[usize],
     satisfactions: &[u64],
-    current_tick: u64,
+    current_tick: u32,
 ) -> usize {
     debug_assert_eq!(
         indices.len(),
@@ -670,11 +670,11 @@ pub fn batch_compute_wake_times_variable(
 /// Scalar implementation of variable satisfaction wake time computation.
 #[inline]
 pub fn batch_compute_wake_times_variable_scalar(
-    remaining: &[u64],
-    wake_at_tick: &mut [u64],
+    remaining: &[u32],
+    wake_at_tick: &mut [u32],
     indices: &[usize],
     satisfactions: &[u64],
-    current_tick: u64,
+    current_tick: u32,
 ) -> usize {
     let mut updated = 0;
 
@@ -698,16 +698,17 @@ pub fn batch_compute_wake_times_variable_scalar(
             continue;
         }
 
-        // Compute expected ticks using ceiling division
+        // Compute expected ticks using ceiling division (widen to u64 for intermediate math)
         let expected_ticks = if sat >= POWER_SCALE {
             // Full power or better - just use remaining
-            rem
+            rem as u64
         } else {
             // Partial power: ceil((remaining * POWER_SCALE) / satisfaction)
-            (rem * POWER_SCALE).div_ceil(sat)
+            (rem as u64 * POWER_SCALE).div_ceil(sat)
         };
 
-        wake_at_tick[idx] = current_tick + expected_ticks;
+        // Narrow back to u32, saturating to avoid overflow
+        wake_at_tick[idx] = current_tick.saturating_add(expected_ticks.min(u32::MAX as u64) as u32);
         updated += 1;
     }
 
@@ -834,10 +835,10 @@ mod tests {
         // last_observed = 0, remaining = 100
         // Expected: work_done = (10240 - 0) >> 10 = 10
         //           remaining = 100 - 10 = 90
-        let mut remaining = vec![100, 50, 200, 10];
-        let mut last_observed = vec![0, 0, 5120, 0]; // Factory 2 observed some power already
+        let mut remaining: Vec<u32> = vec![100, 50, 200, 10];
+        let mut last_observed: Vec<u64> = vec![0, 0, 5120, 0]; // Factory 2 observed some power already
         let indices = vec![0, 1, 2, 3];
-        let power_delivered = 10240; // 10 ticks worth (10 * 1024)
+        let power_delivered = 10240u64; // 10 ticks worth (10 * 1024)
 
         batch_power_accounting_scalar(
             &mut remaining,
@@ -857,10 +858,10 @@ mod tests {
     #[test]
     fn test_batch_power_accounting_saturating() {
         // Test that remaining saturates to 0
-        let mut remaining = vec![5, 3, 1];
-        let mut last_observed = vec![0, 0, 0];
+        let mut remaining: Vec<u32> = vec![5, 3, 1];
+        let mut last_observed: Vec<u64> = vec![0, 0, 0];
         let indices = vec![0, 1, 2];
-        let power_delivered = 102400; // 100 ticks worth
+        let power_delivered = 102400u64; // 100 ticks worth
 
         batch_power_accounting(
             &mut remaining,
@@ -881,8 +882,8 @@ mod tests {
             return;
         }
 
-        let original_remaining = vec![
-            100u64, 200, 50, 75, 150, 25, 80, 90, 110, 60, 40, 30, 20, 10, 5, 3,
+        let original_remaining: Vec<u32> = vec![
+            100, 200, 50, 75, 150, 25, 80, 90, 110, 60, 40, 30, 20, 10, 5, 3,
         ];
         let original_last_observed = vec![0u64; 16];
         let indices: Vec<usize> = (0..16).collect();
@@ -914,10 +915,10 @@ mod tests {
 
     #[test]
     fn test_batch_power_accounting_non_contiguous() {
-        let mut remaining = vec![100, 200, 300, 400, 500];
-        let mut last_observed = vec![0, 0, 0, 0, 0];
+        let mut remaining: Vec<u32> = vec![100, 200, 300, 400, 500];
+        let mut last_observed: Vec<u64> = vec![0, 0, 0, 0, 0];
         let indices = vec![0, 2, 4]; // Non-contiguous
-        let power_delivered = 10240; // 10 ticks worth
+        let power_delivered = 10240u64; // 10 ticks worth
 
         batch_power_accounting(
             &mut remaining,
@@ -933,14 +934,14 @@ mod tests {
 
     // === Tests for batch_compute_wake_times ===
 
-    const TICK_NEVER: u64 = u64::MAX;
+    const TICK_NEVER: u32 = u32::MAX;
 
     #[test]
     fn test_batch_compute_wake_times_basic() {
-        let remaining = vec![10, 5, 0, 20]; // Factory 2 has remaining=0
-        let mut wake_at_tick = vec![TICK_NEVER; 4];
+        let remaining: Vec<u32> = vec![10, 5, 0, 20]; // Factory 2 has remaining=0
+        let mut wake_at_tick: Vec<u32> = vec![TICK_NEVER; 4];
         let indices = vec![0, 1, 2, 3];
-        let current_tick = 100;
+        let current_tick = 100u32;
 
         let updated =
             batch_compute_wake_times(&remaining, &mut wake_at_tick, &indices, current_tick);
@@ -956,10 +957,10 @@ mod tests {
 
     #[test]
     fn test_batch_compute_wake_times_non_contiguous() {
-        let remaining = vec![10, 100, 20, 100, 30];
-        let mut wake_at_tick = vec![TICK_NEVER; 5];
+        let remaining: Vec<u32> = vec![10, 100, 20, 100, 30];
+        let mut wake_at_tick: Vec<u32> = vec![TICK_NEVER; 5];
         let indices = vec![0, 2, 4]; // Non-contiguous
-        let current_tick = 50;
+        let current_tick = 50u32;
 
         let updated =
             batch_compute_wake_times(&remaining, &mut wake_at_tick, &indices, current_tick);
@@ -974,10 +975,10 @@ mod tests {
 
     #[test]
     fn test_batch_compute_wake_times_skips_completed() {
-        let remaining = vec![0, 0, 10, 0, 5];
-        let mut wake_at_tick = vec![50; 5]; // Pre-existing wake times
+        let remaining: Vec<u32> = vec![0, 0, 10, 0, 5];
+        let mut wake_at_tick: Vec<u32> = vec![50; 5]; // Pre-existing wake times
         let indices = vec![0, 1, 2, 3, 4];
-        let current_tick = 100;
+        let current_tick = 100u32;
 
         let updated =
             batch_compute_wake_times(&remaining, &mut wake_at_tick, &indices, current_tick);
@@ -998,15 +999,15 @@ mod tests {
             return;
         }
 
-        let remaining = vec![10u64, 5, 0, 20, 15, 0, 8, 12, 0, 25, 3, 0, 7, 11, 0, 9];
+        let remaining: Vec<u32> = vec![10, 5, 0, 20, 15, 0, 8, 12, 0, 25, 3, 0, 7, 11, 0, 9];
         let indices: Vec<usize> = (0..16).collect();
-        let current_tick = 1000u64;
+        let current_tick = 1000u32;
 
-        let mut scalar_wake = vec![TICK_NEVER; 16];
+        let mut scalar_wake: Vec<u32> = vec![TICK_NEVER; 16];
         let scalar_updated =
             batch_compute_wake_times_scalar(&remaining, &mut scalar_wake, &indices, current_tick);
 
-        let mut simd_wake = vec![TICK_NEVER; 16];
+        let mut simd_wake: Vec<u32> = vec![TICK_NEVER; 16];
         let simd_updated = unsafe {
             batch_compute_wake_times_avx2(&remaining, &mut simd_wake, &indices, current_tick)
         };
@@ -1019,11 +1020,11 @@ mod tests {
 
     #[test]
     fn test_batch_compute_wake_times_variable_full_power() {
-        let remaining = vec![10, 5, 0, 20];
-        let mut wake_at_tick = vec![TICK_NEVER; 4];
+        let remaining: Vec<u32> = vec![10, 5, 0, 20];
+        let mut wake_at_tick: Vec<u32> = vec![TICK_NEVER; 4];
         let indices = vec![0, 1, 2, 3];
-        let satisfactions = vec![1024, 1024, 1024, 1024]; // Full power
-        let current_tick = 100;
+        let satisfactions: Vec<u64> = vec![1024, 1024, 1024, 1024]; // Full power
+        let current_tick = 100u32;
 
         let updated = batch_compute_wake_times_variable(
             &remaining,
@@ -1043,12 +1044,12 @@ mod tests {
 
     #[test]
     fn test_batch_compute_wake_times_variable_partial_power() {
-        let remaining = vec![10, 10, 10, 10];
-        let mut wake_at_tick = vec![TICK_NEVER; 4];
+        let remaining: Vec<u32> = vec![10, 10, 10, 10];
+        let mut wake_at_tick: Vec<u32> = vec![TICK_NEVER; 4];
         let indices = vec![0, 1, 2, 3];
         // 50% power (512), 25% power (256), 75% power (768), 100% power (1024)
-        let satisfactions = vec![512, 256, 768, 1024];
-        let current_tick = 100;
+        let satisfactions: Vec<u64> = vec![512, 256, 768, 1024];
+        let current_tick = 100u32;
 
         let updated = batch_compute_wake_times_variable(
             &remaining,
@@ -1072,11 +1073,11 @@ mod tests {
 
     #[test]
     fn test_batch_compute_wake_times_variable_zero_satisfaction() {
-        let remaining = vec![10, 10, 10];
-        let mut wake_at_tick = vec![TICK_NEVER; 3];
+        let remaining: Vec<u32> = vec![10, 10, 10];
+        let mut wake_at_tick: Vec<u32> = vec![TICK_NEVER; 3];
         let indices = vec![0, 1, 2];
-        let satisfactions = vec![512, 0, 1024]; // Middle has no power
-        let current_tick = 100;
+        let satisfactions: Vec<u64> = vec![512, 0, 1024]; // Middle has no power
+        let current_tick = 100u32;
 
         let updated = batch_compute_wake_times_variable(
             &remaining,
@@ -1095,11 +1096,11 @@ mod tests {
 
     #[test]
     fn test_batch_compute_wake_times_variable_mixed_skip() {
-        let remaining = vec![0, 10, 0, 10, 10];
-        let mut wake_at_tick = vec![TICK_NEVER; 5];
+        let remaining: Vec<u32> = vec![0, 10, 0, 10, 10];
+        let mut wake_at_tick: Vec<u32> = vec![TICK_NEVER; 5];
         let indices = vec![0, 1, 2, 3, 4];
-        let satisfactions = vec![512, 0, 512, 512, 1024];
-        let current_tick = 100;
+        let satisfactions: Vec<u64> = vec![512, 0, 512, 512, 1024];
+        let current_tick = 100u32;
 
         let updated = batch_compute_wake_times_variable(
             &remaining,

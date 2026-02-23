@@ -12,7 +12,7 @@ use factory_core::world::World;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_types::{ITEM_SIZE, ItemBatch, TICK_NEVER};
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemBatch, TICK_NEVER};
 
 // =========================================================================
 // Storage → Dangling Belt
@@ -61,8 +61,8 @@ fn dangling_belt_fills_from_storage() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -170,8 +170,8 @@ fn dangling_belt_fills_from_factory() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -209,7 +209,8 @@ fn dangling_belt_fills_from_factory() {
     // should be gaps between them (items are NOT contiguous yet).
     let belt_length = ITEM_SIZE * belt_slots as u32;
     let space_used_by_items = mid_count as u32 * ITEM_SIZE;
-    let internal_gaps = belt_length - space_used_by_items - mid_front_space - mid_back_space;
+    let internal_gaps =
+        belt_length - space_used_by_items - mid_front_space as u32 - mid_back_space as u32;
     assert!(
         internal_gaps > 0,
         "Trailing items should have gaps between them (internal_gaps={internal_gaps})"
@@ -268,8 +269,8 @@ fn dangling_belt_stalls_when_full() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -369,24 +370,24 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::pending_router_priority(router),
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
 
             // Output belt A: Router (rr output) → Dangling
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_router_rr(router),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
 
             // Output belt B: Router (rr output) → Dangling
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_router_rr(router),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -449,9 +450,11 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     // Calculate internal gaps: total_length - front_space - back_space - item_space
     // Round-robin alternation means each belt receives every other item, creating gaps.
     let a_item_space = a_count_mid as u32 * ITEM_SIZE;
-    let a_internal_gaps = belt_length.saturating_sub(a_front_mid + a_back_mid + a_item_space);
+    let a_internal_gaps =
+        belt_length.saturating_sub(a_front_mid as u32 + a_back_mid as u32 + a_item_space);
     let b_item_space = b_count_mid as u32 * ITEM_SIZE;
-    let b_internal_gaps = belt_length.saturating_sub(b_front_mid + b_back_mid + b_item_space);
+    let b_internal_gaps =
+        belt_length.saturating_sub(b_front_mid as u32 + b_back_mid as u32 + b_item_space);
 
     // Both belts should have internal gaps due to round-robin alternation
     // (each belt receives every other item, so items are spaced apart)
@@ -527,8 +530,8 @@ fn full_dangling_belt_wake_is_tick_never() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -579,7 +582,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
     let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 8;
-    let belt_speed = ITEM_SIZE / 4; // Takes 4 ticks to move one item slot
+    let belt_speed: BeltSpeed = (ITEM_SIZE / 4) as BeltSpeed; // Takes 4 ticks to move one item slot
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
@@ -594,7 +597,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
                 belt_speed,
             });
         })
@@ -624,10 +627,10 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         });
 
     // If belt is not full and back_space < ITEM_SIZE, check wake timing
-    if item_count < belt_slots && empty_space_back < ITEM_SIZE {
+    if item_count < belt_slots && (empty_space_back as u32) < ITEM_SIZE {
         // Calculate expected wake: when back_space will reach ITEM_SIZE
-        let deficit: u32 = ITEM_SIZE - empty_space_back;
-        let ticks_until_space = deficit.div_ceil(belt_speed) as u64;
+        let deficit: u32 = ITEM_SIZE - empty_space_back as u32;
+        let ticks_until_space = deficit.div_ceil(belt_speed as u32);
         let expected_wake = current_tick + ticks_until_space;
 
         assert!(
@@ -670,7 +673,7 @@ fn slow_belt_pull_rate_matches_speed() {
     let cfg1 = slot_cfg(&mut world, 1);
 
     let belt_slots: usize = 8;
-    let belt_speed = ITEM_SIZE / 4; // 32 units per tick, takes 4 ticks per item
+    let belt_speed: BeltSpeed = (ITEM_SIZE / 4) as BeltSpeed; // 32 units per tick, takes 4 ticks per item
 
     let commit = world
         .mutate_segment(segment_id, |mutation| {
@@ -685,7 +688,7 @@ fn slow_belt_pull_rate_matches_speed() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * belt_slots as u32,
+                belt_length: ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
                 belt_speed,
             });
         })
@@ -729,15 +732,15 @@ fn slow_belt_pull_rate_matches_speed() {
         // After first tick, belt is non-empty and follows normal rules
         let max_expected = if tick == 1 {
             // First tick: 1 immediate + (speed / ITEM_SIZE) from distance
-            1 + (belt_speed / ITEM_SIZE) as usize
+            1 + (belt_speed as u32 / ITEM_SIZE) as usize
         } else {
             // After first item enters, subsequent items need back_space >= ITEM_SIZE
             // Back space accumulates at rate of `speed` per tick
             // So after tick N, total back space accumulated = (N-1) * speed
             // Max items from back space = floor(accumulated / ITEM_SIZE)
-            let first_tick_items = 1 + (belt_speed / ITEM_SIZE) as usize;
+            let first_tick_items = 1 + (belt_speed as u32 / ITEM_SIZE) as usize;
             let subsequent_ticks = tick - 1;
-            let accumulated_space = subsequent_ticks as u32 * belt_speed;
+            let accumulated_space = subsequent_ticks as u32 * belt_speed as u32;
             let items_from_space = (accumulated_space / ITEM_SIZE) as usize;
             first_tick_items + items_from_space
         };

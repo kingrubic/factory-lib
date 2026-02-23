@@ -702,7 +702,7 @@ impl Segment {
                 crate::power::POWER_SCALE
             } else if let Some(network_id) = config.network_id {
                 self.network_satisfactions
-                    .get(network_id.0)
+                    .get(network_id.0 as usize)
                     .copied()
                     .unwrap_or(0)
             } else {
@@ -779,7 +779,7 @@ impl Segment {
                     let vpcs: Vec<FluidVolume> = config
                         .fluid_outputs
                         .iter()
-                        .map(|req| req.volume_per_cycle)
+                        .map(|req| req.volume_per_cycle as FluidVolume)
                         .collect();
                     if let Some(ticks) = self.fluid_buffers.predict_drain_ticks(
                         producer_ids,
@@ -844,7 +844,7 @@ impl Segment {
                 .config(fid)
                 .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
             if let Some((network_id, power_role)) = power_info
-                && let Some(network) = networks.get(network_id.0)
+                && let Some(network) = networks.get(network_id.0 as usize)
             {
                 match power_role {
                     PowerRole::Producer { watts } => network.report_capacity_online(watts),
@@ -868,7 +868,7 @@ impl Segment {
                 .config(fid)
                 .and_then(|config| config.network_id.map(|nid| (nid, config.power_role)));
             if let Some((network_id, power_role)) = power_info
-                && let Some(network) = networks.get(network_id.0)
+                && let Some(network) = networks.get(network_id.0 as usize)
             {
                 match power_role {
                     PowerRole::Producer { watts } => network.report_capacity_offline(watts),
@@ -1241,9 +1241,9 @@ pub(super) fn has_fluid_output_space(
         fid
     );
     config.fluid_outputs.iter().enumerate().all(|(i, req)| {
-        producer_ids
-            .get(i)
-            .is_some_and(|&pid| fluid_buffers.producer_has_space(pid, req.volume_per_cycle))
+        producer_ids.get(i).is_some_and(|&pid| {
+            fluid_buffers.producer_has_space(pid, req.volume_per_cycle as FluidVolume)
+        })
     })
 }
 
@@ -1270,9 +1270,9 @@ pub(super) fn has_fluid_inputs(
         fid
     );
     config.fluid_inputs.iter().enumerate().all(|(i, req)| {
-        consumer_ids
-            .get(i)
-            .is_some_and(|&cid| fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle))
+        consumer_ids.get(i).is_some_and(|&cid| {
+            fluid_buffers.consumer_has_fluid(cid, req.volume_per_cycle as FluidVolume)
+        })
     })
 }
 
@@ -1300,7 +1300,7 @@ pub(super) fn deposit_fluid_outputs(
         );
         for (i, req) in config.fluid_outputs.iter().enumerate() {
             if let Some(&pid) = producer_ids.get(i) {
-                fluid_buffers.deposit_to_producer(pid, req.volume_per_cycle);
+                fluid_buffers.deposit_to_producer(pid, req.volume_per_cycle as FluidVolume);
             }
         }
     }
@@ -1330,7 +1330,7 @@ pub(super) fn consume_fluid_inputs(
         );
         for (i, req) in config.fluid_inputs.iter().enumerate() {
             if let Some(&cid) = consumer_ids.get(i) {
-                fluid_buffers.consume_from_consumer(cid, req.volume_per_cycle);
+                fluid_buffers.consume_from_consumer(cid, req.volume_per_cycle as FluidVolume);
             }
         }
     }
@@ -1355,7 +1355,10 @@ pub(super) fn collect_fluid_reports_online(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(
+                        req.volume_per_cycle as u64,
+                        tpc as u64,
+                    ),
                     kind: super::FluidReportKind::ConsumptionOnline,
                 });
             }
@@ -1365,7 +1368,10 @@ pub(super) fn collect_fluid_reports_online(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(
+                        req.volume_per_cycle as u64,
+                        tpc as u64,
+                    ),
                     kind: super::FluidReportKind::ProductionOnline,
                 });
             }
@@ -1392,7 +1398,10 @@ pub(super) fn collect_fluid_reports_offline(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(
+                        req.volume_per_cycle as u64,
+                        tpc as u64,
+                    ),
                     kind: super::FluidReportKind::ConsumptionOffline,
                 });
             }
@@ -1402,7 +1411,10 @@ pub(super) fn collect_fluid_reports_offline(
             if let Some(network_id) = req.network_id {
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc),
+                    rate: crate::fluid::fluid_rate_per_tick(
+                        req.volume_per_cycle as u64,
+                        tpc as u64,
+                    ),
                     kind: super::FluidReportKind::ProductionOffline,
                 });
             }

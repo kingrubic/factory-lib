@@ -51,19 +51,19 @@
 //!
 //! ```
 //! use factory_core::logistics::Belt;
-//! use factory_types::ITEM_SIZE;
+//! use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE};
 //!
 //! // Create a belt that fits 10 items, moving 1 item per tick
-//! let belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+//! let belt = Belt::new((ITEM_SIZE * 10) as BeltDistance, ITEM_SIZE as BeltSpeed);
 //! ```
 //!
 //! ## Adding Items
 //!
 //! ```
 //! use factory_core::logistics::{Belt, Stack};
-//! use factory_types::ITEM_SIZE;
+//! use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE};
 //!
-//! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+//! let mut belt = Belt::new((ITEM_SIZE * 5) as BeltDistance, ITEM_SIZE as BeltSpeed);
 //!
 //! // Add items to the back of the belt
 //! let success = belt.add_item(Stack::new(1, 1)); // item_type=1, count=1
@@ -74,9 +74,9 @@
 //!
 //! ```ignore
 //! use factory_core::logistics::{Belt, Stack};
-//! use factory_types::ITEM_SIZE;
+//! use factory_types::{BeltSpeed, ITEM_SIZE};
 //!
-//! let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+//! let mut belt = Belt::new((ITEM_SIZE * 5) as BeltDistance, ITEM_SIZE as BeltSpeed);
 //! belt.add_item(Stack::new(1, 1));
 //!
 //! // Run the belt until item reaches front
@@ -98,9 +98,9 @@
 //!
 //! ```ignore
 //! use factory_core::logistics::{Belt, Stack};
-//! use factory_types::ITEM_SIZE;
+//! use factory_types::{BeltSpeed, ITEM_SIZE};
 //!
-//! let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+//! let mut belt = Belt::new((ITEM_SIZE * 10) as BeltDistance, ITEM_SIZE as BeltSpeed);
 //!
 //! // Add two items of the same type
 //! belt.add_item(Stack::new(1, 5));
@@ -199,7 +199,7 @@ use crate::logistics::belt_endpoints::{
 use crate::logistics::buffer::BeltSource;
 use crate::logistics::config::StackSizeConfig;
 use crate::logistics::{MultiStack, Stack};
-use factory_types::{ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemType, TICK_NEVER, Ticks};
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -220,7 +220,7 @@ impl BeltStateSnapshot {
     fn capture(belt: &Belt) -> Self {
         Self {
             had_front_item: belt.empty_space_front == 0 && !belt.items.is_empty(),
-            had_back_space: belt.empty_space_back >= ITEM_SIZE,
+            had_back_space: belt.empty_space_back as u32 >= ITEM_SIZE,
         }
     }
 
@@ -228,7 +228,7 @@ impl BeltStateSnapshot {
     #[inline]
     fn into_advance_result(self, belt: &Belt, current_tick: Ticks) -> BeltAdvanceResult {
         let has_front_item = belt.empty_space_front == 0 && !belt.items.is_empty();
-        let has_back_space = belt.empty_space_back >= ITEM_SIZE;
+        let has_back_space = belt.empty_space_back as u32 >= ITEM_SIZE;
         BeltAdvanceResult {
             wake_at_tick: belt.compute_next_wake(current_tick),
             item_newly_at_front: !self.had_front_item && has_front_item,
@@ -240,7 +240,7 @@ impl BeltStateSnapshot {
     #[inline]
     fn into_run_result(self, belt: &Belt, current_tick: Ticks, transferred: bool) -> BeltRunResult {
         let has_front_item = belt.empty_space_front == 0 && !belt.items.is_empty();
-        let has_back_space = belt.empty_space_back >= ITEM_SIZE;
+        let has_back_space = belt.empty_space_back as u32 >= ITEM_SIZE;
 
         // When the output endpoint blocked (buffer full, filter mismatch, etc.),
         // sleep until event-woken rather than busy-waiting at current_tick + 1.
@@ -280,10 +280,10 @@ struct BeltItem {
     /// - Within a group (non-tail position): always `Some(0)` (contiguous).
     /// - At group tail (non-last group): `Some(d)` where `d > 0` (gap to next group).
     /// - At group tail (last item on belt): `None`.
-    next_item_dist: Option<u32>,
+    next_item_dist: Option<BeltDistance>,
     /// Number of contiguous BeltItem entries in this group (same value on head and tail;
     /// intermediate items may be stale as an intentional O(1) optimization).
-    group_size: u32,
+    group_size: u16,
 }
 
 impl PartialEq for BeltItem {
@@ -314,7 +314,7 @@ pub struct BeltItemPosition {
     /// Number of items in this stack.
     pub item_count: u16,
     /// Distance from the front of the belt (0 = at front, ready for output).
-    pub distance_from_front: u32,
+    pub distance_from_front: BeltDistance,
     /// Number of identical stacks that follow contiguously (for batch rendering).
     pub multiplicity: u32,
 }
@@ -337,17 +337,17 @@ pub struct BeltItemPosition {
 ///   one immediate placement is allowed, then earned distance governs the rest.
 #[derive(Debug, PartialEq)]
 pub struct Belt {
-    length: u32,
-    speed: u32,
+    length: BeltDistance,
+    speed: BeltSpeed,
     items: VecDeque<BeltItem>,
     /// Distance from belt front to first item. 0 means an item is at the front,
     /// ready to be drained by the output endpoint.
-    empty_space_front: u32,
+    empty_space_front: BeltDistance,
     /// Distance from last item to belt back. Items drop onto the belt when this
     /// reaches `ITEM_SIZE`. For non-empty belts, grows as items advance forward;
     /// sub-`ITEM_SIZE` remainders accumulate across ticks. For empty belts, equals
     /// `length` (restored after each run to maintain the invariant).
-    empty_space_back: u32,
+    empty_space_back: BeltDistance,
     /// Transient flag set during `drain_to_output()` when the output endpoint
     /// rejected items (buffer full, filter mismatch, etc.). Read by
     /// `into_run_result()` to override wake to `TICK_NEVER` so the belt sleeps
@@ -355,7 +355,7 @@ pub struct Belt {
     output_blocked: bool,
     /// Cached sum of all `stack.multiplicity` values across items. Maintained
     /// incrementally to make `item_count()` and `is_full()` O(1).
-    total_items: u32,
+    total_items: u16,
 
     // === Sync tracking for incremental cache updates ===
     /// Incremented on successful direct access (`add_item`, `remove_item`,
@@ -367,11 +367,11 @@ pub struct Belt {
     run_gen: u64,
     /// Expanded items removed from front during last `run_with_endpoints`.
     /// Reset at start of each execution method.
-    last_run_front_consumed: u32,
+    last_run_front_consumed: u16,
     /// Stacks added to back during last `run_with_endpoints`.
     /// Each entry: `(item_type, item_count, multiplicity)`.
     /// Reset at start of each execution method.
-    last_run_back_added: u32,
+    last_run_back_added: u16,
 }
 
 impl Belt {
@@ -381,10 +381,10 @@ impl Belt {
     /// # Panics
     /// - If `speed` is 0 (would cause divide-by-zero in wake calculations)
     /// - If `speed` exceeds `ITEM_SIZE` (routers can only process one item per input belt per tick)
-    pub fn new(length: u32, speed: u32) -> Self {
+    pub fn new(length: BeltDistance, speed: BeltSpeed) -> Self {
         assert!(speed > 0, "Belt speed must be greater than 0");
         assert!(
-            speed <= ITEM_SIZE,
+            speed as u32 <= ITEM_SIZE,
             "Belt speed ({speed}) cannot exceed ITEM_SIZE ({ITEM_SIZE}). \
              Routers can only process one item per input belt per tick."
         );
@@ -404,12 +404,12 @@ impl Belt {
     }
 
     /// Returns the belt's length.
-    pub fn length(&self) -> u32 {
+    pub fn length(&self) -> BeltDistance {
         self.length
     }
 
     /// Returns the belt's speed.
-    pub fn speed(&self) -> u32 {
+    pub fn speed(&self) -> BeltSpeed {
         self.speed
     }
 
@@ -432,13 +432,13 @@ impl Belt {
 
     /// Returns the number of expanded items removed from the front during
     /// the last execution.
-    pub fn last_run_front_consumed(&self) -> u32 {
+    pub fn last_run_front_consumed(&self) -> u16 {
         self.last_run_front_consumed
     }
 
     /// Returns the stacks added to the back during the last execution.
     /// Number of expanded items added to the back during the last execution.
-    pub fn last_run_back_added(&self) -> u32 {
+    pub fn last_run_back_added(&self) -> u16 {
         self.last_run_back_added
     }
 
@@ -468,16 +468,16 @@ impl Belt {
     /// Adds an item to the back of the belt without advancing the belt.
     /// Returns `false` if there is no trailing space left for another stack.
     pub fn add_item(&mut self, stack: Stack) -> bool {
-        if self.empty_space_back < ITEM_SIZE {
+        if (self.empty_space_back as u32) < ITEM_SIZE {
             return false;
         }
 
-        let mut group_size = 1;
+        let mut group_size: u16 = 1;
         let mut extending_group = false;
         match self.items.back_mut() {
             Some(item) => {
                 debug_assert_eq!(item.next_item_dist, None);
-                let spacing = self.empty_space_back - ITEM_SIZE;
+                let spacing = (self.empty_space_back as u32 - ITEM_SIZE) as BeltDistance;
                 if spacing == 0
                     && item.stack.item_type == stack.item_type
                     && item.stack.item_count == stack.item_count
@@ -497,8 +497,9 @@ impl Belt {
                 self.empty_space_back = 0;
             }
             None => {
-                debug_assert!(self.empty_space_front >= ITEM_SIZE);
-                self.empty_space_front -= ITEM_SIZE;
+                debug_assert!(self.empty_space_front as u32 >= ITEM_SIZE);
+                self.empty_space_front =
+                    (self.empty_space_front as u32 - ITEM_SIZE) as BeltDistance;
                 self.empty_space_back = 0;
             }
         }
@@ -541,7 +542,7 @@ impl Belt {
     /// * `distance_from_front` - Distance from the belt's front end (0 = at front)
     pub fn place_item_at_position(&mut self, stack: Stack, distance_from_front: u32) -> bool {
         // Validate bounds: item must fit within belt
-        if distance_from_front + ITEM_SIZE > self.length {
+        if distance_from_front + ITEM_SIZE > self.length as u32 {
             return false;
         }
 
@@ -551,8 +552,8 @@ impl Belt {
 
         // Empty belt: simple placement
         if self.items.is_empty() {
-            self.empty_space_front = distance_from_front;
-            self.empty_space_back = self.length - new_item_end;
+            self.empty_space_front = distance_from_front as BeltDistance;
+            self.empty_space_back = (self.length as u32 - new_item_end) as BeltDistance;
             self.items.push_back(BeltItem {
                 stack: ms,
                 next_item_dist: None,
@@ -565,14 +566,14 @@ impl Belt {
         }
 
         // Walk items front-to-back to find insertion point.
-        // Track the cumulative position of each item.
-        let mut cursor = self.empty_space_front;
+        // Track the cumulative position of each item (in u32 for arithmetic).
+        let mut cursor: u32 = self.empty_space_front as u32;
         let item_count = self.items.len();
 
         // Case 1: Insert before all existing items (in the front gap)
         if new_item_end <= cursor {
             // New item fits entirely in the front empty space
-            let gap_after = cursor - new_item_end;
+            let gap_after = (cursor - new_item_end) as BeltDistance;
 
             // Check for merge with front item
             let front = &self.items[0];
@@ -601,7 +602,7 @@ impl Belt {
                     }
                 }
             }
-            self.empty_space_front = distance_from_front;
+            self.empty_space_front = distance_from_front as BeltDistance;
             self.total_items += 1;
             self.direct_access_gen += 1;
             self.sanity_check();
@@ -620,12 +621,12 @@ impl Belt {
 
             if let Some(gap) = self.items[i].next_item_dist {
                 let gap_start = item_end;
-                let gap_end = gap_start + gap;
+                let gap_end = gap_start + gap as u32;
 
                 // Check if new item fits in this gap
                 if new_item_start >= gap_start && new_item_end <= gap_end {
-                    let gap_before = new_item_start - gap_start;
-                    let gap_after = gap_end - new_item_end;
+                    let gap_before = (new_item_start - gap_start) as BeltDistance;
+                    let gap_after = (gap_end - new_item_end) as BeltDistance;
 
                     // Check merge with predecessor (item i)
                     let can_merge_prev = gap_before == 0
@@ -707,8 +708,8 @@ impl Belt {
         }
 
         // Case 3: Insert after all items (in the back space)
-        if new_item_start >= cursor && new_item_end <= self.length {
-            let gap_before = new_item_start - cursor;
+        if new_item_start >= cursor && new_item_end <= self.length as u32 {
+            let gap_before = (new_item_start - cursor) as BeltDistance;
 
             // Check merge with last item
             let last_idx = self.items.len() - 1;
@@ -736,7 +737,7 @@ impl Belt {
                     self.items[new_last_idx].group_size = new_group_size;
                 }
             }
-            self.empty_space_back = self.length - new_item_end;
+            self.empty_space_back = (self.length as u32 - new_item_end) as BeltDistance;
             self.total_items += 1;
             self.direct_access_gen += 1;
             self.sanity_check();
@@ -758,7 +759,7 @@ impl Belt {
         let stack = Stack::new(front_item.stack.item_type, front_item.stack.item_count);
         front_item.stack.multiplicity -= 1;
         self.total_items -= 1;
-        self.empty_space_front = ITEM_SIZE;
+        self.empty_space_front = ITEM_SIZE as BeltDistance;
         if front_item.stack.multiplicity == 0 {
             self.pop_front_entry(true).expect(
                 "pop_front_entry must succeed: multiplicity was >0 before decrement, \
@@ -850,7 +851,9 @@ impl Belt {
         // This correctly positions the remaining items after the front item is removed.
         let item_size = item.stack.multiplicity * ITEM_SIZE;
         self.empty_space_front = match item.next_item_dist {
-            Some(offset) => self.empty_space_front + item_size + offset,
+            Some(offset) => {
+                (self.empty_space_front as u32 + item_size + offset as u32) as BeltDistance
+            }
             None => self.length,
         };
 
@@ -882,7 +885,7 @@ impl Belt {
         self.last_run_front_consumed = 0;
         self.last_run_back_added = 0;
 
-        let total_distance = (ticks as u32) * self.speed;
+        let total_distance = ticks * self.speed as u32;
 
         let mut distance_remaining = total_distance;
         let mut transferred = false;
@@ -907,7 +910,7 @@ impl Belt {
             self.advance_without_connections(distance_remaining);
         }
 
-        let total_back_space = self.empty_space_back;
+        let total_back_space = self.empty_space_back as u32;
         self.empty_space_back = 0;
 
         // Phase 3: Input — items drop from the source onto the belt's back.
@@ -921,8 +924,8 @@ impl Belt {
         //   + total_distance / ITEM_SIZE  (room earned by this run)
         // After the first item drops in the belt is non-empty, and subsequent
         // placements are governed by the normal back-space rules above.
-        let input_space = if self.items.is_empty() {
-            let immediate = if total_back_space >= ITEM_SIZE { 1 } else { 0 };
+        let input_space: u32 = if self.items.is_empty() {
+            let immediate: u32 = if total_back_space >= ITEM_SIZE { 1 } else { 0 };
             let from_distance = total_distance / ITEM_SIZE;
             let max_slots = immediate + from_distance;
             (max_slots * ITEM_SIZE).min(total_back_space)
@@ -965,16 +968,19 @@ impl Belt {
             // Note: Uses `<` (not `<=`) so that when distance == gap, the gap is fully
             // consumed and the item lands exactly at the front (empty_space_front = 0).
             if self.empty_space_front > 0 && distance_to_move > 0 {
-                if distance_to_move < self.empty_space_front {
-                    self.empty_space_front -= distance_to_move;
-                    self.empty_space_back += distance_to_move;
+                if distance_to_move < self.empty_space_front as u32 {
+                    self.empty_space_front =
+                        (self.empty_space_front as u32 - distance_to_move) as BeltDistance;
+                    self.empty_space_back =
+                        (self.empty_space_back as u32 + distance_to_move) as BeltDistance;
                     consumed += distance_to_move;
                     break;
                 }
 
-                distance_to_move -= self.empty_space_front;
-                self.empty_space_back += self.empty_space_front;
-                consumed += self.empty_space_front;
+                distance_to_move -= self.empty_space_front as u32;
+                self.empty_space_back =
+                    (self.empty_space_back as u32 + self.empty_space_front as u32) as BeltDistance;
+                consumed += self.empty_space_front as u32;
                 self.empty_space_front = 0;
                 continue;
             }
@@ -1031,8 +1037,8 @@ impl Belt {
                 break;
             }
 
-            self.total_items -= accepted_count;
-            self.last_run_front_consumed += accepted_count;
+            self.total_items -= accepted_count as u16;
+            self.last_run_front_consumed += accepted_count as u16;
 
             let moved = accepted_count * ITEM_SIZE;
             consumed += moved;
@@ -1061,7 +1067,8 @@ impl Belt {
                         group_size: 1,
                     });
                 }
-                self.empty_space_front += accepted_count * ITEM_SIZE;
+                self.empty_space_front =
+                    (self.empty_space_front as u32 + accepted_count * ITEM_SIZE) as BeltDistance;
                 break;
             }
 
@@ -1073,7 +1080,8 @@ impl Belt {
                 // The removed items free up space at the front of the belt.
                 // Items in a multi-stack are contiguous; when we remove from the front,
                 // the next item must travel ITEM_SIZE distance to reach position 0.
-                self.empty_space_front += accepted_count * ITEM_SIZE;
+                self.empty_space_front =
+                    (self.empty_space_front as u32 + accepted_count * ITEM_SIZE) as BeltDistance;
 
                 break;
             }
@@ -1094,13 +1102,13 @@ impl Belt {
     /// remaining is 0. Otherwise, remaining is `distance - gap` and consumed equals the old gap.
     #[inline]
     fn consume_front_gap(&mut self, distance: u32) -> (u32, u32) {
-        if distance <= self.empty_space_front {
-            self.empty_space_front -= distance;
-            self.empty_space_back += distance;
+        if distance <= self.empty_space_front as u32 {
+            self.empty_space_front = (self.empty_space_front as u32 - distance) as BeltDistance;
+            self.empty_space_back = (self.empty_space_back as u32 + distance) as BeltDistance;
             (0, distance)
         } else {
-            let consumed = self.empty_space_front;
-            self.empty_space_back += consumed;
+            let consumed = self.empty_space_front as u32;
+            self.empty_space_back = (self.empty_space_back as u32 + consumed) as BeltDistance;
             self.empty_space_front = 0;
             (distance - consumed, consumed)
         }
@@ -1115,8 +1123,8 @@ impl Belt {
         &mut self,
         start: usize,
         end: usize,
-        group_size: u32,
-        tail_next_dist: Option<Option<u32>>,
+        group_size: u16,
+        tail_next_dist: Option<Option<BeltDistance>>,
     ) {
         for idx in start..=end {
             let item = &mut self.items[idx];
@@ -1155,20 +1163,23 @@ impl Belt {
 
             // The tail tells us how far the next physical group sits from the head group.
             let distance_to_next = match self.items[group_tail_index].next_item_dist {
-                Some(dist) => dist,
+                Some(dist) => dist as u32,
                 None => break,
             };
 
             if distance_to_next > distance_to_move {
                 if let Some(tail) = self.items.get_mut(group_tail_index) {
-                    tail.next_item_dist = Some(distance_to_next - distance_to_move);
+                    tail.next_item_dist =
+                        Some((distance_to_next - distance_to_move) as BeltDistance);
                 }
-                self.empty_space_back += distance_to_move;
+                self.empty_space_back =
+                    (self.empty_space_back as u32 + distance_to_move) as BeltDistance;
                 break;
             }
 
             distance_to_move -= distance_to_next;
-            self.empty_space_back += distance_to_next;
+            self.empty_space_back =
+                (self.empty_space_back as u32 + distance_to_next) as BeltDistance;
 
             let next_group_start = group_tail_index + 1;
             if next_group_start >= self.items.len() {
@@ -1232,17 +1243,17 @@ impl Belt {
         config: &StackSizeConfig,
     ) -> bool {
         let Some(source) = input else {
-            self.empty_space_back += total_space;
+            self.empty_space_back = (self.empty_space_back as u32 + total_space) as BeltDistance;
             return false;
         };
 
         // Calculate available slots from back space, capped by remaining item capacity.
         let current_items = self.item_count() as u32;
-        let max_items = self.length / ITEM_SIZE;
+        let max_items = self.length as u32 / ITEM_SIZE;
         let remaining_capacity = max_items.saturating_sub(current_items);
         let available_slots = (total_space / ITEM_SIZE).min(remaining_capacity);
         if available_slots == 0 {
-            self.empty_space_back += total_space;
+            self.empty_space_back = (self.empty_space_back as u32 + total_space) as BeltDistance;
             return false;
         }
 
@@ -1265,7 +1276,7 @@ impl Belt {
             if is_first_append && !self.items.is_empty() {
                 // Set the gap for the first appended item: the distance from
                 // the existing tail to the back entrance of the belt.
-                self.empty_space_back = total_space.saturating_sub(consumed_space);
+                self.empty_space_back = total_space.saturating_sub(consumed_space) as BeltDistance;
             }
             is_first_append = false;
             self.append_stack_from_connection(stack);
@@ -1276,12 +1287,13 @@ impl Belt {
         // Handle leftover space based on how items were placed:
         if !received {
             // No items received, restore all the space
-            self.empty_space_back += leftover;
+            self.empty_space_back = (self.empty_space_back as u32 + leftover) as BeltDistance;
         } else if was_empty {
             // Empty-belt fast path may append multiple stacks in one run.
             // Keep front space consistent with the full occupied block, not just
             // the first appended stack (which append_stack_from_connection sets).
-            self.empty_space_front = self.length.saturating_sub(consumed_space);
+            self.empty_space_front =
+                (self.length as u32).saturating_sub(consumed_space) as BeltDistance;
             // empty_space_back remains 0 (newest item is at the back entrance).
             // Any unconsumed `total_space` still corresponds to front travel room.
         } else {
@@ -1294,14 +1306,14 @@ impl Belt {
     }
 
     fn append_stack_from_connection(&mut self, stack: MultiStack) {
-        self.last_run_back_added += stack.multiplicity;
-        self.total_items += stack.multiplicity;
+        self.last_run_back_added += stack.multiplicity as u16;
+        self.total_items += stack.multiplicity as u16;
 
         if self.items.is_empty() {
             // Empty belt: item enters at the back and must travel to reach the front.
             // This matches add_item behavior - items don't teleport to the front.
             let occupied_space = stack.multiplicity * ITEM_SIZE;
-            self.empty_space_front = self.length - occupied_space;
+            self.empty_space_front = (self.length as u32 - occupied_space) as BeltDistance;
             self.empty_space_back = 0; // Item is at the back entrance
             self.items.push_back(BeltItem {
                 stack,
@@ -1356,12 +1368,12 @@ impl Belt {
     }
 
     /// Returns the empty space at the front of the belt.
-    pub fn empty_space_front(&self) -> u32 {
+    pub fn empty_space_front(&self) -> BeltDistance {
         self.empty_space_front
     }
 
     /// Returns the empty space at the back of the belt.
-    pub fn empty_space_back(&self) -> u32 {
+    pub fn empty_space_back(&self) -> BeltDistance {
         self.empty_space_back
     }
 
@@ -1375,8 +1387,8 @@ impl Belt {
     /// * `ticks` - Number of ticks to advance (typically 1)
     #[inline]
     pub(crate) fn is_freely_flowing(&self, ticks: Ticks) -> bool {
-        let distance = (ticks as u32) * self.speed;
-        distance <= self.empty_space_front
+        let distance = ticks * self.speed as u32;
+        distance <= self.empty_space_front as u32
     }
 
     /// Calculates how many ticks until an item reaches the front of the belt.
@@ -1391,7 +1403,7 @@ impl Belt {
         }
 
         // ticks = ceil(empty_space_front / speed)
-        let ticks = self.empty_space_front.div_ceil(self.speed);
+        let ticks = (self.empty_space_front as u32).div_ceil(self.speed as u32);
         Some(ticks as Ticks)
     }
 
@@ -1403,19 +1415,19 @@ impl Belt {
     ///
     /// Returns None if the belt is full (no room for more items).
     fn ticks_until_back_space_available(&self) -> Option<Ticks> {
-        let max_items = self.length / ITEM_SIZE;
+        let max_items = self.length as u32 / ITEM_SIZE;
         if self.item_count() as u32 >= max_items {
             return None; // Belt full, can't accept more items
         }
 
-        if self.empty_space_back >= ITEM_SIZE {
+        if self.empty_space_back as u32 >= ITEM_SIZE {
             return Some(1); // Already have space, wake next tick
         }
 
         // Back space grows as items move forward at belt speed.
         // Calculate ticks needed to accumulate ITEM_SIZE of back space.
-        let deficit = ITEM_SIZE - self.empty_space_back;
-        let ticks = deficit.div_ceil(self.speed) as Ticks;
+        let deficit = ITEM_SIZE - self.empty_space_back as u32;
+        let ticks = deficit.div_ceil(self.speed as u32) as Ticks;
         Some(ticks.max(1))
     }
 
@@ -1454,7 +1466,7 @@ impl Belt {
     ///
     /// A belt is full when `item_count >= max_items` where `max_items = length / ITEM_SIZE`.
     pub(crate) fn is_full(&self) -> bool {
-        let max_items = self.length / ITEM_SIZE;
+        let max_items = self.length as u32 / ITEM_SIZE;
         self.item_count() as u32 >= max_items
     }
 
@@ -1511,7 +1523,7 @@ impl Belt {
         self.last_run_back_added = 0;
 
         let snapshot = BeltStateSnapshot::capture(self);
-        let distance = (ticks as u32) * self.speed;
+        let distance = ticks * self.speed as u32;
         self.advance_without_connections(distance);
         snapshot.into_advance_result(self, current_tick)
     }
@@ -1539,15 +1551,15 @@ impl Belt {
         self.last_run_back_added = 0;
 
         let snapshot = BeltStateSnapshot::capture(self);
-        let distance = (ticks as u32) * self.speed;
+        let distance = ticks * self.speed as u32;
 
         // Fast-path: just update the two integers (no group collision possible)
         debug_assert!(
-            distance <= self.empty_space_front,
+            distance <= self.empty_space_front as u32,
             "advance_freely_flowing called with distance > empty_space_front"
         );
-        self.empty_space_front -= distance;
-        self.empty_space_back += distance;
+        self.empty_space_front = (self.empty_space_front as u32 - distance) as BeltDistance;
+        self.empty_space_back = (self.empty_space_back as u32 + distance) as BeltDistance;
 
         snapshot.into_advance_result(self, current_tick)
     }
@@ -1606,7 +1618,7 @@ impl Belt {
 
     /// Returns an iterator over the belt items as (stack, next_item_dist, group_size) tuples.
     /// Used for serialization.
-    pub fn items_iter(&self) -> impl Iterator<Item = (&MultiStack, Option<u32>, u32)> {
+    pub fn items_iter(&self) -> impl Iterator<Item = (&MultiStack, Option<BeltDistance>, u16)> {
         self.items
             .iter()
             .map(|item| (&item.stack, item.next_item_dist, item.group_size))
@@ -1621,18 +1633,18 @@ impl Belt {
     /// provides SIMD-friendly caching and interpolation.
     #[doc(hidden)]
     pub fn item_positions(&self) -> impl Iterator<Item = BeltItemPosition> + '_ {
-        let mut distance_from_front = self.empty_space_front;
+        let mut distance_from_front: u32 = self.empty_space_front as u32;
         self.items.iter().map(move |item| {
             let pos = BeltItemPosition {
                 item_type: item.stack.item_type,
                 item_count: item.stack.item_count,
-                distance_from_front,
+                distance_from_front: distance_from_front as BeltDistance,
                 multiplicity: item.stack.multiplicity,
             };
             // Advance distance: item occupies (multiplicity * ITEM_SIZE), then gap to next
             distance_from_front += item.stack.multiplicity * ITEM_SIZE;
             if let Some(gap) = item.next_item_dist {
-                distance_from_front += gap;
+                distance_from_front += gap as u32;
             }
             pos
         })
@@ -1642,11 +1654,11 @@ impl Belt {
     /// Each item is a tuple of (stack, next_item_dist). Group sizes are
     /// auto-computed from the `next_item_dist` adjacency pattern.
     pub fn with_state(
-        length: u32,
-        speed: u32,
-        empty_space_front: u32,
-        empty_space_back: u32,
-        items: Vec<(MultiStack, Option<u32>)>,
+        length: BeltDistance,
+        speed: BeltSpeed,
+        empty_space_front: BeltDistance,
+        empty_space_back: BeltDistance,
+        items: Vec<(MultiStack, Option<BeltDistance>)>,
     ) -> Self {
         let mut belt_items: VecDeque<BeltItem> = items
             .into_iter()
@@ -1665,14 +1677,14 @@ impl Belt {
             while tail + 1 < len && belt_items[tail].next_item_dist == Some(0) {
                 tail += 1;
             }
-            let group_size = (tail - idx + 1) as u32;
+            let group_size = (tail - idx + 1) as u16;
             for item in &mut belt_items.make_contiguous()[idx..=tail] {
                 item.group_size = group_size;
             }
             idx = tail + 1;
         }
 
-        let total_items: u32 = belt_items.iter().map(|i| i.stack.multiplicity).sum();
+        let total_items: u16 = belt_items.iter().map(|i| i.stack.multiplicity as u16).sum();
 
         let belt = Self {
             length,
@@ -1697,25 +1709,27 @@ impl Belt {
 
     /// Extends the belt from the back (source end), adding empty space.
     pub fn extend_back(&mut self, amount: u32) {
-        self.length += amount;
+        let amt = amount as BeltDistance;
+        self.length += amt;
         if self.items.is_empty() {
             // Empty belt invariant: both equal length
             self.empty_space_front = self.length;
             self.empty_space_back = self.length;
         } else {
-            self.empty_space_back += amount;
+            self.empty_space_back += amt;
         }
         self.direct_access_gen += 1;
     }
 
     /// Extends the belt from the front (sink end), adding empty space.
     pub fn extend_front(&mut self, amount: u32) {
-        self.length += amount;
+        let amt = amount as BeltDistance;
+        self.length += amt;
         if self.items.is_empty() {
             self.empty_space_front = self.length;
             self.empty_space_back = self.length;
         } else {
-            self.empty_space_front += amount;
+            self.empty_space_front += amt;
         }
         self.direct_access_gen += 1;
     }
@@ -1729,21 +1743,22 @@ impl Belt {
     ///
     /// Panics if `amount >= self.length` (would produce a zero-length belt).
     pub fn shrink_from_back(&mut self, amount: u32) -> Vec<MultiStack> {
+        let amt = amount as BeltDistance;
         assert!(
-            amount < self.length,
+            amt < self.length,
             "Cannot shrink belt by {} when length is {}",
             amount,
             self.length
         );
-        self.length -= amount;
+        self.length -= amt;
 
-        if amount <= self.empty_space_back {
-            self.empty_space_back -= amount;
+        if amt <= self.empty_space_back {
+            self.empty_space_back -= amt;
             self.direct_access_gen += 1;
             return vec![];
         }
 
-        let mut remaining = amount - self.empty_space_back;
+        let mut remaining: u32 = amount - self.empty_space_back as u32;
         self.empty_space_back = 0;
         let mut displaced = Vec::new();
 
@@ -1766,11 +1781,12 @@ impl Belt {
                 // Consume the gap from the predecessor
                 if let Some(new_last) = self.items.back_mut() {
                     if let Some(gap) = new_last.next_item_dist {
-                        if remaining >= gap {
-                            remaining -= gap;
+                        let gap32 = gap as u32;
+                        if remaining >= gap32 {
+                            remaining -= gap32;
                             new_last.next_item_dist = None;
                         } else {
-                            new_last.next_item_dist = Some(gap - remaining);
+                            new_last.next_item_dist = Some((gap32 - remaining) as BeltDistance);
                             remaining = 0;
                         }
                     }
@@ -1784,7 +1800,7 @@ impl Belt {
                 // Partial cut into this item
                 let stacks_to_remove = remaining.div_ceil(ITEM_SIZE);
                 let space_removed = stacks_to_remove * ITEM_SIZE;
-                let overhang = space_removed - remaining;
+                let overhang = (space_removed - remaining) as BeltDistance;
 
                 displaced.push(MultiStack::with_multiplicity(
                     item.stack.item_type,
@@ -1853,7 +1869,7 @@ impl Belt {
             }
         }
 
-        let lost: u32 = displaced.iter().map(|d| d.multiplicity).sum();
+        let lost: u16 = displaced.iter().map(|d| d.multiplicity as u16).sum();
         self.total_items -= lost;
 
         self.direct_access_gen += 1;
@@ -1869,21 +1885,22 @@ impl Belt {
     ///
     /// Panics if `amount >= self.length` (would produce a zero-length belt).
     pub fn shrink_from_front(&mut self, amount: u32) -> Vec<MultiStack> {
+        let amt = amount as BeltDistance;
         assert!(
-            amount < self.length,
+            amt < self.length,
             "Cannot shrink belt by {} when length is {}",
-            amount,
+            amt,
             self.length
         );
-        self.length -= amount;
+        self.length -= amt;
 
-        if amount <= self.empty_space_front {
-            self.empty_space_front -= amount;
+        if amount <= self.empty_space_front as u32 {
+            self.empty_space_front -= amt;
             self.direct_access_gen += 1;
             return vec![];
         }
 
-        let mut remaining = amount - self.empty_space_front;
+        let mut remaining: u32 = amount - self.empty_space_front as u32;
         self.empty_space_front = 0;
         let mut displaced = Vec::new();
 
@@ -1904,10 +1921,11 @@ impl Belt {
 
                 // Consume the gap after this item
                 if let Some(gap) = item.next_item_dist {
-                    if remaining >= gap {
-                        remaining -= gap;
+                    let gap32 = gap as u32;
+                    if remaining >= gap32 {
+                        remaining -= gap32;
                     } else {
-                        self.empty_space_front = gap - remaining;
+                        self.empty_space_front = (gap32 - remaining) as BeltDistance;
                         remaining = 0;
                     }
                 } else {
@@ -1920,7 +1938,7 @@ impl Belt {
                 // Partial cut into this item
                 let stacks_to_remove = remaining.div_ceil(ITEM_SIZE);
                 let space_removed = stacks_to_remove * ITEM_SIZE;
-                let overhang = space_removed - remaining;
+                let overhang = (space_removed - remaining) as BeltDistance;
 
                 displaced.push(MultiStack::with_multiplicity(
                     item.stack.item_type,
@@ -1975,7 +1993,7 @@ impl Belt {
             }
         }
 
-        let lost: u32 = displaced.iter().map(|d| d.multiplicity).sum();
+        let lost: u16 = displaced.iter().map(|d| d.multiplicity as u16).sum();
         self.total_items -= lost;
 
         self.direct_access_gen += 1;
@@ -2010,15 +2028,16 @@ impl Belt {
     pub fn sanity_check(&self) {
         debug_assert!(self.empty_space_front <= self.length);
         debug_assert!(self.empty_space_back <= self.length);
-        let computed_total_items: u32 = self.items.iter().map(|i| i.stack.multiplicity).sum();
+        let computed_total_items: u16 =
+            self.items.iter().map(|i| i.stack.multiplicity as u16).sum();
         debug_assert_eq!(
             self.total_items, computed_total_items,
             "total_items cache out of sync: cached={}, actual={}",
             self.total_items, computed_total_items
         );
 
-        let occupied_length = computed_total_items * ITEM_SIZE;
-        debug_assert!(occupied_length <= self.length);
+        let occupied_length = computed_total_items as u32 * ITEM_SIZE;
+        debug_assert!(occupied_length <= self.length as u32);
 
         if self.items.is_empty() {
             debug_assert_eq!(self.empty_space_front, self.length);
@@ -2026,27 +2045,29 @@ impl Belt {
             return;
         }
 
-        debug_assert!(self.empty_space_front + self.empty_space_back <= self.length);
+        debug_assert!(
+            self.empty_space_front as u32 + self.empty_space_back as u32 <= self.length as u32
+        );
 
-        let mut cur_pos = self.empty_space_front;
+        let mut cur_pos: u32 = self.empty_space_front as u32;
         for item in self.items.iter() {
             cur_pos += item.stack.multiplicity * ITEM_SIZE;
             if let Some(distance) = item.next_item_dist {
-                cur_pos += distance;
+                cur_pos += distance as u32;
             }
             // Check this BEFORE the subtraction below to avoid overflow
             debug_assert!(
-                cur_pos <= self.length,
+                cur_pos <= self.length as u32,
                 "Belt item extends beyond belt length: cur_pos={}, length={}",
                 cur_pos,
                 self.length
             );
             if item.next_item_dist.is_none() {
-                debug_assert_eq!(self.length - cur_pos, self.empty_space_back);
+                debug_assert_eq!(self.length as u32 - cur_pos, self.empty_space_back as u32);
             }
         }
 
-        debug_assert_eq!(cur_pos + self.empty_space_back, self.length);
+        debug_assert_eq!(cur_pos + self.empty_space_back as u32, self.length as u32);
 
         // === Group structure invariants ===
         // Walk items by group, validating group_size and next_item_dist semantics.
@@ -2120,19 +2141,19 @@ impl Belt {
 ///
 /// ```
 /// # use factory_core::logistics::Belt;
-/// # use factory_types::ITEM_SIZE;
+/// # use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE};
 /// // Empty 8-slot belt
-/// let belt = Belt::new(ITEM_SIZE * 8, ITEM_SIZE);
+/// let belt = Belt::new((ITEM_SIZE * 8) as BeltDistance, ITEM_SIZE as BeltSpeed);
 /// assert_eq!(format!("{}", belt), "F<[ _ _ _ _ _ _ _ _ ]");
 /// ```
 impl fmt::Display for Belt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let num_slots = (self.length / ITEM_SIZE) as usize;
+        let num_slots = (self.length as u32 / ITEM_SIZE) as usize;
         let mut slots: Vec<char> = vec!['_'; num_slots];
 
         // Fill in items from positions
         for pos in self.item_positions() {
-            let slot_idx = (pos.distance_from_front / ITEM_SIZE) as usize;
+            let slot_idx = (pos.distance_from_front as u32 / ITEM_SIZE) as usize;
             let char_for_item = Self::item_type_char(pos.item_type);
 
             // Fill slots for each item in the multiplicity
@@ -2166,25 +2187,26 @@ mod tests {
         Stack::new(id, 1)
     }
 
-    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-        Belt::new(slots * ITEM_SIZE, speed)
+    fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
+        Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
     }
 
-    fn slot_distance(slots: u32) -> u32 {
-        slots * ITEM_SIZE
+    fn slot_distance(slots: u32) -> BeltDistance {
+        (slots * ITEM_SIZE) as BeltDistance
     }
 
-    fn ticks_for_distance(belt: &Belt, distance: u32) -> Ticks {
-        if distance == 0 {
+    fn ticks_for_distance(belt: &Belt, distance: impl Into<u32>) -> Ticks {
+        let d = distance.into();
+        if d == 0 {
             0
         } else {
-            Ticks::from(distance.div_ceil(belt.speed))
+            Ticks::from(d.div_ceil(belt.speed() as u32))
         }
     }
 
-    fn run_distance(belt: &mut Belt, distance: u32) {
+    fn run_distance(belt: &mut Belt, distance: impl Into<u32>) {
         let config = StackSizeConfig::default();
-        let ticks = ticks_for_distance(belt, distance);
+        let ticks = ticks_for_distance(belt, distance.into());
         if ticks > 0 {
             belt.run_with_endpoints(ticks, BeltEndpoints::disconnected(&config));
         }
@@ -2197,13 +2219,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "Belt speed must be greater than 0")]
     fn belt_speed_zero_panics() {
-        Belt::new(256, 0);
+        Belt::new(256 as BeltDistance, 0);
     }
 
     #[test]
     #[should_panic(expected = "cannot exceed ITEM_SIZE")]
     fn belt_speed_over_item_size_panics() {
-        Belt::new(256, ITEM_SIZE + 1);
+        Belt::new(256 as BeltDistance, (ITEM_SIZE + 1) as BeltSpeed);
     }
 
     // =========================================================================
@@ -2219,7 +2241,10 @@ mod tests {
         belt.sanity_check();
 
         assert_eq!(belt.item_count(), 1);
-        assert_eq!(belt.empty_space_front, belt.length - ITEM_SIZE);
+        assert_eq!(
+            belt.empty_space_front,
+            belt.length - ITEM_SIZE as BeltDistance
+        );
         assert_eq!(belt.empty_space_back, 0);
 
         let head = belt.items.front().expect("item present");
@@ -2228,7 +2253,7 @@ mod tests {
         assert_eq!(head.group_size, 1);
         assert_eq!(head.next_item_dist, None);
 
-        let steps_to_front = belt.length - ITEM_SIZE;
+        let steps_to_front = belt.length as u32 - ITEM_SIZE;
         run_distance(&mut belt, steps_to_front);
         belt.sanity_check();
         assert_eq!(belt.empty_space_front, 0);
@@ -2251,7 +2276,7 @@ mod tests {
     #[test]
     fn input_connection_feeds_belt() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         let mut connection = OutputItemBuffer::new(
             SlotLimitConfigId(0),
             &SlotLimitConfig::new(10),
@@ -2283,7 +2308,7 @@ mod tests {
     #[test]
     fn output_connection_respects_item_limit() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         let stack = Stack::new(7, 2);
 
         assert!(belt.add_item(stack));
@@ -2315,8 +2340,8 @@ mod tests {
     fn slow_belt_drains_item_at_front() {
         let config = StackSizeConfig::default();
         // Belt speed < ITEM_SIZE: item at front should drain on the very next tick.
-        let speed = 10u32;
-        let mut belt = Belt::new(5 * ITEM_SIZE, speed);
+        let speed: BeltSpeed = 10;
+        let mut belt = Belt::new((5 * ITEM_SIZE) as BeltDistance, speed);
 
         assert!(belt.add_item(sample_stack(1)));
         // Move item to the front
@@ -2345,8 +2370,8 @@ mod tests {
         let config = StackSizeConfig::default();
         // With speed < ITEM_SIZE and a multistack, only as many items should drain
         // as the distance budget allows (at least 1 for the head).
-        let speed = 10u32;
-        let mut belt = Belt::new(10 * ITEM_SIZE, speed);
+        let speed: BeltSpeed = 10;
+        let mut belt = Belt::new((10 * ITEM_SIZE) as BeltDistance, speed);
 
         // Add items with spacing so they merge into a multistack
         assert!(belt.add_item(sample_stack(1)));
@@ -2548,7 +2573,7 @@ mod tests {
         assert_eq!(belt.empty_space_back, 0, "second item at back");
         // With speed 7 rounding, spacing depends on exact movement
         // spacing = back_space_after_move - ITEM_SIZE (saturating)
-        let initial_spacing = back_space_after_move.saturating_sub(ITEM_SIZE);
+        let initial_spacing = back_space_after_move.saturating_sub(ITEM_SIZE as BeltDistance);
         assert_eq!(
             belt.items[0].next_item_dist,
             Some(initial_spacing),
@@ -2941,7 +2966,7 @@ mod tests {
     #[test]
     fn belt_with_no_output_stalls_items_at_front() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
 
         // Add item at back
         assert!(belt.add_item(sample_stack(42)));
@@ -2975,7 +3000,7 @@ mod tests {
     #[test]
     fn multiple_items_stall_and_compress_at_front() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(6, ITEM_SIZE);
+        let mut belt = belt_with_slots(6, ITEM_SIZE as BeltSpeed);
 
         // Add two items with a gap
         assert!(belt.add_item(sample_stack(1)));
@@ -3037,7 +3062,7 @@ mod tests {
     #[test]
     fn group_size_consistency_after_partial_drain() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(6, ITEM_SIZE);
+        let mut belt = belt_with_slots(6, ITEM_SIZE as BeltSpeed);
 
         // Build a group of 3 items at the front
         assert!(belt.add_item(sample_stack(1)));
@@ -3108,7 +3133,7 @@ mod tests {
         let config = StackSizeConfig::default();
         use crate::logistics::buffer::Buffer;
 
-        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
         let slot_limit = SlotLimitConfig::new(100);
         let mut output =
             InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::Typed(0));
@@ -3174,7 +3199,7 @@ mod tests {
     #[test]
     fn group_size_invariant_check() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
 
         // Helper to check invariant
         let check_invariant = |belt: &Belt, context: &str| {
@@ -3219,7 +3244,7 @@ mod tests {
 
         // Drain another
         belt.run_with_endpoints(
-            slot_distance(1).into(),
+            slot_distance(1) as Ticks,
             BeltEndpoints::disconnected(&config),
         );
         belt.run_with_endpoints(
@@ -3254,7 +3279,7 @@ mod tests {
 
     #[test]
     fn item_positions_empty_belt() {
-        let belt = belt_with_slots(10, ITEM_SIZE);
+        let belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         let positions: Vec<_> = belt.item_positions().collect();
         assert!(positions.is_empty());
     }
@@ -3262,7 +3287,7 @@ mod tests {
     #[test]
     fn item_positions_single_item_at_front() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         belt.add_item(sample_stack(1));
         // Run until item reaches front
         for _ in 0..5 {
@@ -3279,7 +3304,7 @@ mod tests {
     #[test]
     fn item_positions_single_item_mid_belt() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         belt.add_item(sample_stack(42));
         // Run for 2 ticks - item moves 2 slots from back
         belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config));
@@ -3294,7 +3319,7 @@ mod tests {
     #[test]
     fn item_positions_multiple_items() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         belt.add_item(sample_stack(1));
         belt.run_with_endpoints(2, BeltEndpoints::disconnected(&config)); // Gap of 2 slots
         belt.add_item(sample_stack(2));
@@ -3317,7 +3342,7 @@ mod tests {
         // Create a belt with a pre-existing item that has multiplicity > 1
         let belt = Belt::with_state(
             slot_distance(5), // 5 slots
-            ITEM_SIZE,
+            ITEM_SIZE as BeltSpeed,
             0,                // empty_space_front = 0 (item at front)
             slot_distance(3), // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 2), None)], // multiplicity = 2
@@ -3336,14 +3361,14 @@ mod tests {
 
     #[test]
     fn display_empty_belt() {
-        let belt = belt_with_slots(8, ITEM_SIZE);
+        let belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
         assert_eq!(belt.to_string(), "F<[ _ _ _ _ _ _ _ _ ]");
     }
 
     #[test]
     fn display_single_item_at_front() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
         belt.add_item(sample_stack(0)); // item_type 0 -> '*'
         // Run until item reaches front
         for _ in 0..8 {
@@ -3358,7 +3383,7 @@ mod tests {
 
     #[test]
     fn display_single_item_at_back() {
-        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
         belt.add_item(sample_stack(0)); // item_type 0 -> '*'
 
         // Item just added, should be at slot 7 (back)
@@ -3371,7 +3396,7 @@ mod tests {
     #[test]
     fn display_two_items_with_gap() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(8, ITEM_SIZE);
+        let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
 
         // Add '*' (type 0) at back (slot 7)
         belt.add_item(sample_stack(0));
@@ -3395,7 +3420,7 @@ mod tests {
     #[test]
     fn display_backed_up_items() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
 
         // Add items with different types, run to front and back up
         for i in 0..5 {
@@ -3447,7 +3472,7 @@ mod tests {
         // Create a belt with a multiplicity=3 item at front
         let belt = Belt::with_state(
             slot_distance(5), // 5 slots
-            ITEM_SIZE,
+            ITEM_SIZE as BeltSpeed,
             0,                // empty_space_front = 0 (item at front)
             slot_distance(2), // empty_space_back = 2 slots
             vec![(MultiStack::with_multiplicity(0, 1, 3), None)], // type 0, multiplicity = 3
@@ -3461,7 +3486,7 @@ mod tests {
     fn display_matches_positions() {
         let config = StackSizeConfig::default();
         // Create a more complex belt state and verify display matches positions
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
 
         // Add '^' (type 2) at back (slot 9)
         belt.add_item(sample_stack(2));
@@ -3497,7 +3522,7 @@ mod tests {
     fn belt_backs_up_with_no_output() {
         let config = StackSizeConfig::default();
         // Create a 5-slot belt with speed = ITEM_SIZE (1 slot per tick)
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
 
         // Add first item
         assert!(belt.add_item(sample_stack(1)));
@@ -3543,7 +3568,7 @@ mod tests {
     #[test]
     fn belt_rejects_items_when_full() {
         // Create a 3-slot belt
-        let mut belt = belt_with_slots(3, ITEM_SIZE);
+        let mut belt = belt_with_slots(3, ITEM_SIZE as BeltSpeed);
 
         // Fill the belt
         assert!(belt.add_item(sample_stack(1)));
@@ -3554,7 +3579,7 @@ mod tests {
 
         // Belt should now be full (empty_space_back < ITEM_SIZE)
         assert!(
-            belt.empty_space_back < ITEM_SIZE,
+            (belt.empty_space_back as u32) < ITEM_SIZE,
             "belt should have no space at back"
         );
 
@@ -3578,7 +3603,7 @@ mod tests {
     fn backed_up_belt_item_positions_are_correct() {
         let config = StackSizeConfig::default();
         // Create a belt that can hold 10 items
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
 
         // Add multiple items with spaces between them (different types so they don't merge)
         // Each add_item needs space at back, so we run to create space between items
@@ -3617,8 +3642,9 @@ mod tests {
         // Items should be adjacent (distance = 0 because they've backed up against each other)
         for (i, pos) in positions.iter().enumerate().skip(1) {
             // Distance between items should be exactly ITEM_SIZE (adjacent, no gaps)
-            let prev_end =
-                positions[i - 1].distance_from_front + positions[i - 1].multiplicity * ITEM_SIZE;
+            let prev_end = (positions[i - 1].distance_from_front as u32
+                + positions[i - 1].multiplicity * ITEM_SIZE)
+                as BeltDistance;
             assert_eq!(
                 pos.distance_from_front, prev_end,
                 "backed up items should be adjacent"
@@ -3639,7 +3665,7 @@ mod tests {
         // Panics inside with_state's sanity_check().
         let _belt = Belt::with_state(
             slot_distance(5), // 5 slots = 640
-            ITEM_SIZE,
+            ITEM_SIZE as BeltSpeed,
             slot_distance(2), // empty_space_front = 256
             0,                // empty_space_back = 0 (invalid!)
             vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
@@ -3652,31 +3678,37 @@ mod tests {
 
     #[test]
     fn place_item_empty_belt_at_front() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         assert!(belt.place_item_at_position(sample_stack(1), 0));
         assert_eq!(belt.empty_space_front, 0);
-        assert_eq!(belt.empty_space_back, belt.length - ITEM_SIZE);
+        assert_eq!(
+            belt.empty_space_back,
+            belt.length - ITEM_SIZE as BeltDistance
+        );
         assert_eq!(belt.item_count(), 1);
         belt.sanity_check();
     }
 
     #[test]
     fn place_item_empty_belt_at_middle() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         let mid = slot_distance(2);
-        assert!(belt.place_item_at_position(sample_stack(1), mid));
+        assert!(belt.place_item_at_position(sample_stack(1), mid as u32));
         assert_eq!(belt.empty_space_front, mid);
-        assert_eq!(belt.empty_space_back, belt.length - mid - ITEM_SIZE);
+        assert_eq!(
+            belt.empty_space_back as u32,
+            belt.length as u32 - mid as u32 - ITEM_SIZE
+        );
         assert_eq!(belt.item_count(), 1);
         belt.sanity_check();
     }
 
     #[test]
     fn place_item_empty_belt_at_back() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
-        let back = belt.length - ITEM_SIZE;
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
+        let back = belt.length as u32 - ITEM_SIZE;
         assert!(belt.place_item_at_position(sample_stack(1), back));
-        assert_eq!(belt.empty_space_front, back);
+        assert_eq!(belt.empty_space_front as u32, back);
         assert_eq!(belt.empty_space_back, 0);
         assert_eq!(belt.item_count(), 1);
         belt.sanity_check();
@@ -3684,21 +3716,21 @@ mod tests {
 
     #[test]
     fn place_item_rejects_out_of_bounds() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         // Past the end
-        assert!(!belt.place_item_at_position(sample_stack(1), belt.length));
+        assert!(!belt.place_item_at_position(sample_stack(1), belt.length as u32));
         // Partially past the end
-        assert!(!belt.place_item_at_position(sample_stack(1), belt.length - ITEM_SIZE + 1));
+        assert!(!belt.place_item_at_position(sample_stack(1), belt.length as u32 - ITEM_SIZE + 1));
         assert!(belt.is_empty());
     }
 
     #[test]
     fn place_item_rejects_overlap() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         // Place first item at slot 2
-        assert!(belt.place_item_at_position(sample_stack(1), slot_distance(2)));
+        assert!(belt.place_item_at_position(sample_stack(1), slot_distance(2) as u32));
         // Try to place at overlapping position
-        assert!(!belt.place_item_at_position(sample_stack(2), slot_distance(2)));
+        assert!(!belt.place_item_at_position(sample_stack(2), slot_distance(2) as u32));
         assert_eq!(belt.item_count(), 1);
         belt.sanity_check();
     }
@@ -3706,8 +3738,8 @@ mod tests {
     #[test]
     fn place_item_between_two_existing() {
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            (ITEM_SIZE * 5) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0, // item at front
             0, // item at back
             vec![
@@ -3717,7 +3749,7 @@ mod tests {
         );
 
         // Place item in the gap at slot 2
-        assert!(belt.place_item_at_position(sample_stack(3), slot_distance(2)));
+        assert!(belt.place_item_at_position(sample_stack(3), slot_distance(2) as u32));
         assert_eq!(belt.item_count(), 3);
         belt.sanity_check();
     }
@@ -3725,8 +3757,8 @@ mod tests {
     #[test]
     fn place_item_merges_with_adjacent_same_type() {
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            (ITEM_SIZE * 5) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
             slot_distance(4),
             vec![
@@ -3745,8 +3777,8 @@ mod tests {
     #[test]
     fn place_item_before_first_item() {
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            (ITEM_SIZE * 5) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             slot_distance(3), // 3 empty slots at front
             0,
             vec![
@@ -3764,15 +3796,15 @@ mod tests {
     #[test]
     fn place_item_after_last_item() {
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            (ITEM_SIZE * 5) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
             slot_distance(4), // 4 empty slots at back
             vec![(MultiStack::new(1, 1), None)],
         );
 
         // Place at last slot
-        let last_slot = belt.length - ITEM_SIZE;
+        let last_slot = belt.length as u32 - ITEM_SIZE;
         assert!(belt.place_item_at_position(sample_stack(2), last_slot));
         assert_eq!(belt.empty_space_back, 0);
         assert_eq!(belt.item_count(), 2);
@@ -3782,13 +3814,13 @@ mod tests {
     #[test]
     fn place_item_merge_with_both_neighbors() {
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 3,
-            ITEM_SIZE,
+            (ITEM_SIZE * 3) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at pos 0, gap of 1 slot
-                (MultiStack::new(1, 1), None),            // at pos 2*ITEM_SIZE
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)), // at pos 0, gap of 1 slot
+                (MultiStack::new(1, 1), None),                            // at pos 2*ITEM_SIZE
             ],
         );
 
@@ -3812,19 +3844,19 @@ mod classification_tests {
     use super::*;
 
     /// Helper to create a belt with a certain number of slots.
-    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-        Belt::new(slots * ITEM_SIZE, speed)
+    fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
+        Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
     }
 
     #[test]
     fn basic_state_empty() {
-        let belt = belt_with_slots(10, ITEM_SIZE);
+        let belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert_eq!(belt.basic_state(), BeltBasicState::Empty);
     }
 
     #[test]
     fn basic_state_has_items_not_at_front() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         // Item is at back, not at front yet
         assert_eq!(belt.basic_state(), BeltBasicState::HasItems);
@@ -3832,7 +3864,7 @@ mod classification_tests {
 
     #[test]
     fn basic_state_item_at_front() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         // Advance until item reaches front
         while belt.empty_space_front() > 0 {
@@ -3843,7 +3875,7 @@ mod classification_tests {
 
     #[test]
     fn advance_internal_moves_items() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         let initial_front = belt.empty_space_front();
         let current_tick = 100;
@@ -3858,12 +3890,12 @@ mod classification_tests {
 
     #[test]
     fn advance_internal_item_reaches_front() {
-        let mut belt = belt_with_slots(3, ITEM_SIZE); // Short belt
+        let mut belt = belt_with_slots(3, ITEM_SIZE as BeltSpeed); // Short belt
         assert!(belt.add_item(Stack::new(1, 1)));
         let current_tick = 100;
 
         // Advance enough ticks for item to reach front
-        let ticks_needed = (belt.empty_space_front() / ITEM_SIZE) as u64 + 1;
+        let ticks_needed = (belt.empty_space_front() as u32 / ITEM_SIZE) as Ticks + 1;
         let result = belt.advance_internal(ticks_needed, current_tick);
 
         // Item should be at front
@@ -3945,14 +3977,14 @@ mod classification_tests {
 
         for (idx, case) in test_cases.iter().enumerate() {
             let belt = match case.state {
-                BeltState::Empty => belt_with_slots(10, ITEM_SIZE),
+                BeltState::Empty => belt_with_slots(10, ITEM_SIZE as BeltSpeed),
                 BeltState::ItemNotAtFront => {
-                    let mut b = belt_with_slots(10, ITEM_SIZE);
+                    let mut b = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
                     assert!(b.add_item(Stack::new(1, 1)));
                     b
                 }
                 BeltState::ItemAtFront => {
-                    let mut b = belt_with_slots(3, ITEM_SIZE);
+                    let mut b = belt_with_slots(3, ITEM_SIZE as BeltSpeed);
                     assert!(b.add_item(Stack::new(1, 1)));
                     while b.empty_space_front() > 0 {
                         b.advance_without_connections(ITEM_SIZE);
@@ -3987,13 +4019,13 @@ mod classification_tests {
 
     #[test]
     fn needs_compaction_empty_belt() {
-        let belt = belt_with_slots(10, ITEM_SIZE);
+        let belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert!(!belt.needs_compaction());
     }
 
     #[test]
     fn needs_compaction_single_item() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         // Single item has no next_item_dist (None), so no compaction needed
         assert!(!belt.needs_compaction());
@@ -4001,7 +4033,7 @@ mod classification_tests {
 
     #[test]
     fn needs_compaction_items_with_gaps() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         // Add first item
         assert!(belt.add_item(Stack::new(1, 1)));
         // Advance to create gap
@@ -4015,7 +4047,7 @@ mod classification_tests {
 
     #[test]
     fn needs_compaction_adjacent_items() {
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         // Add first item
         assert!(belt.add_item(Stack::new(1, 1)));
         // Advance by one item slot to make room for another
@@ -4030,7 +4062,7 @@ mod classification_tests {
     #[test]
     fn classify_item_at_front_with_gaps_continues_running() {
         // Belt with gaps should classify as CanAdvanceInternal, not StalledNoOutput
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
 
         // Add first item
         assert!(belt.add_item(Stack::new(1, 1)));
@@ -4054,7 +4086,7 @@ mod classification_tests {
     #[test]
     fn classify_item_at_front_fully_compacted_stalls() {
         // Belt that's fully compacted should stall when no output
-        let mut belt = belt_with_slots(3, ITEM_SIZE);
+        let mut belt = belt_with_slots(3, ITEM_SIZE as BeltSpeed);
 
         // Add single item and advance to front
         assert!(belt.add_item(Stack::new(1, 1)));
@@ -4073,7 +4105,7 @@ mod classification_tests {
     #[test]
     fn belt_compacts_items_before_stalling() {
         // Simulate a belt with gaps that should run until compacted, then stall
-        let mut belt = belt_with_slots(6, ITEM_SIZE);
+        let mut belt = belt_with_slots(6, ITEM_SIZE as BeltSpeed);
 
         // Create a belt like: x _ x _ x _ (items with gaps)
         // Add first item, advance, add second, advance, add third
@@ -4112,8 +4144,12 @@ mod classification_tests {
 mod extend_shrink_tests {
     use super::*;
 
-    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-        Belt::new(slots * ITEM_SIZE, speed)
+    fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
+        Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
+    }
+
+    fn slot_distance(slots: u32) -> BeltDistance {
+        (slots * ITEM_SIZE) as BeltDistance
     }
 
     fn run_distance(belt: &mut Belt, distance: u32) {
@@ -4121,7 +4157,7 @@ mod extend_shrink_tests {
         let ticks = if distance == 0 {
             0
         } else {
-            Ticks::from(distance.div_ceil(belt.speed()))
+            Ticks::from(distance.div_ceil(belt.speed() as u32))
         };
         if ticks > 0 {
             belt.run_with_endpoints(ticks, BeltEndpoints::disconnected(&config));
@@ -4134,108 +4170,108 @@ mod extend_shrink_tests {
 
     #[test]
     fn extend_back_increases_length_and_empty_space() {
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
-        assert_eq!(belt.length(), ITEM_SIZE * 4);
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 4);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
+        assert_eq!(belt.length(), slot_distance(4));
+        assert_eq!(belt.empty_space_back(), slot_distance(4));
 
         belt.extend_back(ITEM_SIZE * 2);
-        assert_eq!(belt.length(), ITEM_SIZE * 6);
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 6);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 6); // empty belt: both equal length
+        assert_eq!(belt.length(), slot_distance(6));
+        assert_eq!(belt.empty_space_back(), slot_distance(6));
+        assert_eq!(belt.empty_space_front(), slot_distance(6)); // empty belt: both equal length
     }
 
     #[test]
     fn extend_front_increases_length_and_empty_space() {
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         belt.extend_front(ITEM_SIZE * 2);
-        assert_eq!(belt.length(), ITEM_SIZE * 6);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 6);
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 6);
+        assert_eq!(belt.length(), slot_distance(6));
+        assert_eq!(belt.empty_space_front(), slot_distance(6));
+        assert_eq!(belt.empty_space_back(), slot_distance(6));
     }
 
     #[test]
     fn extend_back_with_items() {
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         // Item at back: empty_space_front=3*ITEM_SIZE, empty_space_back=0
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 3);
+        assert_eq!(belt.empty_space_front(), slot_distance(3));
         assert_eq!(belt.empty_space_back(), 0);
 
         belt.extend_back(ITEM_SIZE * 2);
-        assert_eq!(belt.length(), ITEM_SIZE * 6);
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE * 2);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 3); // unchanged
+        assert_eq!(belt.length(), slot_distance(6));
+        assert_eq!(belt.empty_space_back(), slot_distance(2));
+        assert_eq!(belt.empty_space_front(), slot_distance(3)); // unchanged
     }
 
     #[test]
     fn extend_front_with_items() {
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         // Move item to front
         run_distance(&mut belt, ITEM_SIZE * 3);
         assert_eq!(belt.empty_space_front(), 0);
 
         belt.extend_front(ITEM_SIZE * 2);
-        assert_eq!(belt.length(), ITEM_SIZE * 6);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 2);
+        assert_eq!(belt.length(), slot_distance(6));
+        assert_eq!(belt.empty_space_front(), slot_distance(2));
     }
 
     #[test]
     fn shrink_back_only_empty_space() {
-        let mut belt = belt_with_slots(6, ITEM_SIZE);
+        let mut belt = belt_with_slots(6, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         // empty_space_back = 0 initially after add, but belt is 6 slots with 1 item at back
         // Actually: add_item puts item at back, so empty_space_front=5*ITEM_SIZE, empty_space_back=0
 
         // Let's use a belt with items at front and space at back
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 6,
-            ITEM_SIZE,
-            0,             // empty_space_front
-            ITEM_SIZE * 3, // empty_space_back
+            (ITEM_SIZE * 6) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            0,                               // empty_space_front
+            (ITEM_SIZE * 3) as BeltDistance, // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
         let displaced = belt.shrink_from_back(ITEM_SIZE * 2);
         assert!(displaced.is_empty());
-        assert_eq!(belt.length(), ITEM_SIZE * 4);
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE);
+        assert_eq!(belt.length(), slot_distance(4));
+        assert_eq!(belt.empty_space_back(), slot_distance(1));
     }
 
     #[test]
     fn shrink_front_only_empty_space() {
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 6,
-            ITEM_SIZE,
-            ITEM_SIZE * 3, // empty_space_front
-            0,             // empty_space_back
+            (ITEM_SIZE * 6) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            (ITEM_SIZE * 3) as BeltDistance, // empty_space_front
+            0,                               // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
         let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
         assert!(displaced.is_empty());
-        assert_eq!(belt.length(), ITEM_SIZE * 4);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE);
+        assert_eq!(belt.length(), slot_distance(4));
+        assert_eq!(belt.empty_space_front(), slot_distance(1));
     }
 
     #[test]
     fn shrink_back_displaces_single_item() {
         // Belt: [_ _ _ x] (1 item at back, 3 slots empty in front)
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
 
         let displaced = belt.shrink_from_back(ITEM_SIZE);
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].item_type, 1);
         assert_eq!(displaced[0].multiplicity, 1);
-        assert_eq!(belt.length(), ITEM_SIZE * 3);
+        assert_eq!(belt.length(), slot_distance(3));
         assert!(belt.is_empty());
     }
 
     #[test]
     fn shrink_front_displaces_single_item() {
         // Belt: [x _ _ _] (1 item at front)
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         assert!(belt.add_item(Stack::new(1, 1)));
         run_distance(&mut belt, ITEM_SIZE * 3);
         assert_eq!(belt.empty_space_front(), 0);
@@ -4244,7 +4280,7 @@ mod extend_shrink_tests {
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].item_type, 1);
         assert_eq!(displaced[0].multiplicity, 1);
-        assert_eq!(belt.length(), ITEM_SIZE * 3);
+        assert_eq!(belt.length(), slot_distance(3));
         assert!(belt.is_empty());
     }
 
@@ -4252,10 +4288,10 @@ mod extend_shrink_tests {
     fn shrink_back_fractional_into_multistack() {
         // Belt: [_ _ x x x x] (4-multiplicity item, 2 slots empty at front)
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 6,
-            ITEM_SIZE,
-            ITEM_SIZE * 2, // empty_space_front
-            0,             // empty_space_back
+            (ITEM_SIZE * 6) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            (ITEM_SIZE * 2) as BeltDistance, // empty_space_front
+            0,                               // empty_space_back
             vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
         );
 
@@ -4263,19 +4299,22 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_back(ITEM_SIZE / 2);
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].multiplicity, 1);
-        assert_eq!(belt.length(), ITEM_SIZE * 6 - ITEM_SIZE / 2);
+        assert_eq!(
+            belt.length(),
+            (ITEM_SIZE * 6 - ITEM_SIZE / 2) as BeltDistance
+        );
         assert_eq!(belt.item_count(), 3); // 3 stacks remain (was 4, removed 1)
         // 3 items remain, overhang = ITEM_SIZE - ITEM_SIZE/2 = ITEM_SIZE/2
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE / 2);
+        assert_eq!(belt.empty_space_back(), (ITEM_SIZE / 2) as BeltDistance);
     }
 
     #[test]
     fn shrink_back_exactly_one_item_size() {
         // Belt: [_ _ x x] (2-multiplicity item)
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 4,
-            ITEM_SIZE,
-            ITEM_SIZE * 2,
+            (ITEM_SIZE * 4) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            (ITEM_SIZE * 2) as BeltDistance,
             0,
             vec![(MultiStack::with_multiplicity(1, 1, 2), None)],
         );
@@ -4283,7 +4322,7 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_back(ITEM_SIZE);
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].multiplicity, 1);
-        assert_eq!(belt.length(), ITEM_SIZE * 3);
+        assert_eq!(belt.length(), slot_distance(3));
         assert_eq!(belt.empty_space_back(), 0);
     }
 
@@ -4291,13 +4330,13 @@ mod extend_shrink_tests {
     fn shrink_back_through_multiple_items() {
         // Belt: [_ x _ x] (2 items with gap between them)
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 4,
-            ITEM_SIZE,
-            ITEM_SIZE, // 1 slot front
-            0,         // 0 back
+            (ITEM_SIZE * 4) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            ITEM_SIZE as BeltDistance, // 1 slot front
+            0,                         // 0 back
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // first item, gap of ITEM_SIZE
-                (MultiStack::new(2, 1), None),            // second item at back
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)), // first item, gap of ITEM_SIZE
+                (MultiStack::new(2, 1), None),                            // second item at back
             ],
         );
 
@@ -4305,8 +4344,8 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_back(ITEM_SIZE * 2);
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].item_type, 2);
-        assert_eq!(belt.length(), ITEM_SIZE * 2);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE);
+        assert_eq!(belt.length(), slot_distance(2));
+        assert_eq!(belt.empty_space_front(), slot_distance(1));
         assert_eq!(belt.empty_space_back(), 0);
     }
 
@@ -4314,13 +4353,13 @@ mod extend_shrink_tests {
     fn shrink_front_through_gap() {
         // Belt: [x _ x] (2 items with gap)
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 3,
-            ITEM_SIZE,
+            (ITEM_SIZE * 3) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0, // 0 front
             0, // 0 back
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // front item, gap
-                (MultiStack::new(2, 1), None),            // back item
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)), // front item, gap
+                (MultiStack::new(2, 1), None),                            // back item
             ],
         );
 
@@ -4328,7 +4367,7 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].item_type, 1);
-        assert_eq!(belt.length(), ITEM_SIZE);
+        assert_eq!(belt.length(), slot_distance(1));
         assert_eq!(belt.empty_space_front(), 0);
         assert_eq!(belt.empty_space_back(), 0);
     }
@@ -4337,12 +4376,12 @@ mod extend_shrink_tests {
     fn shrink_front_partial_gap_becomes_empty_space() {
         // Belt: [x _ _ x] (2 items with 2-slot gap)
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 4,
-            ITEM_SIZE,
+            (ITEM_SIZE * 4) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2)),
+                (MultiStack::new(1, 1), Some((ITEM_SIZE * 2) as BeltDistance)),
                 (MultiStack::new(2, 1), None),
             ],
         );
@@ -4351,19 +4390,25 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_front(ITEM_SIZE + ITEM_SIZE / 2);
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].item_type, 1);
-        assert_eq!(belt.length(), ITEM_SIZE * 4 - ITEM_SIZE - ITEM_SIZE / 2);
+        assert_eq!(
+            belt.length(),
+            (ITEM_SIZE * 4 - ITEM_SIZE - ITEM_SIZE / 2) as BeltDistance
+        );
         // Consumed: item(128) + 64 of gap. Remaining gap = 256 - 64 = 192
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE * 2 - ITEM_SIZE / 2);
+        assert_eq!(
+            belt.empty_space_front(),
+            (ITEM_SIZE * 2 - ITEM_SIZE / 2) as BeltDistance
+        );
     }
 
     #[test]
     fn shrink_back_empties_belt() {
         // Belt: [_ x] (1 item at back, 1 slot empty at front)
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 2,
-            ITEM_SIZE,
-            ITEM_SIZE, // 1 slot front
-            0,         // 0 back
+            (ITEM_SIZE * 2) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            ITEM_SIZE as BeltDistance, // 1 slot front
+            0,                         // 0 back
             vec![(MultiStack::new(1, 1), None)],
         );
 
@@ -4372,22 +4417,22 @@ mod extend_shrink_tests {
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].item_type, 1);
         assert!(belt.is_empty());
-        assert_eq!(belt.length(), ITEM_SIZE);
-        assert_eq!(belt.empty_space_front(), ITEM_SIZE);
-        assert_eq!(belt.empty_space_back(), ITEM_SIZE);
+        assert_eq!(belt.length(), slot_distance(1));
+        assert_eq!(belt.empty_space_front(), slot_distance(1));
+        assert_eq!(belt.empty_space_back(), slot_distance(1));
     }
 
     #[test]
     #[should_panic(expected = "Cannot shrink belt")]
     fn shrink_back_panics_on_full_length() {
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         belt.shrink_from_back(ITEM_SIZE * 4);
     }
 
     #[test]
     #[should_panic(expected = "Cannot shrink belt")]
     fn shrink_front_panics_on_full_length() {
-        let mut belt = belt_with_slots(4, ITEM_SIZE);
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
         belt.shrink_from_front(ITEM_SIZE * 4);
     }
 
@@ -4405,12 +4450,12 @@ mod extend_shrink_tests {
     fn shrink_back_div_ceil_removes_entire_single_item() {
         // Belt: [A gap=ITEM_SIZE B] with no empty space
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 3,
-            ITEM_SIZE,
+            (ITEM_SIZE * 3) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)),
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)),
                 (MultiStack::new(2, 1), None),
             ],
         );
@@ -4425,10 +4470,13 @@ mod extend_shrink_tests {
         // Plus predecessor's gap (ITEM_SIZE) should also become empty_space_back
         assert_eq!(
             belt.empty_space_back(),
-            ITEM_SIZE / 2 + ITEM_SIZE,
+            (ITEM_SIZE / 2 + ITEM_SIZE) as BeltDistance,
             "overhang + predecessor gap should be empty_space_back"
         );
-        assert_eq!(belt.length(), ITEM_SIZE * 3 - ITEM_SIZE / 2);
+        assert_eq!(
+            belt.length(),
+            (ITEM_SIZE * 3 - ITEM_SIZE / 2) as BeltDistance
+        );
         assert_eq!(belt.item_count(), 1); // Only A remains
         belt.sanity_check();
     }
@@ -4438,12 +4486,12 @@ mod extend_shrink_tests {
     fn shrink_front_div_ceil_removes_entire_single_item() {
         // Belt: [A gap=ITEM_SIZE B] with no empty space
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 3,
-            ITEM_SIZE,
+            (ITEM_SIZE * 3) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
             0,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)),
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)),
                 (MultiStack::new(2, 1), None),
             ],
         );
@@ -4457,10 +4505,13 @@ mod extend_shrink_tests {
         // Plus successor's gap (ITEM_SIZE) should also become empty_space_front
         assert_eq!(
             belt.empty_space_front(),
-            ITEM_SIZE / 2 + ITEM_SIZE,
+            (ITEM_SIZE / 2 + ITEM_SIZE) as BeltDistance,
             "overhang + successor gap should be empty_space_front"
         );
-        assert_eq!(belt.length(), ITEM_SIZE * 3 - ITEM_SIZE / 2);
+        assert_eq!(
+            belt.length(),
+            (ITEM_SIZE * 3 - ITEM_SIZE / 2) as BeltDistance
+        );
         assert_eq!(belt.item_count(), 1); // Only B remains
         belt.sanity_check();
     }
@@ -4470,9 +4521,9 @@ mod extend_shrink_tests {
     fn shrink_back_div_ceil_empties_belt() {
         // Belt: [_ A] — one item at back, 1 slot front
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 2,
-            ITEM_SIZE,
-            ITEM_SIZE,
+            (ITEM_SIZE * 2) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            ITEM_SIZE as BeltDistance,
             0,
             vec![(MultiStack::new(1, 1), None)],
         );
@@ -4481,7 +4532,7 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_back(1);
         assert_eq!(displaced.len(), 1);
         assert!(belt.is_empty());
-        assert_eq!(belt.length(), ITEM_SIZE * 2 - 1);
+        assert_eq!(belt.length(), (ITEM_SIZE * 2 - 1) as BeltDistance);
         assert_eq!(belt.empty_space_front(), belt.length());
         assert_eq!(belt.empty_space_back(), belt.length());
         belt.sanity_check();
@@ -4492,10 +4543,10 @@ mod extend_shrink_tests {
     fn shrink_front_div_ceil_empties_belt() {
         // Belt: [A _] — one item at front, 1 slot back
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 2,
-            ITEM_SIZE,
+            (ITEM_SIZE * 2) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
             0,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance,
             vec![(MultiStack::new(1, 1), None)],
         );
 
@@ -4503,7 +4554,7 @@ mod extend_shrink_tests {
         let displaced = belt.shrink_from_front(1);
         assert_eq!(displaced.len(), 1);
         assert!(belt.is_empty());
-        assert_eq!(belt.length(), ITEM_SIZE * 2 - 1);
+        assert_eq!(belt.length(), (ITEM_SIZE * 2 - 1) as BeltDistance);
         assert_eq!(belt.empty_space_front(), belt.length());
         assert_eq!(belt.empty_space_back(), belt.length());
         belt.sanity_check();
@@ -4523,8 +4574,8 @@ mod delta_tracking_tests {
     use crate::logistics::config::SlotLimitConfig;
     use factory_types::SlotLimitConfigId;
 
-    fn belt_with_slots(slots: u32, speed: u32) -> Belt {
-        Belt::new(slots * ITEM_SIZE, speed)
+    fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
+        Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
     }
 
     // =========================================================================
@@ -4534,7 +4585,7 @@ mod delta_tracking_tests {
     #[test]
     fn direct_access_gen_increments_on_successful_mutation() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         assert_eq!(belt.direct_access_gen(), 0);
 
         // add_item success → bumps gen
@@ -4565,7 +4616,7 @@ mod delta_tracking_tests {
     #[test]
     fn direct_access_gen_stable_on_normal_execution() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         belt.add_item(Stack::new(1, 1)); // gen=1
 
         let gen_before = belt.direct_access_gen();
@@ -4585,7 +4636,7 @@ mod delta_tracking_tests {
 
     #[test]
     fn place_item_at_position_bumps_gen_only_on_success() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         assert_eq!(belt.direct_access_gen(), 0);
 
         // Successful placement
@@ -4599,7 +4650,7 @@ mod delta_tracking_tests {
 
     #[test]
     fn extend_shrink_bumps_gen() {
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         belt.add_item(Stack::new(1, 1)); // gen=1
 
         belt.extend_back(ITEM_SIZE);
@@ -4622,7 +4673,7 @@ mod delta_tracking_tests {
     #[test]
     fn run_gen_increments_each_execution() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         belt.add_item(Stack::new(1, 1));
         assert_eq!(belt.run_gen(), 0);
 
@@ -4647,7 +4698,7 @@ mod delta_tracking_tests {
     #[test]
     fn front_consumed_tracks_drain() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(5, ITEM_SIZE);
+        let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
         // Add 3 items and advance them to the front
         belt.add_item(Stack::new(1, 1));
         belt.add_item(Stack::new(1, 1));
@@ -4678,7 +4729,7 @@ mod delta_tracking_tests {
     #[test]
     fn back_stacks_tracks_input() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
 
         // Set up an output buffer with items to feed into the belt
         let mut input = OutputItemBuffer::new(
@@ -4707,7 +4758,7 @@ mod delta_tracking_tests {
     #[test]
     fn deltas_reset_each_execution() {
         let config = StackSizeConfig::default();
-        let mut belt = belt_with_slots(10, ITEM_SIZE);
+        let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
         let mut input = OutputItemBuffer::new(
             SlotLimitConfigId(0),
             &SlotLimitConfig::new(10),

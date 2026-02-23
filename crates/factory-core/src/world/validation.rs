@@ -277,7 +277,7 @@ pub enum ValidationError {
         /// The factory that isn't ready.
         factory: FactoryId,
         /// Input requirements that aren't satisfied (item_type, needed, available).
-        missing_inputs: Vec<(ItemType, u32, u32)>,
+        missing_inputs: Vec<(ItemType, u16, u16)>,
     },
 }
 
@@ -745,7 +745,7 @@ impl FlowGraph {
                         graph.set_production(
                             node,
                             product.item_type,
-                            ThroughputRate::new(product.quantity as u64, ticks_per_cycle),
+                            ThroughputRate::new(product.quantity as u64, ticks_per_cycle as u64),
                         );
                     }
                     // Consumption rates
@@ -753,7 +753,7 @@ impl FlowGraph {
                         graph.set_consumption(
                             node,
                             input.item_type,
-                            ThroughputRate::new(input.quantity as u64, ticks_per_cycle),
+                            ThroughputRate::new(input.quantity as u64, ticks_per_cycle as u64),
                         );
                     }
                 }
@@ -804,7 +804,13 @@ fn compute_belt_capacity(segment: &Segment, belt_id: BeltId) -> ThroughputRate {
 
 /// Computes the LCM of all factory cycle times.
 pub fn compute_lcm_cycle(ticks_per_cycle: impl Iterator<Item = Ticks>) -> Ticks {
-    ticks_per_cycle.fold(1, |acc, tpc| if tpc > 0 { lcm(acc, tpc) } else { acc })
+    // Widen to u64 for intermediate LCM computation to avoid overflow,
+    // then saturate back to Ticks (u32).
+    let result = ticks_per_cycle.fold(
+        1u64,
+        |acc, tpc| if tpc > 0 { lcm(acc, tpc as u64) } else { acc },
+    );
+    result.min(Ticks::MAX as u64) as Ticks
 }
 
 // =============================================================================
@@ -1289,10 +1295,10 @@ fn validate_factory_readiness(
 
             if !can_start {
                 // Factory cannot start - report requirements as missing
-                let missing_inputs: Vec<(ItemType, u32, u32)> = config
+                let missing_inputs: Vec<(ItemType, u16, u16)> = config
                     .input_requirements()
                     .iter()
-                    .map(|req| (req.item_type, req.quantity, 0))
+                    .map(|req| (req.item_type, req.quantity, 0u16))
                     .collect();
 
                 if !missing_inputs.is_empty() {

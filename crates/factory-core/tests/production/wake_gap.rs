@@ -9,7 +9,9 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StorageSpec};
-use factory_types::{FactoryId, ITEM_SIZE, SegmentId, StorageId, StorageRef};
+use factory_types::{
+    BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, SegmentId, StorageId, StorageRef,
+};
 
 // =========================================================================
 // Helpers
@@ -43,7 +45,10 @@ fn factory_resumes_after_output_drain_long_belt() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 5).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
-        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE * 32, ITEM_SIZE))
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 32, ITEM_SIZE as BeltSpeed),
+        )
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
@@ -74,7 +79,10 @@ fn factory_resumes_after_output_drain_short_belt() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 5).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
-        .edge(EdgeSpec::factory_to_storage(0, 0).with_belt(ITEM_SIZE, ITEM_SIZE))
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance, ITEM_SIZE as BeltSpeed),
+        )
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
@@ -118,8 +126,8 @@ fn factory_resumes_after_mutation_attaches_belt() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::factory(FactoryId::new(0, 0), 0),
                 to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE * 16,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 16,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -188,11 +196,11 @@ fn byproduct_factory_no_spurious_wake() {
         .storage(1000, cfg) // storage 1: byproduct
         .edge(
             EdgeSpec::new(Endpoint::factory_port(0, 0), Endpoint::storage(0))
-                .with_belt(ITEM_SIZE * 16, ITEM_SIZE),
+                .with_belt(ITEM_SIZE as BeltDistance * 16, ITEM_SIZE as BeltSpeed),
         )
         .edge(
             EdgeSpec::new(Endpoint::factory_port(0, 1), Endpoint::storage(1))
-                .with_belt(ITEM_SIZE * 16, ITEM_SIZE),
+                .with_belt(ITEM_SIZE as BeltDistance * 16, ITEM_SIZE as BeltSpeed),
         )
         .build_with_world(&world);
 
@@ -316,7 +324,7 @@ fn input_threshold_long_belt_suppresses_spurious_wakes() {
         .storage(1000, cfg)
         .edge(
             EdgeSpec::new(Endpoint::factory_port(0, 0), Endpoint::factory_port(1, 0))
-                .with_belt(ITEM_SIZE * 32, ITEM_SIZE),
+                .with_belt(ITEM_SIZE as BeltDistance * 32, ITEM_SIZE as BeltSpeed),
         )
         .connect_factory_to_storage(1, 0)
         .build_with_world(&world);

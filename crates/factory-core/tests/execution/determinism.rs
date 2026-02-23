@@ -21,9 +21,9 @@ const GENERATOR_POWER_OUTPUT: u64 = 1000;
 const FACTORY_ENERGY_PER_TICK: u64 = 50;
 
 // Timing
-const GENERATOR_CYCLE_TICKS: u64 = 10;
-const FUEL_FACTORY_CYCLE_TICKS: u64 = 8;
-const PROCESSOR_CYCLE_TICKS: u64 = 5;
+const GENERATOR_CYCLE_TICKS: u32 = 10;
+const FUEL_FACTORY_CYCLE_TICKS: u32 = 8;
+const PROCESSOR_CYCLE_TICKS: u32 = 5;
 
 /// Helper to build a complex segment with fuel generators, factories, and routers.
 fn build_complex_segment(
@@ -149,7 +149,7 @@ fn segment_determinism_with_power_and_routers() {
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick as u64);
+            network_guard.update(tick);
         }
 
         // Get power network reference
@@ -238,7 +238,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick as u64);
+            network_guard.update(tick);
         }
 
         let network_arc = world
@@ -319,7 +319,7 @@ fn segment_determinism_router_distribution() {
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick as u64);
+            network_guard.update(tick);
         }
 
         let network_arc = world

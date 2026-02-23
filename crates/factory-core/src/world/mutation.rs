@@ -72,9 +72,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltId, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement,
-    FluidVolume, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole, RouterId,
-    SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
+    BeltDistance, BeltId, BeltSpeed, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId,
+    FluidRequirement, FluidVolume, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId,
+    PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, Ticks,
 };
 use std::collections::HashMap;
 
@@ -272,9 +272,9 @@ pub struct PendingEdgeSpec {
     /// Destination endpoint (where items leave the belt).
     pub to: BeltEndpointRef,
     /// Belt length in distance units.
-    pub belt_length: u32,
+    pub belt_length: BeltDistance,
     /// Belt speed (distance units per tick).
-    pub belt_speed: u32,
+    pub belt_speed: BeltSpeed,
 }
 
 // =============================================================================
@@ -407,8 +407,8 @@ pub enum MutationError {
     /// Shrink amount exceeds belt length.
     ShrinkExceedsBeltLength {
         belt: BeltId,
-        amount: u32,
-        length: u32,
+        amount: BeltDistance,
+        length: BeltDistance,
     },
     /// A recipe operation (resize, set, or clear) failed on a factory.
     RecipeOperationFailed {
@@ -612,9 +612,9 @@ pub enum RecipeChangeInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeltModificationOp {
     /// Belt was extended.
-    Extended { end: BeltEnd, amount: u32 },
+    Extended { end: BeltEnd, amount: BeltDistance },
     /// Belt was shrunk.
-    Shrunk { end: BeltEnd, amount: u32 },
+    Shrunk { end: BeltEnd, amount: BeltDistance },
 }
 
 /// Information about a belt modification that was applied.
@@ -1011,13 +1011,13 @@ pub(crate) enum PendingOperation {
     ExtendBelt {
         belt: BeltId,
         end: BeltEnd,
-        amount: u32,
+        amount: BeltDistance,
     },
     /// Shrink a belt from the specified end.
     ShrinkBelt {
         belt: BeltId,
         end: BeltEnd,
-        amount: u32,
+        amount: BeltDistance,
     },
 }
 
@@ -1332,7 +1332,7 @@ impl<'a> SegmentMutation<'a> {
     /// Queues a belt extension from the specified end.
     ///
     /// The specified end must be dangling (not connected to a node).
-    pub fn extend_belt(&mut self, belt: BeltId, end: BeltEnd, amount: u32) -> &mut Self {
+    pub fn extend_belt(&mut self, belt: BeltId, end: BeltEnd, amount: BeltDistance) -> &mut Self {
         self.pending
             .push(PendingOperation::ExtendBelt { belt, end, amount });
         self
@@ -1342,7 +1342,7 @@ impl<'a> SegmentMutation<'a> {
     ///
     /// The amount must be less than the belt's current length.
     /// Returns displaced items in the commit result.
-    pub fn shrink_belt(&mut self, belt: BeltId, end: BeltEnd, amount: u32) -> &mut Self {
+    pub fn shrink_belt(&mut self, belt: BeltId, end: BeltEnd, amount: BeltDistance) -> &mut Self {
         self.pending
             .push(PendingOperation::ShrinkBelt { belt, end, amount });
         self
@@ -1560,8 +1560,8 @@ impl<'a> SegmentMutation<'a> {
                     .map(|req| {
                         segment.fluid_buffers_mut().add_consumer(
                             req.network_id,
-                            req.buffer_capacity,
-                            req.volume_per_cycle,
+                            req.buffer_capacity as FluidVolume,
+                            req.volume_per_cycle as FluidVolume,
                             spec.ticks_per_cycle,
                             req.fluid_type,
                         )
@@ -1578,7 +1578,7 @@ impl<'a> SegmentMutation<'a> {
                     if let Some(network_id) = spec.fluid_inputs[i].network_id {
                         let delivered = segment
                             .fluid_delivered
-                            .get(network_id.0)
+                            .get(network_id.0 as usize)
                             .copied()
                             .unwrap_or(0);
                         segment
@@ -1597,7 +1597,7 @@ impl<'a> SegmentMutation<'a> {
                     .map(|req| {
                         segment.fluid_buffers_mut().add_producer(
                             req.network_id,
-                            req.buffer_capacity,
+                            req.buffer_capacity as FluidVolume,
                             req.fluid_type,
                         )
                     })
@@ -1793,7 +1793,7 @@ impl<'a> SegmentMutation<'a> {
                             id,
                             vec![Stack {
                                 item_type: ds.item_type,
-                                item_count: ds.count as u16,
+                                item_count: ds.count,
                             }],
                         ));
                     }
@@ -1802,7 +1802,7 @@ impl<'a> SegmentMutation<'a> {
                             id,
                             vec![Stack {
                                 item_type: ds.item_type,
-                                item_count: ds.count as u16,
+                                item_count: ds.count,
                             }],
                         ));
                     }
@@ -1881,7 +1881,7 @@ impl<'a> SegmentMutation<'a> {
                             id,
                             vec![Stack {
                                 item_type: ds.item_type,
-                                item_count: ds.count as u16,
+                                item_count: ds.count,
                             }],
                         ));
                     }
@@ -1890,7 +1890,7 @@ impl<'a> SegmentMutation<'a> {
                             id,
                             vec![Stack {
                                 item_type: ds.item_type,
-                                item_count: ds.count as u16,
+                                item_count: ds.count,
                             }],
                         ));
                     }
@@ -1924,7 +1924,7 @@ impl<'a> SegmentMutation<'a> {
                             id,
                             vec![Stack {
                                 item_type: ds.item_type,
-                                item_count: ds.count as u16,
+                                item_count: ds.count,
                             }],
                         ));
                     }
@@ -1978,8 +1978,8 @@ impl<'a> SegmentMutation<'a> {
                 // Apply the extension
                 let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
                 match end {
-                    BeltEnd::Back => belt_obj.extend_back(amount),
-                    BeltEnd::Front => belt_obj.extend_front(amount),
+                    BeltEnd::Back => belt_obj.extend_back(amount as u32),
+                    BeltEnd::Front => belt_obj.extend_front(amount as u32),
                 }
                 result.belt_modifications.push(BeltModificationInfo {
                     belt: belt_id,
@@ -1998,8 +1998,8 @@ impl<'a> SegmentMutation<'a> {
                 }
                 let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
                 let displaced = match end {
-                    BeltEnd::Back => belt_obj.shrink_from_back(amount),
-                    BeltEnd::Front => belt_obj.shrink_from_front(amount),
+                    BeltEnd::Back => belt_obj.shrink_from_back(amount as u32),
+                    BeltEnd::Front => belt_obj.shrink_from_front(amount as u32),
                 };
                 result.belt_modifications.push(BeltModificationInfo {
                     belt: belt_id,
@@ -2112,7 +2112,7 @@ impl<'a> SegmentMutation<'a> {
                             if let Some(network_id) = req.network_id {
                                 let rate = crate::fluid::fluid_rate_per_tick(
                                     req.volume_per_cycle as u64,
-                                    tpc,
+                                    tpc as u64,
                                 );
                                 result.fluid_consumers_offline.push((network_id, rate));
                             }
@@ -2121,7 +2121,7 @@ impl<'a> SegmentMutation<'a> {
                             if let Some(network_id) = req.network_id {
                                 let rate = crate::fluid::fluid_rate_per_tick(
                                     req.volume_per_cycle as u64,
-                                    tpc,
+                                    tpc as u64,
                                 );
                                 result.fluid_producers_offline.push((network_id, rate));
                             }
@@ -2682,7 +2682,7 @@ fn resolve_buffered_node_ref(
                 });
             }
             let slot_count = slot_arrays.slot_count(station_id.0 as usize);
-            if slot_id.0 >= slot_count {
+            if slot_id.0 as usize >= slot_count {
                 return Err(MutationError::StationSlotNotFound {
                     station: station_id,
                     slot: slot_id,
@@ -2919,13 +2919,13 @@ fn collect_fluid_offline_reports(segment: &Segment, id: FactoryId, result: &mut 
     let tpc = segment.factory_arrays().ticks_per_cycle(id);
     for req in &config.fluid_inputs {
         if let Some(network_id) = req.network_id {
-            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc);
+            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc as u64);
             result.fluid_consumers_offline.push((network_id, rate));
         }
     }
     for req in &config.fluid_outputs {
         if let Some(network_id) = req.network_id {
-            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc);
+            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc as u64);
             result.fluid_producers_offline.push((network_id, rate));
         }
     }

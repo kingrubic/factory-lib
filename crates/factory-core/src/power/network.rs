@@ -220,7 +220,7 @@ impl PowerNetwork {
     /// Units: satisfaction × ticks (so 1024 × 100 ticks = 102400 units = 100 effective ticks).
     pub fn power_delivered(&self, current_tick: Ticks) -> u64 {
         let elapsed = current_tick.saturating_sub(self.last_delivery_tick);
-        self.power_delivered + self.current_satisfaction * elapsed
+        self.power_delivered + self.current_satisfaction * elapsed as u64
     }
 
     /// Returns the total passive supply per tick.
@@ -311,7 +311,7 @@ impl PowerNetwork {
         // Flush pending power at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
         if elapsed > 0 {
-            self.power_delivered += self.current_satisfaction * elapsed;
+            self.power_delivered += self.current_satisfaction * elapsed as u64;
             self.last_delivery_tick = self.current_tick;
         }
 

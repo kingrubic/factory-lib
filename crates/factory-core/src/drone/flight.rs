@@ -16,7 +16,7 @@ pub struct FlightRequest {
     pub from_station: StationRef,
     pub to_station: StationRef,
     pub item_type: ItemType,
-    pub quantity: u32,
+    pub quantity: u16,
     pub source_slot: StationSlotId,
     pub dest_slot: StationSlotId,
     pub arrival_tick: Ticks,
@@ -48,7 +48,7 @@ pub struct DroneCargo {
     /// Item type being carried.
     pub item_type: ItemType,
     /// Quantity being carried.
-    pub quantity: u32,
+    pub quantity: u16,
     /// Source station slot.
     pub source_slot: StationSlotId,
     /// Destination station slot.
@@ -77,7 +77,7 @@ pub struct ObservedFlightState {
     /// Item type being carried.
     pub item_type: ItemType,
     /// Quantity being carried.
-    pub quantity: u32,
+    pub quantity: u16,
 }
 
 /// Information about a completed flight.
@@ -94,7 +94,7 @@ pub struct CompletedFlight {
     /// Item type delivered.
     pub item_type: ItemType,
     /// Quantity delivered.
-    pub quantity: u32,
+    pub quantity: u16,
     /// Destination slot.
     pub dest_slot: StationSlotId,
     /// Network this flight belongs to.
@@ -131,7 +131,7 @@ pub struct FlightArrays {
     /// Item type being carried.
     item_types: Vec<ItemType>,
     /// Quantity being carried.
-    quantities: Vec<u32>,
+    quantities: Vec<u16>,
     /// Source slot ID.
     source_slots: Vec<StationSlotId>,
     /// Destination slot ID.
@@ -166,7 +166,7 @@ impl FlightArrays {
     pub fn start_flight(&mut self, req: FlightRequest) -> FlightId {
         // Reuse a free slot if available
         if let Some(id) = self.free_slots.pop() {
-            let idx = id.0;
+            let idx = id.0 as usize;
             self.arrival_ticks[idx] = req.arrival_tick;
             self.is_active[idx] = true;
             self.states[idx] = DroneFlightState::Outbound;
@@ -184,7 +184,7 @@ impl FlightArrays {
         }
 
         // Allocate a new slot
-        let id = FlightId(self.is_active.len());
+        let id = FlightId(self.is_active.len() as u32);
         self.arrival_ticks.push(req.arrival_tick);
         self.is_active.push(true);
         self.states.push(DroneFlightState::Outbound);
@@ -203,7 +203,7 @@ impl FlightArrays {
 
     /// Returns whether a flight is active.
     pub fn is_active(&self, id: FlightId) -> bool {
-        self.is_active.get(id.0).copied().unwrap_or(false)
+        self.is_active.get(id.0 as usize).copied().unwrap_or(false)
     }
 
     /// Returns the state of a flight.
@@ -211,12 +211,12 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.states.get(id.0).copied()
+        self.states.get(id.0 as usize).copied()
     }
 
     /// Sets the state of a flight.
     pub fn set_state(&mut self, id: FlightId, state: DroneFlightState) {
-        if let Some(slot) = self.states.get_mut(id.0) {
+        if let Some(slot) = self.states.get_mut(id.0 as usize) {
             *slot = state;
         }
     }
@@ -226,12 +226,12 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.arrival_ticks.get(id.0).copied()
+        self.arrival_ticks.get(id.0 as usize).copied()
     }
 
     /// Sets the arrival tick for a flight (used when transitioning to Returning).
     pub fn set_arrival_tick(&mut self, id: FlightId, tick: Ticks) {
-        if let Some(slot) = self.arrival_ticks.get_mut(id.0) {
+        if let Some(slot) = self.arrival_ticks.get_mut(id.0 as usize) {
             *slot = tick;
         }
     }
@@ -241,7 +241,7 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.travel_ticks.get(id.0).copied()
+        self.travel_ticks.get(id.0 as usize).copied()
     }
 
     /// Returns the owner station for a flight.
@@ -249,7 +249,7 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.owner_stations.get(id.0).copied()
+        self.owner_stations.get(id.0 as usize).copied()
     }
 
     /// Returns the destination station for a flight.
@@ -257,7 +257,7 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.to_stations.get(id.0).copied()
+        self.to_stations.get(id.0 as usize).copied()
     }
 
     /// Returns the destination slot for a flight.
@@ -265,7 +265,7 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.dest_slots.get(id.0).copied()
+        self.dest_slots.get(id.0 as usize).copied()
     }
 
     /// Returns the item type being carried.
@@ -273,15 +273,15 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.item_types.get(id.0).copied()
+        self.item_types.get(id.0 as usize).copied()
     }
 
     /// Returns the quantity being carried.
-    pub fn quantity(&self, id: FlightId) -> Option<u32> {
+    pub fn quantity(&self, id: FlightId) -> Option<u16> {
         if !self.is_active(id) {
             return None;
         }
-        self.quantities.get(id.0).copied()
+        self.quantities.get(id.0 as usize).copied()
     }
 
     /// Returns the transport mode for this flight.
@@ -289,7 +289,7 @@ impl FlightArrays {
         if !self.is_active(id) {
             return None;
         }
-        self.transport_modes.get(id.0).copied()
+        self.transport_modes.get(id.0 as usize).copied()
     }
 
     /// Processes arrivals for the current tick.
@@ -305,7 +305,7 @@ impl FlightArrays {
                 continue;
             }
             if self.arrival_ticks[i] <= current_tick {
-                arrived.push(FlightId(i));
+                arrived.push(FlightId(i as u32));
             }
         }
 
@@ -325,7 +325,7 @@ impl FlightArrays {
                 && self.arrival_ticks[i] <= current_tick
             {
                 completed.push(CompletedFlight {
-                    flight_id: FlightId(i),
+                    flight_id: FlightId(i as u32),
                     owner_station: self.owner_stations[i],
                     from_station: self.from_stations[i],
                     to_station: self.to_stations[i],
@@ -343,7 +343,7 @@ impl FlightArrays {
 
     /// Completes a flight, freeing its slot for reuse.
     pub fn complete_flight(&mut self, id: FlightId) {
-        let idx = id.0;
+        let idx = id.0 as usize;
         if idx >= self.is_active.len() {
             return;
         }
@@ -359,7 +359,7 @@ impl FlightArrays {
             .iter()
             .enumerate()
             .filter(|(_, active)| **active)
-            .map(|(i, _)| FlightId(i))
+            .map(|(i, _)| FlightId(i as u32))
             .collect()
     }
 
@@ -369,7 +369,7 @@ impl FlightArrays {
             .iter()
             .enumerate()
             .filter(|(i, active)| **active && self.states[*i] == DroneFlightState::WaitingToDeliver)
-            .map(|(i, _)| FlightId(i))
+            .map(|(i, _)| FlightId(i as u32))
             .collect()
     }
 
@@ -387,7 +387,7 @@ impl FlightArrays {
     /// # Returns
     /// `None` if flight is not active, otherwise the observed state.
     pub fn observe_at(&self, id: FlightId, current_tick: Ticks) -> Option<ObservedFlightState> {
-        let idx = id.0;
+        let idx = id.0 as usize;
         if !self.is_active.get(idx).copied().unwrap_or(false) {
             return None;
         }
@@ -440,7 +440,7 @@ impl FlightArrays {
             .enumerate()
             .filter_map(|(i, &active)| {
                 if active {
-                    self.observe_at(FlightId(i), current_tick)
+                    self.observe_at(FlightId(i as u32), current_tick)
                 } else {
                     None
                 }

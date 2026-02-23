@@ -565,7 +565,7 @@ mod tests {
         supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
-        available: u32,
+        available: u16,
         coordinates: Coordinates,
         tick: Ticks,
     ) -> CapacityUpdate {

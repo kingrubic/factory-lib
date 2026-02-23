@@ -18,8 +18,8 @@ use crate::world::graph::{
 };
 use crate::world::segment::Segment;
 use factory_types::{
-    BeltId, FactoryId, FluidNetworkId, FluidRequirement, FluidType, FluidVolume, ITEM_SIZE,
-    ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
+    BeltDistance, BeltId, BeltSpeed, FactoryId, FluidNetworkId, FluidRequirement, FluidType,
+    ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
     SlotLimitConfigId, StorageId, Ticks,
 };
 
@@ -32,9 +32,9 @@ use factory_types::{
 #[derive(Debug, Clone)]
 pub struct FactoryBuilder {
     /// Items consumed per cycle: `Vec<(item_type, quantity)>`
-    pub inputs: Vec<(ItemType, u32)>,
+    pub inputs: Vec<(ItemType, u16)>,
     /// Items produced per cycle: `Vec<(item_type, u32)>`
-    pub outputs: Vec<(ItemType, u32)>,
+    pub outputs: Vec<(ItemType, u16)>,
     /// Ticks per production cycle
     pub cycle_ticks: Ticks,
     /// Output stack size override. `None` = use global `StackSizeConfig`.
@@ -57,7 +57,7 @@ pub struct FactoryBuilder {
 
 impl FactoryBuilder {
     /// Creates a source factory (no inputs, single output type).
-    pub fn source(output_type: ItemType, quantity: u32, cycle_ticks: Ticks) -> Self {
+    pub fn source(output_type: ItemType, quantity: u16, cycle_ticks: Ticks) -> Self {
         Self {
             inputs: vec![],
             outputs: vec![(output_type, quantity)],
@@ -75,8 +75,8 @@ impl FactoryBuilder {
 
     /// Creates a processing factory (consumes inputs, produces outputs).
     pub fn processor(
-        inputs: Vec<(ItemType, u32)>,
-        outputs: Vec<(ItemType, u32)>,
+        inputs: Vec<(ItemType, u16)>,
+        outputs: Vec<(ItemType, u16)>,
         cycle_ticks: Ticks,
     ) -> Self {
         Self {
@@ -95,7 +95,7 @@ impl FactoryBuilder {
     }
 
     /// Creates a sink factory (consumes inputs, no outputs).
-    pub fn sink(inputs: Vec<(ItemType, u32)>, cycle_ticks: Ticks) -> Self {
+    pub fn sink(inputs: Vec<(ItemType, u16)>, cycle_ticks: Ticks) -> Self {
         Self {
             inputs,
             outputs: vec![],
@@ -167,8 +167,8 @@ impl FactoryBuilder {
     pub fn with_fluid_input(
         mut self,
         fluid_type: FluidType,
-        volume_per_cycle: FluidVolume,
-        buffer_capacity: FluidVolume,
+        volume_per_cycle: u16,
+        buffer_capacity: u16,
         network_id: FluidNetworkId,
     ) -> Self {
         self.fluid_inputs.push(FluidRequirement {
@@ -184,8 +184,8 @@ impl FactoryBuilder {
     pub fn with_fluid_output(
         mut self,
         fluid_type: FluidType,
-        volume_per_cycle: FluidVolume,
-        buffer_capacity: FluidVolume,
+        volume_per_cycle: u16,
+        buffer_capacity: u16,
         network_id: FluidNetworkId,
     ) -> Self {
         self.fluid_outputs.push(FluidRequirement {
@@ -363,9 +363,9 @@ pub struct EdgeSpec {
     /// Destination endpoint
     pub to: Endpoint,
     /// Belt length (default: ITEM_SIZE)
-    pub belt_length: u32,
+    pub belt_length: BeltDistance,
     /// Belt speed (default: ITEM_SIZE)
-    pub belt_speed: u32,
+    pub belt_speed: BeltSpeed,
 }
 
 impl EdgeSpec {
@@ -374,8 +374,8 @@ impl EdgeSpec {
         Self {
             from,
             to,
-            belt_length: ITEM_SIZE,
-            belt_speed: ITEM_SIZE,
+            belt_length: ITEM_SIZE as BeltDistance,
+            belt_speed: ITEM_SIZE as BeltSpeed,
         }
     }
 
@@ -468,7 +468,7 @@ impl EdgeSpec {
     }
 
     /// Sets belt dimensions.
-    pub fn with_belt(mut self, length: u32, speed: u32) -> Self {
+    pub fn with_belt(mut self, length: BeltDistance, speed: BeltSpeed) -> Self {
         self.belt_length = length;
         self.belt_speed = speed;
         self
@@ -558,22 +558,22 @@ impl RouterBuilder {
 /// Compact belt specification for explicit belt creation.
 #[derive(Debug, Clone)]
 pub struct BeltSpec {
-    pub length: u32,
-    pub speed: u32,
+    pub length: BeltDistance,
+    pub speed: BeltSpeed,
 }
 
 impl Default for BeltSpec {
     fn default() -> Self {
         Self {
-            length: ITEM_SIZE,
-            speed: ITEM_SIZE,
+            length: ITEM_SIZE as BeltDistance,
+            speed: ITEM_SIZE as BeltSpeed,
         }
     }
 }
 
 impl BeltSpec {
     /// Creates a belt with the given length and speed.
-    pub fn new(length: u32, speed: u32) -> Self {
+    pub fn new(length: BeltDistance, speed: BeltSpeed) -> Self {
         Self { length, speed }
     }
 
@@ -1150,7 +1150,7 @@ const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 pub fn source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1177,7 +1177,7 @@ pub fn source_factory(
 pub fn sink_factory(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1204,9 +1204,9 @@ pub fn sink_factory(
 pub fn processor_factory(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
-    input_qty: u32,
+    input_qty: u16,
     output_type: ItemType,
-    output_qty: u32,
+    output_qty: u16,
     cycle_ticks: Ticks,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1236,7 +1236,7 @@ pub fn processor_factory(
 pub fn powered_source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
     watts: Power,
     network_id: PowerNetworkId,
@@ -1265,7 +1265,7 @@ pub fn powered_source_factory(
 pub fn powered_sink_factory(
     arrays: &mut FactoryArrays,
     input_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
     watts: Power,
     network_id: PowerNetworkId,
@@ -1296,7 +1296,7 @@ pub fn powered_sink_factory(
 pub fn source_factory_dual_output(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
     watts: Power,
     network_id: PowerNetworkId,
@@ -1371,7 +1371,7 @@ pub fn processor_factory_dual_input(
 pub fn fuel_generator(
     arrays: &mut FactoryArrays,
     fuel_type: ItemType,
-    quantity: u32,
+    quantity: u16,
     cycle_ticks: Ticks,
     watts: Power,
     network_id: PowerNetworkId,
@@ -1503,14 +1503,14 @@ pub fn edge_factory_to_factory(
 
 /// Creates a standard belt (ITEM_SIZE length and speed).
 pub fn standard_belt() -> Belt {
-    Belt::new(ITEM_SIZE, ITEM_SIZE)
+    Belt::new(ITEM_SIZE as BeltDistance, ITEM_SIZE as BeltSpeed)
 }
 
 /// Long belt for router and multi-hop tests (10x ITEM_SIZE length).
 ///
 /// Items take 10 ticks to traverse at standard speed.
 pub fn long_belt() -> Belt {
-    Belt::new(ITEM_SIZE * 10, ITEM_SIZE)
+    Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed)
 }
 
 /// Creates a fast belt (1000 length, 128 speed) for throughput tests.

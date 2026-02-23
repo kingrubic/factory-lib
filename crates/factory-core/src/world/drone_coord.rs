@@ -100,7 +100,7 @@ impl World {
         };
 
         for (network_idx, network_arc) in drone_networks.iter().enumerate() {
-            let network_id = DroneNetworkId(network_idx);
+            let network_id = DroneNetworkId(network_idx as u32);
 
             // Filter messages for this network
             let network_capacity: Vec<_> = outputs

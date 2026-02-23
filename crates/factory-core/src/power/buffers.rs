@@ -61,7 +61,7 @@ impl StationPowerBuffers {
         buffer_capacity: Energy,
         station_id: SegmentLocalStationId,
     ) -> PowerConsumerId {
-        let id = PowerConsumerId(self.energy_buffers.len());
+        let id = PowerConsumerId(self.energy_buffers.len() as u32);
         self.energy_buffers.push(0);
         self.energy_capacities.push(buffer_capacity);
         self.network_ids
@@ -75,7 +75,7 @@ impl StationPowerBuffers {
 
     /// Marks a consumer as waiting for power (will be woken when power arrives).
     pub fn mark_waiting_for_power(&mut self, id: PowerConsumerId) {
-        if let Some(waiting) = self.waiting_for_power.get_mut(id.0) {
+        if let Some(waiting) = self.waiting_for_power.get_mut(id.0 as usize) {
             *waiting = true;
         }
     }
@@ -83,7 +83,7 @@ impl StationPowerBuffers {
     /// Returns the power network ID for a consumer.
     pub fn network_id(&self, id: PowerConsumerId) -> Option<PowerNetworkId> {
         self.network_ids
-            .get(id.0)
+            .get(id.0 as usize)
             .copied()
             .and_then(PowerNetworkId::to_option)
     }
@@ -91,7 +91,7 @@ impl StationPowerBuffers {
     /// Consume a variable amount of energy from a consumer's buffer.
     /// Used for station trip costs. Returns true if successful.
     pub fn consume_amount(&mut self, id: PowerConsumerId, amount: Energy) -> bool {
-        let idx = id.0;
+        let idx = id.0 as usize;
         if idx >= self.energy_buffers.len() {
             return false;
         }
@@ -106,7 +106,7 @@ impl StationPowerBuffers {
 
     /// Add energy to a consumer's buffer (for direct charging).
     pub fn add_energy(&mut self, id: PowerConsumerId, amount: Energy) {
-        let idx = id.0;
+        let idx = id.0 as usize;
         if idx >= self.energy_buffers.len() {
             return;
         }
@@ -126,7 +126,7 @@ impl StationPowerBuffers {
 
     /// Returns the current buffer level for a consumer.
     pub fn buffer_level(&self, id: PowerConsumerId) -> Energy {
-        self.energy_buffers.get(id.0).copied().unwrap_or(0)
+        self.energy_buffers.get(id.0 as usize).copied().unwrap_or(0)
     }
 
     /// Fills station buffers based on network satisfaction ratios.
@@ -142,7 +142,10 @@ impl StationPowerBuffers {
                 continue;
             }
 
-            let satisfaction = satisfactions.get(network_id.0).copied().unwrap_or(0);
+            let satisfaction = satisfactions
+                .get(network_id.0 as usize)
+                .copied()
+                .unwrap_or(0);
             if satisfaction == 0 {
                 continue;
             }
@@ -220,7 +223,7 @@ mod tests {
             buffers.fill_station_buffers(&satisfactions);
         }
         assert_eq!(buffers.buffer_level(id), 0);
-        assert_eq!(buffers.energy_remainder[id.0], 0);
+        assert_eq!(buffers.energy_remainder[id.0 as usize], 0);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId};
 use factory_client::{ClientSubsystem, FactoryStatus, RenderTick};
 
 /// Simulation tick rate (Hz).
-const TICK_RATE: u64 = 32;
+const TICK_RATE: u32 = 32;
 
 /// Item types.
 const ITEM_A: u16 = 1; // Raw material
@@ -89,7 +89,7 @@ fn main() {
     let start = Instant::now();
     let mut next_tick = start;
     let mut last_stats = start;
-    let mut tick_count: u64 = 0;
+    let mut tick_count: u32 = 0;
 
     println!("Single stage fan out fan in pipeline example");
     println!("========================");
@@ -145,7 +145,7 @@ fn main() {
 }
 
 /// Prints statistics about the current state of the pipeline using ClientSubsystem APIs.
-fn print_stats(client: &ClientSubsystem, segment_id: SegmentId, tick: u64) {
+fn print_stats(client: &ClientSubsystem, segment_id: SegmentId, tick: u32) {
     let factory_count = client.factory_count(segment_id).unwrap_or(0);
     let belt_count = client.belt_count(segment_id).unwrap_or(0);
 

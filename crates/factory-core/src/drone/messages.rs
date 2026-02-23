@@ -29,7 +29,7 @@ pub struct CapacityUpdate {
     /// The type of item available.
     pub item_type: ItemType,
     /// Quantity available for pickup.
-    pub available: u32,
+    pub available: u16,
     /// Supplier station's coordinates (for distance calculation).
     pub coordinates: Coordinates,
     /// Which drone network this supplier belongs to.
@@ -77,9 +77,9 @@ pub struct DemandRequest {
     /// Type of item requested.
     pub item_type: ItemType,
     /// Quantity requested.
-    pub quantity: u32,
+    pub quantity: u16,
     /// Minimum batch size threshold.
-    pub min_batch: u32,
+    pub min_batch: u16,
     /// Tick when this request was submitted.
     pub tick: Ticks,
     /// Whether demander has available regular drones.
@@ -117,7 +117,7 @@ pub struct DispatchNotification {
     /// Type of item being transported.
     pub item_type: ItemType,
     /// Quantity being transported.
-    pub quantity: u32,
+    pub quantity: u16,
     /// Tick when cargo will arrive at demander.
     pub arrival_tick: Ticks,
     /// Flight identifier for tracking.
@@ -172,7 +172,7 @@ pub struct CargoPickup {
     /// Type of item being picked up.
     pub item_type: ItemType,
     /// Quantity being picked up.
-    pub quantity: u32,
+    pub quantity: u16,
 }
 
 // =============================================================================
@@ -193,7 +193,7 @@ pub struct CargoDelivery {
     /// Type of item being delivered.
     pub item_type: ItemType,
     /// Quantity being delivered.
-    pub quantity: u32,
+    pub quantity: u16,
 }
 
 // =============================================================================

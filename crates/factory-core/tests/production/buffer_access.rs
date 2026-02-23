@@ -13,7 +13,7 @@ use factory_types::{FactoryId, FactoryRef, ItemType};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
-const CYCLE_TICKS: u64 = 5;
+const CYCLE_TICKS: u32 = 5;
 
 /// Helper: creates a world with a processor factory (ITEM_A → ITEM_B)
 /// and returns (world, segment_id, factory_ref).
@@ -223,7 +223,7 @@ fn pull_from_output_wakes_factory_to_resume() {
     run_checked(
         &mut world,
         segment_id,
-        (CYCLE_TICKS + 1) * output_capacity as u64,
+        (CYCLE_TICKS + 1) * output_capacity as u32,
     );
 
     // Output should be full (or near full)

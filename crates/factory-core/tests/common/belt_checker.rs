@@ -214,7 +214,7 @@ fn verify_belts(snapshots: &mut Vec<BeltSnapshot>, segment: &Segment) {
 
 /// Run `ticks` simulation steps on a world, verifying belt FIFO invariant
 /// each tick for the given segment.
-pub fn run_checked(world: &mut World, segment_id: SegmentId, ticks: u64) {
+pub fn run_checked(world: &mut World, segment_id: SegmentId, ticks: u32) {
     let mut checker = BeltOrderChecker::from_world(world, &[segment_id]);
     for _ in 0..ticks {
         world.run();
@@ -224,7 +224,7 @@ pub fn run_checked(world: &mut World, segment_id: SegmentId, ticks: u64) {
 
 /// Run `ticks` simulation steps on a world, verifying belt FIFO invariant
 /// each tick for multiple segments.
-pub fn run_checked_multi(world: &mut World, segment_ids: &[SegmentId], ticks: u64) {
+pub fn run_checked_multi(world: &mut World, segment_ids: &[SegmentId], ticks: u32) {
     let mut checker = BeltOrderChecker::from_world(world, segment_ids);
     for _ in 0..ticks {
         world.run();
@@ -234,7 +234,7 @@ pub fn run_checked_multi(world: &mut World, segment_ids: &[SegmentId], ticks: u6
 
 /// Run `ticks` simulation steps on a segment directly, verifying belt FIFO
 /// invariant each tick.
-pub fn run_segment_checked(segment: &mut Segment, networks: &[&PowerNetwork], ticks: u64) {
+pub fn run_segment_checked(segment: &mut Segment, networks: &[&PowerNetwork], ticks: u32) {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut checker = BeltOrderChecker::from_segment(segment);

@@ -371,7 +371,7 @@ impl Segment {
                     // Report power offline (mirrors run_lazy's idle path)
                     if let Some(config) = self.factory_arrays.config(factory_id)
                         && let Some(network_id) = config.network_id
-                        && let Some(network) = networks.get(network_id.0)
+                        && let Some(network) = networks.get(network_id.0 as usize)
                     {
                         match config.power_role {
                             PowerRole::Producer { watts } => network.report_capacity_offline(watts),
@@ -411,7 +411,7 @@ impl Segment {
                             let vpcs: Vec<FluidVolume> = config
                                 .fluid_outputs
                                 .iter()
-                                .map(|req| req.volume_per_cycle)
+                                .map(|req| req.volume_per_cycle as FluidVolume)
                                 .collect();
                             self.fluid_buffers.predict_drain_ticks(
                                 pids,

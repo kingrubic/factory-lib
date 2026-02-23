@@ -14,12 +14,14 @@ use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, World};
-use factory_types::{ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER};
+use factory_types::{
+    BeltDistance, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER,
+};
 
 const ITEM_A: ItemType = 1;
 
-const BELT_LENGTH: u32 = ITEM_SIZE * 10;
-const BELT_SPEED: u32 = ITEM_SIZE;
+const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 10;
+const BELT_SPEED: BeltSpeed = ITEM_SIZE as BeltSpeed;
 
 // =========================================================================
 // World-Level Router Query Tests

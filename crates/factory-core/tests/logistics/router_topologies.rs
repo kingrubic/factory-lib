@@ -24,7 +24,7 @@
 use super::super::common::{TEST_CFG, count_items, run_segment_checked};
 use factory_core::logistics::{Belt, Stack};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
-use factory_types::{ITEM_SIZE, ItemType, RouterId};
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemType, RouterId};
 
 // Test item types
 const ITEM_A: ItemType = 1;
@@ -32,8 +32,8 @@ const ITEM_B: ItemType = 2;
 const ITEM_C: ItemType = 3;
 
 // Test configuration
-const BELT_LENGTH: u32 = ITEM_SIZE * 10;
-const BELT_SPEED: u32 = ITEM_SIZE;
+const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 10;
+const BELT_SPEED: BeltSpeed = ITEM_SIZE as BeltSpeed;
 const STORAGE_CAPACITY: u32 = 1000;
 
 /// Helper to create a standard belt for testing.
@@ -386,8 +386,8 @@ fn stack(item_type: u16, item_count: u16) -> Stack {
 
 #[test]
 fn test_priority_input_to_priority_output() {
-    let mut input = Belt::new(ITEM_SIZE, 1);
-    let mut output = Belt::new(ITEM_SIZE * 2, 1);
+    let mut input = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut output = Belt::new(ITEM_SIZE as BeltDistance * 2, 1);
 
     assert!(input.add_item(stack(10, 3)));
 
@@ -403,10 +403,10 @@ fn test_priority_input_to_priority_output() {
 
 #[test]
 fn test_priority_input_round_robins_outputs() {
-    let mut input_a = Belt::new(ITEM_SIZE, 1);
-    let mut input_b = Belt::new(ITEM_SIZE, 1);
-    let mut output_a = Belt::new(ITEM_SIZE, 1);
-    let mut output_b = Belt::new(ITEM_SIZE, 1);
+    let mut input_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut input_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut output_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut output_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
 
     // Use two priority inputs, each with one item at the front
     assert!(input_a.add_item(stack(1, 1)));
@@ -431,10 +431,10 @@ fn test_priority_input_round_robins_outputs() {
 
 #[test]
 fn test_rr_inputs_fill_priority_outputs_first() {
-    let mut input_a = Belt::new(ITEM_SIZE, 1);
-    let mut input_b = Belt::new(ITEM_SIZE, 1);
-    let mut priority_output_a = Belt::new(ITEM_SIZE, 1);
-    let mut priority_output_b = Belt::new(ITEM_SIZE, 1);
+    let mut input_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut input_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut priority_output_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut priority_output_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
 
     assert!(input_a.add_item(stack(5, 1)));
     assert!(input_b.add_item(stack(5, 1)));
@@ -461,10 +461,10 @@ fn test_rr_inputs_fill_priority_outputs_first() {
 
 #[test]
 fn test_rr_inputs_round_robin_to_rr_outputs() {
-    let mut input_a = Belt::new(ITEM_SIZE, 1);
-    let mut input_b = Belt::new(ITEM_SIZE, 1);
-    let mut rr_output_a = Belt::new(ITEM_SIZE, 1);
-    let mut rr_output_b = Belt::new(ITEM_SIZE, 1);
+    let mut input_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut input_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut rr_output_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut rr_output_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
 
     assert!(input_a.add_item(stack(7, 2)));
     assert!(input_b.add_item(stack(7, 2)));
@@ -491,8 +491,8 @@ fn test_rr_inputs_round_robin_to_rr_outputs() {
 
 #[test]
 fn test_input_stalls_when_outputs_full() {
-    let mut input = Belt::new(ITEM_SIZE, 1);
-    let mut output = Belt::new(ITEM_SIZE, 1);
+    let mut input = Belt::new(ITEM_SIZE as BeltDistance, 1);
+    let mut output = Belt::new(ITEM_SIZE as BeltDistance, 1);
 
     assert!(input.add_item(stack(3, 2)));
     assert!(output.add_item(stack(3, 2)));

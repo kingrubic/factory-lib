@@ -18,7 +18,10 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::SlotLimitConfigId;
-use factory_types::{BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SegmentId, StorageId};
+use factory_types::{
+    BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SegmentId,
+    StorageId,
+};
 
 fn dummy_buffer_ref(idx: u32) -> BufferRef {
     BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
@@ -72,8 +75,8 @@ fn create_linear_chain() -> Segment {
     );
 
     let belts = vec![
-        Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 0
-        Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 1
+        Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed), // Belt 0
+        Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed), // Belt 1
     ];
 
     let storages = vec![Storage::new(100, TEST_CFG)];
@@ -177,8 +180,8 @@ fn create_parallel_chains() -> Segment {
     );
 
     let belts = vec![
-        Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 0
-        Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 1
+        Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed), // Belt 0
+        Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed), // Belt 1
     ];
 
     let storages = vec![Storage::new(100, TEST_CFG), Storage::new(100, TEST_CFG)];
@@ -281,8 +284,8 @@ fn create_independent_belts() -> Segment {
     );
 
     let belts = vec![
-        Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 0
-        Belt::new(ITEM_SIZE * 10, ITEM_SIZE), // Belt 1
+        Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed), // Belt 0
+        Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed), // Belt 1
     ];
 
     let storages = vec![Storage::new(100, TEST_CFG), Storage::new(100, TEST_CFG)];

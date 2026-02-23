@@ -19,8 +19,8 @@ const GENERATOR_POWER_OUTPUT: u64 = 500;
 const CONSUMER_ENERGY_PER_TICK: u64 = 100;
 
 // Timing
-const GENERATOR_CYCLE_TICKS: u64 = 5;
-const CONSUMER_CYCLE_TICKS: u64 = 5;
+const GENERATOR_CYCLE_TICKS: u32 = 5;
+const CONSUMER_CYCLE_TICKS: u32 = 5;
 
 /// Tests that a fuel generator enables powered factories to run.
 ///

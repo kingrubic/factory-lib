@@ -46,7 +46,7 @@
 //! ```
 
 use factory_core::logistics::Belt;
-use factory_types::{BeltId, ITEM_SIZE, ItemType, Ticks};
+use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, ItemType, Ticks};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -74,9 +74,9 @@ pub struct BeltCacheEntry {
     /// Tick when positions were last synced from authoritative Belt.
     sync_tick: Ticks,
     /// Belt speed (distance per tick) for interpolation.
-    speed: u32,
+    speed: BeltSpeed,
     /// Belt length (for bounds checking).
-    length: u32,
+    length: BeltDistance,
     /// Whether the belt is stalled (items at front, can't move forward).
     /// When true, interpolation is disabled and items stay at synced positions.
     is_stalled: bool,
@@ -178,9 +178,9 @@ impl BeltCacheEntry {
 
         for pos in belt.item_positions() {
             for m in 0..pos.multiplicity {
-                let distance = pos.distance_from_front + m * ITEM_SIZE;
+                let distance = pos.distance_from_front as u32 + m * ITEM_SIZE;
                 debug_assert!(
-                    distance < self.length,
+                    distance < self.length as u32,
                     "Belt item position {} exceeds belt length {} (distance_from_front={}, m={}, multiplicity={})",
                     distance,
                     self.length,
@@ -200,12 +200,12 @@ impl BeltCacheEntry {
 
     /// Incremental O(k) sync: advance start_idx for front removals, append adjusted
     /// base distances for back additions.
-    fn incremental_sync(&mut self, belt: &Belt, tick: Ticks, front_consumed: u32, back_added: u32) {
+    fn incremental_sync(&mut self, belt: &Belt, tick: Ticks, front_consumed: u16, back_added: u16) {
         // Check if adjusted base distances could overflow u32. The maximum
         // adjusted_base is `actual_distance + elapsed_offset` where actual_distance
         // < belt.length(). If the sum can't fit in u32, fall back to full sync.
         let elapsed_ticks = tick.saturating_sub(self.sync_tick);
-        let elapsed_offset_u64 = elapsed_ticks * self.speed as u64;
+        let elapsed_offset_u64 = elapsed_ticks as u64 * self.speed as u64;
         if elapsed_offset_u64 + belt.length() as u64 > u32::MAX as u64 {
             self.full_sync(belt, tick);
             self.last_synced_direct_access_gen = belt.direct_access_gen();
@@ -226,7 +226,7 @@ impl BeltCacheEntry {
         // Back addition: resize arrays once, fill from end backward using
         // zero-alloc reverse visitor (back-to-front order matches fill direction).
         if back_added > 0 {
-            let back_end = belt.length() - belt.empty_space_back();
+            let back_end = belt.length() as u32 - belt.empty_space_back() as u32;
             let old_len = self.base_distances.len();
             let new_len = old_len + back_added as usize;
 
@@ -239,7 +239,7 @@ impl BeltCacheEntry {
             let item_counts = &mut self.item_counts;
             let mut write_idx = new_len;
 
-            belt.visit_back_expanded_items_rev(back_added, |item_type, item_count| {
+            belt.visit_back_expanded_items_rev(back_added as u32, |item_type, item_count| {
                 write_idx -= 1;
                 let items_from_back = (new_len - write_idx) as u32;
                 let actual_distance = back_end - items_from_back * ITEM_SIZE;
@@ -279,12 +279,12 @@ impl BeltCacheEntry {
     }
 
     /// Returns the belt speed (distance per tick).
-    pub fn speed(&self) -> u32 {
+    pub fn speed(&self) -> BeltSpeed {
         self.speed
     }
 
     /// Returns the belt length.
-    pub fn length(&self) -> u32 {
+    pub fn length(&self) -> BeltDistance {
         self.length
     }
 
@@ -385,7 +385,7 @@ impl BeltCacheEntry {
 /// ```
 impl fmt::Display for BeltCacheEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let num_slots = (self.length / ITEM_SIZE) as usize;
+        let num_slots = (self.length as u32 / ITEM_SIZE) as usize;
         let mut slots: Vec<char> = vec!['_'; num_slots];
 
         // Fill in items at their cached positions (use offset-aware accessor)
@@ -514,7 +514,7 @@ mod tests {
     use factory_types::{ITEM_SIZE, SlotLimitConfigId};
 
     fn make_test_belt() -> Belt {
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE); // length=1280, speed=128
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed); // length=1280, speed=128
         belt.add_item(factory_core::logistics::Stack::new(1, 5));
         belt
     }
@@ -529,7 +529,7 @@ mod tests {
 
         let entry = cache.get(belt_id).expect("belt should be cached");
         assert_eq!(entry.sync_tick(), 100);
-        assert_eq!(entry.speed(), ITEM_SIZE);
+        assert_eq!(entry.speed(), ITEM_SIZE as BeltSpeed);
         assert!(!entry.is_empty());
         assert_eq!(entry.num_stacks(), 1);
     }
@@ -647,10 +647,10 @@ mod tests {
 
         // Create a belt with an item that has multiplicity > 1
         let belt = Belt::with_state(
-            ITEM_SIZE * 5, // 5 slots
-            ITEM_SIZE,
-            0,             // empty_space_front = 0 (item at front)
-            ITEM_SIZE * 2, // empty_space_back = 2 slots
+            ITEM_SIZE as BeltDistance * 5, // 5 slots
+            ITEM_SIZE as BeltSpeed,
+            0,                             // empty_space_front = 0 (item at front)
+            ITEM_SIZE as BeltDistance * 2, // empty_space_back = 2 slots
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)], // multiplicity = 3
         );
         let belt_id = BeltId::new(0, 0);
@@ -696,10 +696,10 @@ mod tests {
 
         // Create a belt with multiplicity=3 item at front
         let belt = Belt::with_state(
-            ITEM_SIZE * 5, // 5 slots
-            ITEM_SIZE,
-            0,             // empty_space_front = 0 (item at front)
-            ITEM_SIZE * 2, // empty_space_back = 2 slots
+            ITEM_SIZE as BeltDistance * 5, // 5 slots
+            ITEM_SIZE as BeltSpeed,
+            0,                             // empty_space_front = 0 (item at front)
+            ITEM_SIZE as BeltDistance * 2, // empty_space_back = 2 slots
             vec![(MultiStack::with_multiplicity(0, 1, 3), None)], // type 0, multiplicity = 3
         );
         let belt_id = BeltId::new(0, 0);
@@ -722,10 +722,10 @@ mod tests {
 
         // Create a belt with items at front (stalled state)
         let belt = Belt::with_state(
-            ITEM_SIZE * 5, // 5 slots
-            ITEM_SIZE,
-            0,             // empty_space_front = 0 (item at front - stalled)
-            ITEM_SIZE * 3, // empty_space_back = 3 slots empty
+            ITEM_SIZE as BeltDistance * 5, // 5 slots
+            ITEM_SIZE as BeltSpeed,
+            0,                             // empty_space_front = 0 (item at front - stalled)
+            ITEM_SIZE as BeltDistance * 3, // empty_space_back = 3 slots empty
             vec![
                 (MultiStack::new(1, 1), Some(0)), // Item at front
                 (MultiStack::new(1, 1), None),    // Item behind it
@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn non_stalled_belt_interpolates_normally() {
         // Create a belt with items NOT at front (not stalled)
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
         // Item is at back, not front - belt is not stalled
 
@@ -803,8 +803,8 @@ mod tests {
 
         // Simulate a fully packed dangling belt: 5 slots, all filled, item at front.
         let belt = Belt::with_state(
-            ITEM_SIZE * 5, // 5 slots
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 5, // 5 slots
+            ITEM_SIZE as BeltSpeed,
             0, // empty_space_front = 0 (item at front)
             0, // empty_space_back = 0 (completely full)
             vec![
@@ -852,10 +852,10 @@ mod tests {
         // Belt with 8 slots, 2 items near the back (traveling toward front).
         // Item at distance 6*ITEM_SIZE from front (slot 6), empty_space_front = 6*ITEM_SIZE.
         let belt = Belt::with_state(
-            ITEM_SIZE * 8, // 8 slots
-            ITEM_SIZE,
-            ITEM_SIZE * 6, // empty_space_front = 6 slots gap
-            0,             // empty_space_back = 0
+            ITEM_SIZE as BeltDistance * 8, // 8 slots
+            ITEM_SIZE as BeltSpeed,
+            ITEM_SIZE as BeltDistance * 6, // empty_space_front = 6 slots gap
+            0,                             // empty_space_back = 0
             vec![
                 (MultiStack::with_multiplicity(1, 1, 2), None), // 2 items packed at back
             ],
@@ -905,15 +905,15 @@ mod tests {
 
         // 8-slot belt: head group at [0, IS], gap of 3*IS, trailing group at [5*IS, 6*IS]
         let belt = Belt::with_state(
-            ITEM_SIZE * 8,
-            ITEM_SIZE,
-            0,         // items at front (stalled)
-            ITEM_SIZE, // 1 slot empty at back
+            ITEM_SIZE as BeltDistance * 8,
+            ITEM_SIZE as BeltSpeed,
+            0,                         // items at front (stalled)
+            ITEM_SIZE as BeltDistance, // 1 slot empty at back
             vec![
-                (MultiStack::new(1, 1), Some(0)),             // at 0, gap 0 to next
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3)), // at IS, gap 3*IS
-                (MultiStack::new(1, 1), Some(0)),             // at 5*IS, gap 0
-                (MultiStack::new(1, 1), None),                // at 6*IS
+                (MultiStack::new(1, 1), Some(0)), // at 0, gap 0 to next
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance * 3)), // at IS, gap 3*IS
+                (MultiStack::new(1, 1), Some(0)), // at 5*IS, gap 0
+                (MultiStack::new(1, 1), None),    // at 6*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -946,14 +946,14 @@ mod tests {
 
         // 10-slot belt: item at [0], gap 2*IS, item at [3*IS], gap 3*IS, item at [7*IS]
         let belt = Belt::with_state(
-            ITEM_SIZE * 10,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 10,
+            ITEM_SIZE as BeltSpeed,
             0,
-            ITEM_SIZE * 2, // 2 slots empty at back
+            ITEM_SIZE as BeltDistance * 2, // 2 slots empty at back
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 2)), // at 0, gap 2*IS
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3)), // at 3*IS, gap 3*IS
-                (MultiStack::new(1, 1), None),                // at 7*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance * 2)), // at 0, gap 2*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance * 3)), // at 3*IS, gap 3*IS
+                (MultiStack::new(1, 1), None),                                // at 7*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -981,15 +981,15 @@ mod tests {
 
         // 10-slot belt with 4 items at every-other slot: [0, 2*IS, 4*IS, 6*IS]
         let belt = Belt::with_state(
-            ITEM_SIZE * 10,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 10,
+            ITEM_SIZE as BeltSpeed,
             0,
-            ITEM_SIZE * 3,
+            ITEM_SIZE as BeltDistance * 3,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at 0, gap IS
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at 2*IS, gap IS
-                (MultiStack::new(1, 1), Some(ITEM_SIZE)), // at 4*IS, gap IS
-                (MultiStack::new(1, 1), None),            // at 6*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)), // at 0, gap IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)), // at 2*IS, gap IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance)), // at 4*IS, gap IS
+                (MultiStack::new(1, 1), None),                            // at 6*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -1012,13 +1012,13 @@ mod tests {
 
         // Belt with item at front and trailing item at 4*IS
         let belt = Belt::with_state(
-            ITEM_SIZE * 8,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 8,
+            ITEM_SIZE as BeltSpeed,
             0,
-            ITEM_SIZE * 3,
+            ITEM_SIZE as BeltDistance * 3,
             vec![
-                (MultiStack::new(1, 1), Some(ITEM_SIZE * 3)), // at 0, gap 3*IS
-                (MultiStack::new(1, 1), None),                // at 4*IS
+                (MultiStack::new(1, 1), Some(ITEM_SIZE as BeltDistance * 3)), // at 0, gap 3*IS
+                (MultiStack::new(1, 1), None),                                // at 4*IS
             ],
         );
         let belt_id = BeltId::new(0, 0);
@@ -1042,8 +1042,8 @@ mod tests {
         use factory_core::logistics::MultiStack;
 
         let belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 5,
+            ITEM_SIZE as BeltSpeed,
             0,
             0,
             vec![(MultiStack::with_multiplicity(1, 1, 5), None)],
@@ -1068,7 +1068,7 @@ mod tests {
     /// Regression: a normal flowing belt (no items at front) behaves identically.
     #[test]
     fn normal_flowing_belt_unchanged() {
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
         let belt_id = BeltId::new(0, 0);
@@ -1100,10 +1100,10 @@ mod tests {
         // Belt: 5 slots (640 length), empty_space_front=256 (2 slots)
         // Item at distance 256 with multiplicity 4 would span [256, 768) - exceeds belt!
         let belt = Belt::with_state(
-            ITEM_SIZE * 5, // 5 slots = 640
-            ITEM_SIZE,
-            ITEM_SIZE * 2, // empty_space_front = 256 (item starts at slot 2)
-            0,             // empty_space_back = 0 (invalid: should be -128!)
+            ITEM_SIZE as BeltDistance * 5, // 5 slots = 640
+            ITEM_SIZE as BeltSpeed,
+            ITEM_SIZE as BeltDistance * 2, // empty_space_front = 256 (item starts at slot 2)
+            0,                             // empty_space_back = 0 (invalid: should be -128!)
             vec![(MultiStack::with_multiplicity(1, 1, 4), None)], // multiplicity = 4
         );
         let belt_id = BeltId::new(0, 0);
@@ -1119,7 +1119,7 @@ mod tests {
     /// First sync always takes the full rescan path (sentinel gen values).
     #[test]
     fn first_sync_always_full() {
-        let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
         // Belt has direct_access_gen=1, run_gen=0
         // Cache has sentinel gens (u64::MAX) → path 1 triggers
@@ -1138,7 +1138,7 @@ mod tests {
 
         use factory_core::logistics::testing::BeltEndpoints;
 
-        let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
@@ -1166,7 +1166,7 @@ mod tests {
 
         use factory_core::logistics::testing::BeltEndpoints;
 
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
@@ -1196,7 +1196,7 @@ mod tests {
         use factory_core::logistics::testing::BeltEndpoints;
 
         // Belt with a single item NOT at front (not stalled)
-        let mut belt = Belt::new(ITEM_SIZE * 5, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
         // Item is at the back, empty_space_front > 0
 
@@ -1223,10 +1223,10 @@ mod tests {
 
         // Belt with 3 items at front, connected to an output
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 10,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 10,
+            ITEM_SIZE as BeltSpeed,
             0, // items at front
-            ITEM_SIZE * 7,
+            ITEM_SIZE as BeltDistance * 7,
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
@@ -1260,7 +1260,7 @@ mod tests {
         use factory_core::logistics::buffer::BeltSource;
         use factory_core::logistics::testing::{BeltEndpoints, OutputItemBuffer, SinkEndpoint};
 
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
         // First sync: empty belt
@@ -1306,7 +1306,7 @@ mod tests {
         use factory_core::logistics::buffer::BeltSource;
         use factory_core::logistics::testing::{BeltEndpoints, OutputItemBuffer, SinkEndpoint};
 
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
 
@@ -1360,7 +1360,7 @@ mod tests {
 
         use factory_core::logistics::testing::BeltEndpoints;
 
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
@@ -1389,7 +1389,7 @@ mod tests {
     /// Full sync triggers on direct access even without an intervening execution.
     #[test]
     fn full_sync_on_direct_access_without_execution() {
-        let mut belt = Belt::new(ITEM_SIZE * 10, ITEM_SIZE);
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
         let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
@@ -1419,8 +1419,8 @@ mod tests {
 
         // Belt with many items at front
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 10,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 10,
+            ITEM_SIZE as BeltSpeed,
             0,
             0,
             vec![(MultiStack::with_multiplicity(1, 1, 10), None)],
@@ -1464,10 +1464,10 @@ mod tests {
 
         // Belt with items at front
         let mut belt = Belt::with_state(
-            ITEM_SIZE * 5,
-            ITEM_SIZE,
+            ITEM_SIZE as BeltDistance * 5,
+            ITEM_SIZE as BeltSpeed,
             0,
-            ITEM_SIZE * 2,
+            ITEM_SIZE as BeltDistance * 2,
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 

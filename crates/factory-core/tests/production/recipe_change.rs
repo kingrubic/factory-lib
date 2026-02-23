@@ -23,7 +23,7 @@ const PLATE: ItemType = 4;
 const WIRE: ItemType = 5;
 const STEEL: ItemType = 6;
 
-fn make_recipe(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> Recipe {
+fn make_recipe(inputs: &[(ItemType, u16)], outputs: &[(ItemType, u16)]) -> Recipe {
     Recipe::new(
         inputs
             .iter()
@@ -42,7 +42,7 @@ fn make_recipe(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> Recip
     )
 }
 
-fn make_config(inputs: &[(ItemType, u32)], outputs: &[(ItemType, u32)]) -> FactoryConfig {
+fn make_config(inputs: &[(ItemType, u16)], outputs: &[(ItemType, u16)]) -> FactoryConfig {
     FactoryConfig {
         recipe: Some(make_recipe(inputs, outputs)),
         power_role: PowerRole::None,

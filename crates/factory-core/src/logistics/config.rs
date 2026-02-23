@@ -205,7 +205,7 @@ impl SlotLimitConfigRegistry {
 
     /// Registers a config and returns its ID.
     pub fn add(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
-        let id = SlotLimitConfigId(self.configs.len());
+        let id = SlotLimitConfigId(self.configs.len() as u32);
         self.configs.push(config);
         id
     }
@@ -213,7 +213,7 @@ impl SlotLimitConfigRegistry {
     /// Returns a reference to the config, or `None` if the ID is invalid.
     #[inline]
     pub fn try_get(&self, id: SlotLimitConfigId) -> Option<&SlotLimitConfig> {
-        self.configs.get(id.0)
+        self.configs.get(id.0 as usize)
     }
 
     /// Returns a reference to the config for the given ID.
@@ -226,13 +226,13 @@ impl SlotLimitConfigRegistry {
     #[inline]
     pub fn get(&self, id: SlotLimitConfigId) -> &SlotLimitConfig {
         self.configs
-            .get(id.0)
+            .get(id.0 as usize)
             .expect("SlotLimitConfigId not found in registry — stale or invalid ID")
     }
 
     /// Replaces the config at `id` with `config`. Returns `true` if the ID was valid.
     pub fn set(&mut self, id: SlotLimitConfigId, config: SlotLimitConfig) -> bool {
-        if let Some(slot) = self.configs.get_mut(id.0) {
+        if let Some(slot) = self.configs.get_mut(id.0 as usize) {
             *slot = config;
             true
         } else {

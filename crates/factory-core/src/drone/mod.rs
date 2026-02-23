@@ -308,7 +308,7 @@ impl SegmentDroneState {
         // Get slot config for push_enabled
         let push_enabled = config
             .slots
-            .get(slot_id.0)
+            .get(slot_id.0 as usize)
             .is_some_and(|s| s.is_push_enabled());
 
         let available_drones = self.station_arrays.available_drones(station_id);
@@ -467,7 +467,7 @@ impl SegmentDroneState {
     fn collect_demand_slots_with_min_batch(
         &self,
         station_id: SegmentLocalStationId,
-    ) -> Vec<(StationSlotId, ItemType, u32, u32)> {
+    ) -> Vec<(StationSlotId, ItemType, u16, u16)> {
         let Some(config) = self.station_arrays.config(station_id) else {
             return Vec::new();
         };
@@ -482,7 +482,7 @@ impl SegmentDroneState {
                 continue;
             }
 
-            let slot_id = StationSlotId(slot_idx);
+            let slot_id = StationSlotId(slot_idx as u32);
             if let Some(needed) = self
                 .station_arrays
                 .slot_space_needed(station_id, slot_id, slot_config.capacity)
@@ -632,7 +632,7 @@ impl SegmentDroneState {
                 continue;
             }
 
-            let slot_id = StationSlotId(slot_idx);
+            let slot_id = StationSlotId(slot_idx as u32);
             let available = self
                 .station_arrays
                 .slot_available_to_supply(station_id, slot_id)

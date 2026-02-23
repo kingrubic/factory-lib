@@ -33,7 +33,7 @@ impl ExecutionStep {
             ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.idx()),
             ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
                 // Bit-pack station and slot IDs to avoid collision
-                (4, (station_id.0 as usize) << 32 | slot_id.0)
+                (4, (station_id.0 as usize) << 32 | slot_id.0 as usize)
             }
         }
     }

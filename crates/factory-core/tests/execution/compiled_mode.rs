@@ -18,7 +18,7 @@ const GENERATOR_POWER_OUTPUT: u64 = 1000;
 const FACTORY_ENERGY_PER_TICK: u64 = 50;
 
 // Timing
-const PROCESSOR_CYCLE_TICKS: u64 = 5;
+const PROCESSOR_CYCLE_TICKS: u32 = 5;
 
 /// Tests that an empty segment can be compiled (no factories to execute).
 #[test]

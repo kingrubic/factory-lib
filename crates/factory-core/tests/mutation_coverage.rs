@@ -18,7 +18,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
     PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_types::{FactoryId, RouterId, StorageId};
+use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, StorageId};
 
 // =============================================================================
 // FactorySpec Builder Methods
@@ -883,13 +883,16 @@ fn add_dangling_belt_fully_disconnected() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
 
     let belt_id = result.belt(pending).unwrap();
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 4);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 4
+    );
     assert_eq!(segment.belt_count(), 1);
 }
 
@@ -904,13 +907,16 @@ fn add_dangling_belt_from_factory() {
     let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
 
     let belt_id = result.belt(belt).unwrap();
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 4);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 4
+    );
 
     // The belt should have input (from factory) but no output
     assert!(segment.belt_has_input(belt_id));
@@ -927,8 +933,8 @@ fn add_dangling_belt_to_factory() {
     let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
 
@@ -946,24 +952,27 @@ fn extend_dangling_belt_back() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Extend back
     let mut mutation = segment.begin_mutation();
-    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE * 2);
+    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
     let result = mutation.commit().unwrap();
 
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 6);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 6
+    );
     assert_eq!(result.belt_modifications.len(), 1);
     assert_eq!(
         result.belt_modifications[0].operation,
         BeltModificationOp::Extended {
             end: BeltEnd::Back,
-            amount: ITEM_SIZE * 2,
+            amount: ITEM_SIZE as BeltDistance * 2,
         }
     );
 }
@@ -979,15 +988,15 @@ fn extend_connected_end_errors() {
     let belt = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(belt).unwrap();
 
     // Try to extend the connected (back/source) end — should error
     let mut mutation = segment.begin_mutation();
-    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
+    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
     let err = mutation.commit().unwrap_err();
     assert!(matches!(
         err,
@@ -996,7 +1005,7 @@ fn extend_connected_end_errors() {
 
     // Extending the dangling (front) end should succeed
     let mut mutation = segment.begin_mutation();
-    mutation.extend_belt(belt_id, BeltEnd::Front, ITEM_SIZE);
+    mutation.extend_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance);
     let result = mutation.commit().unwrap();
     assert_eq!(result.belt_modifications.len(), 1);
 }
@@ -1010,8 +1019,8 @@ fn shrink_belt_displaces_items() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
@@ -1021,7 +1030,7 @@ fn shrink_belt_displaces_items() {
 
     // Shrink from back — should displace the item
     let mut mutation = segment.begin_mutation();
-    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE);
+    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
     let result = mutation.commit().unwrap();
 
     assert_eq!(result.belt_modifications.len(), 1);
@@ -1029,12 +1038,15 @@ fn shrink_belt_displaces_items() {
         result.belt_modifications[0].operation,
         BeltModificationOp::Shrunk {
             end: BeltEnd::Back,
-            amount: ITEM_SIZE,
+            amount: ITEM_SIZE as BeltDistance,
         }
     );
     assert_eq!(result.belt_modifications[0].displaced_items.len(), 1);
     assert_eq!(result.belt_modifications[0].displaced_items[0].item_type, 1);
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 3);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 3
+    );
 }
 
 #[test]
@@ -1045,15 +1057,15 @@ fn shrink_exceeds_length_errors() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 2,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 2,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Try to shrink more than belt length
     let mut mutation = segment.begin_mutation();
-    mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 2);
+    mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 2);
     let err = mutation.commit().unwrap_err();
     assert!(matches!(err, MutationError::ShrinkExceedsBeltLength { .. }));
 }
@@ -1073,8 +1085,8 @@ fn dangling_belt_ticks_without_panic() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
@@ -1121,8 +1133,8 @@ fn dangling_belt_from_factory_receives_items() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
                 to: BeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE * 8,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 8,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1176,8 +1188,8 @@ fn dangling_belt_to_factory_delivers_items() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1222,8 +1234,8 @@ fn extend_belt_then_tick() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 4,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 4,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
@@ -1234,10 +1246,13 @@ fn extend_belt_then_tick() {
 
     // Extend from back
     let mut mutation = segment.begin_mutation();
-    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE * 2);
+    mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
     mutation.commit().unwrap();
 
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 6);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 6
+    );
 
     // Wake belt and tick — should not panic, item should remain (stalled at front)
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
@@ -1257,8 +1272,8 @@ fn shrink_belt_then_tick() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 6,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 6,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
@@ -1269,12 +1284,15 @@ fn shrink_belt_then_tick() {
 
     // Shrink from back by enough to displace the item
     let mut mutation = segment.begin_mutation();
-    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE * 2);
+    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
     let result = mutation.commit().unwrap();
 
     // Should have modification info
     assert!(!result.belt_modifications.is_empty());
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 4);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 4
+    );
 
     // Wake the belt and tick — should not panic regardless of item state
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
@@ -1297,8 +1315,8 @@ fn shrink_displaces_multiple_items() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 8,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 8,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
@@ -1323,7 +1341,7 @@ fn shrink_displaces_multiple_items() {
 
     // Shrink from back by 3 item slots — should displace the rearmost items
     let mut mutation = segment.begin_mutation();
-    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE * 3);
+    mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 3);
     let result = mutation.commit().unwrap();
 
     let total_displaced: u32 = result.belt_modifications[0]
@@ -1352,7 +1370,10 @@ fn shrink_displaces_multiple_items() {
     );
 
     // Belt should be shorter
-    assert_eq!(segment.belts()[belt_id.idx()].length(), ITEM_SIZE * 5);
+    assert_eq!(
+        segment.belts()[belt_id.idx()].length(),
+        ITEM_SIZE as BeltDistance * 5
+    );
 
     // Remaining items should be valid (no panic on tick)
     let tick = segment.current_tick();
@@ -1370,8 +1391,8 @@ fn shrink_from_front_displaces_items() {
     let pending = mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::Dangling,
         to: BeltEndpointRef::Dangling,
-        belt_length: ITEM_SIZE * 6,
-        belt_speed: ITEM_SIZE,
+        belt_length: ITEM_SIZE as BeltDistance * 6,
+        belt_speed: ITEM_SIZE as BeltSpeed,
     });
     let result = mutation.commit().unwrap();
     let belt_id = result.belt(pending).unwrap();
@@ -1391,7 +1412,7 @@ fn shrink_from_front_displaces_items() {
 
     // Shrink from front — should displace the item at the front
     let mut mutation = segment.begin_mutation();
-    mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE * 2);
+    mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 2);
     let result = mutation.commit().unwrap();
 
     let total_displaced: u32 = result.belt_modifications[0]
@@ -1650,8 +1671,8 @@ fn add_factory_to_running_segment_integrates_into_execution() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1688,8 +1709,8 @@ fn add_factory_to_running_segment_integrates_into_execution() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source2, 0),
                 to: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1750,8 +1771,8 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage_a),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1934,8 +1955,8 @@ fn lifecycle_add_run_remove_run() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source, 0),
                 to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()
@@ -1995,8 +2016,8 @@ fn lifecycle_add_run_remove_run() {
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_factory(source2, 0),
                 to: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id, 0)),
-                belt_length: ITEM_SIZE * 4,
-                belt_speed: ITEM_SIZE,
+                belt_length: ITEM_SIZE as BeltDistance * 4,
+                belt_speed: ITEM_SIZE as BeltSpeed,
             });
         })
         .unwrap()

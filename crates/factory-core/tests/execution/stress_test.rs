@@ -18,12 +18,13 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltId, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SlotLimitConfigId, StorageId, Ticks,
+    BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SlotLimitConfigId,
+    StorageId, Ticks,
 };
 
 const NUM_PRODUCERS: usize = 50;
 const CYCLE_TICKS: Ticks = 10;
-const SIMULATION_TICKS: u64 = 2500;
+const SIMULATION_TICKS: u32 = 2500;
 const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 
 /// Creates a test with 50 producers and 1 consumer that needs all 50 inputs
@@ -186,11 +187,14 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
 
     // Create belts - one for each producer -> processor connection, plus one for output
     let mut belts: Vec<Belt> = (0..NUM_PRODUCERS)
-        .map(|_| Belt::new(ITEM_SIZE * 4, ITEM_SIZE))
+        .map(|_| Belt::new(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed))
         .collect();
 
     // Add output belt
-    belts.push(Belt::new(ITEM_SIZE * 4, ITEM_SIZE));
+    belts.push(Belt::new(
+        ITEM_SIZE as BeltDistance * 4,
+        ITEM_SIZE as BeltSpeed,
+    ));
 
     // Create large storage
     let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_limit_cfg);
@@ -351,18 +355,21 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     let mut belts: Vec<Belt> = Vec::new();
     for i in 0..NUM_PRODUCERS {
         // Vary the belt speeds within valid range (1 to ITEM_SIZE)
-        let speed = match i % 4 {
-            0 => ITEM_SIZE / 4, // Slow (takes 4 ticks per item)
-            1 => ITEM_SIZE / 2, // Medium-slow
-            2 => ITEM_SIZE,     // Normal (max speed)
-            3 => ITEM_SIZE / 8, // Very slow
-            _ => ITEM_SIZE,
+        let speed: BeltSpeed = match i % 4 {
+            0 => (ITEM_SIZE / 4) as BeltSpeed, // Slow (takes 4 ticks per item)
+            1 => (ITEM_SIZE / 2) as BeltSpeed, // Medium-slow
+            2 => ITEM_SIZE as BeltSpeed,       // Normal (max speed)
+            3 => (ITEM_SIZE / 8) as BeltSpeed, // Very slow
+            _ => ITEM_SIZE as BeltSpeed,
         };
-        belts.push(Belt::new(ITEM_SIZE * 10, speed));
+        belts.push(Belt::new(ITEM_SIZE as BeltDistance * 10, speed));
     }
 
     // Add output belt
-    belts.push(Belt::new(ITEM_SIZE * 4, ITEM_SIZE));
+    belts.push(Belt::new(
+        ITEM_SIZE as BeltDistance * 4,
+        ITEM_SIZE as BeltSpeed,
+    ));
 
     // Create large storage
     let storage = Storage::new(LARGE_STORAGE_CAPACITY, slot_limit_cfg);

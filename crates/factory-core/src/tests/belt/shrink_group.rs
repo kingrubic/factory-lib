@@ -8,7 +8,7 @@ use crate::logistics::buffer::BeltSource;
 use crate::logistics::buffer::{BufferFilter, OutputItemBuffer};
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{Belt, MultiStack};
-use factory_types::{ITEM_SIZE, SlotLimitConfigId};
+use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, SlotLimitConfigId};
 
 const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 
@@ -24,10 +24,10 @@ fn shrink_back_preserves_group_size_for_append() {
 
     // Build a group of 3 contiguous BeltItems at the front: [A B C _ _ _]
     let mut belt = Belt::with_state(
-        ITEM_SIZE * 6,
-        ITEM_SIZE,
+        (ITEM_SIZE * 6) as BeltDistance,
+        ITEM_SIZE as BeltSpeed,
         0,
-        ITEM_SIZE * 3,
+        (ITEM_SIZE * 3) as BeltDistance,
         vec![
             (MultiStack::new(1, 1), Some(0)), // A, gap=0 to B
             (MultiStack::new(1, 1), Some(0)), // B, gap=0 to C
@@ -37,8 +37,8 @@ fn shrink_back_preserves_group_size_for_append() {
 
     // Shrink from back removes only empty space
     belt.shrink_from_back(ITEM_SIZE * 2);
-    assert_eq!(belt.length(), ITEM_SIZE * 4);
-    assert_eq!(belt.empty_space_back(), ITEM_SIZE);
+    assert_eq!(belt.length(), (ITEM_SIZE * 4) as BeltDistance);
+    assert_eq!(belt.empty_space_back(), ITEM_SIZE as BeltDistance);
     belt.sanity_check();
 
     // Now add an item via the connection path — this reads tail group_size
@@ -68,10 +68,10 @@ fn shrink_back_through_group_preserves_group_size() {
 
     // Group of 4 BeltItems: [A B C D _ _]
     let mut belt = Belt::with_state(
-        ITEM_SIZE * 6,
-        ITEM_SIZE,
+        (ITEM_SIZE * 6) as BeltDistance,
+        ITEM_SIZE as BeltSpeed,
         0,
-        ITEM_SIZE * 2,
+        (ITEM_SIZE * 2) as BeltDistance,
         vec![
             (MultiStack::new(1, 1), Some(0)),
             (MultiStack::new(1, 1), Some(0)),
@@ -115,10 +115,10 @@ fn shrink_back_multistack_group_preserves_group_size() {
     // Group of 3 BeltItems, each with multiplicity 2: [AA BB CC]
     // Total occupied space: 3 * 2 * ITEM_SIZE = 6 * ITEM_SIZE
     let mut belt = Belt::with_state(
-        ITEM_SIZE * 8,
-        ITEM_SIZE,
+        (ITEM_SIZE * 8) as BeltDistance,
+        ITEM_SIZE as BeltSpeed,
         0,
-        ITEM_SIZE * 2,
+        (ITEM_SIZE * 2) as BeltDistance,
         vec![
             (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
             (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
@@ -160,10 +160,10 @@ fn shrink_back_partial_multistack_in_group_then_append() {
 
     // Group of 2 BeltItems: [A(m=1) B(m=3)] — 4 total stacks
     let mut belt = Belt::with_state(
-        ITEM_SIZE * 6,
-        ITEM_SIZE,
+        (ITEM_SIZE * 6) as BeltDistance,
+        ITEM_SIZE as BeltSpeed,
         0,
-        ITEM_SIZE * 2,
+        (ITEM_SIZE * 2) as BeltDistance,
         vec![
             (MultiStack::new(1, 1), Some(0)),
             (MultiStack::with_multiplicity(2, 1, 3), None),
@@ -209,10 +209,10 @@ fn shrink_front_through_group_preserves_group_size() {
 
     // Group of 4 BeltItems at front: [A B C D _ _]
     let mut belt = Belt::with_state(
-        ITEM_SIZE * 6,
-        ITEM_SIZE,
+        (ITEM_SIZE * 6) as BeltDistance,
+        ITEM_SIZE as BeltSpeed,
         0,
-        ITEM_SIZE * 2,
+        (ITEM_SIZE * 2) as BeltDistance,
         vec![
             (MultiStack::new(1, 1), Some(0)),
             (MultiStack::new(1, 1), Some(0)),
@@ -254,10 +254,10 @@ fn shrink_front_multistack_group_preserves_group_size() {
 
     // Group of 3 BeltItems, each with multiplicity 2: [AA BB CC _ _]
     let mut belt = Belt::with_state(
-        ITEM_SIZE * 8,
-        ITEM_SIZE,
+        (ITEM_SIZE * 8) as BeltDistance,
+        ITEM_SIZE as BeltSpeed,
         0,
-        ITEM_SIZE * 2,
+        (ITEM_SIZE * 2) as BeltDistance,
         vec![
             (MultiStack::with_multiplicity(1, 1, 2), Some(0)),
             (MultiStack::with_multiplicity(1, 1, 2), Some(0)),

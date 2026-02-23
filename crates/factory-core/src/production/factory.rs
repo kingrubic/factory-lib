@@ -461,7 +461,7 @@ pub struct DisplacedStack {
     /// The type of items that were displaced.
     pub item_type: ItemType,
     /// The number of items displaced.
-    pub count: u32,
+    pub count: u16,
     /// The buffer ID this came from.
     pub buffer_id: ConnectionBufferId,
 }
@@ -984,7 +984,9 @@ impl FactoryArrays {
         if satisfaction >= POWER_SCALE {
             Some(remaining)
         } else if satisfaction > 0 {
-            Some((remaining * POWER_SCALE).div_ceil(satisfaction))
+            // Widen to u64 for intermediate math, saturate back to u32
+            let expected = (remaining as u64 * POWER_SCALE).div_ceil(satisfaction);
+            Some(expected.min(Ticks::MAX as u64) as Ticks)
         } else {
             None // Zero power - caller decides
         }
@@ -1125,7 +1127,7 @@ impl FactoryArrays {
         {
             if let Some(network_id) = config.network_id {
                 network_satisfactions
-                    .get(network_id.0)
+                    .get(network_id.0 as usize)
                     .copied()
                     .unwrap_or(0)
             } else {
@@ -1324,7 +1326,7 @@ impl FactoryArrays {
             let last_observed = self.last_observed_power(id);
             let power_received = network_power_delivered.saturating_sub(last_observed);
             let effective_elapsed = power_received >> POWER_SHIFT;
-            remaining = remaining.saturating_sub(effective_elapsed);
+            remaining = (remaining as u64).saturating_sub(effective_elapsed) as Ticks;
         }
 
         // Mark computed and update power tracking
@@ -1393,7 +1395,7 @@ impl FactoryArrays {
                 && self.is_online[idx]
             {
                 self.is_online[idx] = false;
-                if let Some(network) = networks.get(network_id.0) {
+                if let Some(network) = networks.get(network_id.0 as usize) {
                     match config.power_role {
                         PowerRole::Producer { watts } => network.report_capacity_offline(watts),
                         PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
@@ -1423,7 +1425,7 @@ impl FactoryArrays {
             && !self.is_online[idx]
         {
             self.is_online[idx] = true;
-            if let Some(network) = networks.get(network_id.0) {
+            if let Some(network) = networks.get(network_id.0 as usize) {
                 match config.power_role {
                     PowerRole::Producer { watts } => network.report_capacity_online(watts),
                     PowerRole::Consumer { watts } => network.report_consumer_online(watts),
@@ -1485,7 +1487,7 @@ impl FactoryArrays {
             let Some(input) = buf.as_input_item() else {
                 return false;
             };
-            if (input.buffered_item_count() as u32) < req.quantity {
+            if input.buffered_item_count() < req.quantity {
                 return false;
             }
         }
@@ -1501,7 +1503,7 @@ impl FactoryArrays {
             let Some(output) = buf.as_output_item() else {
                 return false;
             };
-            if (output.max_acceptable_item_count() as u32) < product.quantity {
+            if output.max_acceptable_item_count() < product.quantity {
                 return false;
             }
         }
@@ -1531,16 +1533,7 @@ impl FactoryArrays {
                 continue;
             };
 
-            let mut remaining = req.quantity;
-            while remaining > 0 {
-                let chunk = remaining.min(u16::MAX as u32) as u16;
-                let leftover = connection.dec_item_count(chunk);
-                let removed = chunk as u32 - leftover as u32;
-                remaining = remaining.saturating_sub(removed);
-                if leftover > 0 {
-                    break;
-                }
-            }
+            connection.dec_item_count(req.quantity);
         }
     }
 
@@ -1570,21 +1563,13 @@ impl FactoryArrays {
                 continue;
             };
 
-            let capacity = connection.max_acceptable_item_count() as u32;
+            let capacity = connection.max_acceptable_item_count();
             if capacity == 0 {
                 continue;
             }
 
-            let mut remaining = product.quantity.min(capacity);
-            while remaining > 0 {
-                let chunk = remaining.min(u16::MAX as u32) as u16;
-                let leftover = connection.inc_item_count(product.item_type, chunk);
-                let added = chunk as u32 - leftover as u32;
-                remaining = remaining.saturating_sub(added);
-                if leftover > 0 {
-                    break;
-                }
-            }
+            let to_emit = product.quantity.min(capacity);
+            connection.inc_item_count(product.item_type, to_emit);
         }
     }
 }
@@ -1825,7 +1810,7 @@ impl FactoryArrays {
                 if count > 0 {
                     result.displaced_inputs.push(DisplacedStack {
                         item_type,
-                        count: count as u32,
+                        count,
                         buffer_id,
                     });
                 }
@@ -1852,7 +1837,7 @@ impl FactoryArrays {
             {
                 result.displaced_outputs.push(DisplacedStack {
                     item_type: stack.item_type,
-                    count: u32::from(stack.item_count),
+                    count: stack.item_count,
                     buffer_id,
                 });
             }
@@ -1931,7 +1916,7 @@ impl FactoryArrays {
             if level > 0 {
                 result.displaced_consumers.push(DisplacedFluid {
                     fluid_type: fluid_buffers.consumer_fluid_type(cid),
-                    volume: level,
+                    volume: level as FluidVolume,
                     source: DisplacedFluidSource::Consumer(cid),
                 });
             }
@@ -1960,7 +1945,7 @@ impl FactoryArrays {
             if level > 0 {
                 result.displaced_producers.push(DisplacedFluid {
                     fluid_type: fluid_buffers.producer_fluid_type(pid),
-                    volume: level,
+                    volume: level as FluidVolume,
                     source: DisplacedFluidSource::Producer(pid),
                 });
             }
@@ -2082,7 +2067,7 @@ impl FactoryArrays {
             {
                 result.displaced_inputs.push(DisplacedStack {
                     item_type: stack.item_type,
-                    count: stack.item_count as u32,
+                    count: stack.item_count,
                     buffer_id,
                 });
             }
@@ -2102,7 +2087,7 @@ impl FactoryArrays {
             {
                 result.displaced_outputs.push(DisplacedStack {
                     item_type: stack.item_type,
-                    count: stack.item_count as u32,
+                    count: stack.item_count,
                     buffer_id,
                 });
             }
@@ -2120,7 +2105,7 @@ impl FactoryArrays {
             if let Some(stack) = buf.set_reject_all() {
                 result.displaced_inputs.push(DisplacedStack {
                     item_type: stack.item_type,
-                    count: stack.item_count as u32,
+                    count: stack.item_count,
                     buffer_id,
                 });
             }
@@ -2138,7 +2123,7 @@ impl FactoryArrays {
             if let Some(stack) = buf.set_reject_all() {
                 result.displaced_outputs.push(DisplacedStack {
                     item_type: stack.item_type,
-                    count: stack.item_count as u32,
+                    count: stack.item_count,
                     buffer_id,
                 });
             }
@@ -2157,14 +2142,14 @@ impl FactoryArrays {
             {
                 result.displaced_fluid_inputs.push(DisplacedFluid {
                     fluid_type: fluid_buffers.consumer_fluid_type(cid),
-                    volume: fluid_buffers.consumer_level(cid),
+                    volume: fluid_buffers.consumer_level(cid) as FluidVolume,
                     source: DisplacedFluidSource::Consumer(cid),
                 });
                 // Clear the level since fluid was displaced
                 fluid_buffers.deactivate_consumer(cid);
             }
             fluid_buffers.set_consumer_fluid_type(cid, batch.fluid_type);
-            fluid_buffers.set_consumer_volume_per_cycle(cid, batch.volume_per_cycle);
+            fluid_buffers.set_consumer_volume_per_cycle(cid, batch.volume_per_cycle as FluidVolume);
             fluid_buffers.set_consumer_ticks_per_cycle(cid, ticks_per_cycle);
             // Sync delivery to prevent historical backfill
             fluid_buffers.sync_consumer_delivery(cid, fluid_delivered);
@@ -2179,7 +2164,7 @@ impl FactoryArrays {
             {
                 result.displaced_fluid_outputs.push(DisplacedFluid {
                     fluid_type: fluid_buffers.producer_fluid_type(pid),
-                    volume: fluid_buffers.producer_level(pid),
+                    volume: fluid_buffers.producer_level(pid) as FluidVolume,
                     source: DisplacedFluidSource::Producer(pid),
                 });
                 fluid_buffers.deactivate_producer(pid);
@@ -2512,15 +2497,15 @@ impl FactoryArrays {
                 continue;
             };
 
-            let space = output.max_acceptable_item_count() as u32;
+            let space = output.max_acceptable_item_count();
             if space >= product.quantity {
                 continue;
             }
 
             // threshold = limit - needed: wake when count drops to this level
-            let current = output.buffered_item_count() as u32;
-            let limit = space + current;
-            let threshold = limit.saturating_sub(product.quantity) as u16;
+            let current = output.buffered_item_count();
+            let limit = space as u32 + current as u32;
+            let threshold = limit.saturating_sub(product.quantity as u32) as u16;
             buffers
                 .get_mut(buf_id)
                 .unwrap()
@@ -2601,13 +2586,13 @@ impl FactoryArrays {
                 continue;
             };
 
-            let current = input.buffered_item_count() as u32;
+            let current = input.buffered_item_count();
             if current >= req.quantity {
                 continue; // Already has enough
             }
 
             // threshold = needed: wake when count reaches this level
-            let threshold = req.quantity as u16;
+            let threshold = req.quantity;
             buffers
                 .get_mut(buf_id)
                 .unwrap()
@@ -2739,7 +2724,7 @@ impl FactoryArrays {
                     if let Some(network_id) = config.network_id {
                         // Consumer with network - group by network for SIMD power accounting
                         self.network_groups_cache
-                            .entry(network_id.0)
+                            .entry(network_id.0 as usize)
                             .or_default()
                             .push(i);
                     } else {
@@ -2778,7 +2763,7 @@ impl FactoryArrays {
                 );
 
                 // Mark as computed
-                crate::utils::batch_fill_u64(
+                crate::utils::batch_fill(
                     &mut self.last_computed_tick,
                     &factory_indices,
                     current_tick,
@@ -2955,10 +2940,10 @@ impl FactoryArrays {
         let indices: Vec<usize> = factories.iter().map(|fid| fid.idx()).collect();
 
         // Set remaining_ticks_in_cycle to 0 for all
-        crate::utils::batch_fill_u64(&mut self.remaining_ticks_in_cycle, &indices, 0);
+        crate::utils::batch_fill(&mut self.remaining_ticks_in_cycle, &indices, 0);
 
         // Mark computed for all
-        crate::utils::batch_fill_u64(&mut self.last_computed_tick, &indices, current_tick);
+        crate::utils::batch_fill(&mut self.last_computed_tick, &indices, current_tick);
 
         // NOTE: No wake scheduling here - consume_start_batch handles it
 
@@ -3007,7 +2992,7 @@ impl FactoryArrays {
         // Pass 2: Clear scheduled wake for failed factories (SIMD)
         if !failed_ids.is_empty() {
             let failed_indices: Vec<usize> = failed_ids.iter().map(|fid| fid.idx()).collect();
-            crate::utils::batch_fill_u64(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
+            crate::utils::batch_fill(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
         }
 
         // Pass 3: Schedule wake for all started factories using SIMD
@@ -3022,11 +3007,7 @@ impl FactoryArrays {
 
         // Pass 4: Batch mark computed for all started factories
         if !started_indices.is_empty() {
-            crate::utils::batch_fill_u64(
-                &mut self.last_computed_tick,
-                &started_indices,
-                current_tick,
-            );
+            crate::utils::batch_fill(&mut self.last_computed_tick, &started_indices, current_tick);
         }
 
         started

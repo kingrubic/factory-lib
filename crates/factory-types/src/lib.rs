@@ -262,12 +262,24 @@ pub type Energy = u64;
 pub type Power = u64;
 
 /// Number of simulation ticks.
-pub type Ticks = u64;
+///
+/// u32 supports ~4.29 billion ticks = ~2.27 years at 60 TPS.
+pub type Ticks = u32;
 
 /// Sentinel value indicating no wake is scheduled.
-/// Using u64::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
-/// since no real tick will ever equal u64::MAX.
+/// Using u32::MAX allows simple comparison: `wake_at_tick <= current_tick` works correctly
+/// since no real tick will ever equal u32::MAX.
 pub const TICK_NEVER: Ticks = Ticks::MAX;
+
+/// Belt movement speed in distance units per tick.
+///
+/// Constrained to `1..=ITEM_SIZE` (128), so u8 is sufficient.
+pub type BeltSpeed = u8;
+
+/// Belt distance in world units.
+///
+/// Max belt = 65535 distance units = ~511 items (at ITEM_SIZE=128).
+pub type BeltDistance = u16;
 
 /// The size of a single item in world units.
 /// This value should remain a power of two for performance reasons.
@@ -292,7 +304,7 @@ pub const ITEM_SIZE: u32 = 128;
 )]
 pub struct ItemBatch {
     pub item_type: ItemType,
-    pub quantity: u32,
+    pub quantity: u16,
 }
 
 /// A recipe-level fluid requirement: which fluid and how much per cycle.
@@ -314,7 +326,7 @@ pub struct ItemBatch {
 )]
 pub struct FluidBatch {
     pub fluid_type: FluidType,
-    pub volume_per_cycle: FluidVolume,
+    pub volume_per_cycle: u16,
 }
 
 // =============================================================================
@@ -443,15 +455,15 @@ pub enum NodeId {
 // Config IDs (Globally Unique - shared across segments)
 // =============================================================================
 
-define_simple_id!(SlotLimitConfigId, usize);
+define_simple_id!(SlotLimitConfigId, u32);
 
 // =============================================================================
 // Power IDs (Globally Unique - no segment qualifier needed)
 // =============================================================================
 
-define_simple_id!(PowerNetworkId, usize);
-define_simple_id!(PowerNodeId, usize);
-define_simple_id!(PowerConsumerId, usize);
+define_simple_id!(PowerNetworkId, u32);
+define_simple_id!(PowerNodeId, u32);
+define_simple_id!(PowerConsumerId, u32);
 
 // =============================================================================
 // Power Role
@@ -583,13 +595,13 @@ pub type FluidRate = u32;
 /// A fluid type identifier (parallel to [`ItemType`] for solid items).
 pub type FluidType = u16;
 
-define_simple_id!(FluidNetworkId, usize);
+define_simple_id!(FluidNetworkId, u32);
 
 // Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
-define_simple_id!(FluidConsumerId, usize);
+define_simple_id!(FluidConsumerId, u32);
 
 // Segment-local fluid producer buffer ID (indexes into FluidBufferArrays).
-define_simple_id!(FluidProducerId, usize);
+define_simple_id!(FluidProducerId, u32);
 
 /// A factory's fluid requirement for one input or output slot.
 ///
@@ -598,8 +610,8 @@ define_simple_id!(FluidProducerId, usize);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FluidRequirement {
     pub fluid_type: FluidType,
-    pub volume_per_cycle: FluidVolume,
-    pub buffer_capacity: FluidVolume,
+    pub volume_per_cycle: u16,
+    pub buffer_capacity: u16,
     pub network_id: Option<FluidNetworkId>,
 }
 
@@ -607,14 +619,14 @@ pub struct FluidRequirement {
 // Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================
 
-define_simple_id!(StationId, usize);
+define_simple_id!(StationId, u32);
 define_simple_id!(SegmentLocalStationId, u32);
 define_ref_type!(StationRef, SegmentLocalStationId);
 define_simple_id!(RequestId, u64);
-define_simple_id!(DroneNetworkId, usize);
-define_simple_id!(FlightId, usize);
-define_simple_id!(StationSlotId, usize);
-define_simple_id!(TransportCostConfigId, usize);
+define_simple_id!(DroneNetworkId, u32);
+define_simple_id!(FlightId, u32);
+define_simple_id!(StationSlotId, u32);
+define_simple_id!(TransportCostConfigId, u32);
 
 /// Globally unique identifier for a station slot.
 /// Combines station identity with slot index for self-contained slot references.
@@ -649,7 +661,7 @@ impl GlobalSlotId {
     /// Returns the slot index as a StationSlotId.
     #[inline]
     pub const fn slot_id(&self) -> StationSlotId {
-        StationSlotId(self.slot_index as usize)
+        StationSlotId(self.slot_index)
     }
 }
 

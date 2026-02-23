@@ -916,7 +916,7 @@ impl Segment {
         // Get current power delivered for phase restoration
         let power_delivered_at_compile = eligibility
             .power_network_id
-            .and_then(|id| self.network_power_delivered.get(id.0).copied())
+            .and_then(|id| self.network_power_delivered.get(id.0 as usize).copied())
             .unwrap_or(0);
 
         // Create compiled state
@@ -956,7 +956,7 @@ impl Segment {
         // Restore factory phases with power-weighted progression
         let current_power_delivered = compiled
             .power_network_id
-            .and_then(|id| self.network_power_delivered.get(id.0).copied())
+            .and_then(|id| self.network_power_delivered.get(id.0 as usize).copied())
             .unwrap_or(0);
 
         // Calculate elapsed power work since compilation
@@ -1151,7 +1151,7 @@ impl Segment {
         let satisfaction = if let Some(network_id) = compiled.power_network_id {
             let sat = self
                 .network_satisfactions
-                .get(network_id.0)
+                .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
 
@@ -1184,7 +1184,8 @@ impl Segment {
             };
 
             if remaining > 0 {
-                let new_remaining = remaining.saturating_sub(ticks_to_advance.max(1));
+                let new_remaining =
+                    (remaining as u64).saturating_sub(ticks_to_advance.max(1)) as Ticks;
                 self.factory_arrays
                     .set_remaining_ticks_in_cycle(fid, new_remaining);
             }
@@ -1199,8 +1200,7 @@ impl Segment {
                         // push() returns overflow count (items that didn't fit)
                         let storage = &mut self.storages[output.storage.idx()];
                         let config = slot_limit_registry.get(storage.slot_limit_config_id());
-                        let overflow =
-                            storage.push(output.item_type, output.quantity as u16, config);
+                        let overflow = storage.push(output.item_type, output.quantity, config);
                         if overflow > 0 {
                             // Storage is full - decompile to allow proper backpressure handling
                             return Err(super::compiled_state::DecompileReason::StorageOverflow {
@@ -1557,7 +1557,7 @@ impl Segment {
             if let Some(network_id) = config.network_id {
                 return self
                     .network_satisfactions
-                    .get(network_id.0)
+                    .get(network_id.0 as usize)
                     .copied()
                     .unwrap_or(0); // Non-existent network = 0% satisfaction
             } else {
@@ -1587,7 +1587,7 @@ impl Segment {
             .map(|req| {
                 if let Some(network_id) = req.network_id {
                     self.fluid_satisfactions
-                        .get(network_id.0)
+                        .get(network_id.0 as usize)
                         .copied()
                         .unwrap_or(0)
                 } else {
@@ -1681,7 +1681,7 @@ impl Segment {
         {
             return self
                 .network_power_delivered
-                .get(network_id.0)
+                .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
         }
@@ -1921,7 +1921,7 @@ impl Segment {
             {
                 displaced.push(DisplacedStack {
                     item_type: stack.item_type,
-                    count: stack.item_count as u32,
+                    count: stack.item_count,
                     buffer_id: buf_id,
                 });
             }
@@ -3518,7 +3518,7 @@ mod dangling_wake_tests {
     use crate::world::graph::{
         GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
     };
-    use factory_types::ITEM_SIZE;
+    use factory_types::{BeltDistance, ITEM_SIZE};
 
     /// Creates a minimal segment with a single belt and a dangling edge.
     /// The belt has an item on it at the back (not yet at front).
@@ -3528,7 +3528,7 @@ mod dangling_wake_tests {
         let factory_id = FactoryId::new(0, 0);
 
         // Create a belt with an item
-        let mut belt = Belt::new(ITEM_SIZE * 4, 128); // length=512, speed=128
+        let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 4, 128); // length=512, speed=128
         belt.add_item(Stack::new(1, 1));
 
         // Create a factory with a buffer for the connected end

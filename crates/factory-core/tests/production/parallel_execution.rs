@@ -16,7 +16,7 @@ use factory_core::world::World;
 use factory_types::{PowerNodeId, SlotLimitConfigId, StorageId, StorageRef};
 
 // Factory timing
-const CYCLE_TICKS: u64 = 5;
+const CYCLE_TICKS: u32 = 5;
 const ENERGY_PER_TICK: u64 = 100;
 
 /// Helper to build the production segment with shared constants.

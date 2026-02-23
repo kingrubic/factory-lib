@@ -313,7 +313,7 @@ impl FluidNetwork {
     /// Units: satisfaction × ticks (so 1024 × 100 ticks = 102400 units = 100 effective ticks).
     pub fn fluid_delivered(&self, current_tick: Ticks) -> u64 {
         let elapsed = current_tick.saturating_sub(self.last_delivery_tick);
-        self.fluid_delivered + self.current_satisfaction * elapsed
+        self.fluid_delivered + self.current_satisfaction * elapsed as u64
     }
 
     // === Production Rate Queries ===
@@ -465,7 +465,7 @@ impl FluidNetwork {
         // Flush pending delivery at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
         if elapsed > 0 {
-            self.fluid_delivered += self.current_satisfaction * elapsed;
+            self.fluid_delivered += self.current_satisfaction * elapsed as u64;
             self.last_delivery_tick = self.current_tick;
         }
 
@@ -548,14 +548,15 @@ impl FluidNetwork {
                 let remaining = self.pool_capacity - pool;
                 let net = total_prod - total_cons;
                 self.regime_transition_tick =
-                    Some(self.current_tick + remaining * FLUID_SCALE / net);
+                    Some(self.current_tick + (remaining * FLUID_SCALE / net) as Ticks);
             } else {
                 self.regime_transition_tick = None;
             }
         } else if pool > 0 {
             self.current_regime = FluidRegime::PoolDraining;
             let net_drain = total_cons - total_prod;
-            self.regime_transition_tick = Some(self.current_tick + pool * FLUID_SCALE / net_drain);
+            self.regime_transition_tick =
+                Some(self.current_tick + (pool * FLUID_SCALE / net_drain) as Ticks);
         } else {
             self.current_regime = FluidRegime::PoolEmpty;
             self.regime_transition_tick = None;

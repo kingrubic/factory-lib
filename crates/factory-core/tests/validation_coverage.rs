@@ -673,7 +673,7 @@ fn test_compute_lcm_cycle_multiple_values() {
 
 #[test]
 fn test_compute_lcm_cycle_empty() {
-    let lcm_result = factory_core::world::validation::compute_lcm_cycle(std::iter::empty::<u64>());
+    let lcm_result = factory_core::world::validation::compute_lcm_cycle(std::iter::empty::<u32>());
     assert_eq!(lcm_result, 1);
 }
 

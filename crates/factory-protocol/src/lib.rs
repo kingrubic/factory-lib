@@ -42,7 +42,7 @@ pub struct DroneFlightSchedule {
     /// Item type being transported.
     pub cargo_item: ItemType,
     /// Quantity of items being transported.
-    pub cargo_count: u32,
+    pub cargo_count: u16,
     /// Tick when the drone arrives at destination.
     pub arrival_tick: Ticks,
     /// Tick when the drone departs (after pickup/delivery).

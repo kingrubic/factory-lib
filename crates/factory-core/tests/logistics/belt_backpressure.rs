@@ -23,7 +23,7 @@ const STORAGE_CAPACITY: u32 = 1000;
 const SMALL_STORAGE: u32 = 5; // Small capacity for testing backup
 
 // Factory timing
-const CYCLE_TICKS: u64 = 5;
+const CYCLE_TICKS: u32 = 5;
 
 #[test]
 fn test_factory_to_factory_belt_backup() {

@@ -14,7 +14,7 @@ pub struct SupplierMatch {
     /// Slot ID within the supplier station.
     pub slot_id: StationSlotId,
     /// Available quantity at the supplier.
-    pub available: u32,
+    pub available: u16,
     /// Distance from the demander.
     pub distance: f32,
 }
@@ -27,7 +27,7 @@ pub struct DemanderMatch {
     /// Slot ID within the demander station.
     pub slot_id: StationSlotId,
     /// Available space at the demander.
-    pub available_space: u32,
+    pub available_space: u16,
     /// Distance from the supplier.
     pub distance: f32,
 }
@@ -39,7 +39,7 @@ pub struct DemanderMatch {
 pub fn find_closest_supplier(
     demander_id: StationId,
     item_type: ItemType,
-    min_quantity: u32,
+    min_quantity: u16,
     network_id: DroneNetworkId,
     stations: &StationArrays,
 ) -> Option<SupplierMatch> {
@@ -156,7 +156,9 @@ mod tests {
         .with_drones(5);
         let id1 = stations.add(config1, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
         // Add some items to supply
-        stations.slot_states_mut().set_item_count(id1.0, 0, 50);
+        stations
+            .slot_states_mut()
+            .set_item_count(id1.0 as usize, 0, 50);
 
         // Station 2 at (10, 0) - supplier for item type 1 (distance 10 from origin, closer!)
         let config2 = StationConfig::new(
@@ -166,7 +168,9 @@ mod tests {
         .with_drones(5);
         let id2 = stations.add(config2, Coordinates::new(10.0, 0.0), DroneNetworkId(0));
         // Add some items to supply
-        stations.slot_states_mut().set_item_count(id2.0, 0, 30);
+        stations
+            .slot_states_mut()
+            .set_item_count(id2.0 as usize, 0, 30);
 
         stations
     }
@@ -222,7 +226,9 @@ mod tests {
         )
         .with_drones(5);
         let id0 = stations.add(config0, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
-        stations.slot_states_mut().set_item_count(id0.0, 0, 50);
+        stations
+            .slot_states_mut()
+            .set_item_count(id0.0 as usize, 0, 50);
 
         // Station 1 - demander far away
         let config1 = StationConfig::new(
