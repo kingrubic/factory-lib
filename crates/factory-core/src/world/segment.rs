@@ -18,9 +18,9 @@ use crate::logistics::{
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryBufferPort,
-    FactoryConfig, FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError,
-    SetRecipeResult,
+    BufferParams, BufferResizeResult, BufferSlotInfo, FactoryBufferConfig, FactoryBufferInfo,
+    FactoryBufferPort, FactoryConfig, FactoryStatus, FluidBufferResizeResult, Recipe,
+    RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{TombstonedArrays, WakeableArrays};
@@ -1730,6 +1730,31 @@ impl Segment {
     pub fn factory_buffer_info(&self, factory_id: FactoryId) -> Option<FactoryBufferInfo> {
         self.factory_arrays
             .buffer_info(factory_id, &self.connection_buffers)
+    }
+
+    /// Returns [`BufferSlotInfo`] for a single connection buffer by its raw ID.
+    ///
+    /// Works for both input and output item buffers. Returns `None` for
+    /// invalid IDs or stack buffers (which belong to routers, not factories).
+    pub fn buffer_slot_info(&self, buffer_id: ConnectionBufferId) -> Option<BufferSlotInfo> {
+        let buf = self.connection_buffers.get(buffer_id)?;
+        if let Some(b) = buf.as_input_item() {
+            return Some(BufferSlotInfo {
+                filter: b.filter(),
+                current_item_type: b.current_item_type(),
+                item_count: b.buffered_item_count(),
+                capacity: b.item_limit(),
+            });
+        }
+        if let Some(b) = buf.as_output_item() {
+            return Some(BufferSlotInfo {
+                filter: b.filter(),
+                current_item_type: b.current_item_type(),
+                item_count: b.buffered_item_count(),
+                capacity: b.item_limit(),
+            });
+        }
+        None
     }
 
     /// Returns the current status of a factory.

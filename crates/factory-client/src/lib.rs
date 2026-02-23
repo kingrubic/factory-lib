@@ -106,7 +106,9 @@ pub use factory_core::power::{
 pub use factory_core::production::{
     BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
 };
-pub use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
+pub use factory_core::world::mutation::{
+    CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
+};
 pub use factory_core::world::segment::EntitiesToSync;
 pub use factory_core::world::{AddSegmentError, InsertError};
 
@@ -354,7 +356,7 @@ impl ClientSubsystem {
     /// [`World::mutate_segment()`] and handles:
     /// - Removing belt cache entries for removed belts (including cascade)
     /// - Unobserving removed factories from the factory cache
-    /// - Invalidating factory buffer ID caches (since buffer IDs may change)
+    /// - Selectively invalidating buffer ID caches for removed or resized factories
     ///
     /// Returns `None` if the segment doesn't exist.
     pub fn mutate_segment<F>(
@@ -383,8 +385,20 @@ impl ClientSubsystem {
                 }
                 cache.cleanup_stale();
             }
-            // Invalidate buffer caches — buffer IDs may change after mutation
-            self.services.invalidate_buffer_cache(segment_id);
+            // Selectively invalidate buffer caches for factories whose buffer
+            // IDs changed (removed factories or buffer resizes).
+            for &factory_id in &commit.removed_factories {
+                self.services
+                    .invalidate_factory_buffer_cache(segment_id, factory_id);
+            }
+            for change in &commit.recipe_changes {
+                if let RecipeChangeInfo::BufferResize { factory, .. }
+                | RecipeChangeInfo::FluidBufferResize { factory, .. } = change
+                {
+                    self.services
+                        .invalidate_factory_buffer_cache(segment_id, *factory);
+                }
+            }
         }
 
         result
@@ -682,7 +696,31 @@ impl ClientSubsystem {
     // === Factory Buffer Access ===
 
     /// Returns per-buffer information for a factory's input and output connections.
+    ///
+    /// Uses the cached buffer ID mapping when available (populated via
+    /// [`observe_factory`](Self::observe_factory) or
+    /// [`set_observed_factories`](Self::set_observed_factories)),
+    /// skipping `FactoryArrays` lookup and resolving buffers directly.
+    /// Falls back to a full segment lock + `FactoryArrays` path on cache miss.
     pub fn factory_buffer_info(&self, factory: FactoryRef) -> Option<FactoryBufferInfo> {
+        if let Some(cache) = self.services.buffer_cache(factory.segment)
+            && let Some(cached) = cache.get(factory.local)
+        {
+            let arc = self.world.segment(factory.segment)?;
+            let seg = arc.lock().ok()?;
+            return Some(FactoryBufferInfo {
+                inputs: cached
+                    .inputs
+                    .iter()
+                    .filter_map(|&id| seg.buffer_slot_info(id))
+                    .collect(),
+                outputs: cached
+                    .outputs
+                    .iter()
+                    .filter_map(|&id| seg.buffer_slot_info(id))
+                    .collect(),
+            });
+        }
         self.world.factory_buffer_info(factory)
     }
 
@@ -709,13 +747,27 @@ impl ClientSubsystem {
     /// Resolves a [`FactoryBufferPort`] to raw buffer info for a single port.
     ///
     /// Uses the cached buffer ID mapping when available (populated via
-    /// [`observe_factory`](Self::observe_factory)). Returns `None` if the
-    /// factory doesn't exist or the port index is out of range.
+    /// [`observe_factory`](Self::observe_factory)), resolving only the
+    /// requested buffer instead of building the full [`FactoryBufferInfo`].
+    /// Returns `None` if the factory doesn't exist or the port index is out
+    /// of range.
     pub fn factory_buffer_slot_info(
         &self,
         factory: FactoryRef,
         port: FactoryBufferPort,
     ) -> Option<BufferSlotInfo> {
+        if let Some(cache) = self.services.buffer_cache(factory.segment)
+            && let Some(cached) = cache.get(factory.local)
+        {
+            let buffer_id = match port {
+                FactoryBufferPort::Input(idx) => *cached.inputs.get(idx)?,
+                FactoryBufferPort::Output(idx) => *cached.outputs.get(idx)?,
+            };
+            let arc = self.world.segment(factory.segment)?;
+            let seg = arc.lock().ok()?;
+            return seg.buffer_slot_info(buffer_id);
+        }
+        // Cache miss — build full info and extract the requested slot
         let info = self.world.factory_buffer_info(factory)?;
         match port {
             FactoryBufferPort::Input(idx) => info.inputs.into_iter().nth(idx),

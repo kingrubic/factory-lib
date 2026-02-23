@@ -54,9 +54,4 @@ impl SegmentBufferCache {
     pub fn invalidate(&mut self, factory_id: FactoryId) {
         self.entries.remove(&factory_id);
     }
-
-    /// Clears all cached entries (e.g., after a segment mutation).
-    pub fn invalidate_all(&mut self) {
-        self.entries.clear();
-    }
 }

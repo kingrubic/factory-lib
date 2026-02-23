@@ -150,15 +150,6 @@ impl ClientServices {
             .populate(factory_id, segment);
     }
 
-    /// Invalidates buffer cache entries for all factories in a segment.
-    ///
-    /// Call this after a segment mutation to ensure stale mappings are cleared.
-    pub(crate) fn invalidate_buffer_cache(&mut self, segment_id: SegmentId) {
-        if let Some(cache) = self.buffer_caches.get_mut(&segment_id) {
-            cache.invalidate_all();
-        }
-    }
-
     /// Invalidates a single factory's buffer cache entry.
     pub(crate) fn invalidate_factory_buffer_cache(
         &mut self,
