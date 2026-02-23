@@ -1602,6 +1602,11 @@ impl<'a> SegmentMutation<'a> {
                         )
                     })
                     .collect();
+                for &pid in &producer_ids {
+                    segment
+                        .fluid_buffers_mut()
+                        .register_producer_owner(pid, factory_id);
+                }
                 segment
                     .factory_arrays_mut()
                     .set_fluid_producer_ids(factory_id, producer_ids);

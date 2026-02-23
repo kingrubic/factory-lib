@@ -1308,6 +1308,9 @@ impl Segment {
         // 4. Factory arrays
         self.factory_arrays.sanity_check();
 
+        // 4b. Fluid buffer arrays
+        self.fluid_buffers.sanity_check();
+
         // 5. Router arrays (needs connection_buffers for buffer ID validation)
         self.router_arrays.sanity_check(&self.connection_buffers);
 
@@ -1468,23 +1471,41 @@ impl Segment {
         }
     }
 
-    /// Wakes all factories that have fluid requirements on a given fluid network.
+    /// Wakes factories with active fluid wake thresholds on a given network.
     ///
-    /// Called by World when a fluid network's satisfaction increases, allowing
-    /// stalled factories to re-evaluate their fluid availability.
-    pub fn wake_factories_on_fluid_network(&mut self, network_id: FluidNetworkId) {
+    /// Called by World when a fluid network's satisfaction increases. Only
+    /// factories that previously set a threshold (because they were blocked
+    /// on fluid input/output) are woken — others are unaffected.
+    pub fn targeted_fluid_wake(&mut self, network_id: FluidNetworkId) {
+        use factory_types::FluidConsumerId;
+        use factory_types::FluidProducerId;
+
         let next_tick = self.current_tick + 1;
-        for i in 0..self.factory_arrays.len() {
-            let fid = FactoryId::new(i as u32, 0);
-            if let Some(config) = self.factory_arrays.config(fid) {
-                let uses_network = config
-                    .fluid_inputs
-                    .iter()
-                    .chain(config.fluid_outputs.iter())
-                    .any(|req| req.network_id == Some(network_id));
-                if uses_network {
-                    self.factory_arrays.wake(fid, next_tick);
-                }
+
+        // Wake consumer-blocked factories whose threshold is on this network.
+        // We check threshold *existence* only, not level vs threshold, because
+        // consumer levels aren't up-to-date until flush_consumers() runs inside
+        // the factory execution path. The threshold here acts as a "subscription"
+        // marker — the factory will flush, re-check levels, and re-set thresholds
+        // if still starved.
+        for i in 0..self.fluid_buffers.consumer_count() {
+            let cid = FluidConsumerId(i as u32);
+            if self.fluid_buffers.consumer_network_id(cid) == Some(network_id)
+                && self.fluid_buffers.consumer_has_wake_threshold(cid)
+                && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
+            {
+                self.factory_arrays.wake(owner, next_tick);
+            }
+        }
+
+        // Wake producer-blocked factories whose threshold is on this network
+        for i in 0..self.fluid_buffers.producer_count() {
+            let pid = FluidProducerId(i as u32);
+            if self.fluid_buffers.producer_network_id(pid) == Some(network_id)
+                && self.fluid_buffers.producer_has_wake_threshold(pid)
+                && let Some(owner) = self.fluid_buffers.producer_owner(pid)
+            {
+                self.factory_arrays.wake(owner, next_tick);
             }
         }
     }

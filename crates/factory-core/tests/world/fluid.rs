@@ -602,3 +602,217 @@ fn refinery_chain_fluid_and_item_pipeline() {
         "Heavy oil network should have production from refinery (no passive source)"
     );
 }
+
+// =========================================================================
+// Fluid Wake Threshold Tests
+// =========================================================================
+
+/// A factory blocked on fluid input should set a consumer wake threshold.
+/// When the network delivers enough fluid, the factory should wake and produce.
+#[test]
+fn fluid_consumer_threshold_fires_on_fill() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // vpc=100, tpc=10 -> fill 10 mB/tick. Buffer needs 100 mB -> 10 ticks to fill.
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run enough for multiple production cycles (10 fill + 10 produce each)
+    for _ in 0..300 {
+        world.run();
+    }
+
+    // Factory should have completed multiple cycles despite needing fluid fill time.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 5,
+        "Factory with fluid consumer threshold should produce items, got {items}"
+    );
+}
+
+/// A factory blocked on fluid output should set a producer wake threshold.
+/// When drain creates enough space, the factory should wake and produce.
+#[test]
+fn fluid_producer_threshold_fires_after_drain() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Large tank so drain has room
+    let fluid_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Factory produces fluid output. vpc=200, small buffer (300 capacity).
+    // After depositing 200, only 100 space remains — less than next vpc.
+    // Drain must create space for the factory to continue.
+    let tpc = 10;
+    let vpc = 200;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(STEAM, vpc, 300, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run long enough for multiple cycles
+    for _ in 0..300 {
+        world.run();
+    }
+
+    // Factory should have completed multiple cycles despite tight output buffer.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 5,
+        "Factory with fluid producer threshold should produce items, got {items}"
+    );
+}
+
+/// Targeted wake should only wake fluid-blocked factories, not all factories
+/// on the network. Verify the refinery chain still works with targeted wake.
+#[test]
+fn targeted_wake_produces_in_refinery_chain() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let water_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    // Factory-produced fluid network — no passive source
+    let heavy_oil_net = world.add_fluid_network(HEAVY_OIL_RESIDUE);
+    world.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc = 10;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        // Factory 0: Oil Extractor (no fluid)
+        .factory(FactoryBuilder::source(CRUDE_OIL, 1, tpc).with_power_consumer(power_node, 100))
+        // Factory 1: Refinery (crude oil -> rubber, water in, heavy oil out)
+        .factory(
+            FactoryBuilder::processor(vec![(CRUDE_OIL, 1)], vec![(RUBBER, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, water_net)
+                .with_fluid_output(HEAVY_OIL_RESIDUE, vpc, 500, heavy_oil_net),
+        )
+        // Factory 2: Plasticizer (rubber -> plastic, heavy oil input)
+        .factory(
+            FactoryBuilder::processor(vec![(RUBBER, 1)], vec![(PLASTIC, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(HEAVY_OIL_RESIDUE, vpc, 500, heavy_oil_net),
+        )
+        .storage(10_000, cfg)
+        .connect_chain(&[0, 1, 2])
+        .connect_factory_to_storage(2, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..500 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let plastic_count = seg.storages()[0].total_item_count();
+    assert!(
+        plastic_count >= 3,
+        "Refinery chain with targeted wake should produce plastic, got {plastic_count}"
+    );
+}
+
+/// Fluid thresholds should be cleared when a factory starts a cycle.
+#[test]
+fn threshold_cleared_on_cycle_start() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Long cycle so we can observe mid-cycle state
+    let tpc = 60;
+    let vpc = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until factory has filled fluid and started at least one cycle.
+    // vpc=100 / tpc=60 -> fill ~1.67 mB/tick at 100%. Takes ~60 ticks to fill.
+    // Then 60 ticks to complete cycle.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // After 200 ticks, factory should be mid-cycle or have produced.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let fid = FactoryId::new(0, 0);
+
+    let remaining = seg.factory_arrays().remaining_ticks_in_cycle(fid);
+    if remaining > 0 {
+        // Mid-cycle: fluid thresholds should be cleared
+        let consumer_ids = seg.factory_arrays().fluid_consumer_ids(fid);
+        for &cid in consumer_ids {
+            assert!(
+                !seg.fluid_buffers().consumer_has_wake_threshold(cid),
+                "Fluid consumer threshold should be cleared while factory is mid-cycle"
+            );
+        }
+    }
+}

@@ -1106,14 +1106,14 @@ impl World {
         rates
     }
 
-    /// Wakes all factories on a fluid network across all segments when
-    /// the network's satisfaction transitions from lower to higher.
-    fn broadcast_fluid_wake(&self, network_id: FluidNetworkId) {
+    /// Wakes factories with active fluid wake thresholds on a given network
+    /// across all segments.
+    ///
+    /// Only factories that previously declared a fluid deficit (and set a
+    /// threshold) will be woken. Replaces the old blanket broadcast.
+    fn targeted_fluid_wake(&self, network_id: FluidNetworkId) {
         for segment_arc in self.segments.values() {
-            segment_arc
-                .lock()
-                .unwrap()
-                .wake_factories_on_fluid_network(network_id);
+            segment_arc.lock().unwrap().targeted_fluid_wake(network_id);
         }
     }
 
@@ -1629,7 +1629,7 @@ impl World {
                 .collect();
 
             for network_id in fluid_networks_to_wake {
-                self.broadcast_fluid_wake(network_id);
+                self.targeted_fluid_wake(network_id);
             }
         }
 
@@ -2023,6 +2023,19 @@ impl World {
                 segment
                     .fluid_buffers_mut()
                     .return_producer_overflow(*producer_id, *volume);
+            }
+        }
+
+        // Check if drain created enough space to cross producer wake thresholds.
+        // One-shot: fired thresholds are cleared immediately.
+        {
+            let _span = tracing::trace_span!("fluid_producer_wake_thresholds").entered();
+            let producer_wakes = segment
+                .fluid_buffers_mut()
+                .check_all_producer_wake_thresholds();
+            let next_tick = segment.current_tick() + 1;
+            for fid in producer_wakes {
+                segment.factory_arrays_mut().wake(fid, next_tick);
             }
         }
 

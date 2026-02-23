@@ -1960,6 +1960,7 @@ impl FactoryArrays {
                 producer_capacity,
                 0, // placeholder fluid_type
             );
+            fluid_buffers.register_producer_owner(new_id, id);
             self.fluid_producer_ids[idx].push(new_id);
             result.new_producers.push(new_id);
         }
@@ -2645,6 +2646,132 @@ impl FactoryArrays {
     ) {
         for &fid in ids {
             self.clear_input_wake_thresholds(fid, buffers);
+        }
+    }
+
+    // === Fluid Wake Threshold API ===
+
+    /// Sets wake thresholds on fluid consumer buffers for a fluid-input-starved factory.
+    ///
+    /// For each fluid input with a deficit (level < volume_per_cycle), sets
+    /// the consumer wake threshold to volume_per_cycle. Clears thresholds on
+    /// buffers that no longer have a deficit (prevents stale thresholds when
+    /// the blocking reason shifts from fluid to items).
+    pub(crate) fn set_fluid_consumer_wake_thresholds(
+        &self,
+        id: FactoryId,
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        let config = match self.configs.get(id.idx()) {
+            Some(c) => c,
+            None => return,
+        };
+        let consumer_ids = self.fluid_consumer_ids(id);
+        for (i, req) in config.fluid_inputs.iter().enumerate() {
+            let Some(&cid) = consumer_ids.get(i) else {
+                continue;
+            };
+            let level = fluid_buffers.consumer_level(cid);
+            if level >= req.volume_per_cycle {
+                fluid_buffers.clear_consumer_wake_threshold(cid);
+            } else {
+                fluid_buffers.set_consumer_wake_threshold(cid, req.volume_per_cycle);
+            }
+        }
+    }
+
+    /// Clears wake thresholds from all fluid consumer buffers of a factory.
+    pub(crate) fn clear_fluid_consumer_wake_thresholds(
+        &self,
+        id: FactoryId,
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        for &cid in self.fluid_consumer_ids(id) {
+            fluid_buffers.clear_consumer_wake_threshold(cid);
+        }
+    }
+
+    /// Sets wake thresholds on fluid producer buffers for a fluid-output-blocked factory.
+    ///
+    /// For each fluid output with a deficit (space < volume_per_cycle), sets
+    /// the producer wake threshold to volume_per_cycle (space needed). Clears
+    /// thresholds on buffers that now have enough space (prevents stale
+    /// thresholds when the blocking reason shifts from fluid to items).
+    pub(crate) fn set_fluid_producer_wake_thresholds(
+        &self,
+        id: FactoryId,
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        let config = match self.configs.get(id.idx()) {
+            Some(c) => c,
+            None => return,
+        };
+        let producer_ids = self.fluid_producer_ids(id);
+        for (i, req) in config.fluid_outputs.iter().enumerate() {
+            let Some(&pid) = producer_ids.get(i) else {
+                continue;
+            };
+            let space = fluid_buffers.producer_capacity(pid) - fluid_buffers.producer_level(pid);
+            if space >= req.volume_per_cycle {
+                fluid_buffers.clear_producer_wake_threshold(pid);
+            } else {
+                fluid_buffers.set_producer_wake_threshold(pid, req.volume_per_cycle);
+            }
+        }
+    }
+
+    /// Clears wake thresholds from all fluid producer buffers of a factory.
+    pub(crate) fn clear_fluid_producer_wake_thresholds(
+        &self,
+        id: FactoryId,
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        for &pid in self.fluid_producer_ids(id) {
+            fluid_buffers.clear_producer_wake_threshold(pid);
+        }
+    }
+
+    /// Sets fluid consumer wake thresholds for a batch of factories.
+    pub(crate) fn set_fluid_consumer_wake_thresholds_batch(
+        &self,
+        ids: &[FactoryId],
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        for &fid in ids {
+            self.set_fluid_consumer_wake_thresholds(fid, fluid_buffers);
+        }
+    }
+
+    /// Clears fluid consumer wake thresholds for a batch of factories.
+    pub(crate) fn clear_fluid_consumer_wake_thresholds_batch(
+        &self,
+        ids: &[FactoryId],
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        for &fid in ids {
+            self.clear_fluid_consumer_wake_thresholds(fid, fluid_buffers);
+        }
+    }
+
+    /// Sets fluid producer wake thresholds for a batch of factories.
+    pub(crate) fn set_fluid_producer_wake_thresholds_batch(
+        &self,
+        ids: &[FactoryId],
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        for &fid in ids {
+            self.set_fluid_producer_wake_thresholds(fid, fluid_buffers);
+        }
+    }
+
+    /// Clears fluid producer wake thresholds for a batch of factories.
+    pub(crate) fn clear_fluid_producer_wake_thresholds_batch(
+        &self,
+        ids: &[FactoryId],
+        fluid_buffers: &mut FluidBufferArrays,
+    ) {
+        for &fid in ids {
+            self.clear_fluid_producer_wake_thresholds(fid, fluid_buffers);
         }
     }
 

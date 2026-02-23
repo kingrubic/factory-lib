@@ -22,6 +22,10 @@ use factory_types::{
     FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidType, FluidVolume, Ticks,
 };
 
+/// Sentinel value for "no wake threshold set". Using `u16::MAX` avoids
+/// `Option` discriminant overhead in SoA arrays (2 bytes vs 4 bytes per element).
+const THRESHOLD_NONE: u16 = u16::MAX;
+
 /// Segment-local fluid buffer arrays for factory fluid I/O.
 ///
 /// Consumer buffers accumulate fluid based on network satisfaction (via the
@@ -38,6 +42,9 @@ pub struct FluidBufferArrays {
     consumer_network_ids: Vec<FluidNetworkId>,
     consumer_last_observed_delivery: Vec<u64>,
     consumer_fluid_types: Vec<FluidType>,
+    /// Wake threshold: factory should wake when `level >= threshold`.
+    /// Sentinel `THRESHOLD_NONE` (u16::MAX) = no threshold set.
+    consumer_wake_thresholds: Vec<u16>,
 
     // === Consumer (input) buffers — COLD PATH (setup/teardown only) ===
     consumer_owners: Vec<Option<FactoryId>>,
@@ -48,6 +55,12 @@ pub struct FluidBufferArrays {
     /// Uses `FluidNetworkId::NONE` when not connected to a network.
     producer_network_ids: Vec<FluidNetworkId>,
     producer_fluid_types: Vec<FluidType>,
+    /// Wake threshold: factory should wake when available `space >= threshold`.
+    /// Sentinel `THRESHOLD_NONE` (u16::MAX) = no threshold set.
+    producer_wake_thresholds: Vec<u16>,
+
+    // === Producer (output) buffers — COLD PATH (setup/teardown only) ===
+    producer_owners: Vec<Option<FactoryId>>,
 }
 
 impl FluidBufferArrays {
@@ -81,6 +94,7 @@ impl FluidBufferArrays {
             .push(network_id.unwrap_or(FluidNetworkId::NONE));
         self.consumer_last_observed_delivery.push(0);
         self.consumer_fluid_types.push(fluid_type);
+        self.consumer_wake_thresholds.push(THRESHOLD_NONE);
         self.consumer_owners.push(None);
         id
     }
@@ -147,6 +161,25 @@ impl FluidBufferArrays {
         self.consumer_owners[id.0 as usize]
     }
 
+    /// Sets a wake threshold on a consumer buffer.
+    ///
+    /// The owning factory should be woken when `level >= threshold`.
+    /// Clamps to `THRESHOLD_NONE - 1` to avoid collision with the sentinel.
+    pub(crate) fn set_consumer_wake_threshold(&mut self, id: FluidConsumerId, threshold: u16) {
+        // Clamp silently: u16::MAX is the THRESHOLD_NONE sentinel.
+        self.consumer_wake_thresholds[id.0 as usize] = threshold.min(THRESHOLD_NONE - 1);
+    }
+
+    /// Clears the wake threshold on a consumer buffer.
+    pub(crate) fn clear_consumer_wake_threshold(&mut self, id: FluidConsumerId) {
+        self.consumer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+    }
+
+    /// Returns true if a consumer buffer has an active wake threshold.
+    pub fn consumer_has_wake_threshold(&self, id: FluidConsumerId) -> bool {
+        self.consumer_wake_thresholds[id.0 as usize] != THRESHOLD_NONE
+    }
+
     /// Sets the fluid type of a consumer buffer.
     pub fn set_consumer_fluid_type(&mut self, id: FluidConsumerId, fluid_type: FluidType) {
         self.consumer_fluid_types[id.0 as usize] = fluid_type;
@@ -211,6 +244,7 @@ impl FluidBufferArrays {
         let fluid_type = self.consumer_fluid_types[id.0 as usize];
         self.consumer_volume_per_cycle[id.0 as usize] = 0;
         self.consumer_levels[id.0 as usize] = 0;
+        self.consumer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
         if level > 0 {
             Some((fluid_type, level as FluidVolume))
         } else {
@@ -226,6 +260,7 @@ impl FluidBufferArrays {
         let level = self.producer_levels[id.0 as usize];
         let fluid_type = self.producer_fluid_types[id.0 as usize];
         self.producer_levels[id.0 as usize] = 0;
+        self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
         if level > 0 {
             Some((fluid_type, level as FluidVolume))
         } else {
@@ -240,13 +275,16 @@ impl FluidBufferArrays {
     pub fn tombstone_consumer(&mut self, id: FluidConsumerId) {
         self.consumer_network_ids[id.0 as usize] = FluidNetworkId::NONE;
         self.consumer_levels[id.0 as usize] = 0;
+        self.consumer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
         self.consumer_owners[id.0 as usize] = None;
     }
 
-    /// Tombstones a producer buffer: clears its network and level.
+    /// Tombstones a producer buffer: clears its network, level, threshold, and owner.
     pub fn tombstone_producer(&mut self, id: FluidProducerId) {
         self.producer_network_ids[id.0 as usize] = FluidNetworkId::NONE;
         self.producer_levels[id.0 as usize] = 0;
+        self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+        self.producer_owners[id.0 as usize] = None;
     }
 
     /// Flushes consumer buffers for a specific set of consumers using the
@@ -304,7 +342,7 @@ impl FluidBufferArrays {
     /// `volume_per_cycle` threshold at the current satisfaction level.
     ///
     /// Returns `None` if any required network has zero satisfaction (the factory
-    /// should rely on `broadcast_fluid_wake` instead of a timed wake).
+    /// should rely on `targeted_fluid_wake` instead of a timed wake).
     /// Returns `Some(0)` if all buffers already have enough fluid.
     pub fn predict_fill_ticks(
         &self,
@@ -363,6 +401,8 @@ impl FluidBufferArrays {
         self.producer_network_ids
             .push(network_id.unwrap_or(FluidNetworkId::NONE));
         self.producer_fluid_types.push(fluid_type);
+        self.producer_wake_thresholds.push(THRESHOLD_NONE);
+        self.producer_owners.push(None);
         id
     }
 
@@ -396,6 +436,58 @@ impl FluidBufferArrays {
         (self.producer_capacities[id.0 as usize] as u32
             - self.producer_levels[id.0 as usize] as u32)
             >= amount
+    }
+
+    /// Registers the factory that owns a producer buffer (for reverse lookup).
+    pub fn register_producer_owner(&mut self, id: FluidProducerId, factory: FactoryId) {
+        self.producer_owners[id.0 as usize] = Some(factory);
+    }
+
+    /// Returns the factory that owns a producer buffer, if registered.
+    pub fn producer_owner(&self, id: FluidProducerId) -> Option<FactoryId> {
+        self.producer_owners[id.0 as usize]
+    }
+
+    /// Sets a wake threshold on a producer buffer.
+    ///
+    /// The owning factory should be woken when available `space >= threshold`.
+    /// Clamps to `THRESHOLD_NONE - 1` to avoid collision with the sentinel.
+    pub(crate) fn set_producer_wake_threshold(&mut self, id: FluidProducerId, threshold: u16) {
+        // Clamp silently: u16::MAX is the THRESHOLD_NONE sentinel.
+        self.producer_wake_thresholds[id.0 as usize] = threshold.min(THRESHOLD_NONE - 1);
+    }
+
+    /// Clears the wake threshold on a producer buffer.
+    pub(crate) fn clear_producer_wake_threshold(&mut self, id: FluidProducerId) {
+        self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+    }
+
+    /// Returns true if a producer buffer has an active wake threshold.
+    pub fn producer_has_wake_threshold(&self, id: FluidProducerId) -> bool {
+        self.producer_wake_thresholds[id.0 as usize] != THRESHOLD_NONE
+    }
+
+    /// Checks all producer wake thresholds and returns factories to wake.
+    ///
+    /// Called after `drain_producer_buffers()` + `return_producer_overflow()`,
+    /// when producer levels are settled. Checks if available space now meets
+    /// or exceeds the threshold. One-shot: clears fired thresholds.
+    pub(crate) fn check_all_producer_wake_thresholds(&mut self) -> Vec<FactoryId> {
+        let mut woken = Vec::new();
+        for i in 0..self.producer_levels.len() {
+            let threshold = self.producer_wake_thresholds[i];
+            if threshold == THRESHOLD_NONE {
+                continue;
+            }
+            let space = self.producer_capacities[i].saturating_sub(self.producer_levels[i]);
+            if space >= threshold {
+                self.producer_wake_thresholds[i] = THRESHOLD_NONE;
+                if let Some(owner) = self.producer_owners[i] {
+                    woken.push(owner);
+                }
+            }
+        }
+        woken
     }
 
     /// Predicts how many ticks until all given producer buffers have enough
@@ -500,6 +592,72 @@ impl FluidBufferArrays {
     pub fn return_producer_overflow(&mut self, id: FluidProducerId, overflow: FluidVolume) {
         self.producer_levels[id.0 as usize] += overflow as u16;
     }
+}
+
+#[cfg(feature = "sanity-check")]
+impl FluidBufferArrays {
+    pub fn sanity_check(&self) {
+        let clen = self.consumer_levels.len();
+        let plen = self.producer_levels.len();
+
+        // Consumer parallel arrays
+        debug_assert_eq!(self.consumer_capacities.len(), clen);
+        debug_assert_eq!(self.consumer_network_ids.len(), clen);
+        debug_assert_eq!(self.consumer_fluid_types.len(), clen);
+        debug_assert_eq!(self.consumer_owners.len(), clen);
+        debug_assert_eq!(self.consumer_wake_thresholds.len(), clen);
+        debug_assert_eq!(self.consumer_volume_per_cycle.len(), clen);
+        debug_assert_eq!(self.consumer_ticks_per_cycle.len(), clen);
+        debug_assert_eq!(self.consumer_last_observed_delivery.len(), clen);
+
+        // Producer parallel arrays
+        debug_assert_eq!(self.producer_capacities.len(), plen);
+        debug_assert_eq!(self.producer_network_ids.len(), plen);
+        debug_assert_eq!(self.producer_fluid_types.len(), plen);
+        debug_assert_eq!(self.producer_owners.len(), plen);
+        debug_assert_eq!(self.producer_wake_thresholds.len(), plen);
+
+        // Unconnected/tombstoned consumers (network == NONE) must have cleared
+        // thresholds and owners. This covers both freshly-created buffers with
+        // no network and tombstoned buffers whose network was cleared.
+        for i in 0..clen {
+            if self.consumer_network_ids[i] == FluidNetworkId::NONE {
+                debug_assert_eq!(
+                    self.consumer_wake_thresholds[i], THRESHOLD_NONE,
+                    "unconnected consumer[{}] has active wake threshold",
+                    i
+                );
+                debug_assert!(
+                    self.consumer_owners[i].is_none(),
+                    "unconnected consumer[{}] has owner",
+                    i
+                );
+            }
+        }
+
+        // Unconnected/tombstoned producers (network == NONE) must have cleared
+        // thresholds and owners.
+        for i in 0..plen {
+            if self.producer_network_ids[i] == FluidNetworkId::NONE {
+                debug_assert_eq!(
+                    self.producer_wake_thresholds[i], THRESHOLD_NONE,
+                    "unconnected producer[{}] has active wake threshold",
+                    i
+                );
+                debug_assert!(
+                    self.producer_owners[i].is_none(),
+                    "unconnected producer[{}] has owner",
+                    i
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "sanity-check"))]
+impl FluidBufferArrays {
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 #[cfg(test)]
@@ -919,5 +1077,151 @@ mod tests {
         // Simulate partial deposit: 100 of 300 couldn't fit in the network pool
         buffers.return_producer_overflow(id, 100);
         assert_eq!(buffers.producer_level(id), 100);
+    }
+
+    // =========================================================================
+    // Wake Threshold Tests
+    // =========================================================================
+
+    #[test]
+    fn consumer_wake_threshold_default_is_none() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(Some(FluidNetworkId(0)), 1000, VPC_10, TPC_10, WATER);
+        assert!(!buffers.consumer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn consumer_wake_threshold_set_and_clear() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(Some(FluidNetworkId(0)), 1000, VPC_10, TPC_10, WATER);
+
+        buffers.set_consumer_wake_threshold(id, 100);
+        assert!(buffers.consumer_has_wake_threshold(id));
+
+        buffers.clear_consumer_wake_threshold(id);
+        assert!(!buffers.consumer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn producer_wake_threshold_default_is_none() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        assert!(!buffers.producer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn producer_wake_threshold_set_and_clear() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+
+        buffers.set_producer_wake_threshold(id, 200);
+        assert!(buffers.producer_has_wake_threshold(id));
+
+        buffers.clear_producer_wake_threshold(id);
+        assert!(!buffers.producer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn consumer_threshold_clamps_sentinel_value() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(Some(FluidNetworkId(0)), 1000, VPC_10, TPC_10, WATER);
+
+        // u16::MAX is the THRESHOLD_NONE sentinel — must be clamped to u16::MAX - 1
+        buffers.set_consumer_wake_threshold(id, u16::MAX);
+        assert!(buffers.consumer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn producer_threshold_clamps_sentinel_value() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+
+        // u16::MAX is the THRESHOLD_NONE sentinel — must be clamped to u16::MAX - 1
+        buffers.set_producer_wake_threshold(id, u16::MAX);
+        assert!(buffers.producer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn producer_owner_registration() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        assert!(buffers.producer_owner(id).is_none());
+
+        let factory = FactoryId::new(42, 0);
+        buffers.register_producer_owner(id, factory);
+        assert_eq!(buffers.producer_owner(id), Some(factory));
+    }
+
+    #[test]
+    fn check_all_producer_wake_thresholds_fires_when_space_sufficient() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let factory = FactoryId::new(7, 0);
+        buffers.register_producer_owner(id, factory);
+
+        // Set threshold = 200 (need 200 space)
+        buffers.set_producer_wake_threshold(id, 200);
+
+        // Level = 0, space = 500 >= 200 -> should fire
+        let woken = buffers.check_all_producer_wake_thresholds();
+        assert_eq!(woken, vec![factory]);
+
+        // Threshold should be cleared after firing
+        assert!(!buffers.producer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn check_all_producer_wake_thresholds_does_not_fire_when_space_insufficient() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let factory = FactoryId::new(7, 0);
+        buffers.register_producer_owner(id, factory);
+
+        // Level = 400, space = 100. Threshold = 200. 100 < 200 -> should not fire.
+        buffers.producer_levels[id.0 as usize] = 400;
+        buffers.set_producer_wake_threshold(id, 200);
+
+        let woken = buffers.check_all_producer_wake_thresholds();
+        assert!(woken.is_empty());
+
+        // Threshold still active
+        assert!(buffers.producer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn deactivate_consumer_clears_threshold() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(Some(FluidNetworkId(0)), 1000, VPC_10, TPC_10, WATER);
+        buffers.set_consumer_wake_threshold(id, 100);
+
+        buffers.deactivate_consumer(id);
+        assert!(!buffers.consumer_has_wake_threshold(id));
+    }
+
+    #[test]
+    fn deactivate_producer_clears_threshold() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let factory = FactoryId::new(1, 0);
+        buffers.register_producer_owner(id, factory);
+        buffers.set_producer_wake_threshold(id, 100);
+
+        buffers.deactivate_producer(id);
+        assert!(!buffers.producer_has_wake_threshold(id));
+        // Owner persists across deactivation (only cleared on tombstone)
+        assert_eq!(buffers.producer_owner(id), Some(factory));
+    }
+
+    #[test]
+    fn tombstone_producer_clears_threshold_and_owner() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let factory = FactoryId::new(1, 0);
+        buffers.register_producer_owner(id, factory);
+        buffers.set_producer_wake_threshold(id, 100);
+
+        buffers.tombstone_producer(id);
+        assert!(!buffers.producer_has_wake_threshold(id));
+        assert!(buffers.producer_owner(id).is_none());
     }
 }

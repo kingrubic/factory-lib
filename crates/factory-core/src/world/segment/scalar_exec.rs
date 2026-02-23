@@ -403,7 +403,11 @@ impl Segment {
                     {
                         self.factory_arrays.wake(factory_id, current_tick + ticks);
                     }
-                } else {
+                    // Set fluid consumer wake thresholds for targeted broadcast
+                    self.factory_arrays
+                        .set_fluid_consumer_wake_thresholds(factory_id, &mut self.fluid_buffers);
+                }
+                if !fluid_output_ok {
                     // Predict when producer buffers will have space based on pool drain rate
                     let predicted_ticks = {
                         let pids = self.factory_arrays.fluid_producer_ids(factory_id);
@@ -427,6 +431,9 @@ impl Segment {
                     {
                         self.factory_arrays.wake(factory_id, current_tick + ticks);
                     }
+                    // Set fluid producer wake thresholds for targeted broadcast
+                    self.factory_arrays
+                        .set_fluid_producer_wake_thresholds(factory_id, &mut self.fluid_buffers);
                 }
                 return;
             }
@@ -457,6 +464,10 @@ impl Segment {
         let factory_started_cycle = remaining == 0 && produced;
         if factory_started_cycle {
             consume_fluid_inputs(&self.factory_arrays, &mut self.fluid_buffers, &[factory_id]);
+            self.factory_arrays
+                .clear_fluid_consumer_wake_thresholds(factory_id, &mut self.fluid_buffers);
+            self.factory_arrays
+                .clear_fluid_producer_wake_thresholds(factory_id, &mut self.fluid_buffers);
         }
 
         // run_lazy only toggles is_online for powered factories (guarded by

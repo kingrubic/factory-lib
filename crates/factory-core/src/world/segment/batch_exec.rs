@@ -964,11 +964,13 @@ impl Segment {
         }
 
         // Set output wake thresholds on output-blocked factories.
-        // Safe for fluid-only blocks: set_output_wake_thresholds only sets thresholds
-        // for item types with deficits, so fluid-blocked factories get no thresholds.
+        // Item thresholds only set for item-type deficits; fluid thresholds
+        // cover fluid-output-blocked factories.
         if !output_blocked.is_empty() {
             self.factory_arrays
                 .set_output_wake_thresholds_batch(&output_blocked, &mut self.connection_buffers);
+            self.factory_arrays
+                .set_fluid_producer_wake_thresholds_batch(&output_blocked, &mut self.fluid_buffers);
         }
 
         // Step B: Emit outputs for factories with space (items + fluids)
@@ -1004,6 +1006,8 @@ impl Segment {
         if !input_blocked.is_empty() {
             self.factory_arrays
                 .set_input_wake_thresholds_batch(&input_blocked, &mut self.connection_buffers);
+            self.factory_arrays
+                .set_fluid_consumer_wake_thresholds_batch(&input_blocked, &mut self.fluid_buffers);
         }
 
         // Step D: Clear stale wake thresholds, consume inputs, start new cycle
@@ -1012,6 +1016,10 @@ impl Segment {
                 .clear_output_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
             self.factory_arrays
                 .clear_input_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
+            self.factory_arrays
+                .clear_fluid_consumer_wake_thresholds_batch(&can_start, &mut self.fluid_buffers);
+            self.factory_arrays
+                .clear_fluid_producer_wake_thresholds_batch(&can_start, &mut self.fluid_buffers);
         }
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(
@@ -1085,6 +1093,10 @@ impl Segment {
                 .set_output_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
             self.factory_arrays
                 .set_input_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
+            self.factory_arrays
+                .set_fluid_consumer_wake_thresholds_batch(&still_blocked, &mut self.fluid_buffers);
+            self.factory_arrays
+                .set_fluid_producer_wake_thresholds_batch(&still_blocked, &mut self.fluid_buffers);
         }
 
         // Clear stale wake thresholds before starting
@@ -1093,6 +1105,10 @@ impl Segment {
                 .clear_output_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
             self.factory_arrays
                 .clear_input_wake_thresholds_batch(&can_start, &mut self.connection_buffers);
+            self.factory_arrays
+                .clear_fluid_consumer_wake_thresholds_batch(&can_start, &mut self.fluid_buffers);
+            self.factory_arrays
+                .clear_fluid_producer_wake_thresholds_batch(&can_start, &mut self.fluid_buffers);
         }
         let started = if !can_start.is_empty() {
             self.factory_arrays.consume_start_batch(
