@@ -184,7 +184,7 @@ fn fluid_type_change_displaces_producer() {
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
 
     // Allocate a fluid producer buffer with WATER
-    let pid = fluid_buffers.add_producer(None, 1000, WATER);
+    let pid = fluid_buffers.add_producer(None, 1000, 0, WATER);
     factory_arrays.set_fluid_producer_ids(factory_id, vec![pid]);
 
     // Put some fluid in the producer buffer
@@ -405,7 +405,7 @@ fn resize_below_active_recipe_rejected_fluids() {
     fluid_buffers.register_consumer_owner(cid, factory_id);
     factory_arrays.set_fluid_consumer_ids(factory_id, vec![cid]);
 
-    let pid = fluid_buffers.add_producer(None, 1000, OIL);
+    let pid = fluid_buffers.add_producer(None, 1000, 0, OIL);
     factory_arrays.set_fluid_producer_ids(factory_id, vec![pid]);
 
     // Try to shrink consumers to 0 — should fail

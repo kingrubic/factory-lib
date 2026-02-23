@@ -24,7 +24,7 @@ use factory_types::{
     PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
     StorageRef, Ticks, TransportCostConfigId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info_span, trace_span};
 
@@ -115,8 +115,9 @@ fn proportional_charge(network: &PowerNetwork, buffer_capacity: Energy) -> Energ
 /// sync with server-assigned IDs).
 pub struct World {
     pub(super) segments: HashMap<SegmentId, Arc<Mutex<Segment>>>,
-    /// Cached set of segment IDs (updated on add/remove to avoid per-tick allocation).
-    segment_ids_cache: HashSet<SegmentId>,
+    /// Cached sorted set of segment IDs (updated on add/remove).
+    /// BTreeSet provides deterministic iteration order without per-tick sorting.
+    segment_ids_cache: BTreeSet<SegmentId>,
     pub(super) power_networks: HashMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
     pub(super) power_node_graph: PowerNodeGraph,
 
@@ -159,6 +160,11 @@ pub struct World {
     /// scheduling cycle.
     transport_cost_registry: TransportCostConfigRegistry,
 
+    // Reusable scratch buffers for fluid flow phase (avoid per-tick allocation)
+    fluid_drain_totals: Vec<u64>,
+    fluid_drain_accepted: Vec<u64>,
+    fluid_drain_remaining_total: Vec<u64>,
+
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     next_power_network_id: u32,
@@ -185,7 +191,7 @@ impl World {
 
         Self {
             segments: HashMap::new(),
-            segment_ids_cache: HashSet::new(),
+            segment_ids_cache: BTreeSet::new(),
             power_networks: HashMap::new(),
             power_node_graph: PowerNodeGraph::new(),
             energy_buffers: HashMap::new(),
@@ -197,6 +203,9 @@ impl World {
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
             transport_cost_registry: TransportCostConfigRegistry::new(),
+            fluid_drain_totals: Vec::new(),
+            fluid_drain_accepted: Vec::new(),
+            fluid_drain_remaining_total: Vec::new(),
             next_segment: 0,
             next_power_network_id: 0,
             next_fluid_network_id: 0,
@@ -2240,11 +2249,78 @@ impl World {
             }
         }
 
+        // 2b. Fluid flow phase (sequential, deterministic)
+        self.fluid_flow_phase();
+
         // 3. Generate outgoing messages
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
             segment.generate_demand_requests();
             segment.maybe_broadcast_capacity_updates();
+        }
+    }
+
+    /// Post-run fluid flow phase: drains producer buffers into network pools
+    /// and distributes overflow proportionally.
+    ///
+    /// Three steps, all sequential for determinism:
+    /// 1. Accumulate per-network totals from all segments' producer buffers.
+    /// 2. Deposit aggregated totals into fluid network pools.
+    /// 3. Proportionally deduct accepted amounts from producer buffers,
+    ///    firing wake thresholds inline.
+    fn fluid_flow_phase(&mut self) {
+        if self.fluid_networks.is_empty() {
+            return;
+        }
+
+        let _span = trace_span!("fluid_flow_phase").entered();
+
+        let max_nid = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
+        let buf_len = max_nid + 1;
+
+        // Resize and zero scratch buffers
+        self.fluid_drain_totals.resize(buf_len, 0);
+        self.fluid_drain_totals.fill(0);
+        self.fluid_drain_accepted.resize(buf_len, 0);
+        self.fluid_drain_accepted.fill(0);
+        self.fluid_drain_remaining_total.resize(buf_len, 0);
+        self.fluid_drain_remaining_total.fill(0);
+
+        // Step 1: Accumulate per-network totals across all segments.
+        for seg_id in &self.segment_ids_cache {
+            if let Some(segment_arc) = self.segments.get(seg_id) {
+                let segment = segment_arc.lock().unwrap();
+                segment.sum_producer_levels_by_network(&mut self.fluid_drain_totals);
+            }
+        }
+
+        // Step 2: Deposit aggregated totals to network pools, compute accepted.
+        for nid in 0..buf_len {
+            let total = self.fluid_drain_totals[nid];
+            if total == 0 {
+                continue;
+            }
+            let network_id = FluidNetworkId(nid as u32);
+            if let Some(network_arc) = self.fluid_networks.get(&network_id) {
+                let network = network_arc.read().unwrap();
+                // Sum of u16 producer levels fits safely in u32 (FluidVolume).
+                let overflow = network.deposit(total as FluidVolume) as u64;
+                self.fluid_drain_accepted[nid] = total - overflow;
+            }
+            // If network doesn't exist, accepted stays 0 — no fluid is drained
+            // from producers (fluid stays in buffers, matching old behavior).
+            self.fluid_drain_remaining_total[nid] = total;
+        }
+
+        // Step 3: Proportional drain across all segments (deterministic order).
+        for seg_id in &self.segment_ids_cache {
+            if let Some(segment_arc) = self.segments.get(seg_id) {
+                let mut segment = segment_arc.lock().unwrap();
+                segment.apply_proportional_producer_drain(
+                    &mut self.fluid_drain_accepted,
+                    &mut self.fluid_drain_remaining_total,
+                );
+            }
         }
     }
 
@@ -2365,7 +2441,8 @@ impl World {
     /// atomic fuel capacity updates during factory execution.
     ///
     /// The `fluid_networks` slice contains shared references to fluid networks for
-    /// producer buffer drain (deposit into pool) and post-run online/offline reporting.
+    /// post-run online/offline reporting. Producer drain is handled separately
+    /// in the deterministic `fluid_flow_phase`.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_and_run_segment(
         segment: &mut Segment,
@@ -2396,41 +2473,8 @@ impl World {
         segment.set_fluid_delivered(fluid_delivered);
         segment.set_fluid_pool_drain_rates(fluid_pool_drain_rates);
 
-        // Drain producer buffers into network pools (deposit via atomic CAS).
-        // If the pool is full, return overflow to the producer buffer so fluid
-        // isn't silently lost.
-        let drained = segment.fluid_buffers_mut().drain_producer_buffers();
-        for (producer_id, network_id, volume) in &drained {
-            if let Some(network) = fluid_networks.get(network_id.0 as usize) {
-                let overflow = network.deposit(*volume);
-                if overflow > 0 {
-                    segment
-                        .fluid_buffers_mut()
-                        .return_producer_overflow(*producer_id, overflow);
-                }
-            } else {
-                // Network missing (removed or invalid ID) — return fluid to
-                // the producer buffer rather than silently losing it.
-                segment
-                    .fluid_buffers_mut()
-                    .return_producer_overflow(*producer_id, *volume);
-            }
-        }
-
-        // Check if drain created enough space to cross producer wake thresholds.
-        // One-shot: fired thresholds are cleared immediately.
-        {
-            let _span = tracing::trace_span!("fluid_producer_wake_thresholds").entered();
-            let producer_wakes = segment
-                .fluid_buffers_mut()
-                .check_all_producer_wake_thresholds();
-            let next_tick = segment.current_tick() + 1;
-            for fid in producer_wakes {
-                segment.factory_arrays_mut().wake(fid, next_tick);
-            }
-        }
-
         // Run segment (consumer buffers are flushed lazily when factories wake)
+        // Producer drain is handled in fluid_flow_phase after all segments run.
         let entities = segment.run(networks, stack_size_config, slot_limit_registry);
 
         // Process deferred fluid reports (online/offline)

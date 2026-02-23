@@ -1598,6 +1598,7 @@ impl<'a> SegmentMutation<'a> {
                         segment.fluid_buffers_mut().add_producer(
                             req.network_id,
                             req.buffer_capacity as FluidVolume,
+                            req.volume_per_cycle,
                             req.fluid_type,
                         )
                     })

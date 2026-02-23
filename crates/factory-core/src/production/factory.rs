@@ -1929,6 +1929,7 @@ impl FactoryArrays {
             let new_id = fluid_buffers.add_producer(
                 None, // no network
                 producer_capacity,
+                0, // vpc set when recipe is applied
                 0, // placeholder fluid_type
             );
             fluid_buffers.register_producer_owner(new_id, id);
@@ -2146,6 +2147,7 @@ impl FactoryArrays {
                 fluid_buffers.deactivate_producer(pid);
             }
             fluid_buffers.set_producer_fluid_type(pid, batch.fluid_type);
+            fluid_buffers.set_producer_volume_per_cycle(pid, batch.volume_per_cycle);
         }
 
         // Deactivate unused consumer buffers

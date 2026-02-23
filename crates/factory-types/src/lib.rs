@@ -347,6 +347,8 @@ pub struct FluidBatch {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     Default,
     Serialize,

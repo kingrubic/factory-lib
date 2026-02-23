@@ -8,7 +8,7 @@ use crate::logistics::{BufferRef, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::utils::WakeableArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, FluidVolume, NodeId, PowerRole, RouterId, Ticks};
+use factory_types::{BeltId, FactoryId, NodeId, PowerRole, RouterId, Ticks};
 
 use super::NO_EDGE;
 use fixedbitset::FixedBitSet;
@@ -409,24 +409,11 @@ impl Segment {
                 }
                 if !fluid_output_ok {
                     // Predict when producer buffers will have space based on pool drain rate
-                    let predicted_ticks = {
-                        let pids = self.factory_arrays.fluid_producer_ids(factory_id);
-                        if let Some(config) = self.factory_arrays.config(factory_id) {
-                            let vpcs: Vec<FluidVolume> = config
-                                .fluid_outputs
-                                .iter()
-                                .map(|req| req.volume_per_cycle as FluidVolume)
-                                .collect();
-                            self.fluid_buffers.predict_drain_ticks(
-                                pids,
-                                &vpcs,
-                                &self.fluid_pool_drain_rates,
-                            )
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(ticks) = predicted_ticks
+                    let pids = self.factory_arrays.fluid_producer_ids(factory_id);
+                    if !pids.is_empty()
+                        && let Some(ticks) = self
+                            .fluid_buffers
+                            .predict_drain_ticks(pids, &self.fluid_pool_drain_rates)
                         && ticks > 0
                     {
                         self.factory_arrays.wake(factory_id, current_tick + ticks);

@@ -51,7 +51,7 @@ pub struct FluidBufferArrays {
     // === Consumer (input) buffers — COLD PATH (setup/teardown only) ===
     consumer_owners: Vec<Option<FactoryId>>,
 
-    // === Producer (output) buffers — WARM PATH (drain_producer_buffers) ===
+    // === Producer (output) buffers — WARM PATH (drain/predict) ===
     producer_levels: Vec<u16>,
     producer_capacities: Vec<u16>,
     /// Uses `FluidNetworkId::NONE` when not connected to a network.
@@ -60,6 +60,8 @@ pub struct FluidBufferArrays {
     /// Wake threshold: factory should wake when available `space >= threshold`.
     /// Sentinel `THRESHOLD_NONE` (u16::MAX) = no threshold set.
     producer_wake_thresholds: Vec<u16>,
+    /// Volume per cycle — used by `predict_drain_ticks` (output-blocked only).
+    producer_volume_per_cycle: Vec<u16>,
 
     // === Producer (output) buffers — COLD PATH (setup/teardown only) ===
     producer_owners: Vec<Option<FactoryId>>,
@@ -211,6 +213,11 @@ impl FluidBufferArrays {
         self.producer_fluid_types[id.0 as usize] = fluid_type;
     }
 
+    /// Sets the volume per cycle for a producer buffer.
+    pub fn set_producer_volume_per_cycle(&mut self, id: FluidProducerId, vpc: u16) {
+        self.producer_volume_per_cycle[id.0 as usize] = vpc;
+    }
+
     /// Sets the network ID for a producer buffer.
     pub fn set_producer_network_id(
         &mut self,
@@ -262,6 +269,7 @@ impl FluidBufferArrays {
         let level = self.producer_levels[id.0 as usize];
         let fluid_type = self.producer_fluid_types[id.0 as usize];
         self.producer_levels[id.0 as usize] = 0;
+        self.producer_volume_per_cycle[id.0 as usize] = 0;
         self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
         if level > 0 {
             Some((fluid_type, level as FluidVolume))
@@ -285,6 +293,7 @@ impl FluidBufferArrays {
     pub fn tombstone_producer(&mut self, id: FluidProducerId) {
         self.producer_network_ids[id.0 as usize] = FluidNetworkId::NONE;
         self.producer_levels[id.0 as usize] = 0;
+        self.producer_volume_per_cycle[id.0 as usize] = 0;
         self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
         self.producer_owners[id.0 as usize] = None;
     }
@@ -400,11 +409,13 @@ impl FluidBufferArrays {
         &mut self,
         network_id: Option<FluidNetworkId>,
         capacity: FluidVolume,
+        volume_per_cycle: u16,
         fluid_type: FluidType,
     ) -> FluidProducerId {
         let id = FluidProducerId(self.producer_levels.len() as u32);
         self.producer_levels.push(0);
         self.producer_capacities.push(capacity as u16);
+        self.producer_volume_per_cycle.push(volume_per_cycle);
         self.producer_network_ids
             .push(network_id.unwrap_or(FluidNetworkId::NONE));
         self.producer_fluid_types.push(fluid_type);
@@ -474,33 +485,10 @@ impl FluidBufferArrays {
         self.producer_wake_thresholds[id.0 as usize] != THRESHOLD_NONE
     }
 
-    /// Checks all producer wake thresholds and returns factories to wake.
-    ///
-    /// Called after `drain_producer_buffers()` + `return_producer_overflow()`,
-    /// when producer levels are settled. Checks if available space now meets
-    /// or exceeds the threshold. One-shot: clears fired thresholds.
-    pub(crate) fn check_all_producer_wake_thresholds(&mut self) -> Vec<FactoryId> {
-        let mut woken = Vec::new();
-        for i in 0..self.producer_levels.len() {
-            let threshold = self.producer_wake_thresholds[i];
-            if threshold == THRESHOLD_NONE {
-                continue;
-            }
-            let space = self.producer_capacities[i].saturating_sub(self.producer_levels[i]);
-            if space >= threshold {
-                self.producer_wake_thresholds[i] = THRESHOLD_NONE;
-                if let Some(owner) = self.producer_owners[i] {
-                    woken.push(owner);
-                }
-            }
-        }
-        woken
-    }
-
     /// Predicts how many ticks until all given producer buffers have enough
     /// space for their factory's output volume.
     ///
-    /// `volumes_per_cycle` must be parallel to `producer_ids` (one vpc per producer).
+    /// Uses `producer_volume_per_cycle` from the SoA to determine required space.
     /// `fluid_pool_drain_rates` is indexed by `FluidNetworkId` and contains the
     /// per-network net drain rate in FLUID_SCALE units.
     ///
@@ -510,16 +498,15 @@ impl FluidBufferArrays {
     pub fn predict_drain_ticks(
         &self,
         producer_ids: &[FluidProducerId],
-        volumes_per_cycle: &[FluidVolume],
         fluid_pool_drain_rates: &[u64],
     ) -> Option<Ticks> {
         let mut max_ticks: Ticks = 0;
 
-        for (idx, &pid) in producer_ids.iter().enumerate() {
+        for &pid in producer_ids {
             let i = pid.0 as usize;
             let level = self.producer_levels[i] as u32;
             let capacity = self.producer_capacities[i] as u32;
-            let vpc = volumes_per_cycle.get(idx).copied().unwrap_or(0);
+            let vpc = self.producer_volume_per_cycle[i] as u32;
 
             let available_space = capacity.saturating_sub(level);
             if available_space >= vpc {
@@ -563,41 +550,91 @@ impl FluidBufferArrays {
         }
     }
 
-    /// Drains all producer buffers into their fluid networks.
-    ///
-    /// Returns a list of (producer_id, network_id, volume) triples for deposit
-    /// into `FluidNetwork`. Producer buffer levels are set to zero after draining.
-    /// The caller should handle overflow from `FluidNetwork::deposit()` by calling
-    /// [`return_producer_overflow`] to put un-deposited fluid back.
-    pub fn drain_producer_buffers(
-        &mut self,
-    ) -> Vec<(FluidProducerId, FluidNetworkId, FluidVolume)> {
-        let mut drained = Vec::new();
+    // =========================================================================
+    // Proportional Producer Drain (zero-alloc, deterministic)
+    // =========================================================================
 
+    /// Accumulates per-network producer level totals into the caller's array.
+    ///
+    /// `totals` is indexed by `FluidNetworkId.0`. The caller must ensure it is
+    /// large enough for all network IDs in this segment and zeroed before the
+    /// first call. Multiple segments can accumulate into the same array.
+    pub(crate) fn sum_producer_levels_by_network(&self, totals: &mut [u64]) {
         for i in 0..self.producer_levels.len() {
             let level = self.producer_levels[i];
             if level == 0 {
                 continue;
             }
-
             let network_id = self.producer_network_ids[i];
             if network_id.is_none() {
                 continue;
             }
-
-            drained.push((FluidProducerId(i as u32), network_id, level as FluidVolume));
-            self.producer_levels[i] = 0;
+            totals[network_id.0 as usize] += level as u64;
         }
-
-        drained
     }
 
-    /// Returns overflow fluid back to a producer buffer after a failed deposit.
+    /// Applies proportional deductions to producer buffers after network deposits.
     ///
-    /// Called when `FluidNetwork::deposit()` returns non-zero overflow.
-    /// The overflow is always <= the original level, so it fits within capacity.
-    pub fn return_producer_overflow(&mut self, id: FluidProducerId, overflow: FluidVolume) {
-        self.producer_levels[id.0 as usize] += overflow as u16;
+    /// Uses a running-fraction algorithm for exact fluid conservation: each
+    /// producer contributes `(remaining_accepted * level) / remaining_total` of
+    /// its level, with later producers absorbing rounding remainders.
+    ///
+    /// `remaining_accepted[nid]` is the amount still to be deducted for each
+    /// network (starts as the amount the network pool accepted).
+    /// `remaining_total[nid]` is the total level still to be processed for each
+    /// network (starts as the sum of all producer levels for that network).
+    ///
+    /// Both slices are consumed (decremented) during iteration. After return,
+    /// `remaining_accepted` values should be zero if conservation holds.
+    ///
+    /// Inline wake threshold check: after deduction, if available space meets
+    /// or exceeds the producer's wake threshold, the threshold fires (one-shot)
+    /// and `wake_fn` is called with the owning factory.
+    pub(crate) fn apply_proportional_drain(
+        &mut self,
+        remaining_accepted: &mut [u64],
+        remaining_total: &mut [u64],
+        mut wake_fn: impl FnMut(FactoryId),
+    ) {
+        for i in 0..self.producer_levels.len() {
+            let level = self.producer_levels[i];
+            if level == 0 {
+                continue;
+            }
+            let network_id = self.producer_network_ids[i];
+            if network_id.is_none() {
+                continue;
+            }
+            let nid = network_id.0 as usize;
+
+            let r_total = remaining_total[nid];
+            if r_total == 0 {
+                continue;
+            }
+
+            let r_accepted = remaining_accepted[nid];
+            // Proportional share: (remaining_accepted * level) / remaining_total
+            // Use u64 to avoid overflow (level is u16, r_accepted is u64).
+            let share = (r_accepted * level as u64 / r_total).min(level as u64);
+            let share = share.min(r_accepted); // Clamp to remaining accepted
+
+            self.producer_levels[i] -= share as u16;
+            remaining_accepted[nid] -= share;
+            remaining_total[nid] -= level as u64; // Decrement by original level
+
+            // Inline wake threshold check
+            let threshold = self.producer_wake_thresholds[i];
+            if threshold == THRESHOLD_NONE {
+                continue;
+            }
+            let space = self.producer_capacities[i].saturating_sub(self.producer_levels[i]);
+            if space >= threshold {
+                self.producer_wake_thresholds[i] = THRESHOLD_NONE;
+                if let Some(owner) = self.producer_owners[i] {
+                    wake_fn(owner);
+                }
+            }
+        }
     }
 }
 
@@ -623,6 +660,7 @@ impl FluidBufferArrays {
         debug_assert_eq!(self.producer_fluid_types.len(), plen);
         debug_assert_eq!(self.producer_owners.len(), plen);
         debug_assert_eq!(self.producer_wake_thresholds.len(), plen);
+        debug_assert_eq!(self.producer_volume_per_cycle.len(), plen);
 
         // Unconnected/tombstoned consumers (network == NONE) must have cleared
         // thresholds and owners. This covers both freshly-created buffers with
@@ -976,7 +1014,7 @@ mod tests {
     #[test]
     fn add_producer_creates_empty_buffer() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
         assert_eq!(buffers.producer_level(id), 0);
         assert_eq!(buffers.producer_capacity(id), 500);
         assert_eq!(buffers.producer_fluid_type(id), WATER);
@@ -986,7 +1024,7 @@ mod tests {
     #[test]
     fn producer_has_space_check() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
 
         assert!(buffers.producer_has_space(id, 500));
         assert!(!buffers.producer_has_space(id, 501));
@@ -999,7 +1037,7 @@ mod tests {
     #[test]
     fn deposit_to_producer_succeeds() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
 
         assert!(buffers.deposit_to_producer(id, 200));
         assert_eq!(buffers.producer_level(id), 200);
@@ -1011,79 +1049,197 @@ mod tests {
     #[test]
     fn deposit_to_producer_fails_when_full() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
 
         assert!(buffers.deposit_to_producer(id, 500));
         assert!(!buffers.deposit_to_producer(id, 1));
         assert_eq!(buffers.producer_level(id), 500); // Unchanged
     }
 
-    #[test]
-    fn drain_producer_buffers_basic() {
-        let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
-        buffers.deposit_to_producer(id, 200);
+    // =========================================================================
+    // Proportional Drain Tests
+    // =========================================================================
 
-        let drained = buffers.drain_producer_buffers();
-        assert_eq!(drained, vec![(id, FluidNetworkId(0), 200)]);
-        assert_eq!(buffers.producer_level(id), 0);
+    #[test]
+    fn sum_producer_levels_by_network_basic() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let p1 = buffers.add_producer(Some(FluidNetworkId(1)), 500, 0, STEAM);
+        buffers.deposit_to_producer(p0, 200);
+        buffers.deposit_to_producer(p1, 150);
+
+        let mut totals = vec![0u64; 2];
+        buffers.sum_producer_levels_by_network(&mut totals);
+        assert_eq!(totals, vec![200, 150]);
     }
 
     #[test]
-    fn drain_producer_buffers_skips_empty() {
+    fn sum_producer_levels_skips_empty_and_no_network() {
         let mut buffers = FluidBufferArrays::new();
-        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
-        let _p1 = buffers.add_producer(Some(FluidNetworkId(1)), 500, STEAM);
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let _p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER); // empty
+        let p2 = buffers.add_producer(None, 500, 0, WATER); // no network
         buffers.deposit_to_producer(p0, 100);
-        // p1 is empty
+        buffers.producer_levels[p2.0 as usize] = 50;
 
-        let drained = buffers.drain_producer_buffers();
-        assert_eq!(drained, vec![(p0, FluidNetworkId(0), 100)]);
+        let mut totals = vec![0u64; 1];
+        buffers.sum_producer_levels_by_network(&mut totals);
+        assert_eq!(totals, vec![100]); // only p0 counted
     }
 
     #[test]
-    fn drain_producer_no_network_skipped() {
+    fn sum_producer_levels_accumulates_same_network() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(None, 500, WATER);
-        buffers.producer_levels[id.0 as usize] = 100;
-
-        let drained = buffers.drain_producer_buffers();
-        assert!(drained.is_empty());
-        // Level unchanged since we can't drain without a network
-        assert_eq!(buffers.producer_level(id), 100);
-    }
-
-    #[test]
-    fn drain_multiple_producers_same_network() {
-        let mut buffers = FluidBufferArrays::new();
-        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
-        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
         buffers.deposit_to_producer(p0, 100);
         buffers.deposit_to_producer(p1, 200);
 
-        let drained = buffers.drain_producer_buffers();
-        assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0], (p0, FluidNetworkId(0), 100));
-        assert_eq!(drained[1], (p1, FluidNetworkId(0), 200));
-
-        assert_eq!(buffers.producer_level(p0), 0);
-        assert_eq!(buffers.producer_level(p1), 0);
+        let mut totals = vec![0u64; 1];
+        buffers.sum_producer_levels_by_network(&mut totals);
+        assert_eq!(totals, vec![300]);
     }
 
     #[test]
-    fn return_producer_overflow_restores_fluid() {
+    fn proportional_drain_full_acceptance() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
-        buffers.deposit_to_producer(id, 300);
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        buffers.deposit_to_producer(p0, 100);
+        buffers.deposit_to_producer(p1, 200);
 
-        // Drain all producer buffers (zeros the level)
-        let drained = buffers.drain_producer_buffers();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(buffers.producer_level(id), 0);
+        // All 300 accepted by network
+        let mut accepted = vec![300u64];
+        let mut remaining_total = vec![300u64];
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |_| {});
 
-        // Simulate partial deposit: 100 of 300 couldn't fit in the network pool
-        buffers.return_producer_overflow(id, 100);
-        assert_eq!(buffers.producer_level(id), 100);
+        // All fluid drained
+        assert_eq!(buffers.producer_level(p0), 0);
+        assert_eq!(buffers.producer_level(p1), 0);
+        assert_eq!(accepted[0], 0);
+    }
+
+    #[test]
+    fn proportional_drain_partial_acceptance() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        buffers.deposit_to_producer(p0, 100);
+        buffers.deposit_to_producer(p1, 200);
+
+        // Only 150 of 300 accepted (50% acceptance)
+        let mut accepted = vec![150u64];
+        let mut remaining_total = vec![300u64];
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |_| {});
+
+        // p0: share = 150 * 100 / 300 = 50. Level: 100 - 50 = 50
+        assert_eq!(buffers.producer_level(p0), 50);
+        // p1: share = 100 * 200 / 200 = 100. Level: 200 - 100 = 100
+        assert_eq!(buffers.producer_level(p1), 100);
+        assert_eq!(accepted[0], 0);
+    }
+
+    #[test]
+    fn proportional_drain_zero_acceptance_preserves_levels() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        buffers.deposit_to_producer(p0, 200);
+
+        // Network full, nothing accepted
+        let mut accepted = vec![0u64];
+        let mut remaining_total = vec![200u64];
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |_| {});
+
+        assert_eq!(buffers.producer_level(p0), 200); // unchanged
+    }
+
+    #[test]
+    fn proportional_drain_fires_wake_threshold() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let factory = FactoryId::new(7, 0);
+        buffers.register_producer_owner(p0, factory);
+        buffers.deposit_to_producer(p0, 400);
+        // Need 200 space to wake. Currently space = 100.
+        buffers.set_producer_wake_threshold(p0, 200);
+
+        // Drain 300 of 400 -> level becomes 100, space becomes 400 >= 200
+        let mut accepted = vec![300u64];
+        let mut remaining_total = vec![400u64];
+        let mut woken = Vec::new();
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |fid| {
+            woken.push(fid);
+        });
+
+        assert_eq!(buffers.producer_level(p0), 100);
+        assert_eq!(woken, vec![factory]);
+        // Threshold cleared after firing
+        assert!(!buffers.producer_has_wake_threshold(p0));
+    }
+
+    #[test]
+    fn proportional_drain_skips_no_network() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(None, 500, 0, WATER);
+        buffers.producer_levels[p0.0 as usize] = 100;
+
+        let mut accepted = vec![100u64];
+        let mut remaining_total = vec![100u64];
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |_| {});
+
+        // Level unchanged since no network
+        assert_eq!(buffers.producer_level(p0), 100);
+    }
+
+    #[test]
+    fn proportional_drain_does_not_fire_when_space_insufficient() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let factory = FactoryId::new(7, 0);
+        buffers.register_producer_owner(p0, factory);
+        buffers.deposit_to_producer(p0, 400);
+        // Need 200 space to wake. Currently space = 100.
+        buffers.set_producer_wake_threshold(p0, 200);
+
+        // Drain only 50 -> level becomes 350, space becomes 150 < 200
+        let mut accepted = vec![50u64];
+        let mut remaining_total = vec![400u64];
+        let mut woken = Vec::new();
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |fid| {
+            woken.push(fid);
+        });
+
+        assert_eq!(buffers.producer_level(p0), 350);
+        assert!(woken.is_empty());
+        // Threshold still active
+        assert!(buffers.producer_has_wake_threshold(p0));
+    }
+
+    #[test]
+    fn proportional_drain_multi_network() {
+        let mut buffers = FluidBufferArrays::new();
+        // Network 0: two producers, fully accepted
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
+        buffers.deposit_to_producer(p0, 100);
+        buffers.deposit_to_producer(p1, 200);
+
+        // Network 1: one producer, partially accepted (50 of 300)
+        let p2 = buffers.add_producer(Some(FluidNetworkId(1)), 500, 0, STEAM);
+        buffers.deposit_to_producer(p2, 300);
+
+        let mut accepted = vec![300u64, 50u64];
+        let mut remaining_total = vec![300u64, 300u64];
+        buffers.apply_proportional_drain(&mut accepted, &mut remaining_total, |_| {});
+
+        // Network 0: fully drained
+        assert_eq!(buffers.producer_level(p0), 0);
+        assert_eq!(buffers.producer_level(p1), 0);
+        assert_eq!(accepted[0], 0);
+
+        // Network 1: 50 of 300 drained -> level 250
+        assert_eq!(buffers.producer_level(p2), 250);
+        assert_eq!(accepted[1], 0);
     }
 
     // =========================================================================
@@ -1112,14 +1268,14 @@ mod tests {
     #[test]
     fn producer_wake_threshold_default_is_none() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
         assert!(!buffers.producer_has_wake_threshold(id));
     }
 
     #[test]
     fn producer_wake_threshold_set_and_clear() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
 
         buffers.set_producer_wake_threshold(id, 200);
         assert!(buffers.producer_has_wake_threshold(id));
@@ -1141,7 +1297,7 @@ mod tests {
     #[test]
     fn producer_threshold_clamps_sentinel_value() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
 
         // u16::MAX is the THRESHOLD_NONE sentinel — must be clamped to u16::MAX - 1
         buffers.set_producer_wake_threshold(id, u16::MAX);
@@ -1151,48 +1307,12 @@ mod tests {
     #[test]
     fn producer_owner_registration() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
         assert!(buffers.producer_owner(id).is_none());
 
         let factory = FactoryId::new(42, 0);
         buffers.register_producer_owner(id, factory);
         assert_eq!(buffers.producer_owner(id), Some(factory));
-    }
-
-    #[test]
-    fn check_all_producer_wake_thresholds_fires_when_space_sufficient() {
-        let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
-        let factory = FactoryId::new(7, 0);
-        buffers.register_producer_owner(id, factory);
-
-        // Set threshold = 200 (need 200 space)
-        buffers.set_producer_wake_threshold(id, 200);
-
-        // Level = 0, space = 500 >= 200 -> should fire
-        let woken = buffers.check_all_producer_wake_thresholds();
-        assert_eq!(woken, vec![factory]);
-
-        // Threshold should be cleared after firing
-        assert!(!buffers.producer_has_wake_threshold(id));
-    }
-
-    #[test]
-    fn check_all_producer_wake_thresholds_does_not_fire_when_space_insufficient() {
-        let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
-        let factory = FactoryId::new(7, 0);
-        buffers.register_producer_owner(id, factory);
-
-        // Level = 400, space = 100. Threshold = 200. 100 < 200 -> should not fire.
-        buffers.producer_levels[id.0 as usize] = 400;
-        buffers.set_producer_wake_threshold(id, 200);
-
-        let woken = buffers.check_all_producer_wake_thresholds();
-        assert!(woken.is_empty());
-
-        // Threshold still active
-        assert!(buffers.producer_has_wake_threshold(id));
     }
 
     #[test]
@@ -1208,7 +1328,7 @@ mod tests {
     #[test]
     fn deactivate_producer_clears_threshold() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
         let factory = FactoryId::new(1, 0);
         buffers.register_producer_owner(id, factory);
         buffers.set_producer_wake_threshold(id, 100);
@@ -1222,7 +1342,7 @@ mod tests {
     #[test]
     fn tombstone_producer_clears_threshold_and_owner() {
         let mut buffers = FluidBufferArrays::new();
-        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, WATER);
+        let id = buffers.add_producer(Some(FluidNetworkId(0)), 500, 0, WATER);
         let factory = FactoryId::new(1, 0);
         buffers.register_producer_owner(id, factory);
         buffers.set_producer_wake_threshold(id, 100);

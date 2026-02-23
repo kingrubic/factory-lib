@@ -775,20 +775,13 @@ impl Segment {
             } else if !fluid_output_ok {
                 // Predict when producer buffers will have space based on pool drain rate
                 let producer_ids = self.factory_arrays.fluid_producer_ids(fid);
-                if let Some(config) = self.factory_arrays.config(fid) {
-                    let vpcs: Vec<FluidVolume> = config
-                        .fluid_outputs
-                        .iter()
-                        .map(|req| req.volume_per_cycle as FluidVolume)
-                        .collect();
-                    if let Some(ticks) = self.fluid_buffers.predict_drain_ticks(
-                        producer_ids,
-                        &vpcs,
-                        &self.fluid_pool_drain_rates,
-                    ) && ticks > 0
-                    {
-                        self.factory_arrays.wake(fid, current_tick + ticks);
-                    }
+                if !producer_ids.is_empty()
+                    && let Some(ticks) = self
+                        .fluid_buffers
+                        .predict_drain_ticks(producer_ids, &self.fluid_pool_drain_rates)
+                    && ticks > 0
+                {
+                    self.factory_arrays.wake(fid, current_tick + ticks);
                 }
             }
         }

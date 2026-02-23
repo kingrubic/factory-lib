@@ -1694,6 +1694,31 @@ impl Segment {
         std::mem::take(&mut self.fluid_reports)
     }
 
+    /// Accumulates per-network producer level totals into the caller's array.
+    ///
+    /// Delegates to `FluidBufferArrays::sum_producer_levels_by_network`.
+    pub(crate) fn sum_producer_levels_by_network(&self, totals: &mut [u64]) {
+        self.fluid_buffers.sum_producer_levels_by_network(totals);
+    }
+
+    /// Applies proportional producer buffer deductions and inline wake checks.
+    ///
+    /// Uses disjoint field borrows to access `fluid_buffers` (for deduction)
+    /// and `factory_arrays` (for waking) simultaneously without conflict.
+    pub(crate) fn apply_proportional_producer_drain(
+        &mut self,
+        remaining_accepted: &mut [u64],
+        remaining_total: &mut [u64],
+    ) {
+        let next_tick = self.current_tick + 1;
+        let fluid_buffers = &mut self.fluid_buffers;
+        let factory_arrays = &mut self.factory_arrays;
+
+        fluid_buffers.apply_proportional_drain(remaining_accepted, remaining_total, |fid| {
+            factory_arrays.wake(fid, next_tick);
+        });
+    }
+
     /// Returns the cumulative power delivered for a factory's power network.
     ///
     /// Returns 0 if the factory has no power requirement.
