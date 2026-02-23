@@ -45,6 +45,26 @@ pub enum BufferFilter {
 }
 
 // =============================================================================
+// Buffer Slot Info
+// =============================================================================
+
+/// Per-buffer snapshot of a single connection buffer's state.
+///
+/// Describes the filter, current contents, and capacity of one input or output
+/// item buffer. Stack buffers (used by routers) are not representable here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferSlotInfo {
+    /// The filter applied to this buffer.
+    pub filter: BufferFilter,
+    /// The item type currently stored in this buffer, if any.
+    pub current_item_type: Option<ItemType>,
+    /// Number of items currently in this buffer.
+    pub item_count: u16,
+    /// Maximum number of items this buffer can hold.
+    pub capacity: u16,
+}
+
+// =============================================================================
 // Traits
 // =============================================================================
 
@@ -1238,6 +1258,28 @@ impl ConnectionBuffer {
             Self::OutputStack(b) => b.is_empty(),
             Self::InputItem(b) => b.is_empty(),
             Self::OutputItem(b) => b.is_empty(),
+        }
+    }
+
+    /// Returns [`BufferSlotInfo`] for item buffers (InputItem / OutputItem).
+    ///
+    /// Returns `None` for stack buffers (InputStack / OutputStack), which
+    /// belong to routers and don't have the same filter/capacity semantics.
+    pub fn item_slot_info(&self) -> Option<BufferSlotInfo> {
+        match self {
+            Self::InputItem(b) => Some(BufferSlotInfo {
+                filter: b.filter(),
+                current_item_type: b.current_item_type(),
+                item_count: b.buffered_item_count(),
+                capacity: b.item_limit(),
+            }),
+            Self::OutputItem(b) => Some(BufferSlotInfo {
+                filter: b.filter(),
+                current_item_type: b.current_item_type(),
+                item_count: b.buffered_item_count(),
+                capacity: b.item_limit(),
+            }),
+            Self::InputStack(_) | Self::OutputStack(_) => None,
         }
     }
 

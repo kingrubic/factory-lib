@@ -201,7 +201,7 @@
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
 use crate::fluid::FluidBufferArrays;
-use crate::logistics::buffer::BufferFilter;
+use crate::logistics::buffer::{BufferFilter, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
@@ -693,22 +693,6 @@ pub enum FactoryBufferPort {
     Input(usize),
     /// Output buffer at the given index (matches recipe output slot ordering).
     Output(usize),
-}
-
-/// Per-buffer information for a single factory connection buffer.
-///
-/// Returned as part of [`FactoryBufferInfo`] to describe the state and
-/// configuration of each input/output buffer slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BufferSlotInfo {
-    /// The filter applied to this buffer.
-    pub filter: BufferFilter,
-    /// The item type currently stored in this buffer, if any.
-    pub current_item_type: Option<ItemType>,
-    /// Number of items currently in this buffer.
-    pub item_count: u16,
-    /// Maximum number of items this buffer can hold.
-    pub capacity: u16,
 }
 
 /// Per-buffer view of a factory's input and output connections.
@@ -1204,29 +1188,13 @@ impl FactoryArrays {
         let inputs = self
             .input_buffer_ids(id)
             .iter()
-            .filter_map(|&buf_id| {
-                let buf = buffers.get(buf_id)?.as_input_item()?;
-                Some(BufferSlotInfo {
-                    filter: buf.filter(),
-                    current_item_type: buf.current_item_type(),
-                    item_count: buf.buffered_item_count(),
-                    capacity: buf.item_limit(),
-                })
-            })
+            .filter_map(|&buf_id| buffers.get(buf_id)?.item_slot_info())
             .collect();
 
         let outputs = self
             .output_buffer_ids(id)
             .iter()
-            .filter_map(|&buf_id| {
-                let buf = buffers.get(buf_id)?.as_output_item()?;
-                Some(BufferSlotInfo {
-                    filter: buf.filter(),
-                    current_item_type: buf.current_item_type(),
-                    item_count: buf.buffered_item_count(),
-                    capacity: buf.item_limit(),
-                })
-            })
+            .filter_map(|&buf_id| buffers.get(buf_id)?.item_slot_info())
             .collect();
 
         Some(FactoryBufferInfo { inputs, outputs })
