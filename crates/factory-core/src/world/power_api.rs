@@ -1,0 +1,923 @@
+//! Power network APIs for the World orchestrator.
+//!
+//! Power node graph management, energy buffer (battery) management,
+//! generator CRUD, network merge/split reconciliation, and satisfaction
+//! queries.
+
+use crate::power::{
+    EnergyBufferError, EnergyBufferInfo, NetworkStats, PowerAttachResult,
+    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
+    PowerNetwork, PowerNodeError,
+};
+use crate::utils::soa_lifecycle::WakeableArrays;
+use factory_types::{
+    Energy, EnergyBufferId, FactoryRef, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    PoweredEntityId, Ticks,
+};
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
+
+use super::World;
+use super::orchestrator::InsertError;
+
+/// Internal tracking for an energy buffer.
+pub(super) struct EnergyBufferState {
+    /// Maximum capacity (Joules).
+    pub(super) capacity: Energy,
+    /// Current charge (Joules). `Some` when unattached (buffer owns its charge),
+    /// `None` when attached (charge lives in the network's pool).
+    pub(super) charge: Option<Energy>,
+    /// Power node this buffer is attached to, if any.
+    pub(super) node: Option<PowerNodeId>,
+}
+
+/// Computes a buffer's proportional share of the network pool.
+///
+/// `charge = pool_level * buffer_capacity / pool_capacity`
+/// Uses u128 intermediate to avoid overflow for large capacities.
+fn proportional_charge(network: &PowerNetwork, buffer_capacity: Energy) -> Energy {
+    let pool_capacity = network.pool_capacity();
+    if pool_capacity == 0 {
+        return 0;
+    }
+    ((network.pool_level() as u128 * buffer_capacity as u128) / pool_capacity as u128) as Energy
+}
+
+impl World {
+    // =========================================================================
+    // Power Network CRUD
+    // =========================================================================
+
+    /// Adds a power network to the world with an auto-generated ID and returns it.
+    pub fn add_power_network(&mut self, network: PowerNetwork) -> PowerNetworkId {
+        let id = PowerNetworkId(self.next_power_network_id);
+        self.next_power_network_id += 1;
+        self.power_networks
+            .insert(id, Arc::new(RwLock::new(network)));
+        id
+    }
+
+    /// Inserts a power network with a specific ID (for client sync).
+    pub fn insert_power_network(
+        &mut self,
+        id: PowerNetworkId,
+        network: PowerNetwork,
+    ) -> Result<(), InsertError<PowerNetworkId>> {
+        if self.power_networks.contains_key(&id) {
+            return Err(InsertError { id });
+        }
+        self.next_power_network_id = self.next_power_network_id.max(id.0 + 1);
+        self.power_networks
+            .insert(id, Arc::new(RwLock::new(network)));
+        Ok(())
+    }
+
+    /// Returns an Arc to a power network for locking.
+    pub fn power_network(&self, id: PowerNetworkId) -> Option<Arc<RwLock<PowerNetwork>>> {
+        self.power_networks.get(&id).cloned()
+    }
+
+    /// Returns the number of power networks in the world.
+    pub fn power_network_count(&self) -> usize {
+        self.power_networks.len()
+    }
+
+    // =========================================================================
+    // Power Node Graph APIs
+    // =========================================================================
+
+    /// Add a new power node. Returns the node ID.
+    /// The node is created in its own singleton network.
+    pub fn add_power_node(&mut self) -> PowerNodeId {
+        let node_id = self.power_node_graph.add_node();
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node_id)
+            .expect("newly created node should have network");
+
+        // Initialize the PowerNetwork object in the HashMap
+        self.power_networks
+            .entry(network_id)
+            .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+
+        node_id
+    }
+
+    /// Remove a power node and all its connections.
+    /// Attached entities become unpowered. May cause network splits.
+    pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
+        // Detach any energy buffers on this node before removal
+        let network_id = self.power_node_graph.network_for_node(node_id);
+        let buffers_on_node = self.node_buffers.remove(&node_id).unwrap_or_default();
+
+        for buf_id in &buffers_on_node {
+            let state = self.energy_buffers.get(buf_id).unwrap();
+            let buf_capacity = state.capacity;
+
+            let retained = network_id
+                .and_then(|nid| self.power_networks.get(&nid))
+                .map(|net| {
+                    let mut net = net.write().unwrap();
+                    let charge = proportional_charge(&net, buf_capacity);
+                    net.remove_buffer_energy(charge);
+                    net.remove_buffer_capacity(buf_capacity);
+                    charge
+                })
+                .unwrap_or(0);
+
+            let state = self.energy_buffers.get_mut(buf_id).unwrap();
+            state.charge = Some(retained);
+            state.node = None;
+        }
+
+        let removal = self.power_node_graph.remove_node(node_id)?;
+
+        // Handle network splits: recompute_networks_for_components assigns NEW IDs
+        // to ALL surviving components, so the old network ID is now orphaned.
+        if !removal.resulting_networks.is_empty() {
+            self.reconcile_node_removal_split(removal.old_network, &removal.resulting_networks);
+        }
+
+        Ok(())
+    }
+
+    /// Reconciles power state after a node removal causes the old network to be
+    /// replaced by one or more new network IDs.
+    ///
+    /// The first resulting network inherits the old PowerNetwork object (re-keyed).
+    /// Additional networks (from splits) get fresh PowerNetwork objects with their
+    /// share of online consumption and buffer pools transferred from the heir.
+    fn reconcile_node_removal_split(
+        &mut self,
+        old_network: PowerNetworkId,
+        resulting_networks: &[PowerNetworkId],
+    ) {
+        let heir_network = resulting_networks[0];
+        let split_networks = &resulting_networks[1..];
+
+        // Re-key old PowerNetwork → heir
+        if let Some(old_net) = self.power_networks.remove(&old_network) {
+            self.power_networks.insert(heir_network, old_net);
+        }
+
+        // Remap all factories on the heir network (old_network → heir_network)
+        for segment in self.segments.values() {
+            let mut seg = segment.lock().unwrap();
+            seg.factory_arrays_mut()
+                .remap_power_network(old_network, heir_network);
+        }
+
+        // Handle each split-off component
+        for &new_network in split_networks {
+            // Create a fresh PowerNetwork for the split-off component
+            self.power_networks
+                .entry(new_network)
+                .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+
+            let mut online_consumption_moving: Power = 0;
+
+            let nodes_in_new = self.power_node_graph.nodes_in_network(new_network);
+            for node_id in &nodes_in_new {
+                let entities = self.power_node_graph.entities_on_node(*node_id);
+                for entity in entities {
+                    let PoweredEntityId::Factory(factory_ref) = entity;
+                    if let Some(energy) = self.get_factory_consumption(factory_ref)
+                        && energy > 0
+                        && self.is_factory_online(factory_ref)
+                    {
+                        online_consumption_moving += energy;
+                    }
+                    self.sync_factory_network(factory_ref, Some(new_network));
+                }
+            }
+
+            // Transfer online consumption
+            if online_consumption_moving > 0 {
+                if let Some(old_net) = self.power_networks.get(&heir_network) {
+                    old_net
+                        .read()
+                        .unwrap()
+                        .report_consumer_offline(online_consumption_moving);
+                }
+                if let Some(new_net) = self.power_networks.get(&new_network) {
+                    new_net
+                        .read()
+                        .unwrap()
+                        .report_consumer_online(online_consumption_moving);
+                }
+            }
+
+            // Transfer buffer pool shares for buffers on nodes that moved
+            let nodes_set: HashSet<PowerNodeId> = nodes_in_new.into_iter().collect();
+            let mut capacity_moving: Energy = 0;
+            for &node_id in &nodes_set {
+                if let Some(buf_ids) = self.node_buffers.get(&node_id) {
+                    for &buf_id in buf_ids {
+                        capacity_moving += self.energy_buffers[&buf_id].capacity;
+                    }
+                }
+            }
+
+            if capacity_moving > 0 {
+                let charge_moving = self
+                    .power_networks
+                    .get(&heir_network)
+                    .map(|n| {
+                        let mut net = n.write().unwrap();
+                        let charge = proportional_charge(&net, capacity_moving);
+                        net.remove_buffer_energy(charge);
+                        net.remove_buffer_capacity(capacity_moving);
+                        charge
+                    })
+                    .unwrap_or(0);
+
+                if let Some(new_net) = self.power_networks.get(&new_network) {
+                    let mut net = new_net.write().unwrap();
+                    net.add_buffer_capacity(capacity_moving);
+                    net.add_buffer_energy(charge_moving);
+                }
+            }
+        }
+    }
+
+    /// Connect two power nodes. If they were in different networks, the networks merge.
+    /// Automatically updates all factory configs to reflect the merged network.
+    /// Returns affected factories for client cache sync.
+    pub fn connect_power_nodes(
+        &mut self,
+        a: PowerNodeId,
+        b: PowerNodeId,
+    ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
+        let result = self.power_node_graph.connect_nodes(a, b)?;
+
+        // Collect affected factories before remapping their network IDs
+        let mut affected_factories = Vec::new();
+        if let Some(absorbed_network) = result.absorbed_network {
+            for segment in self.segments.values() {
+                let seg = segment.lock().unwrap();
+                let segment_id = seg.id();
+                for fid in seg.consumer_factories_on_networks(&[absorbed_network]) {
+                    affected_factories.push(FactoryRef::new(segment_id, fid));
+                }
+            }
+            self.sync_network_merge(absorbed_network, result.resulting_network);
+
+            // Wake only the factories that moved from the absorbed network.
+            // They may have been stalled at 0% and need to re-evaluate now
+            // that they're on a powered network.  Skip the wake entirely when
+            // the surviving network has no power — waking would be a no-op.
+            let surviving_has_power = self
+                .power_networks
+                .get(&result.resulting_network)
+                .is_some_and(|n| n.read().unwrap().satisfaction() > 0);
+            if surviving_has_power {
+                for factory_ref in &affected_factories {
+                    if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
+                        let mut seg = segment_arc.lock().unwrap();
+                        let next_tick = seg.current_tick() + 1;
+                        seg.factory_arrays_mut().wake(factory_ref.local, next_tick);
+                    }
+                }
+            }
+        }
+
+        Ok(PowerConnectionMutationResult {
+            connection: result,
+            affected_factories,
+        })
+    }
+
+    /// Disconnect two power nodes. May cause network to split.
+    /// Automatically updates factory configs if networks split.
+    /// Also transfers power consumption to the new network.
+    /// Returns affected factories for client cache sync.
+    pub fn disconnect_power_nodes(
+        &mut self,
+        a: PowerNodeId,
+        b: PowerNodeId,
+    ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
+        let result = self.power_node_graph.disconnect_nodes(a, b)?;
+
+        let mut affected_factories = Vec::new();
+
+        // If networks split, sync factories that moved to the new network
+        // and transfer their online consumption to the new network
+        if result.did_split() {
+            let mut online_consumption_moving: Power = 0;
+
+            // Get all entities that are now on network_b (the new network)
+            let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
+            for node_id in nodes_in_new_network {
+                let entities = self.power_node_graph.entities_on_node(node_id);
+                for entity in entities {
+                    let PoweredEntityId::Factory(factory_ref) = entity;
+                    // Track online consumption for mid-cycle factories moving to new network
+                    if let Some(energy) = self.get_factory_consumption(factory_ref)
+                        && energy > 0
+                        && self.is_factory_online(factory_ref)
+                    {
+                        online_consumption_moving += energy;
+                    }
+                    self.sync_factory_network(factory_ref, Some(result.network_b));
+                    affected_factories.push(factory_ref);
+                }
+            }
+
+            // Transfer online consumption from old network (network_a) to new network (network_b)
+            if online_consumption_moving > 0 {
+                // Remove from old network
+                if let Some(old_net) = self.power_networks.get(&result.network_a) {
+                    old_net
+                        .read()
+                        .unwrap()
+                        .report_consumer_offline(online_consumption_moving);
+                }
+                // Add to new network (create it if needed)
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(&result.network_b) {
+                    new_net
+                        .read()
+                        .unwrap()
+                        .report_consumer_online(online_consumption_moving);
+                }
+            }
+
+            // Transfer energy buffer pool shares for buffers on nodes that moved
+            let nodes_in_new: HashSet<PowerNodeId> = self
+                .power_node_graph
+                .nodes_in_network(result.network_b)
+                .into_iter()
+                .collect();
+
+            let mut capacity_moving: Energy = 0;
+            for &node_id in &nodes_in_new {
+                if let Some(buf_ids) = self.node_buffers.get(&node_id) {
+                    for &buf_id in buf_ids {
+                        capacity_moving += self.energy_buffers[&buf_id].capacity;
+                    }
+                }
+            }
+
+            if capacity_moving > 0 {
+                let charge_moving = self
+                    .power_networks
+                    .get(&result.network_a)
+                    .map(|n| {
+                        let mut net = n.write().unwrap();
+                        let charge = proportional_charge(&net, capacity_moving);
+                        net.remove_buffer_energy(charge);
+                        net.remove_buffer_capacity(capacity_moving);
+                        charge
+                    })
+                    .unwrap_or(0);
+
+                // Ensure new network exists and add pool share
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(&result.network_b) {
+                    let mut net = new_net.write().unwrap();
+                    net.add_buffer_capacity(capacity_moving);
+                    net.add_buffer_energy(charge_moving);
+                }
+            }
+        }
+
+        Ok(PowerDisconnectionMutationResult {
+            disconnection: result,
+            affected_factories,
+        })
+    }
+
+    // =========================================================================
+    // Entity Power Attachment
+    // =========================================================================
+
+    /// Attach a powered entity to a power node.
+    /// Entity joins whatever network the node belongs to.
+    /// Automatically updates the factory config to reflect the new network.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PowerNotRequired` if the factory neither consumes nor produces power.
+    /// Factories must have `energy_per_tick > 0` or `power_output_per_tick.is_some()`
+    /// to be attached to power nodes.
+    pub fn attach_to_power_node(
+        &mut self,
+        entity: PoweredEntityId,
+        node: PowerNodeId,
+    ) -> Result<PowerAttachResult, PowerNodeError> {
+        // Validate: factories must participate in power network (consume or produce)
+        // Only reject if we can find the factory AND it doesn't participate.
+        // If factory/segment doesn't exist, allow attachment (for testing/internal use).
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        if self.factory_participates_in_power(factory_ref) == Some(false) {
+            return Err(PowerNodeError::PowerNotRequired);
+        }
+
+        self.power_node_graph.attach_entity(entity, node)?;
+
+        // Sync factory config to the node's network
+        // Note: Consumer registration happens dynamically when factories start cycles
+        let network = self.power_node_graph.network_for_node(node).unwrap();
+        self.sync_factory_network(factory_ref, Some(network));
+
+        Ok(PowerAttachResult { entity, network })
+    }
+
+    /// Detach entity from power. Entity becomes unpowered.
+    /// Automatically updates the factory config to remove network assignment.
+    pub fn detach_from_power(
+        &mut self,
+        entity: PoweredEntityId,
+    ) -> Result<PowerDetachResult, PowerNodeError> {
+        // Get current network BEFORE detaching (for reporting offline)
+        let previous_network = self.power_node_graph.network_for_entity(entity);
+
+        self.power_node_graph.detach_entity(entity)?;
+
+        // Sync factory config to unpowered and report offline if mid-cycle
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        // Report offline if factory was mid-cycle
+        if let (Some(network_id), Some(energy)) =
+            (previous_network, self.get_factory_consumption(factory_ref))
+            && energy > 0
+            && self.is_factory_online(factory_ref)
+            && let Some(network_arc) = self.power_networks.get(&network_id)
+        {
+            network_arc.read().unwrap().report_consumer_offline(energy);
+        }
+
+        self.sync_factory_network(factory_ref, None);
+
+        Ok(PowerDetachResult {
+            entity,
+            previous_network,
+        })
+    }
+
+    // =========================================================================
+    // Power Graph Queries
+    // =========================================================================
+
+    /// Get which network a node currently belongs to.
+    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
+        self.power_node_graph.network_for_node(node)
+    }
+
+    /// Get which network an entity is currently on.
+    pub fn network_for_entity(&self, entity: PoweredEntityId) -> Option<PowerNetworkId> {
+        self.power_node_graph.network_for_entity(entity)
+    }
+
+    /// Get all nodes in a network.
+    pub fn nodes_in_network(&self, network: PowerNetworkId) -> Vec<PowerNodeId> {
+        self.power_node_graph.nodes_in_network(network)
+    }
+
+    /// Get all entities attached to a node.
+    pub fn entities_on_node(&self, node: PowerNodeId) -> Vec<PoweredEntityId> {
+        self.power_node_graph.entities_on_node(node)
+    }
+
+    // =========================================================================
+    // Internal Sync Helpers
+    // =========================================================================
+
+    /// Sync factory network assignments after a network merge.
+    /// Updates all factories on old_network to point to new_network.
+    /// Also transfers online power consumption from old network to new network.
+    pub(super) fn sync_network_merge(
+        &mut self,
+        old_network: PowerNetworkId,
+        new_network: PowerNetworkId,
+    ) {
+        // Transfer online consumption from old network to new network
+        // (only mid-cycle factories contribute to online_consumption)
+        let old_online_consumption = self
+            .power_networks
+            .get(&old_network)
+            .map(|n| n.read().unwrap().online_consumption())
+            .unwrap_or(0);
+
+        if old_online_consumption > 0 {
+            // Add to new network
+            if let Some(new_net) = self.power_networks.get(&new_network) {
+                new_net
+                    .read()
+                    .unwrap()
+                    .report_consumer_online(old_online_consumption);
+            }
+            // Remove from old network
+            if let Some(old_net) = self.power_networks.get(&old_network) {
+                old_net
+                    .read()
+                    .unwrap()
+                    .report_consumer_offline(old_online_consumption);
+            }
+        }
+
+        // Transfer energy buffer pool from old network to new network
+        let (old_pool_level, old_pool_capacity) = self
+            .power_networks
+            .get(&old_network)
+            .map(|n| {
+                let net = n.read().unwrap();
+                (net.pool_level(), net.pool_capacity())
+            })
+            .unwrap_or((0, 0));
+
+        if old_pool_capacity > 0 {
+            if let Some(new_net) = self.power_networks.get(&new_network) {
+                let mut net = new_net.write().unwrap();
+                net.add_buffer_capacity(old_pool_capacity);
+                net.add_buffer_energy(old_pool_level);
+            }
+            if let Some(old_net) = self.power_networks.get(&old_network) {
+                let mut net = old_net.write().unwrap();
+                net.remove_buffer_energy(old_pool_level);
+                net.remove_buffer_capacity(old_pool_capacity);
+            }
+        }
+
+        // Remap factory configs
+        for segment in self.segments.values() {
+            let mut seg = segment.lock().unwrap();
+            seg.factory_arrays_mut()
+                .remap_power_network(old_network, new_network);
+        }
+    }
+
+    /// Sync a single factory's network assignment.
+    /// Used when attaching/detaching from power nodes.
+    pub(super) fn sync_factory_network(
+        &mut self,
+        factory_ref: FactoryRef,
+        network: Option<PowerNetworkId>,
+    ) {
+        // Direct O(1) lookup using the segment ID from the FactoryRef
+        if let Some(segment) = self.segments.get(&factory_ref.segment) {
+            segment
+                .lock()
+                .unwrap()
+                .factory_arrays_mut()
+                .set_factory_network(factory_ref.local, network);
+        }
+    }
+
+    /// Returns the power consumption per tick for a factory (consumers only).
+    /// Returns None if the segment or factory doesn't exist, or if it's not a consumer.
+    pub(super) fn get_factory_consumption(&self, factory_ref: FactoryRef) -> Option<Power> {
+        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = segment.lock().ok()?;
+        let config = segment.factory_arrays().config(factory_ref.local)?;
+        match config.power_role {
+            PowerRole::Consumer { watts } => Some(watts),
+            _ => None,
+        }
+    }
+
+    /// Returns whether a factory is currently mid-cycle (online).
+    /// Returns false if the segment or factory doesn't exist.
+    pub(super) fn is_factory_online(&self, factory_ref: FactoryRef) -> bool {
+        self.segments
+            .get(&factory_ref.segment)
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|seg| seg.factory_arrays().is_online(factory_ref.local))
+    }
+
+    /// Returns whether the factory participates in the power network.
+    /// Returns `Some(true)` if factory consumes or produces power.
+    /// Returns `Some(false)` if factory doesn't participate.
+    /// Returns `None` if the factory/segment doesn't exist.
+    fn factory_participates_in_power(&self, factory_ref: FactoryRef) -> Option<bool> {
+        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = segment.lock().ok()?;
+        let config = segment.factory_arrays().config(factory_ref.local)?;
+        Some(config.power_role.participates())
+    }
+
+    // =========================================================================
+    // Power Satisfaction & Statistics
+    // =========================================================================
+
+    /// Returns the satisfaction ratio for a power network (0-1024, where 1024 = 100%).
+    ///
+    /// Returns 0 if the network doesn't exist. Factories without power requirements
+    /// should skip this check entirely (they have no network_id).
+    pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.read().unwrap().satisfaction())
+            .unwrap_or(0)
+    }
+
+    /// Returns the current power production for a network (passive + online fuel).
+    pub fn production(&self, network_id: PowerNetworkId) -> Option<Power> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.read().unwrap().total_production())
+    }
+
+    /// Returns the total power consumption for a network.
+    pub fn consumption(&self, network_id: PowerNetworkId) -> Option<Power> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.read().unwrap().total_consumption())
+    }
+
+    /// Returns the theoretical maximum capacity for a network (passive + theoretical fuel).
+    pub fn capacity(&self, network_id: PowerNetworkId) -> Option<Power> {
+        self.power_networks.get(&network_id).map(|n| {
+            let network = n.read().unwrap();
+            network.passive_supply() + network.theoretical_fuel_supply()
+        })
+    }
+
+    /// Returns statistics for a power network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
+        let network_arc = self.power_networks.get(&network_id)?;
+        let network = network_arc.read().unwrap();
+
+        Some(NetworkStats {
+            satisfaction: network.satisfaction(),
+            production: network.total_production(),
+            consumption: network.total_consumption(),
+            capacity: network.passive_supply() + network.theoretical_fuel_supply(),
+            pool_level: network.pool_level(),
+            pool_capacity: network.pool_capacity(),
+        })
+    }
+
+    /// Returns network statistics for a power node.
+    ///
+    /// Convenience method that looks up the network for the node and returns
+    /// its statistics. Returns `None` if the node doesn't exist.
+    pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
+        let network_id = self.power_node_graph.network_for_node(node_id)?;
+        self.network_stats(network_id)
+    }
+
+    /// Collects current power satisfaction values from all networks.
+    ///
+    /// Returns a `Vec<u64>` indexed by `PowerNetworkId`, suitable for passing to
+    /// `Segment::set_network_satisfactions`. Networks that don't exist get
+    /// `POWER_SCALE` (100%) as a default.
+    pub fn collect_network_satisfactions(&self) -> Vec<u64> {
+        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        let mut satisfactions: Vec<u64> =
+            vec![crate::power::POWER_SCALE; max_network_id as usize + 1];
+        for (&id, network) in &self.power_networks {
+            satisfactions[id.0 as usize] = network.read().unwrap().satisfaction();
+        }
+        satisfactions
+    }
+
+    // =========================================================================
+    // Passive Generators
+    // =========================================================================
+
+    /// Adds a passive generator to a power network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn add_passive_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        output_per_tick: Power,
+    ) -> Option<()> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().add_passive_generator(output_per_tick))
+    }
+
+    /// Removes a passive generator from a power network.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn remove_passive_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        output_per_tick: Power,
+    ) -> Option<()> {
+        self.power_networks
+            .get(&network_id)
+            .map(|n| n.write().unwrap().remove_passive_generator(output_per_tick))
+    }
+
+    // =========================================================================
+    // Energy Buffer Management
+    // =========================================================================
+
+    /// Creates a new energy buffer with the given capacity (Joules).
+    ///
+    /// The buffer starts empty (charge = 0) and unattached to any network.
+    pub fn add_energy_buffer(&mut self, capacity: Energy) -> EnergyBufferId {
+        let id = EnergyBufferId(self.next_energy_buffer_id);
+        self.next_energy_buffer_id += 1;
+        self.energy_buffers.insert(
+            id,
+            EnergyBufferState {
+                capacity,
+                charge: Some(0),
+                node: None,
+            },
+        );
+        id
+    }
+
+    /// Removes an energy buffer. If attached, detaches from its network first.
+    ///
+    /// Returns the buffer's final state, or `None` if not found.
+    pub fn remove_energy_buffer(&mut self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
+        let state = self.energy_buffers.remove(&id)?;
+
+        let (charge, network) = if let Some(node_id) = state.node {
+            // Remove from reverse index
+            if let Some(buf_ids) = self.node_buffers.get_mut(&node_id) {
+                buf_ids.retain(|&b| b != id);
+            }
+            let network_id = self.power_node_graph.network_for_node(node_id);
+            let charge = network_id
+                .and_then(|nid| self.power_networks.get(&nid))
+                .map(|net| {
+                    let mut net = net.write().unwrap();
+                    let proportional = proportional_charge(&net, state.capacity);
+                    net.remove_buffer_energy(proportional);
+                    net.remove_buffer_capacity(state.capacity);
+                    proportional
+                })
+                .unwrap_or(0);
+            (charge, network_id)
+        } else {
+            (state.charge.unwrap_or(0), None)
+        };
+
+        Some(EnergyBufferInfo {
+            capacity: state.capacity,
+            charge,
+            node: state.node,
+            network,
+        })
+    }
+
+    /// Attaches an energy buffer to a power node.
+    ///
+    /// The buffer joins whatever network the node belongs to. Its capacity and
+    /// current charge are added to the network's pool.
+    pub fn attach_energy_buffer(
+        &mut self,
+        id: EnergyBufferId,
+        node: PowerNodeId,
+    ) -> Result<(), EnergyBufferError> {
+        let state = self
+            .energy_buffers
+            .get(&id)
+            .ok_or(EnergyBufferError::BufferNotFound(id))?;
+        if state.node.is_some() {
+            return Err(EnergyBufferError::AlreadyAttached);
+        }
+        let local_charge = state.charge.unwrap_or(0);
+        let local_capacity = state.capacity;
+
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node)
+            .ok_or(EnergyBufferError::NodeNotFound(node))?;
+        let network_arc = self
+            .power_networks
+            .get(&network_id)
+            .ok_or(EnergyBufferError::NodeNotFound(node))?;
+        let mut net = network_arc.write().unwrap();
+
+        net.add_buffer_capacity(local_capacity);
+        net.add_buffer_energy(local_charge);
+        drop(net);
+
+        let state = self.energy_buffers.get_mut(&id).unwrap();
+        state.charge = None; // Charge now lives in the network pool
+        state.node = Some(node);
+        self.node_buffers.entry(node).or_default().push(id);
+        Ok(())
+    }
+
+    /// Detaches an energy buffer from its power node.
+    ///
+    /// The buffer retains a proportional share of the network's pool charge.
+    /// Returns the retained charge, or `None` if the buffer doesn't exist or
+    /// isn't attached.
+    pub fn detach_energy_buffer(&mut self, id: EnergyBufferId) -> Option<Energy> {
+        let state = self.energy_buffers.get_mut(&id)?;
+        let node_id = state.node?;
+        let buf_capacity = state.capacity;
+
+        let network_id = self.power_node_graph.network_for_node(node_id)?;
+        let network_arc = self.power_networks.get(&network_id)?;
+        let mut net = network_arc.write().unwrap();
+
+        let retained = proportional_charge(&net, buf_capacity);
+        net.remove_buffer_energy(retained);
+        net.remove_buffer_capacity(buf_capacity);
+        drop(net);
+
+        let state = self.energy_buffers.get_mut(&id).unwrap();
+        state.charge = Some(retained);
+        state.node = None;
+
+        // Remove from reverse index
+        if let Some(buf_ids) = self.node_buffers.get_mut(&node_id) {
+            buf_ids.retain(|&b| b != id);
+        }
+
+        Some(retained)
+    }
+
+    /// Returns info about an energy buffer.
+    ///
+    /// If attached, charge is computed as the buffer's proportional share
+    /// of the network's pool.
+    pub fn energy_buffer_info(&self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
+        let state = self.energy_buffers.get(&id)?;
+
+        let (charge, network) = if let Some(node_id) = state.node {
+            let network_id = self.power_node_graph.network_for_node(node_id);
+            let charge = network_id
+                .and_then(|nid| self.power_networks.get(&nid))
+                .map(|net| {
+                    let net = net.read().unwrap();
+                    proportional_charge(&net, state.capacity)
+                })
+                .unwrap_or(0);
+            (charge, network_id)
+        } else {
+            (state.charge.unwrap_or(0), None)
+        };
+
+        Some(EnergyBufferInfo {
+            capacity: state.capacity,
+            charge,
+            node: state.node,
+            network,
+        })
+    }
+
+    /// Returns the current charge of an energy buffer.
+    pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<Energy> {
+        self.energy_buffer_info(id).map(|info| info.charge)
+    }
+
+    // =========================================================================
+    // Power Wake & Network Updates
+    // =========================================================================
+
+    /// Wakes all factories on a power network across all segments when a network's
+    /// satisfaction transitions from 0 to >0.
+    pub(super) fn broadcast_power_wake(&self, network_id: PowerNetworkId) {
+        // Wake all factories on this network in each segment.
+        for segment_arc in self.segments.values() {
+            segment_arc
+                .lock()
+                .unwrap()
+                .wake_factories_on_network(network_id);
+        }
+    }
+
+    /// Updates all power networks for the current tick, optionally in parallel.
+    ///
+    /// When the thread pool is enabled and there are 2+ networks,
+    /// uses the thread pool to parallelize updates across networks.
+    pub(super) fn update_power_networks(&self) {
+        if self.power_networks.is_empty() {
+            return;
+        }
+
+        let current_tick = self.current_tick;
+        if self.is_parallel() && self.power_networks.len() >= 2 {
+            self.update_power_networks_parallel(current_tick);
+        } else {
+            for network_arc in self.power_networks.values() {
+                network_arc.write().unwrap().update(current_tick);
+            }
+        }
+    }
+
+    /// Parallel power network update using the thread pool.
+    ///
+    /// Each network is assigned to a worker thread via the pool.
+    fn update_power_networks_parallel(&self, current_tick: Ticks) {
+        let jobs: Vec<_> = self
+            .power_networks
+            .values()
+            .map(|network_arc| {
+                let network_arc = Arc::clone(network_arc);
+                move || {
+                    network_arc.write().unwrap().update(current_tick);
+                }
+            })
+            .collect();
+
+        self.pool.execute_batch(jobs);
+    }
+}

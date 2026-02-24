@@ -5,10 +5,12 @@
 
 pub mod compiled_state;
 mod drone_coord;
+mod fluid_api;
 pub mod graph;
 
 pub mod mutation;
 mod orchestrator;
+mod power_api;
 pub mod segment;
 pub mod validation;
 
