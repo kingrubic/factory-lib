@@ -27,6 +27,38 @@ use factory_types::{
 /// `Option` discriminant overhead in SoA arrays (2 bytes vs 4 bytes per element).
 const THRESHOLD_NONE: CompactFluidVolume = CompactFluidVolume::MAX;
 
+/// Snapshot of a single fluid buffer's state.
+///
+/// Returned by [`FluidBufferArrays::consumer_slot_info`] and
+/// [`FluidBufferArrays::producer_slot_info`]. Buffer ordering matches
+/// recipe slot ordering when accessed through [`FactoryFluidBufferInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidBufferSlotInfo {
+    /// The fluid type this buffer carries.
+    pub fluid_type: FluidType,
+    /// Current fluid level in millibuckets (mB).
+    pub level: CompactFluidVolume,
+    /// Maximum buffer capacity (mB).
+    pub capacity: CompactFluidVolume,
+    /// Volume consumed/produced per factory cycle (mB).
+    pub volume_per_cycle: CompactFluidVolume,
+    /// Fluid network this buffer is connected to, or `None` if detached.
+    pub network_id: Option<FluidNetworkId>,
+}
+
+/// Per-factory view of fluid input and output buffer states.
+///
+/// Analogous to [`crate::production::FactoryBufferInfo`] for item buffers.
+/// Buffer ordering matches recipe slot ordering: `consumers[0]` corresponds
+/// to `FactoryConfig::fluid_inputs[0]`, etc.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FactoryFluidBufferInfo {
+    /// Per-slot info for each fluid consumer (input) buffer.
+    pub consumers: Vec<FluidBufferSlotInfo>,
+    /// Per-slot info for each fluid producer (output) buffer.
+    pub producers: Vec<FluidBufferSlotInfo>,
+}
+
 /// Segment-local fluid buffer arrays for factory fluid I/O.
 ///
 /// Consumer buffers accumulate fluid based on network satisfaction (via the
@@ -127,6 +159,27 @@ impl FluidBufferArrays {
     /// Returns the network ID for a consumer buffer.
     pub fn consumer_network_id(&self, id: FluidConsumerId) -> Option<FluidNetworkId> {
         self.consumer_network_ids[id.0 as usize].to_option()
+    }
+
+    /// Returns the volume per cycle of a consumer buffer.
+    pub fn consumer_volume_per_cycle(&self, id: FluidConsumerId) -> CompactFluidVolume {
+        self.consumer_volume_per_cycle[id.0 as usize]
+    }
+
+    /// Returns the ticks per cycle of a consumer buffer.
+    pub fn consumer_ticks_per_cycle(&self, id: FluidConsumerId) -> u16 {
+        self.consumer_ticks_per_cycle[id.0 as usize]
+    }
+
+    /// Returns a snapshot of a consumer buffer's state.
+    pub fn consumer_slot_info(&self, id: FluidConsumerId) -> FluidBufferSlotInfo {
+        FluidBufferSlotInfo {
+            fluid_type: self.consumer_fluid_type(id),
+            level: self.consumer_level(id),
+            capacity: self.consumer_capacity(id),
+            volume_per_cycle: self.consumer_volume_per_cycle(id),
+            network_id: self.consumer_network_id(id),
+        }
     }
 
     /// Returns true if the consumer buffer has at least `amount` fluid.
@@ -540,6 +593,22 @@ impl FluidBufferArrays {
     /// Returns the network ID for a producer buffer.
     pub fn producer_network_id(&self, id: FluidProducerId) -> Option<FluidNetworkId> {
         self.producer_network_ids[id.0 as usize].to_option()
+    }
+
+    /// Returns the volume per cycle of a producer buffer.
+    pub fn producer_volume_per_cycle(&self, id: FluidProducerId) -> CompactFluidVolume {
+        self.producer_volume_per_cycle[id.0 as usize]
+    }
+
+    /// Returns a snapshot of a producer buffer's state.
+    pub fn producer_slot_info(&self, id: FluidProducerId) -> FluidBufferSlotInfo {
+        FluidBufferSlotInfo {
+            fluid_type: self.producer_fluid_type(id),
+            level: self.producer_level(id),
+            capacity: self.producer_capacity(id),
+            volume_per_cycle: self.producer_volume_per_cycle(id),
+            network_id: self.producer_network_id(id),
+        }
     }
 
     /// Returns true if the producer buffer has space for `amount` fluid.

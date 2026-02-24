@@ -12,7 +12,7 @@
 pub mod buffers;
 pub mod network;
 
-pub use buffers::FluidBufferArrays;
+pub use buffers::{FactoryFluidBufferInfo, FluidBufferArrays, FluidBufferSlotInfo};
 pub use network::{FLUID_SCALE, FluidNetwork, FluidNetworkStats, FluidRegime};
 
 use factory_types::{FluidNetworkId, FluidType};

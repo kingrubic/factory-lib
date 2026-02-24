@@ -1,0 +1,378 @@
+//! Fluid buffer observation caching for efficient rendering.
+//!
+//! This module provides [`FluidBufferCacheEntry`] for caching per-factory fluid
+//! buffer state with sub-tick interpolation. Consumer buffers interpolate fill
+//! levels between ticks based on network satisfaction; producer buffers show
+//! static snapshots (deposits and drains are discrete tick events).
+//!
+//! # Design
+//!
+//! - **Sync-on-wake**: Only sync when the factory executes or satisfaction changes
+//! - **Lazy interpolation**: Fill levels computed on query using [`RenderTick`]
+//! - **Satisfaction-scaled fill rate**: Consumers fill at `satisfaction/1024 × vpc/tpc` mB/tick
+
+use factory_core::utils::TombstonedArrays;
+use factory_core::world::segment::Segment;
+use factory_types::{FactoryId, FluidType, Ticks};
+
+use crate::RenderTick;
+
+/// Cached consumer buffer slot for interpolation.
+#[derive(Debug, Clone)]
+struct ConsumerSlot {
+    /// Fluid level in mB at sync time.
+    level: f32,
+    /// Buffer capacity in mB.
+    capacity: f32,
+    /// Fill rate in mB/tick, pre-scaled by network satisfaction.
+    /// Computed as `(satisfaction / 1024) × (vpc / tpc)`.
+    fill_rate: f32,
+    /// Fluid type for display.
+    fluid_type: FluidType,
+}
+
+/// Cached producer buffer slot (static snapshot).
+#[derive(Debug, Clone)]
+struct ProducerSlot {
+    /// Fluid level in mB at sync time.
+    level: f32,
+    /// Buffer capacity in mB.
+    capacity: f32,
+    /// Fluid type for display.
+    fluid_type: FluidType,
+}
+
+/// Cached fluid buffer state for a single factory.
+///
+/// Stores consumer and producer buffer snapshots at sync time. Consumer buffers
+/// support sub-tick interpolation scaled by fluid network satisfaction. Producer
+/// buffers are static between ticks.
+#[derive(Debug, Clone, Default)]
+pub struct FluidBufferCacheEntry {
+    /// Tick when this entry was last synced.
+    sync_tick: Ticks,
+    /// Per-input-port consumer cache slots.
+    consumers: Vec<ConsumerSlot>,
+    /// Per-output-port producer cache slots.
+    producers: Vec<ProducerSlot>,
+}
+
+impl FluidBufferCacheEntry {
+    /// Syncs this entry from the authoritative segment state.
+    ///
+    /// Reads consumer/producer buffer levels, capacities, and network
+    /// satisfaction to pre-compute interpolation rates.
+    pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
+        if !segment.factory_arrays().is_valid(factory_id) {
+            return;
+        }
+
+        self.sync_tick = tick;
+        let fa = segment.factory_arrays();
+        let fb = segment.fluid_buffers();
+
+        // Sync consumers
+        let consumer_ids = fa.fluid_consumer_ids(factory_id);
+        self.consumers.clear();
+        self.consumers.reserve(consumer_ids.len());
+        for &cid in consumer_ids {
+            let level = fb.consumer_level(cid) as f32;
+            let capacity = fb.consumer_capacity(cid) as f32;
+            let vpc = fb.consumer_volume_per_cycle(cid) as f32;
+            let tpc = fb.consumer_ticks_per_cycle(cid) as f32;
+            let fluid_type = fb.consumer_fluid_type(cid);
+
+            // Compute satisfaction-scaled fill rate
+            let network_id = fb.consumer_network_id(cid);
+            let satisfaction = network_id
+                .map(|nid| segment.fluid_network_satisfaction(nid))
+                .unwrap_or(0) as f32;
+
+            let fill_rate = if tpc > 0.0 {
+                (satisfaction / 1024.0) * (vpc / tpc)
+            } else {
+                0.0
+            };
+
+            self.consumers.push(ConsumerSlot {
+                level,
+                capacity,
+                fill_rate,
+                fluid_type,
+            });
+        }
+
+        // Sync producers
+        let producer_ids = fa.fluid_producer_ids(factory_id);
+        self.producers.clear();
+        self.producers.reserve(producer_ids.len());
+        for &pid in producer_ids {
+            let level = fb.producer_level(pid) as f32;
+            let capacity = fb.producer_capacity(pid) as f32;
+            let fluid_type = fb.producer_fluid_type(pid);
+
+            self.producers.push(ProducerSlot {
+                level,
+                capacity,
+                fluid_type,
+            });
+        }
+    }
+
+    /// Returns the sync tick (when this entry was last synced).
+    pub fn sync_tick(&self) -> Ticks {
+        self.sync_tick
+    }
+
+    /// Returns the number of consumer (input) slots.
+    pub fn consumer_count(&self) -> usize {
+        self.consumers.len()
+    }
+
+    /// Returns the number of producer (output) slots.
+    pub fn producer_count(&self) -> usize {
+        self.producers.len()
+    }
+
+    /// Returns the fluid type for a consumer slot, or `None` if out of range.
+    pub fn consumer_fluid_type(&self, slot: usize) -> Option<FluidType> {
+        self.consumers.get(slot).map(|s| s.fluid_type)
+    }
+
+    /// Returns the fluid type for a producer slot, or `None` if out of range.
+    pub fn producer_fluid_type(&self, slot: usize) -> Option<FluidType> {
+        self.producers.get(slot).map(|s| s.fluid_type)
+    }
+
+    /// Returns the interpolated consumer fill ratio at the given render tick.
+    ///
+    /// Returns a value in `[0.0, 1.0]` where 1.0 means full. Returns `None`
+    /// if the slot index is out of range or capacity is zero.
+    pub fn consumer_fill_ratio(&self, slot: usize, render: RenderTick) -> Option<f32> {
+        let s = self.consumers.get(slot)?;
+        if s.capacity == 0.0 {
+            return None;
+        }
+        let elapsed = render.elapsed_from(self.sync_tick);
+        let level = (s.level + elapsed * s.fill_rate).clamp(0.0, s.capacity);
+        Some(level / s.capacity)
+    }
+
+    /// Returns the interpolated consumer level in mB at the given render tick.
+    ///
+    /// Returns `None` if the slot index is out of range.
+    pub fn consumer_level(&self, slot: usize, render: RenderTick) -> Option<f32> {
+        let s = self.consumers.get(slot)?;
+        let elapsed = render.elapsed_from(self.sync_tick);
+        Some((s.level + elapsed * s.fill_rate).clamp(0.0, s.capacity))
+    }
+
+    /// Returns the producer fill ratio (static, no interpolation).
+    ///
+    /// Returns a value in `[0.0, 1.0]`. Returns `None` if the slot index is
+    /// out of range or capacity is zero.
+    pub fn producer_fill_ratio(&self, slot: usize) -> Option<f32> {
+        let s = self.producers.get(slot)?;
+        if s.capacity == 0.0 {
+            return None;
+        }
+        Some(s.level / s.capacity)
+    }
+
+    /// Returns the producer level in mB (static, no interpolation).
+    ///
+    /// Returns `None` if the slot index is out of range.
+    pub fn producer_level(&self, slot: usize) -> Option<f32> {
+        self.producers.get(slot).map(|s| s.level)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    fn make_entry(
+        sync_tick: Ticks,
+        consumers: Vec<(f32, f32, f32, FluidType)>,
+        producers: Vec<(f32, f32, FluidType)>,
+    ) -> FluidBufferCacheEntry {
+        FluidBufferCacheEntry {
+            sync_tick,
+            consumers: consumers
+                .into_iter()
+                .map(|(level, capacity, fill_rate, fluid_type)| ConsumerSlot {
+                    level,
+                    capacity,
+                    fill_rate,
+                    fluid_type,
+                })
+                .collect(),
+            producers: producers
+                .into_iter()
+                .map(|(level, capacity, fluid_type)| ProducerSlot {
+                    level,
+                    capacity,
+                    fluid_type,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn consumer_fill_ratio_at_sync_tick() {
+        // 50 / 100 = 0.5 fill ratio, fill_rate doesn't matter at sync tick
+        let entry = make_entry(100, vec![(50.0, 100.0, 2.0, 1)], vec![]);
+        let ratio = entry
+            .consumer_fill_ratio(0, RenderTick::at_tick(100))
+            .unwrap();
+        assert!(approx_eq(ratio, 0.5));
+    }
+
+    #[test]
+    fn consumer_fill_ratio_interpolates_forward() {
+        // level=50, capacity=100, fill_rate=2.0 mB/tick
+        // At tick 105: level = 50 + 5*2 = 60, ratio = 0.6
+        let entry = make_entry(100, vec![(50.0, 100.0, 2.0, 1)], vec![]);
+        let ratio = entry
+            .consumer_fill_ratio(0, RenderTick::at_tick(105))
+            .unwrap();
+        assert!(approx_eq(ratio, 0.6));
+    }
+
+    #[test]
+    fn consumer_fill_ratio_with_fraction() {
+        // level=50, capacity=100, fill_rate=2.0
+        // At tick 105.5: level = 50 + 5.5*2 = 61, ratio = 0.61
+        let entry = make_entry(100, vec![(50.0, 100.0, 2.0, 1)], vec![]);
+        let ratio = entry
+            .consumer_fill_ratio(0, RenderTick::new(105, 0.5))
+            .unwrap();
+        assert!(approx_eq(ratio, 0.61));
+    }
+
+    #[test]
+    fn consumer_fill_ratio_clamps_at_capacity() {
+        // level=90, capacity=100, fill_rate=5.0
+        // At tick 110: level would be 90 + 10*5 = 140, clamped to 100
+        let entry = make_entry(100, vec![(90.0, 100.0, 5.0, 1)], vec![]);
+        let ratio = entry
+            .consumer_fill_ratio(0, RenderTick::at_tick(110))
+            .unwrap();
+        assert!(approx_eq(ratio, 1.0));
+    }
+
+    #[test]
+    fn consumer_fill_ratio_zero_capacity_returns_none() {
+        let entry = make_entry(100, vec![(0.0, 0.0, 0.0, 1)], vec![]);
+        assert!(
+            entry
+                .consumer_fill_ratio(0, RenderTick::at_tick(100))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn consumer_fill_ratio_out_of_range_returns_none() {
+        let entry = make_entry(100, vec![], vec![]);
+        assert!(
+            entry
+                .consumer_fill_ratio(0, RenderTick::at_tick(100))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn consumer_level_interpolates() {
+        // level=20, capacity=100, fill_rate=3.0
+        // At tick 104: level = 20 + 4*3 = 32
+        let entry = make_entry(100, vec![(20.0, 100.0, 3.0, 1)], vec![]);
+        let level = entry.consumer_level(0, RenderTick::at_tick(104)).unwrap();
+        assert!(approx_eq(level, 32.0));
+    }
+
+    #[test]
+    fn consumer_zero_fill_rate_stays_constant() {
+        // No satisfaction → fill_rate=0 → level stays at base
+        let entry = make_entry(100, vec![(50.0, 100.0, 0.0, 1)], vec![]);
+        let level = entry.consumer_level(0, RenderTick::at_tick(200)).unwrap();
+        assert!(approx_eq(level, 50.0));
+    }
+
+    #[test]
+    fn producer_fill_ratio_is_static() {
+        let entry = make_entry(100, vec![], vec![(75.0, 100.0, 2)]);
+        let ratio = entry.producer_fill_ratio(0).unwrap();
+        assert!(approx_eq(ratio, 0.75));
+    }
+
+    #[test]
+    fn producer_fill_ratio_zero_capacity_returns_none() {
+        let entry = make_entry(100, vec![], vec![(0.0, 0.0, 2)]);
+        assert!(entry.producer_fill_ratio(0).is_none());
+    }
+
+    #[test]
+    fn producer_level_is_static() {
+        let entry = make_entry(100, vec![], vec![(42.0, 100.0, 2)]);
+        let level = entry.producer_level(0).unwrap();
+        assert!(approx_eq(level, 42.0));
+    }
+
+    #[test]
+    fn multiple_slots() {
+        let entry = make_entry(
+            100,
+            vec![
+                (50.0, 100.0, 1.0, 1), // water
+                (30.0, 200.0, 2.0, 2), // steam
+            ],
+            vec![(80.0, 100.0, 3)],
+        );
+
+        // Consumer slot 0: level=50+5=55, ratio=0.55
+        assert!(approx_eq(
+            entry
+                .consumer_fill_ratio(0, RenderTick::at_tick(105))
+                .unwrap(),
+            0.55
+        ));
+        // Consumer slot 1: level=30+10=40, ratio=0.2
+        assert!(approx_eq(
+            entry
+                .consumer_fill_ratio(1, RenderTick::at_tick(105))
+                .unwrap(),
+            0.2
+        ));
+        // Producer slot 0: static ratio=0.8
+        assert!(approx_eq(entry.producer_fill_ratio(0).unwrap(), 0.8));
+
+        // Fluid types
+        assert_eq!(entry.consumer_fluid_type(0), Some(1));
+        assert_eq!(entry.consumer_fluid_type(1), Some(2));
+        assert_eq!(entry.producer_fluid_type(0), Some(3));
+    }
+
+    #[test]
+    fn default_entry_is_empty() {
+        let entry = FluidBufferCacheEntry::default();
+        assert_eq!(entry.sync_tick(), 0);
+        assert_eq!(entry.consumer_count(), 0);
+        assert_eq!(entry.producer_count(), 0);
+    }
+
+    #[test]
+    fn satisfaction_scaling_example() {
+        // vpc=100 mB, tpc=60 ticks, satisfaction=512 (50%)
+        // fill_rate = (512/1024) * (100/60) = 0.5 * 1.667 = 0.833 mB/tick
+        let fill_rate = (512.0 / 1024.0) * (100.0 / 60.0);
+        let entry = make_entry(100, vec![(0.0, 1000.0, fill_rate, 1)], vec![]);
+
+        // After 60 ticks: level = 0 + 60 * 0.833 = 50.0
+        let level = entry.consumer_level(0, RenderTick::at_tick(160)).unwrap();
+        assert!(approx_eq(level, 50.0));
+    }
+}

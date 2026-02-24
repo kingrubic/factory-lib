@@ -245,7 +245,24 @@ if let Some(cache) = services.factory_cache(segment_id) {
 }
 ```
 
-**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power satisfaction changes.
+**Fluid Buffer Cache** - For animating fluid buffer fill bars:
+```rust
+// Fluid buffer caches share the factory observation set
+services.set_observed_factories(segment_id, &visible_factory_ids);
+
+if let Some(cache) = services.fluid_buffer_cache(segment_id) {
+    if let Some(entry) = cache.get(factory_id) {
+        // Consumer buffers interpolate fill based on network satisfaction
+        let fill = entry.consumer_fill_ratio(0, render_tick);  // Option<f32>, 0.0-1.0
+        let level = entry.consumer_level(0, render_tick);      // Option<f32>, mB
+
+        // Producer buffers are static snapshots (no interpolation)
+        let fill = entry.producer_fill_ratio(0);               // Option<f32>, 0.0-1.0
+    }
+}
+```
+
+**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power/fluid satisfaction changes. Fluid buffer caches sync alongside factory caches for the same set of observed factories.
 
 ### World Usage (Direct Simulation)
 
@@ -662,6 +679,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Push stacks to storage | factory-client | `client.storage_push_stacks(StorageRef, &[Stack])` |
 | Pull from storage | factory-client | `client.storage_pull(StorageRef, max_stacks, stack_size)` |
 | Query factory buffers | factory-client | `client.factory_buffer_info(FactoryRef)` |
+| Query fluid buffers | factory-client | `client.factory_fluid_buffer_info(FactoryRef)` |
 | Push to factory buffer | factory-client | `client.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
 | Pull from factory buffer | factory-client | `client.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
 | Set storage mode | factory-client | `client.set_storage_mode(StorageRef, mode)` |
@@ -673,6 +691,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Query router topology | factory-client | `client.router_info(RouterRef)` |
 | Render belt items | factory-client | `client.belt_cache_mut(seg)` |
 | Render factories | factory-client | `client.factory_cache_mut(seg)` |
+| Render fluid buffers | factory-client | `client.fluid_buffer_cache(seg)` |
 | Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&world)` |
 
 ## Future Work Notes

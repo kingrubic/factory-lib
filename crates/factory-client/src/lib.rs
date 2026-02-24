@@ -79,12 +79,14 @@ mod belt_cache;
 mod buffer_cache;
 mod entity_cache;
 mod factory_cache;
+mod fluid_buffer_cache;
 mod render_tick;
 mod services;
 
 pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
 pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
+pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 
@@ -94,7 +96,8 @@ pub use factory_types;
 
 // Re-export commonly used types for convenience
 pub use factory_core::fluid::{
-    FluidAttachResult, FluidDetachResult, FluidNetworkError, FluidNetworkStats,
+    FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidDetachResult,
+    FluidNetworkError, FluidNetworkStats,
 };
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -357,8 +360,9 @@ impl ClientSubsystem {
     /// This is the preferred way to mutate segments from game code. It wraps
     /// [`World::mutate_segment()`] and handles:
     /// - Removing belt cache entries for removed belts (including cascade)
-    /// - Unobserving removed factories from the factory cache
+    /// - Unobserving removed factories from factory and fluid buffer caches
     /// - Selectively invalidating buffer ID caches for removed or resized factories
+    /// - Re-syncing fluid buffer cache entries on fluid buffer resize
     ///
     /// Returns `None` if the segment doesn't exist.
     pub fn mutate_segment<F>(
@@ -379,13 +383,19 @@ impl ClientSubsystem {
                     cache.remove(belt_id);
                 }
             }
-            if !commit.removed_factories.is_empty()
-                && let Some(cache) = self.services.factory_cache_mut(segment_id)
-            {
-                for &factory_id in &commit.removed_factories {
-                    cache.unobserve(factory_id);
+            if !commit.removed_factories.is_empty() {
+                if let Some(cache) = self.services.factory_cache_mut(segment_id) {
+                    for &factory_id in &commit.removed_factories {
+                        cache.unobserve(factory_id);
+                    }
+                    cache.cleanup_stale();
                 }
-                cache.cleanup_stale();
+                if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
+                    for &factory_id in &commit.removed_factories {
+                        cache.unobserve(factory_id);
+                    }
+                    cache.cleanup_stale();
+                }
             }
             // Selectively invalidate buffer caches for factories whose buffer
             // IDs changed (removed factories or buffer resizes).
@@ -393,12 +403,35 @@ impl ClientSubsystem {
                 self.services
                     .invalidate_factory_buffer_cache(segment_id, factory_id);
             }
+            // Collect factories needing fluid buffer cache resync
+            let mut fluid_resized: Vec<FactoryId> = Vec::new();
             for change in &commit.recipe_changes {
-                if let RecipeChangeInfo::BufferResize { factory, .. }
-                | RecipeChangeInfo::FluidBufferResize { factory, .. } = change
-                {
-                    self.services
-                        .invalidate_factory_buffer_cache(segment_id, *factory);
+                match change {
+                    RecipeChangeInfo::BufferResize { factory, .. } => {
+                        self.services
+                            .invalidate_factory_buffer_cache(segment_id, *factory);
+                    }
+                    RecipeChangeInfo::FluidBufferResize { factory, .. } => {
+                        self.services
+                            .invalidate_factory_buffer_cache(segment_id, *factory);
+                        fluid_resized.push(*factory);
+                    }
+                    _ => {}
+                }
+            }
+            // Re-sync fluid buffer cache entries whose slot counts changed
+            if !fluid_resized.is_empty()
+                && let Some(segment_arc) = self.world.segment(segment_id)
+            {
+                let segment = segment_arc.lock().unwrap();
+                let tick = segment.current_tick();
+                if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
+                    for &factory_id in &fluid_resized {
+                        if cache.is_observed(factory_id) {
+                            let entry = cache.get_or_create(factory_id);
+                            entry.sync(factory_id, &segment, tick);
+                        }
+                    }
                 }
             }
         }
@@ -787,6 +820,14 @@ impl ClientSubsystem {
         self.world.factory_buffer_info(factory)
     }
 
+    /// Returns per-buffer information for a factory's fluid inputs and outputs.
+    ///
+    /// Each slot includes the fluid type, current level, capacity, volume per cycle,
+    /// and attached network ID. Returns `None` if the segment or factory doesn't exist.
+    pub fn factory_fluid_buffer_info(&self, factory: FactoryRef) -> Option<FactoryFluidBufferInfo> {
+        self.world.factory_fluid_buffer_info(factory)
+    }
+
     /// Returns the number of input and output buffer ports for a factory.
     ///
     /// Uses the cached buffer ID mapping when available (populated via
@@ -1062,6 +1103,22 @@ impl ClientSubsystem {
         self.services.factory_cache_mut(segment)
     }
 
+    /// Returns a reference to the fluid buffer cache for a segment.
+    pub fn fluid_buffer_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        self.services.fluid_buffer_cache(segment)
+    }
+
+    /// Returns a mutable reference to the fluid buffer cache for a segment.
+    pub fn fluid_buffer_cache_mut(
+        &mut self,
+        segment: SegmentId,
+    ) -> Option<&mut EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        self.services.fluid_buffer_cache_mut(segment)
+    }
+
     /// Sets the factories to observe for a segment (replaces current set).
     ///
     /// Immediately syncs cache entries for all observed factories from the segment,
@@ -1161,6 +1218,12 @@ impl ClientSubsystem {
             let entry = cache.get_or_create(factory_id);
             entry.sync(factory_id, &segment, tick);
         }
+        if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id)
+            && cache.is_observed(factory_id)
+        {
+            let entry = cache.get_or_create(factory_id);
+            entry.sync(factory_id, &segment, tick);
+        }
 
         self.services
             .populate_buffer_cache(segment_id, factory_id, &segment);
@@ -1173,7 +1236,7 @@ impl ClientSubsystem {
         let segment = segment_arc.lock().unwrap();
         let tick = segment.current_tick();
 
-        // Collect observed IDs first, then sync both caches
+        // Collect observed IDs first, then sync all caches
         let observed: Vec<FactoryId> = self
             .services
             .factory_cache(segment_id)
@@ -1184,6 +1247,14 @@ impl ClientSubsystem {
             for &id in &observed {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, &segment, tick);
+            }
+        }
+        if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
+            for &id in &observed {
+                if cache.is_observed(id) {
+                    let entry = cache.get_or_create(id);
+                    entry.sync(id, &segment, tick);
+                }
             }
         }
 

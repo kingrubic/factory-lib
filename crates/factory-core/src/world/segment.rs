@@ -4,7 +4,7 @@ use crate::execution::{
     BatchExecutionMetrics, BatchGroup, BatchLayer, BatchLocation, BatchSchedule, BatchStep,
     BatchType, ExecutionStep, LayerStep, SccBlock, partition_into_batches,
 };
-use crate::fluid::FluidBufferArrays;
+use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays};
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{
     BeltSource, BufferRef, BufferSlotInfo, ConnectionBuffer, ConnectionBufferArrays,
@@ -1764,6 +1764,31 @@ impl Segment {
     /// invalid IDs or stack buffers (which belong to routers, not factories).
     pub fn buffer_slot_info(&self, buffer_id: ConnectionBufferId) -> Option<BufferSlotInfo> {
         self.connection_buffers.get(buffer_id)?.item_slot_info()
+    }
+
+    /// Returns per-buffer fluid information for a factory's fluid inputs and outputs.
+    ///
+    /// Each slot includes the fluid type, current level, capacity, volume per cycle,
+    /// and network connection. Buffer ordering matches recipe slot ordering.
+    ///
+    /// Returns `None` if the factory doesn't exist.
+    pub fn factory_fluid_buffer_info(
+        &self,
+        factory_id: FactoryId,
+    ) -> Option<FactoryFluidBufferInfo> {
+        self.factory_arrays
+            .fluid_buffer_info(factory_id, &self.fluid_buffers)
+    }
+
+    /// Returns the fluid network satisfaction ratio for a given network.
+    ///
+    /// Returns a value in `0..=1024` where 1024 means 100% satisfied.
+    /// Returns 0 if the network ID is out of range.
+    pub fn fluid_network_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
+        self.fluid_satisfactions
+            .get(network_id.0 as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Returns the current status of a factory.

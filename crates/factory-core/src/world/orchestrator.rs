@@ -7,7 +7,8 @@ use crate::drone::DroneNetwork;
 use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::execution::ThreadPool;
 use crate::fluid::{
-    FluidAttachResult, FluidDetachResult, FluidNetwork, FluidNetworkError, FluidNetworkStats,
+    FactoryFluidBufferInfo, FluidAttachResult, FluidDetachResult, FluidNetwork, FluidNetworkError,
+    FluidNetworkStats,
 };
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -1021,6 +1022,17 @@ impl World {
             .lock()
             .ok()?
             .factory_buffer_info(factory.local)
+    }
+
+    /// Returns per-buffer information for a factory's fluid inputs and outputs.
+    ///
+    /// Each slot includes the fluid type, current level, capacity, volume per cycle,
+    /// and attached network ID. Returns `None` if the segment or factory doesn't exist.
+    pub fn factory_fluid_buffer_info(&self, factory: FactoryRef) -> Option<FactoryFluidBufferInfo> {
+        self.segment(factory.segment)?
+            .lock()
+            .ok()?
+            .factory_fluid_buffer_info(factory.local)
     }
 
     /// Returns the power network ID for a factory.

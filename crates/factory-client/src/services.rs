@@ -18,6 +18,7 @@ use crate::belt_cache::LocalBeltCache;
 use crate::buffer_cache::SegmentBufferCache;
 use crate::entity_cache::EntityCache;
 use crate::factory_cache::FactoryCacheEntry;
+use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 
 /// Client-side rendering and observation services.
 ///
@@ -39,6 +40,13 @@ pub struct ClientServices {
     /// efficient buffer access without looking up the mapping from `FactoryArrays`
     /// each time. Invalidated on segment mutation.
     buffer_caches: HashMap<SegmentId, SegmentBufferCache>,
+    /// Per-segment fluid buffer caches with observation tracking.
+    ///
+    /// Mirrors the factory observation set — observed factories automatically
+    /// have their fluid buffers cached for sub-tick interpolation.
+    fluid_buffer_caches: HashMap<SegmentId, EntityCache<FactoryId, FluidBufferCacheEntry>>,
+    /// Scratch set reused across `sync_entities` calls to avoid per-tick allocation.
+    sync_scratch: HashSet<FactoryId>,
 }
 
 impl ClientServices {
@@ -76,9 +84,14 @@ impl ClientServices {
     /// Sets the factories to observe for a segment_id (replaces current set).
     ///
     /// Use this after camera frustum culling to set which factories are visible.
-    /// Factories will be synced automatically when they wake.
+    /// Factories will be synced automatically when they wake. Also updates the
+    /// fluid buffer observation set to match.
     pub fn set_observed_factories(&mut self, segment_id: SegmentId, ids: &[FactoryId]) {
         self.factory_caches
+            .entry(segment_id)
+            .or_default()
+            .set_observed(ids);
+        self.fluid_buffer_caches
             .entry(segment_id)
             .or_default()
             .set_observed(ids);
@@ -90,11 +103,18 @@ impl ClientServices {
             .entry(segment_id)
             .or_default()
             .observe(id);
+        self.fluid_buffer_caches
+            .entry(segment_id)
+            .or_default()
+            .observe(id);
     }
 
     /// Removes a factory from the observation set.
     pub fn unobserve_factory(&mut self, segment_id: SegmentId, id: FactoryId) {
         if let Some(cache) = self.factory_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+        }
+        if let Some(cache) = self.fluid_buffer_caches.get_mut(&segment_id) {
             cache.unobserve(id);
         }
     }
@@ -161,6 +181,24 @@ impl ClientServices {
         }
     }
 
+    // === Fluid Buffer Cache Operations ===
+
+    /// Returns a reference to the fluid buffer cache for a segment.
+    pub fn fluid_buffer_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        self.fluid_buffer_caches.get(&segment_id)
+    }
+
+    /// Returns a mutable reference to the fluid buffer cache for a segment.
+    pub fn fluid_buffer_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        self.fluid_buffer_caches.get_mut(&segment_id)
+    }
+
     // === Belt Cache Operations ===
 
     /// Returns a reference to the belt cache for a segment_id.
@@ -203,6 +241,7 @@ impl ClientServices {
     /// - Belt caches for executed belts
     /// - Factory caches for executed factories (observed only)
     /// - Factory caches for factories with satisfaction changes (observed only)
+    /// - Fluid buffer caches for the same set of factories (observed only)
     ///
     /// Call this after `segment.run()` to update all caches in one call.
     pub fn sync_entities(&mut self, entities: &EntitiesToSync, segment: &Segment, tick: Ticks) {
@@ -213,10 +252,12 @@ impl ClientServices {
         belt_cache.sync_executed(&entities.belts, segment.belts(), tick);
 
         // Sync factories (only observed ones)
-        if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
-            // Track which factories we've synced to avoid duplicates
-            let mut synced: HashSet<FactoryId> = HashSet::new();
+        // Reuse scratch set to avoid per-tick HashSet allocation (preserves capacity)
+        let mut synced = std::mem::take(&mut self.sync_scratch);
+        synced.clear();
 
+        let fluid_cache = self.fluid_buffer_caches.get_mut(&segment_id);
+        if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
             // Sync executed factories
             for &id in &entities.factories {
                 if factory_cache.is_observed(id) {
@@ -231,9 +272,25 @@ impl ClientServices {
                 if factory_cache.is_observed(id) && !synced.contains(&id) {
                     let entry = factory_cache.get_or_create(id);
                     entry.sync(id, segment, tick);
+                    synced.insert(id);
+                }
+            }
+
+            // Sync fluid buffer caches for the same set of factories.
+            // Observation sets are kept in sync by all public APIs, so iterating
+            // `synced` (factory-observed IDs) covers the fluid set too.
+            if let Some(fluid_cache) = fluid_cache {
+                for &id in &synced {
+                    if fluid_cache.is_observed(id) {
+                        let entry = fluid_cache.get_or_create(id);
+                        entry.sync(id, segment, tick);
+                    }
                 }
             }
         }
+
+        // Restore scratch set (preserves heap capacity for next call)
+        self.sync_scratch = synced;
     }
 
     // === Single Factory Sync ===
@@ -242,6 +299,7 @@ impl ClientServices {
     ///
     /// Only syncs if the factory is observed. Used by power mutation wrappers
     /// to immediately update the cache without waiting for the next tick.
+    /// Also syncs the corresponding fluid buffer cache entry.
     pub fn sync_factory(
         &mut self,
         factory_id: FactoryId,
@@ -255,15 +313,24 @@ impl ClientServices {
             let entry = factory_cache.get_or_create(factory_id);
             entry.sync(factory_id, segment, tick);
         }
+        if let Some(fluid_cache) = self.fluid_buffer_caches.get_mut(&segment_id)
+            && fluid_cache.is_observed(factory_id)
+        {
+            let entry = fluid_cache.get_or_create(factory_id);
+            entry.sync(factory_id, segment, tick);
+        }
     }
 
     // === Cleanup ===
 
-    /// Cleans up stale entries from the factory cache.
+    /// Cleans up stale entries from the factory and fluid buffer caches.
     ///
     /// Call periodically (not every frame) to free memory.
     pub fn cleanup_factory_cache(&mut self, segment_id: SegmentId) {
         if let Some(cache) = self.factory_caches.get_mut(&segment_id) {
+            cache.cleanup_stale();
+        }
+        if let Some(cache) = self.fluid_buffer_caches.get_mut(&segment_id) {
             cache.cleanup_stale();
         }
     }
@@ -273,6 +340,7 @@ impl ClientServices {
         self.factory_caches.remove(&segment_id);
         self.belt_caches.remove(&segment_id);
         self.buffer_caches.remove(&segment_id);
+        self.fluid_buffer_caches.remove(&segment_id);
     }
 
     /// Returns the number of segments with factory caches.

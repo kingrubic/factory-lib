@@ -1258,3 +1258,117 @@ fn fluid_attach_prevents_backfill_on_new_network() {
         "Buffer should not backfill on attach: level={level}, expected <= 20"
     );
 }
+
+// =========================================================================
+// Direct Query: factory_fluid_buffer_info
+// =========================================================================
+
+/// `factory_fluid_buffer_info` returns correct state after running the simulation.
+#[test]
+fn factory_fluid_buffer_info_returns_correct_state() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let water_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    let steam_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(steam_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Factory: consumes water (input), produces steam (output) + ITEM_B
+    let tpc = 10;
+    let water_vpc = 100;
+    let steam_vpc = 50;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, water_vpc, 500, water_net)
+                .with_fluid_output(STEAM, steam_vpc, 500, steam_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run a few ticks to fill consumer buffers
+    for _ in 0..20 {
+        world.run();
+    }
+
+    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+
+    // Should have exactly 1 consumer (water) and 1 producer (steam)
+    assert_eq!(info.consumers.len(), 1, "expected 1 consumer buffer");
+    assert_eq!(info.producers.len(), 1, "expected 1 producer buffer");
+
+    // Consumer: water
+    assert_eq!(info.consumers[0].fluid_type, WATER);
+    assert_eq!(info.consumers[0].capacity, 500);
+    assert_eq!(info.consumers[0].volume_per_cycle, water_vpc);
+    assert_eq!(info.consumers[0].network_id, Some(water_net));
+
+    // Producer: steam
+    assert_eq!(info.producers[0].fluid_type, STEAM);
+    assert_eq!(info.producers[0].capacity, 500);
+    assert_eq!(info.producers[0].volume_per_cycle, steam_vpc);
+    assert_eq!(info.producers[0].network_id, Some(steam_net));
+
+    // Consumer level should be > 0 after 20 ticks with full satisfaction
+    assert!(
+        info.consumers[0].level > 0,
+        "consumer buffer should have filled: level={}",
+        info.consumers[0].level
+    );
+}
+
+/// `factory_fluid_buffer_info` returns `None` for nonexistent factories.
+#[test]
+fn factory_fluid_buffer_info_returns_none_for_invalid() {
+    let mut world = World::new_sequential();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .storage(100, cfg)
+        .build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // No factory at index 99
+    let result =
+        world.factory_fluid_buffer_info(FactoryRef::new(segment_id, FactoryId::new(99, 0)));
+    assert!(result.is_none());
+}
+
+/// `factory_fluid_buffer_info` returns empty vecs for factory without fluid ports.
+#[test]
+fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    assert!(info.consumers.is_empty());
+    assert!(info.producers.is_empty());
+}

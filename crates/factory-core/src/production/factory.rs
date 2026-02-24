@@ -200,7 +200,7 @@
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
-use crate::fluid::FluidBufferArrays;
+use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays};
 use crate::logistics::buffer::{BufferFilter, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
@@ -1274,6 +1274,39 @@ impl FactoryArrays {
             .collect();
 
         Some(FactoryBufferInfo { inputs, outputs })
+    }
+
+    /// Returns per-buffer fluid information for a factory's fluid inputs and outputs.
+    ///
+    /// Buffer ordering matches recipe slot ordering: `consumers[0]` corresponds
+    /// to `FactoryConfig::fluid_inputs[0]`, etc.
+    ///
+    /// Returns `None` if the factory ID is invalid.
+    pub fn fluid_buffer_info(
+        &self,
+        id: FactoryId,
+        fluid_buffers: &FluidBufferArrays,
+    ) -> Option<FactoryFluidBufferInfo> {
+        if !self.is_valid(id) {
+            return None;
+        }
+
+        let consumers = self
+            .fluid_consumer_ids(id)
+            .iter()
+            .map(|&cid| fluid_buffers.consumer_slot_info(cid))
+            .collect();
+
+        let producers = self
+            .fluid_producer_ids(id)
+            .iter()
+            .map(|&pid| fluid_buffers.producer_slot_info(pid))
+            .collect();
+
+        Some(FactoryFluidBufferInfo {
+            consumers,
+            producers,
+        })
     }
 
     /// Resolves a [`FactoryBufferPort`] to the underlying [`ConnectionBufferId`].
