@@ -93,7 +93,9 @@ pub use factory_core;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
-pub use factory_core::fluid::FluidNetworkStats;
+pub use factory_core::fluid::{
+    FluidAttachResult, FluidDetachResult, FluidNetworkError, FluidNetworkStats,
+};
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -585,6 +587,67 @@ impl ClientSubsystem {
         amount: FluidVolume,
     ) -> Option<FluidVolume> {
         self.world.add_fluid_to_pool(network_id, amount)
+    }
+
+    // === Fluid Network Attach / Detach ===
+
+    /// Attach a factory's fluid input buffer to a network.
+    ///
+    /// The network's fluid type must match the buffer's fluid type.
+    /// Syncs the delivery counter to prevent historical backfill.
+    pub fn attach_fluid_input_to_network(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+        network: FluidNetworkId,
+    ) -> Result<FluidAttachResult, FluidNetworkError> {
+        let result = self
+            .world
+            .attach_fluid_input_to_network(factory, input_index, network)?;
+        self.sync_factory_cache_for_ref(factory);
+        Ok(result)
+    }
+
+    /// Detach a factory's fluid input buffer from its network.
+    ///
+    /// The buffer retains its current fluid level.
+    pub fn detach_fluid_input(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+    ) -> Result<FluidDetachResult, FluidNetworkError> {
+        let result = self.world.detach_fluid_input(factory, input_index)?;
+        self.sync_factory_cache_for_ref(factory);
+        Ok(result)
+    }
+
+    /// Attach a factory's fluid output buffer to a network.
+    ///
+    /// The network's fluid type must match the buffer's fluid type.
+    pub fn attach_fluid_output_to_network(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        network: FluidNetworkId,
+    ) -> Result<FluidAttachResult, FluidNetworkError> {
+        let result = self
+            .world
+            .attach_fluid_output_to_network(factory, output_index, network)?;
+        self.sync_factory_cache_for_ref(factory);
+        Ok(result)
+    }
+
+    /// Detach a factory's fluid output buffer from its network.
+    ///
+    /// The buffer retains its current fluid level.
+    pub fn detach_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Result<FluidDetachResult, FluidNetworkError> {
+        let result = self.world.detach_fluid_output(factory, output_index)?;
+        self.sync_factory_cache_for_ref(factory);
+        Ok(result)
     }
 
     // === Storage Access ===

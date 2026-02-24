@@ -6,7 +6,9 @@
 use crate::drone::DroneNetwork;
 use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::execution::ThreadPool;
-use crate::fluid::{FluidNetwork, FluidNetworkStats};
+use crate::fluid::{
+    FluidAttachResult, FluidDetachResult, FluidNetwork, FluidNetworkError, FluidNetworkStats,
+};
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -17,12 +19,12 @@ use crate::power::{
     PowerNetwork, PowerNodeError, PowerNodeGraph,
 };
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
-use crate::utils::soa_lifecycle::WakeableArrays;
+use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
-    FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId,
-    PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StorageRef, Ticks, TransportCostConfigId,
+    FluidNetworkId, FluidProducerId, FluidRate, FluidType, FluidVolume, ItemType, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -102,6 +104,42 @@ fn proportional_charge(network: &PowerNetwork, buffer_capacity: Energy) -> Energ
         return 0;
     }
     ((network.pool_level() as u128 * buffer_capacity as u128) / pool_capacity as u128) as Energy
+}
+
+/// Validates factory liveness and resolves a fluid consumer buffer ID for the
+/// given input port index.
+fn resolve_fluid_consumer(
+    segment: &Segment,
+    factory_local: FactoryId,
+    input_index: usize,
+) -> Result<FluidConsumerId, FluidNetworkError> {
+    if !segment.factory_arrays().is_valid(factory_local) {
+        return Err(FluidNetworkError::FactoryNotFound);
+    }
+    segment
+        .factory_arrays()
+        .fluid_consumer_ids(factory_local)
+        .get(input_index)
+        .copied()
+        .ok_or(FluidNetworkError::PortIndexOutOfRange)
+}
+
+/// Validates factory liveness and resolves a fluid producer buffer ID for the
+/// given output port index.
+fn resolve_fluid_producer(
+    segment: &Segment,
+    factory_local: FactoryId,
+    output_index: usize,
+) -> Result<FluidProducerId, FluidNetworkError> {
+    if !segment.factory_arrays().is_valid(factory_local) {
+        return Err(FluidNetworkError::FactoryNotFound);
+    }
+    segment
+        .factory_arrays()
+        .fluid_producer_ids(factory_local)
+        .get(output_index)
+        .copied()
+        .ok_or(FluidNetworkError::PortIndexOutOfRange)
 }
 
 /// The world contains all segments, power networks, and drone logistics.
@@ -1455,6 +1493,221 @@ impl World {
         self.fluid_networks
             .get(&network_id)
             .map(|n| n.write().unwrap().add_fluid(amount))
+    }
+
+    // === Fluid Network Attach / Detach ===
+
+    /// Resolves segment + factory liveness, returning a cloned Arc for locking.
+    fn fluid_segment(
+        &self,
+        segment_id: SegmentId,
+    ) -> Result<Arc<Mutex<Segment>>, FluidNetworkError> {
+        self.segments
+            .get(&segment_id)
+            .cloned()
+            .ok_or(FluidNetworkError::SegmentNotFound)
+    }
+
+    /// Attach a factory's fluid input buffer to a network.
+    ///
+    /// Validates the factory exists, the port index is in range, the buffer is
+    /// not already attached, and the network's fluid type matches the buffer's.
+    /// Syncs the delivery counter to prevent historical backfill.
+    /// If the factory is mid-cycle, reports consumption online to the network.
+    pub fn attach_fluid_input_to_network(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+        network_id: FluidNetworkId,
+    ) -> Result<FluidAttachResult, FluidNetworkError> {
+        let network_arc = self
+            .fluid_networks
+            .get(&network_id)
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        let network_fluid_type = network_arc.read().unwrap().fluid_type();
+
+        let segment_arc = self.fluid_segment(factory.segment)?;
+        let mut segment = segment_arc.lock().unwrap();
+        let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
+
+        // Check buffer's fluid type matches
+        let buffer_fluid_type = segment.fluid_buffers().consumer_fluid_type(cid);
+        if buffer_fluid_type != network_fluid_type {
+            return Err(FluidNetworkError::FluidTypeMismatch {
+                buffer_type: buffer_fluid_type,
+                network_type: network_fluid_type,
+            });
+        }
+
+        // Attach the buffer
+        let fluid_delivered = self.collect_fluid_delivered();
+        if let Some(existing) =
+            segment
+                .fluid_buffers_mut()
+                .attach_consumer(cid, network_id, &fluid_delivered)
+        {
+            return Err(FluidNetworkError::AlreadyAttached(existing));
+        }
+
+        // Sync factory config
+        segment.factory_arrays_mut().set_fluid_input_network(
+            factory.local,
+            input_index,
+            Some(network_id),
+        );
+
+        // Report online if factory is mid-cycle
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
+                .factory_arrays()
+                .fluid_consumer_rate(factory.local, input_index)
+            && rate > 0
+        {
+            network_arc.read().unwrap().report_consumption_online(rate);
+        }
+
+        Ok(FluidAttachResult {
+            network: network_id,
+        })
+    }
+
+    /// Detach a factory's fluid input buffer from its network.
+    ///
+    /// The buffer retains its current fluid level. Wake thresholds are cleared.
+    /// If the factory is mid-cycle, reports consumption offline to the old network.
+    pub fn detach_fluid_input(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+    ) -> Result<FluidDetachResult, FluidNetworkError> {
+        let segment_arc = self.fluid_segment(factory.segment)?;
+        let mut segment = segment_arc.lock().unwrap();
+        let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
+
+        // Detach the buffer
+        let (old_network, level) = segment
+            .fluid_buffers_mut()
+            .detach_consumer(cid)
+            .ok_or(FluidNetworkError::AlreadyDetached)?;
+
+        // Sync factory config
+        segment
+            .factory_arrays_mut()
+            .set_fluid_input_network(factory.local, input_index, None);
+
+        // Report offline if factory is mid-cycle
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
+                .factory_arrays()
+                .fluid_consumer_rate(factory.local, input_index)
+            && rate > 0
+            && let Some(network_arc) = self.fluid_networks.get(&old_network)
+        {
+            network_arc.read().unwrap().report_consumption_offline(rate);
+        }
+
+        Ok(FluidDetachResult {
+            previous_network: old_network,
+            retained_level: level,
+        })
+    }
+
+    /// Attach a factory's fluid output buffer to a network.
+    ///
+    /// Validates the factory exists, the port index is in range, the buffer is
+    /// not already attached, and the network's fluid type matches the buffer's.
+    /// If the factory is mid-cycle, reports production online to the network.
+    pub fn attach_fluid_output_to_network(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        network_id: FluidNetworkId,
+    ) -> Result<FluidAttachResult, FluidNetworkError> {
+        let network_arc = self
+            .fluid_networks
+            .get(&network_id)
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        let network_fluid_type = network_arc.read().unwrap().fluid_type();
+
+        let segment_arc = self.fluid_segment(factory.segment)?;
+        let mut segment = segment_arc.lock().unwrap();
+        let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
+
+        // Check buffer's fluid type matches
+        let buffer_fluid_type = segment.fluid_buffers().producer_fluid_type(pid);
+        if buffer_fluid_type != network_fluid_type {
+            return Err(FluidNetworkError::FluidTypeMismatch {
+                buffer_type: buffer_fluid_type,
+                network_type: network_fluid_type,
+            });
+        }
+
+        // Attach the buffer
+        if let Some(existing) = segment.fluid_buffers_mut().attach_producer(pid, network_id) {
+            return Err(FluidNetworkError::AlreadyAttached(existing));
+        }
+
+        // Sync factory config
+        segment.factory_arrays_mut().set_fluid_output_network(
+            factory.local,
+            output_index,
+            Some(network_id),
+        );
+
+        // Report online if factory is mid-cycle
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
+                .factory_arrays()
+                .fluid_producer_rate(factory.local, output_index)
+            && rate > 0
+        {
+            network_arc.read().unwrap().report_production_online(rate);
+        }
+
+        Ok(FluidAttachResult {
+            network: network_id,
+        })
+    }
+
+    /// Detach a factory's fluid output buffer from its network.
+    ///
+    /// The buffer retains its current fluid level. Wake thresholds are cleared.
+    /// If the factory is mid-cycle, reports production offline to the old network.
+    pub fn detach_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Result<FluidDetachResult, FluidNetworkError> {
+        let segment_arc = self.fluid_segment(factory.segment)?;
+        let mut segment = segment_arc.lock().unwrap();
+        let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
+
+        // Detach the buffer
+        let (old_network, level) = segment
+            .fluid_buffers_mut()
+            .detach_producer(pid)
+            .ok_or(FluidNetworkError::AlreadyDetached)?;
+
+        // Sync factory config
+        segment
+            .factory_arrays_mut()
+            .set_fluid_output_network(factory.local, output_index, None);
+
+        // Report offline if factory is mid-cycle
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
+                .factory_arrays()
+                .fluid_producer_rate(factory.local, output_index)
+            && rate > 0
+            && let Some(network_arc) = self.fluid_networks.get(&old_network)
+        {
+            network_arc.read().unwrap().report_production_offline(rate);
+        }
+
+        Ok(FluidDetachResult {
+            previous_network: old_network,
+            retained_level: level,
+        })
     }
 
     /// Collects current fluid satisfaction values from all networks.

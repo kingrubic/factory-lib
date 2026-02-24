@@ -303,6 +303,94 @@ impl FluidBufferArrays {
         self.producer_owners[id.0 as usize] = None;
     }
 
+    // =========================================================================
+    // Runtime Attach / Detach
+    // =========================================================================
+
+    /// Detaches a consumer buffer from its network.
+    ///
+    /// Clears network_id and wake threshold, but **retains the current level**
+    /// and owner. Returns `(old_network, current_level)`, or `None` if already
+    /// detached.
+    pub fn detach_consumer(
+        &mut self,
+        id: FluidConsumerId,
+    ) -> Option<(FluidNetworkId, CompactFluidVolume)> {
+        let idx = id.0 as usize;
+        let network_id = self.consumer_network_ids[idx];
+        if network_id.is_none() {
+            return None;
+        }
+        let level = self.consumer_levels[idx];
+        self.consumer_network_ids[idx] = FluidNetworkId::NONE;
+        self.consumer_wake_thresholds[idx] = THRESHOLD_NONE;
+        Some((network_id, level))
+    }
+
+    /// Attaches a consumer buffer to a network.
+    ///
+    /// Sets the network_id and syncs the delivery counter to prevent historical
+    /// backfill. Returns the previous network if the buffer was already attached
+    /// (caller should detach first), or `None` on success.
+    pub fn attach_consumer(
+        &mut self,
+        id: FluidConsumerId,
+        network_id: FluidNetworkId,
+        fluid_delivered: &[u64],
+    ) -> Option<FluidNetworkId> {
+        let idx = id.0 as usize;
+        let current = self.consumer_network_ids[idx];
+        if !current.is_none() {
+            return Some(current);
+        }
+        self.consumer_network_ids[idx] = network_id;
+        // Sync delivery counter to current network state to prevent backfill.
+        let delivered = fluid_delivered
+            .get(network_id.0 as usize)
+            .copied()
+            .unwrap_or(0);
+        self.consumer_last_observed_delivery[idx] = delivered as u32;
+        None
+    }
+
+    /// Detaches a producer buffer from its network.
+    ///
+    /// Clears network_id and wake threshold, but **retains the current level**
+    /// and owner. Returns `(old_network, current_level)`, or `None` if already
+    /// detached.
+    pub fn detach_producer(
+        &mut self,
+        id: FluidProducerId,
+    ) -> Option<(FluidNetworkId, CompactFluidVolume)> {
+        let idx = id.0 as usize;
+        let network_id = self.producer_network_ids[idx];
+        if network_id.is_none() {
+            return None;
+        }
+        let level = self.producer_levels[idx];
+        self.producer_network_ids[idx] = FluidNetworkId::NONE;
+        self.producer_wake_thresholds[idx] = THRESHOLD_NONE;
+        Some((network_id, level))
+    }
+
+    /// Attaches a producer buffer to a network.
+    ///
+    /// Sets the network_id. Returns the previous network if the buffer was
+    /// already attached (caller should detach first), or `None` on success.
+    pub fn attach_producer(
+        &mut self,
+        id: FluidProducerId,
+        network_id: FluidNetworkId,
+    ) -> Option<FluidNetworkId> {
+        let idx = id.0 as usize;
+        let current = self.producer_network_ids[idx];
+        if !current.is_none() {
+            return Some(current);
+        }
+        self.producer_network_ids[idx] = network_id;
+        None
+    }
+
     /// Flushes consumer buffers for a specific set of consumers using the
     /// cumulative delivery counter.
     ///
@@ -668,9 +756,10 @@ impl FluidBufferArrays {
         debug_assert_eq!(self.producer_wake_thresholds.len(), plen);
         debug_assert_eq!(self.producer_volume_per_cycle.len(), plen);
 
-        // Unconnected/tombstoned consumers (network == NONE) must have cleared
-        // thresholds and owners. This covers both freshly-created buffers with
-        // no network and tombstoned buffers whose network was cleared.
+        // Unconnected consumers (network == NONE) must have cleared thresholds.
+        // Two valid states:
+        //   - Tombstoned: owner == None, level == 0
+        //   - Detached:   owner == Some, level may be > 0 (retained on detach)
         for i in 0..clen {
             if self.consumer_network_ids[i] == FluidNetworkId::NONE {
                 debug_assert_eq!(
@@ -678,16 +767,18 @@ impl FluidBufferArrays {
                     "unconnected consumer[{}] has active wake threshold",
                     i
                 );
-                debug_assert!(
-                    self.consumer_owners[i].is_none(),
-                    "unconnected consumer[{}] has owner",
-                    i
-                );
+                if self.consumer_owners[i].is_none() {
+                    debug_assert_eq!(
+                        self.consumer_levels[i], 0,
+                        "tombstoned consumer[{}] has nonzero level",
+                        i
+                    );
+                }
             }
         }
 
-        // Unconnected/tombstoned producers (network == NONE) must have cleared
-        // thresholds and owners.
+        // Unconnected producers (network == NONE) must have cleared thresholds.
+        // Same two valid states as consumers.
         for i in 0..plen {
             if self.producer_network_ids[i] == FluidNetworkId::NONE {
                 debug_assert_eq!(
@@ -695,11 +786,13 @@ impl FluidBufferArrays {
                     "unconnected producer[{}] has active wake threshold",
                     i
                 );
-                debug_assert!(
-                    self.producer_owners[i].is_none(),
-                    "unconnected producer[{}] has owner",
-                    i
-                );
+                if self.producer_owners[i].is_none() {
+                    debug_assert_eq!(
+                        self.producer_levels[i], 0,
+                        "tombstoned producer[{}] has nonzero level",
+                        i
+                    );
+                }
             }
         }
     }

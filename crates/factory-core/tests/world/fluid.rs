@@ -11,11 +11,12 @@
 //! satisfaction this simplifies to `vpc / tpc` mB per tick (integer division).
 //! Test parameters must yield non-zero fill rates: `vpc >= tpc`.
 
+use factory_core::fluid::FluidNetworkError;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
-use factory_types::{FactoryId, FluidType, ItemType};
+use factory_types::{FactoryId, FactoryRef, FluidType, ItemType, SegmentId};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
@@ -815,4 +816,445 @@ fn threshold_cleared_on_cycle_start() {
             );
         }
     }
+}
+
+// =========================================================================
+// Fluid Network Attach / Detach Tests
+// =========================================================================
+
+/// Helper: creates a world with power, a fluid consumer factory, and returns
+/// (world, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
+fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetworkId) {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    (world, segment_id, fluid_net)
+}
+
+/// Helper: creates a world with power, a fluid producer factory, and returns
+/// (world, segment_id, fluid_network_id).
+fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetworkId) {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(STEAM, 200, 1000, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    (world, segment_id, fluid_net)
+}
+
+#[test]
+fn fluid_detach_consumer_retains_buffer_level() {
+    // Use a longer cycle (tpc=60) so the buffer has time to partially fill
+    // during mid-cycle. vpc=100, capacity=500, fill ~1.67 mB/tick.
+    // After ~60 ticks the buffer fills to 100+, factory starts, consumes 100,
+    // then refills during the 60-tick cycle.
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 60)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run enough for factory to start a cycle and accumulate some fluid for next cycle
+    // ~60 ticks to fill, cycle starts, consumes 100. Then ~30 more ticks fill ~50 mB.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    // Read the current buffer level
+    let level_before = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let cid = seg
+            .factory_arrays()
+            .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+        seg.fluid_buffers().consumer_level(cid)
+    };
+
+    // Detach
+    let result = world.detach_fluid_input(factory_ref, 0).unwrap();
+    assert_eq!(result.previous_network, fluid_net);
+    assert_eq!(result.retained_level, level_before);
+
+    // Verify level is preserved after detach
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let cid = seg
+        .factory_arrays()
+        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    assert_eq!(seg.fluid_buffers().consumer_level(cid), level_before);
+
+    // Verify network_id is cleared
+    assert!(seg.fluid_buffers().consumer_network_id(cid).is_none());
+
+    // Verify threshold is cleared
+    assert!(!seg.fluid_buffers().consumer_has_wake_threshold(cid));
+
+    drop(seg);
+
+    // Run more ticks — buffer level should NOT increase (no network to fill from)
+    for _ in 0..50 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let cid = seg
+        .factory_arrays()
+        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    let level_after_run = seg.fluid_buffers().consumer_level(cid);
+    assert!(
+        level_after_run <= level_before,
+        "Detached buffer should not fill: before={level_before}, after={level_after_run}"
+    );
+}
+
+#[test]
+fn fluid_attach_consumer_to_new_network_resumes_production() {
+    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run until factory has produced some items
+    for _ in 0..50 {
+        world.run();
+    }
+
+    // Detach from old network
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Create a new water network
+    let new_fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(new_fluid_net, 500).unwrap();
+    world.add_tank_capacity(new_fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(new_fluid_net, 50_000).unwrap();
+
+    // Attach to new network
+    let result = world
+        .attach_fluid_input_to_network(factory_ref, 0, new_fluid_net)
+        .unwrap();
+    assert_eq!(result.network, new_fluid_net);
+
+    // Verify config updated
+    {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let config = seg.factory_arrays().config(FactoryId::new(0, 0)).unwrap();
+        assert_eq!(
+            config.fluid_inputs[0].network_id,
+            Some(new_fluid_net),
+            "Factory config should point to new network"
+        );
+    }
+
+    // Run and verify factory produces with new network
+    let items_before = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_after = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        items_after > items_before,
+        "Factory should resume production after attaching to new network"
+    );
+
+    // New network should report consumption
+    let stats = world.fluid_network_stats(new_fluid_net).unwrap();
+    assert!(stats.consumption > 0, "New network should have consumption");
+
+    // Old network should no longer report consumption from this factory
+    let old_stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert_eq!(
+        old_stats.consumption, 0,
+        "Old network should have zero consumption after detach"
+    );
+}
+
+#[test]
+fn fluid_attach_type_mismatch_returns_error() {
+    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Detach first
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Try to attach to a STEAM network (buffer expects WATER)
+    let steam_net = world.add_fluid_network(STEAM);
+    let result = world.attach_fluid_input_to_network(factory_ref, 0, steam_net);
+    assert!(
+        matches!(
+            result,
+            Err(FluidNetworkError::FluidTypeMismatch {
+                buffer_type: WATER,
+                network_type: STEAM,
+            })
+        ),
+        "Should fail with fluid type mismatch: {result:?}"
+    );
+}
+
+#[test]
+fn fluid_detach_reports_offline_to_network() {
+    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run until factory is mid-cycle (online)
+    for _ in 0..30 {
+        world.run();
+    }
+
+    // Check network has consumption
+    let stats_before = world.fluid_network_stats(fluid_net).unwrap();
+    // Factory may or may not be mid-cycle right now, but consumption reporting
+    // depends on the factory having been online at some point
+
+    // Detach while factory may be mid-cycle
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Run a tick to let the network update
+    world.run();
+
+    let stats_after = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        stats_after.consumption <= stats_before.consumption,
+        "Network consumption should not increase after detaching: before={}, after={}",
+        stats_before.consumption,
+        stats_after.consumption
+    );
+}
+
+#[test]
+fn fluid_double_detach_returns_error() {
+    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // First detach succeeds
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Second detach should fail
+    let result = world.detach_fluid_input(factory_ref, 0);
+    assert!(
+        matches!(result, Err(FluidNetworkError::AlreadyDetached)),
+        "Double detach should return AlreadyDetached: {result:?}"
+    );
+}
+
+#[test]
+fn fluid_attach_while_attached_returns_error() {
+    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Try to attach when already attached
+    let result = world.attach_fluid_input_to_network(factory_ref, 0, fluid_net);
+    assert!(
+        matches!(result, Err(FluidNetworkError::AlreadyAttached(_))),
+        "Attach while attached should return AlreadyAttached: {result:?}"
+    );
+}
+
+#[test]
+fn fluid_port_index_out_of_range_returns_error() {
+    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Factory has 1 fluid input (index 0). Index 1 should fail.
+    let result = world.detach_fluid_input(factory_ref, 1);
+    assert!(
+        matches!(result, Err(FluidNetworkError::PortIndexOutOfRange)),
+        "Out-of-range port index should return PortIndexOutOfRange: {result:?}"
+    );
+
+    let result = world.attach_fluid_input_to_network(factory_ref, 5, fluid_net);
+    assert!(
+        matches!(result, Err(FluidNetworkError::PortIndexOutOfRange)),
+        "Out-of-range attach should return PortIndexOutOfRange: {result:?}"
+    );
+}
+
+#[test]
+fn fluid_detach_producer_retains_level() {
+    let (mut world, segment_id, fluid_net) = setup_fluid_producer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run until factory has produced some fluid
+    for _ in 0..30 {
+        world.run();
+    }
+
+    // Check buffer has fluid
+    let level_before = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let pid = seg
+            .factory_arrays()
+            .fluid_producer_ids(FactoryId::new(0, 0))[0];
+        seg.fluid_buffers().producer_level(pid)
+    };
+
+    // Detach
+    let result = world.detach_fluid_output(factory_ref, 0).unwrap();
+    assert_eq!(result.previous_network, fluid_net);
+    assert_eq!(result.retained_level, level_before);
+
+    // Verify producer buffer retains level and is disconnected
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let pid = seg
+        .factory_arrays()
+        .fluid_producer_ids(FactoryId::new(0, 0))[0];
+    assert_eq!(seg.fluid_buffers().producer_level(pid), level_before);
+    assert!(seg.fluid_buffers().producer_network_id(pid).is_none());
+}
+
+#[test]
+fn fluid_detach_clears_consumer_threshold() {
+    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run briefly — factory may set a threshold while waiting for fluid fill
+    for _ in 0..5 {
+        world.run();
+    }
+
+    // Detach
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Threshold must be cleared after detach
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let cid = seg
+        .factory_arrays()
+        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    assert!(
+        !seg.fluid_buffers().consumer_has_wake_threshold(cid),
+        "Consumer threshold should be cleared after detach"
+    );
+}
+
+#[test]
+fn fluid_network_not_found_returns_error() {
+    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Detach first
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Try to attach to a non-existent network
+    let fake_network = factory_types::FluidNetworkId(999);
+    let result = world.attach_fluid_input_to_network(factory_ref, 0, fake_network);
+    assert!(
+        matches!(result, Err(FluidNetworkError::NetworkNotFound)),
+        "Attach to missing network should return NetworkNotFound: {result:?}"
+    );
+}
+
+#[test]
+fn fluid_attach_prevents_backfill_on_new_network() {
+    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+
+    // Run for a long time to accumulate fluid_delivered counter
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // Detach
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Create new network with accumulated history
+    let new_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(new_net, 500).unwrap();
+    world.add_tank_capacity(new_net, 100_000).unwrap();
+    world.add_fluid_to_pool(new_net, 50_000).unwrap();
+
+    // Run the new network for some ticks to build up fluid_delivered
+    for _ in 0..100 {
+        world.run();
+    }
+
+    // Now attach — the delivery counter should be synced to current
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, new_net)
+        .unwrap();
+
+    // Run exactly 1 tick
+    world.run();
+
+    // Buffer should have at most 1 tick's worth of fill (10 mB), not 100 ticks of backfill
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let cid = seg
+        .factory_arrays()
+        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    let level = seg.fluid_buffers().consumer_level(cid);
+    assert!(
+        level <= 20,
+        "Buffer should not backfill on attach: level={level}, expected <= 20"
+    );
 }

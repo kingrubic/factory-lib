@@ -208,9 +208,9 @@ use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidProducerId, FluidRequirement,
-    FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole,
-    SlotLimitConfigId, TICK_NEVER, Ticks,
+    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId, FluidProducerId,
+    FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
+    PowerRole, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 
 /// A factory's production recipe - what it consumes and produces per cycle.
@@ -945,17 +945,20 @@ impl FactoryArrays {
         self.last_observed_power[id.idx()] = power;
     }
 
-    /// Returns whether a power-generating factory is currently online.
+    /// Returns whether a factory is currently mid-cycle (online).
     ///
-    /// For non-power-generating factories, this always returns false.
+    /// Set to `true` when a factory starts a cycle and `false` when it
+    /// completes or stalls. Used by both the power and fluid systems to
+    /// track online/offline rate reporting.
     #[inline]
     pub(crate) fn is_online(&self, id: FactoryId) -> bool {
         self.is_online[id.idx()]
     }
 
-    /// Sets whether a power-generating factory is currently online.
+    /// Sets whether a factory is currently mid-cycle (online).
     ///
-    /// Used by the batched execution path to track power generator state.
+    /// Called by both scalar and batched execution paths when factories
+    /// transition between idle and active states.
     #[inline]
     pub(crate) fn set_online(&mut self, id: FactoryId, online: bool) {
         self.is_online[id.idx()] = online;
@@ -1027,6 +1030,76 @@ impl FactoryArrays {
                 self.set_last_observed_power(id, 0);
             }
         }
+    }
+
+    // === Fluid Network Sync ===
+
+    /// Sets the fluid network for a specific factory input slot.
+    /// Used when attaching/detaching factory fluid inputs from networks.
+    pub fn set_fluid_input_network(
+        &mut self,
+        id: FactoryId,
+        input_index: usize,
+        network: Option<FluidNetworkId>,
+    ) {
+        debug_assert!(
+            self.configs
+                .get(id.idx())
+                .is_some_and(|c| input_index < c.fluid_inputs.len()),
+            "set_fluid_input_network: invalid factory {:?} or input_index {}",
+            id,
+            input_index,
+        );
+        if let Some(config) = self.configs.get_mut(id.idx())
+            && let Some(req) = config.fluid_inputs.get_mut(input_index)
+        {
+            req.network_id = network;
+        }
+    }
+
+    /// Sets the fluid network for a specific factory output slot.
+    /// Used when attaching/detaching factory fluid outputs from networks.
+    pub fn set_fluid_output_network(
+        &mut self,
+        id: FactoryId,
+        output_index: usize,
+        network: Option<FluidNetworkId>,
+    ) {
+        debug_assert!(
+            self.configs
+                .get(id.idx())
+                .is_some_and(|c| output_index < c.fluid_outputs.len()),
+            "set_fluid_output_network: invalid factory {:?} or output_index {}",
+            id,
+            output_index,
+        );
+        if let Some(config) = self.configs.get_mut(id.idx())
+            && let Some(req) = config.fluid_outputs.get_mut(output_index)
+        {
+            req.network_id = network;
+        }
+    }
+
+    /// Returns the scaled per-tick fluid rate for a factory's input slot.
+    /// Used for reporting consumption online/offline during attach/detach.
+    pub fn fluid_consumer_rate(&self, id: FactoryId, input_index: usize) -> Option<u64> {
+        let config = self.configs.get(id.idx())?;
+        let req = config.fluid_inputs.get(input_index)?;
+        Some(crate::fluid::fluid_rate_per_tick(
+            req.volume_per_cycle as u64,
+            self.ticks_per_cycle_stored[id.idx()] as u64,
+        ))
+    }
+
+    /// Returns the scaled per-tick fluid rate for a factory's output slot.
+    /// Used for reporting production online/offline during attach/detach.
+    pub fn fluid_producer_rate(&self, id: FactoryId, output_index: usize) -> Option<u64> {
+        let config = self.configs.get(id.idx())?;
+        let req = config.fluid_outputs.get(output_index)?;
+        Some(crate::fluid::fluid_rate_per_tick(
+            req.volume_per_cycle as u64,
+            self.ticks_per_cycle_stored[id.idx()] as u64,
+        ))
     }
 
     // === State Accessors (for rendering) ===
@@ -2648,6 +2721,10 @@ impl FactoryArrays {
             let Some(&cid) = consumer_ids.get(i) else {
                 continue;
             };
+            // Skip detached buffers — can't set thresholds on disconnected consumers
+            if fluid_buffers.consumer_network_id(cid).is_none() {
+                continue;
+            }
             let level = fluid_buffers.consumer_level(cid);
             if level >= req.volume_per_cycle {
                 fluid_buffers.clear_consumer_wake_threshold(cid);
@@ -2688,6 +2765,10 @@ impl FactoryArrays {
             let Some(&pid) = producer_ids.get(i) else {
                 continue;
             };
+            // Skip detached buffers — can't set thresholds on disconnected producers
+            if fluid_buffers.producer_network_id(pid).is_none() {
+                continue;
+            }
             let space = fluid_buffers.producer_capacity(pid) - fluid_buffers.producer_level(pid);
             if space >= req.volume_per_cycle {
                 fluid_buffers.clear_producer_wake_threshold(pid);

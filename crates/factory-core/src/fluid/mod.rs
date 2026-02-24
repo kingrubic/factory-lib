@@ -15,6 +15,41 @@ pub mod network;
 pub use buffers::FluidBufferArrays;
 pub use network::{FLUID_SCALE, FluidNetwork, FluidNetworkStats, FluidRegime};
 
+use factory_types::{FluidNetworkId, FluidType};
+
+/// Error types for fluid network attach/detach operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FluidNetworkError {
+    SegmentNotFound,
+    /// Factory ID is invalid (tombstoned or out of range).
+    FactoryNotFound,
+    PortIndexOutOfRange,
+    NetworkNotFound,
+    /// Buffer's fluid type doesn't match the target network's fluid type.
+    FluidTypeMismatch {
+        buffer_type: FluidType,
+        network_type: FluidType,
+    },
+    /// Buffer is already attached to a network. Detach first.
+    AlreadyAttached(FluidNetworkId),
+    /// Buffer is not attached to any network.
+    AlreadyDetached,
+}
+
+/// Result of attaching a fluid buffer to a network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidAttachResult {
+    pub network: FluidNetworkId,
+}
+
+/// Result of detaching a fluid buffer from a network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidDetachResult {
+    pub previous_network: FluidNetworkId,
+    /// Fluid level retained in the buffer after detach.
+    pub retained_level: u16,
+}
+
 /// Converts a per-cycle volume into a scaled per-tick rate for network accounting.
 ///
 /// Returns `ceil(volume_per_cycle * FLUID_SCALE / ticks_per_cycle)` (scaled mB/tick),
