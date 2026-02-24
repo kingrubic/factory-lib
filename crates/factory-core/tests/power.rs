@@ -12,5 +12,6 @@ mod power {
     mod node_graph_tests;
     mod partial_satisfaction;
     mod satisfaction_reschedule;
+    mod satisfaction_sync;
     mod topology_with_execution;
 }

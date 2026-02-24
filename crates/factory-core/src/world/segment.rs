@@ -1455,21 +1455,40 @@ impl Segment {
         }
     }
 
-    /// Wakes all factories on a given power network for next tick.
+    /// Wakes factories on networks with increased satisfaction and collects
+    /// consumer factory IDs on networks with any satisfaction change.
     ///
-    /// Called when a power network's satisfaction transitions from 0 to >0.
-    pub fn wake_factories_on_network(&mut self, network_id: PowerNetworkId) {
+    /// Single-pass replacement for separate wake + collect operations.
+    /// Called by World during the power phase before segment execution.
+    pub fn wake_and_collect_power_changed(
+        &mut self,
+        networks_to_wake: &HashSet<PowerNetworkId>,
+        networks_changed: &HashSet<PowerNetworkId>,
+    ) -> Vec<FactoryId> {
         let next_tick = self.current_tick + 1;
-        // Iterate over all factories and wake those on this network
+        let mut changed_consumers = Vec::new();
+
         for i in 0..self.factory_arrays.len() {
             let fid = FactoryId::new(i as u32, 0);
-            // config() returns None for dead factories, so this check filters them out
-            if let Some(config) = self.factory_arrays.config(fid)
-                && config.network_id == Some(network_id)
-            {
+            let Some(config) = self.factory_arrays.config(fid) else {
+                continue;
+            };
+            let Some(network_id) = config.network_id else {
+                continue;
+            };
+            let is_consumer = config.power_role.is_consumer();
+            let should_wake = networks_to_wake.contains(&network_id);
+            let changed = is_consumer && networks_changed.contains(&network_id);
+            // Drop config borrow before mutable wake call
+            if should_wake {
                 self.factory_arrays.wake(fid, next_tick);
             }
+            if changed {
+                changed_consumers.push(fid);
+            }
         }
+
+        changed_consumers
     }
 
     /// Wakes factories with active fluid wake thresholds on a given network.

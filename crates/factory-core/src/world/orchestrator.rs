@@ -18,7 +18,7 @@ use factory_types::{
     FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef,
     SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info_span, trace_span};
 
@@ -943,34 +943,33 @@ impl World {
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation
         // =====================================================================
-        // Collect networks whose satisfaction changed (for cache sync)
-        let networks_with_changed_satisfaction: Vec<_>;
+        // Single pass: wake factories on networks with increased satisfaction,
+        // and collect consumer factory IDs on networks with any change (for cache sync).
+        let satisfaction_changed_per_segment: HashMap<SegmentId, Vec<FactoryId>>;
         {
             let _span = info_span!("power_phase").entered();
             self.update_power_networks();
 
-            // Broadcast wake events for networks where power satisfaction increased.
-            // This allows mid-cycle factories to reschedule for earlier completion.
-            let networks_to_wake: Vec<_> = self
+            let networks_to_wake: HashSet<_> = self
                 .power_networks
                 .iter()
                 .filter(|(_, n)| n.read().unwrap().satisfaction_increased())
                 .map(|(&id, _)| id)
                 .collect();
 
-            for network_id in networks_to_wake {
-                self.broadcast_power_wake(network_id);
-            }
-
-            // Collect networks with ANY satisfaction change (up or down) for cache sync.
-            // This is separate from wake events - we need to sync the cache even when
-            // satisfaction decreases, so the client renders correct progress bars.
-            networks_with_changed_satisfaction = self
+            let networks_changed: HashSet<_> = self
                 .power_networks
                 .iter()
                 .filter(|(_, n)| n.read().unwrap().satisfaction_changed())
                 .map(|(&id, _)| id)
                 .collect();
+
+            satisfaction_changed_per_segment =
+                if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
+                    self.wake_and_collect_power_changes(&networks_to_wake, &networks_changed)
+                } else {
+                    HashMap::new()
+                };
         }
 
         // =====================================================================
@@ -1023,21 +1022,13 @@ impl World {
             .into_inner()
             .unwrap();
 
-        // Add satisfaction_changed_factories for networks whose satisfaction changed.
-        // This allows clients to sync factory caches even if the factory didn't execute.
-        if !networks_with_changed_satisfaction.is_empty() {
-            for segment_arc in self.segments.values() {
-                let segment = segment_arc.lock().unwrap();
-                let segment_id = segment.id();
-                let affected =
-                    segment.consumer_factories_on_networks(&networks_with_changed_satisfaction);
-                if !affected.is_empty() {
-                    results
-                        .entry(segment_id)
-                        .or_default()
-                        .satisfaction_changed_factories = affected;
-                }
-            }
+        // Merge pre-collected satisfaction-changed factories into results.
+        // These were collected during Phase 1 alongside the power wake pass.
+        for (segment_id, changed) in satisfaction_changed_per_segment {
+            results
+                .entry(segment_id)
+                .or_default()
+                .satisfaction_changed_factories = changed;
         }
 
         results

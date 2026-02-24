@@ -1936,6 +1936,127 @@ mod tests {
         );
     }
 
+    // =========================================================================
+    // Tick-Based Satisfaction Cache Sync Tests
+    // =========================================================================
+    // These tests verify that the factory cache updates within one tick when
+    // power satisfaction changes via generator add/remove (NOT topology mutation).
+    // This exercises the World::run() → satisfaction_changed_factories →
+    // sync_entities() path, which is distinct from the immediate sync path
+    // used by connect/disconnect_power_nodes.
+
+    /// Adding a generator between ticks should update the factory cache
+    /// on the very next tick (no stale data for more than 1 tick).
+    #[test]
+    fn cache_updates_within_one_tick_on_satisfaction_increase() {
+        use factory_core::power::POWER_SCALE;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+        let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let power_node = client.add_power_node();
+        let network = client.world().network_for_node(power_node).unwrap();
+
+        // Start with 50% satisfaction
+        client.add_passive_generator(network, 50).unwrap();
+
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(client.world());
+
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+
+        // Observe and run until factory is mid-cycle at 50%
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        for _ in 0..5 {
+            client.tick();
+        }
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(
+            cache.get(factory_id).unwrap().power_satisfaction(),
+            POWER_SCALE / 2,
+            "Should be at 50% before generator add"
+        );
+
+        // Add generator → satisfaction should jump to 100%
+        client.add_passive_generator(network, 50).unwrap();
+
+        // ONE tick should be enough to update the cache
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(
+            cache.get(factory_id).unwrap().power_satisfaction(),
+            POWER_SCALE,
+            "Cache must reflect 100% satisfaction within one tick of generator add"
+        );
+    }
+
+    /// Removing a generator between ticks should update the factory cache
+    /// on the very next tick (no stale data for more than 1 tick).
+    #[test]
+    fn cache_updates_within_one_tick_on_satisfaction_decrease() {
+        use factory_core::power::POWER_SCALE;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+        let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let power_node = client.add_power_node();
+        let network = client.world().network_for_node(power_node).unwrap();
+
+        // Start with 100% satisfaction
+        client.add_passive_generator(network, 100).unwrap();
+
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(client.world());
+
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+
+        // Observe and run at 100%
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        for _ in 0..5 {
+            client.tick();
+        }
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(
+            cache.get(factory_id).unwrap().power_satisfaction(),
+            POWER_SCALE,
+            "Should be at 100% before generator removal"
+        );
+
+        // Remove half the power → satisfaction drops to 50%
+        client.remove_passive_generator(network, 50).unwrap();
+
+        // ONE tick should be enough to update the cache
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        assert_eq!(
+            cache.get(factory_id).unwrap().power_satisfaction(),
+            POWER_SCALE / 2,
+            "Cache must reflect 50% satisfaction within one tick of generator removal"
+        );
+    }
+
     /// After a split, factory cache should report correct satisfaction for
     /// both sides: 100% for the side with the generator, 0% for the side
     /// without.
