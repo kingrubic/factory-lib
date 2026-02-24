@@ -1368,7 +1368,20 @@ impl FactoryArrays {
         self.fluid_producer_ids[id.idx()] = ids;
     }
 
-    // Note: drain_due_factories() is now provided by WakeableArrays::drain_due()
+    /// Collects factory IDs due to run at the current tick into a Vec.
+    ///
+    /// Convenience wrapper around [`WakeableArrays::drain_due_into`] for tests
+    /// that inspect which factories woke. Production code should use
+    /// `drain_due_into` with a pre-allocated bitmap instead.
+    pub fn drain_due(&mut self, current_tick: Ticks) -> Vec<FactoryId> {
+        use crate::utils::soa_lifecycle::GenerationalId;
+        let mut bitmap = PackedBitmap::new(self.wake_at_tick.len());
+        self.drain_due_into(current_tick, &mut bitmap);
+        bitmap
+            .iter_set_bits()
+            .map(|idx| FactoryId::from_parts(idx as u32, self.generations[idx]))
+            .collect()
+    }
 
     /// Lazy execution: runs the factory only if it has work to do.
     /// Returns true if the factory did meaningful work this tick (produced output).

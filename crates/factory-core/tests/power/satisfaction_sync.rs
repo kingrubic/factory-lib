@@ -1,7 +1,7 @@
-//! Tests for `satisfaction_changed_factories` in `EntitiesToSync`.
+//! Tests for `satisfaction_changed_bitmap` on `Segment`.
 //!
-//! Verifies that `World::run()` correctly populates the
-//! `satisfaction_changed_factories` field when power satisfaction changes,
+//! Verifies that `World::run()` correctly populates the segment's
+//! `satisfaction_changed_bitmap` when power satisfaction changes,
 //! ensuring client caches can detect and sync stale satisfaction data.
 
 use super::super::common::BeltOrderChecker;
@@ -15,7 +15,7 @@ const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
 
 /// Adding a generator between ticks causes satisfaction to increase.
-/// The affected consumer factories must appear in `satisfaction_changed_factories`.
+/// The affected consumer factories must appear in `satisfaction_changed_bitmap`.
 #[test]
 fn satisfaction_increase_populates_changed_factories() {
     let mut world = World::new();
@@ -47,24 +47,21 @@ fn satisfaction_increase_populates_changed_factories() {
     // Add more power → satisfaction jumps to 100%
     world.add_passive_generator(network, 50).unwrap();
 
-    let results = world.run();
+    world.run();
     checker.verify_world(&world);
 
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 
-    let entities = results
-        .get(&segment_id)
-        .expect("segment should have results");
+    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = seg.lock().unwrap();
     assert!(
-        entities
-            .satisfaction_changed_factories
-            .contains(&factory_id),
-        "Consumer factory must appear in satisfaction_changed_factories on increase"
+        seg.satisfaction_changed_bitmap().get(factory_id.idx()),
+        "Consumer factory must appear in satisfaction_changed_bitmap on increase"
     );
 }
 
 /// Removing a generator between ticks causes satisfaction to decrease.
-/// The affected consumer factories must appear in `satisfaction_changed_factories`.
+/// The affected consumer factories must appear in `satisfaction_changed_bitmap`.
 #[test]
 fn satisfaction_decrease_populates_changed_factories() {
     let mut world = World::new();
@@ -96,23 +93,20 @@ fn satisfaction_decrease_populates_changed_factories() {
     // Remove half the power → satisfaction drops to 50%
     world.remove_passive_generator(network, 50).unwrap();
 
-    let results = world.run();
+    world.run();
     checker.verify_world(&world);
 
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
-    let entities = results
-        .get(&segment_id)
-        .expect("segment should have results");
+    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = seg.lock().unwrap();
     assert!(
-        entities
-            .satisfaction_changed_factories
-            .contains(&factory_id),
-        "Consumer factory must appear in satisfaction_changed_factories on decrease"
+        seg.satisfaction_changed_bitmap().get(factory_id.idx()),
+        "Consumer factory must appear in satisfaction_changed_bitmap on decrease"
     );
 }
 
-/// When satisfaction doesn't change between ticks, `satisfaction_changed_factories`
+/// When satisfaction doesn't change between ticks, `satisfaction_changed_bitmap`
 /// should be empty (no spurious entries).
 #[test]
 fn stable_satisfaction_has_empty_changed_factories() {
@@ -137,24 +131,20 @@ fn stable_satisfaction_has_empty_changed_factories() {
     }
 
     // Run another tick with no power changes
-    let results = world.run();
+    world.run();
 
-    let changed = results
-        .get(&segment_id)
-        .map(|e| &e.satisfaction_changed_factories)
-        .cloned()
-        .unwrap_or_default();
-
-    assert!(
-        changed.is_empty(),
-        "No factories should appear in satisfaction_changed_factories when satisfaction is stable, got {:?}",
-        changed
+    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = seg.lock().unwrap();
+    assert_eq!(
+        seg.satisfaction_changed_bitmap().count_ones(),
+        0,
+        "No factories should appear in satisfaction_changed_bitmap when satisfaction is stable"
     );
 }
 
 /// Two networks with different satisfaction changes in the same tick.
 /// Network A increases, network B decreases. Both sets of consumer factories
-/// must appear in `satisfaction_changed_factories`.
+/// must appear in `satisfaction_changed_bitmap`.
 #[test]
 fn multi_network_mixed_changes_populates_both() {
     let mut world = World::new();
@@ -195,27 +185,26 @@ fn multi_network_mixed_changes_populates_both() {
     world.add_passive_generator(network_a, 50).unwrap();
     world.remove_passive_generator(network_b, 50).unwrap();
 
-    let results = world.run();
+    world.run();
     checker.verify_world(&world);
 
     assert_eq!(world.power_satisfaction(network_a), POWER_SCALE);
     assert_eq!(world.power_satisfaction(network_b), POWER_SCALE / 2);
 
-    let entities = results
-        .get(&segment_id)
-        .expect("segment should have results");
+    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = seg.lock().unwrap();
     assert!(
-        entities.satisfaction_changed_factories.contains(&factory_a),
-        "Factory A (network increased) must be in satisfaction_changed_factories"
+        seg.satisfaction_changed_bitmap().get(factory_a.idx()),
+        "Factory A (network increased) must be in satisfaction_changed_bitmap"
     );
     assert!(
-        entities.satisfaction_changed_factories.contains(&factory_b),
-        "Factory B (network decreased) must be in satisfaction_changed_factories"
+        seg.satisfaction_changed_bitmap().get(factory_b.idx()),
+        "Factory B (network decreased) must be in satisfaction_changed_bitmap"
     );
 }
 
 /// Non-consumer factories (no power role) should NOT appear in
-/// `satisfaction_changed_factories` — only consumers are included.
+/// `satisfaction_changed_bitmap` — only consumers are included.
 #[test]
 fn non_consumer_factories_excluded_from_changed() {
     let mut world = World::new();
@@ -253,24 +242,19 @@ fn non_consumer_factories_excluded_from_changed() {
     // Increase satisfaction to 100%
     world.add_passive_generator(network, 50).unwrap();
 
-    let results = world.run();
+    world.run();
     checker.verify_world(&world);
 
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 
-    let entities = results
-        .get(&segment_id)
-        .expect("segment should have results");
+    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = seg.lock().unwrap();
     assert!(
-        entities
-            .satisfaction_changed_factories
-            .contains(&consumer_id),
-        "Consumer factory should be in satisfaction_changed_factories"
+        seg.satisfaction_changed_bitmap().get(consumer_id.idx()),
+        "Consumer factory should be in satisfaction_changed_bitmap"
     );
     assert!(
-        !entities
-            .satisfaction_changed_factories
-            .contains(&unpowered_id),
-        "Unpowered factory should NOT be in satisfaction_changed_factories"
+        !seg.satisfaction_changed_bitmap().get(unpowered_id.idx()),
+        "Unpowered factory should NOT be in satisfaction_changed_bitmap"
     );
 }

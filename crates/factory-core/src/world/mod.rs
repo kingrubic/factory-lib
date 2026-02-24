@@ -25,7 +25,7 @@ pub use mutation::{
     SegmentMutation, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, World};
-pub use segment::{EntitiesToSync, Segment};
+pub use segment::Segment;
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,

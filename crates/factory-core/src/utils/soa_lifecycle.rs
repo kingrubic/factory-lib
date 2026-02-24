@@ -194,23 +194,21 @@ pub trait WakeableArrays: TombstonedArrays {
     /// access to wake_at_tick for clearing one-shot wakes.
     fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]);
 
-    /// Drains IDs that are due to run at the current tick.
+    /// Drains entities that are due to run at the current tick into a bitmap.
     ///
-    /// Returns IDs where `wake_at_tick <= current_tick`.
-    /// Clears the wake (one-shot) for returned IDs.
+    /// Sets bits in `target` for IDs where `wake_at_tick <= current_tick`.
+    /// Clears the wake (one-shot) for drained IDs.
     ///
     /// Uses bitmap-accelerated scan to skip dead slots efficiently.
-    /// Single-pass: no intermediate Vec<usize> allocation.
-    fn drain_due(&mut self, current_tick: Ticks) -> Vec<Self::Id> {
-        let (alive, generations, wake_ticks) = self.drain_due_parts();
-        let mut result = Vec::new();
+    /// Zero allocation: bits are set directly on a pre-allocated bitmap.
+    fn drain_due_into(&mut self, current_tick: Ticks, target: &mut PackedBitmap) {
+        let (alive, _generations, wake_ticks) = self.drain_due_parts();
         for idx in alive.iter_set_bits() {
             if wake_ticks[idx] <= current_tick {
                 wake_ticks[idx] = TICK_NEVER;
-                result.push(Self::Id::from_parts(idx as u32, generations[idx]));
+                target.set(idx);
             }
         }
-        result
     }
 }
 

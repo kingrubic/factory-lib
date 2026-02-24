@@ -1325,13 +1325,17 @@ fn shrink_displaces_multiple_items() {
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1)));
     segment.belt_sleep_arrays_mut().wake(belt_id, 0);
     // Advance 2 ticks so item moves forward and frees back space
+    segment.prepare_sync_bitmaps();
     segment.run(&[], &config, &registry);
+    segment.prepare_sync_bitmaps();
     segment.run(&[], &config, &registry);
 
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(2, 1)));
     let tick = segment.current_tick();
     segment.belt_sleep_arrays_mut().wake(belt_id, tick);
+    segment.prepare_sync_bitmaps();
     segment.run(&[], &config, &registry);
+    segment.prepare_sync_bitmaps();
     segment.run(&[], &config, &registry);
 
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(3, 1)));

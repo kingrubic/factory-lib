@@ -548,6 +548,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     {
         let mut checker = BeltOrderChecker::from_segment(&segment);
         for _ in 0..200 {
+            segment.prepare_sync_bitmaps();
             segment.run(&[], &config, &registry);
             checker.verify_segment(&segment);
         }
@@ -596,6 +597,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     let mut front_consumed_per_tick = Vec::new();
     for _ in 0..10 {
+        segment.prepare_sync_bitmaps();
         segment.run(&[], &config, &registry);
         checker.verify_segment(&segment);
         front_consumed_per_tick.push(segment.belts()[0].last_run_front_consumed());

@@ -56,26 +56,6 @@ pub enum FluidReportKind {
     ProductionOffline,
 }
 
-/// Entities that need cache synchronization after a tick.
-///
-/// Contains:
-/// - Entities that executed this tick
-/// - Factories whose power satisfaction changed (even if not executed)
-///
-/// Used by clients to sync rendering state only for entities that changed.
-#[derive(Debug, Clone, Default)]
-pub struct EntitiesToSync {
-    /// Belt IDs that were executed this tick.
-    pub belts: Vec<BeltId>,
-    /// Factory IDs that were executed this tick.
-    pub factories: Vec<FactoryId>,
-    /// Router IDs that were executed this tick.
-    pub routers: Vec<RouterId>,
-    /// Factory IDs whose power satisfaction changed (may overlap with `factories`).
-    /// Used to sync cache with updated satisfaction values.
-    pub satisfaction_changed_factories: Vec<FactoryId>,
-}
-
 // Re-export DisplacedStack for use in DisplacedItems
 pub use crate::production::factory::DisplacedStack;
 
@@ -257,6 +237,18 @@ pub struct Segment {
     /// Used when belts don't appear in regular edges.
     router_belt_destinations: HashMap<BeltId, GraphNode>,
 
+    // === Per-Tick Sync Bitmaps ===
+    /// Factories that executed this tick. Cleared at the start of each run().
+    /// Read by batch_exec (for due-set filtering) and by the client caching layer.
+    pub(super) sync_executed_factories: PackedBitmap,
+    /// Belts that executed this tick. Cleared at the start of each run().
+    pub(super) sync_executed_belts: PackedBitmap,
+    /// Routers that executed this tick. Cleared at the start of each run().
+    pub(super) sync_executed_routers: PackedBitmap,
+    /// Factories whose power satisfaction changed this tick (may overlap with executed).
+    /// Set by the power phase before run(), cleared at the start of each run().
+    pub(super) sync_satisfaction_changed: PackedBitmap,
+
     // === Compiled Execution State ===
     /// State for compiled (mega-factory) execution mode.
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
@@ -342,6 +334,8 @@ impl Segment {
         let power_buffers = StationPowerBuffers::new();
 
         let belt_count = belts.len();
+        let factory_count = factory_arrays.len();
+        let router_count = router_arrays.len();
 
         // Initialize belt sleep arrays with default state (wake at tick 1)
         let mut belt_sleep_arrays = BeltSleepArrays::new();
@@ -406,6 +400,11 @@ impl Segment {
             // Router belt endpoint overrides (set via set_router_belt_endpoints)
             router_belt_sources: HashMap::new(),
             router_belt_destinations: HashMap::new(),
+            // Per-tick sync bitmaps (pre-allocated, cleared each run())
+            sync_executed_factories: PackedBitmap::new(factory_count),
+            sync_executed_belts: PackedBitmap::new(belt_count),
+            sync_executed_routers: PackedBitmap::new(router_count),
+            sync_satisfaction_changed: PackedBitmap::new(factory_count),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
         };
@@ -1086,42 +1085,47 @@ impl Segment {
     /// 3. Advance global tick counter
     /// 4. Process deferred wake events → set is_awake in SoA
     /// 5. Process pending wake events → set is_awake in SoA
-    /// 6. Process factory timed wakes (drain_awake_factories sets is_awake)
+    /// 6. Process factory timed wakes (drain_due_into populates sync bitmaps)
     /// 7. Execute components in topological layers with batching
     ///
     /// The `networks` parameter allows power-generating factories to report
     /// online/offline transitions atomically during execution.
-    /// Executes one tick of simulation, returning which entities were executed.
     ///
-    /// The returned [`EntitiesToSync`] can be used by clients to sync rendering state
-    /// only for entities that changed. This is particularly useful for belt position
-    /// caching - sync `LocalBeltCache` for the returned belt IDs.
+    /// **Sync bitmaps are additive** — `run()` only sets bits on the
+    /// `sync_executed_*` and `sync_satisfaction_changed` bitmaps.
+    /// Callers must call [`prepare_sync_bitmaps()`] before `run()` to clear
+    /// and resize all bitmaps. `World::run()` does this automatically.
+    ///
+    /// After `run()` returns, per-tick sync bitmaps are available for consumers:
+    /// - [`executed_factories_bitmap()`] — factories that ran this tick
+    /// - [`executed_belts_bitmap()`] — belts that ran this tick
+    /// - [`executed_routers_bitmap()`] — routers that ran this tick
+    /// - [`satisfaction_changed_bitmap()`] — factories with power satisfaction changes
     pub fn run(
         &mut self,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> EntitiesToSync {
+    ) {
         let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
-        let result = if self.compiled_state.is_some() {
+        if self.compiled_state.is_some() {
             // Run in compiled mode
             match self.run_compiled(networks, slot_limit_registry) {
-                Ok(entities) => entities,
+                Ok(()) => {}
                 Err(reason) => {
                     // Need to decompile
                     self.decompile(reason);
                     // Continue with interpreted execution for this tick
-                    self.run_interpreted(networks, stack_size_config, slot_limit_registry)
+                    self.run_interpreted(networks, stack_size_config, slot_limit_registry);
                 }
             }
         } else {
             // Run in interpreted mode
-            self.run_interpreted(networks, stack_size_config, slot_limit_registry)
-        };
+            self.run_interpreted(networks, stack_size_config, slot_limit_registry);
+        }
 
         self.sanity_check(slot_limit_registry);
-        result
     }
 
     /// Compiled execution mode (optimized steady-state).
@@ -1131,17 +1135,18 @@ impl Segment {
     ///
     /// External I/O is processed directly with storage (bypassing belts).
     ///
-    /// Returns Ok(EntitiesToSync) on success, Err(reason) if decompilation is needed.
+    /// Sets bits on `sync_executed_factories` for executed factories.
+    /// Returns `Ok(())` on success, `Err(reason)` if decompilation is needed.
     fn run_compiled(
         &mut self,
         networks: &[&PowerNetwork],
         slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> Result<EntitiesToSync, super::compiled_state::DecompileReason> {
+    ) -> Result<(), super::compiled_state::DecompileReason> {
         let _phase = tracing::trace_span!("run_compiled").entered();
 
         let compiled = match self.compiled_state.as_ref() {
             Some(c) => c,
-            None => return Ok(EntitiesToSync::default()),
+            None => return Ok(()),
         };
 
         // 1. Advance global tick counter + clear transient state
@@ -1220,14 +1225,14 @@ impl Segment {
             }
         }
 
-        // In compiled mode, only factories are executed (no belts/routers)
-        // satisfaction_changed_factories is populated by World::run() after segment execution
-        Ok(EntitiesToSync {
-            factories: executed_factories,
-            belts: Vec::new(),
-            routers: Vec::new(),
-            satisfaction_changed_factories: Vec::new(),
-        })
+        // Set bits on sync bitmap for executed factories
+        for &fid in &executed_factories {
+            self.sync_executed_factories.set(fid.idx());
+        }
+
+        // In compiled mode, only factories are executed (no belts/routers).
+        // satisfaction_changed is populated by World::run() after segment execution.
+        Ok(())
     }
 
     /// Interpreted execution mode (per-tick component execution).
@@ -1235,13 +1240,13 @@ impl Segment {
     /// This is the original run() implementation, used when the segment
     /// is not compiled or has been decompiled.
     ///
-    /// Returns the entities that were executed this tick.
+    /// Populates `sync_executed_*` bitmaps for client cache sync.
     fn run_interpreted(
         &mut self,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> EntitiesToSync {
+    ) {
         let _phase = tracing::trace_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
@@ -1255,33 +1260,18 @@ impl Segment {
         self.current_tick = self.current_tick.wrapping_add(1);
         self.fluid_reports.clear();
 
-        // 4. Collect components due to run this tick (clears their wake_at_tick)
+        // 4. Collect components due to run this tick (sets bits on sync bitmaps)
         //    Work set is fixed at tick start - no mid-tick additions
-        let due_factories = self.process_factory_timed_wakes();
-        let due_belts = self.process_belt_timed_wakes();
-        let due_routers = self.process_router_timed_wakes();
+        self.process_factory_timed_wakes();
+        self.process_belt_timed_wakes();
+        self.process_router_timed_wakes();
 
         // Track belt timed wakes for SIMD viability analysis
-        self.batch_metrics.belts_timed_wakes += due_belts.len() as u64;
+        self.batch_metrics.belts_timed_wakes += self.sync_executed_belts.count_ones() as u64;
 
         // 5. Execute components using batched execution
-        self.run_batched(
-            networks,
-            stack_size_config,
-            slot_limit_registry,
-            &due_factories,
-            &due_belts,
-            &due_routers,
-        );
-
-        // Return executed entities for client cache sync
-        // satisfaction_changed_factories is populated by World::run() after segment execution
-        EntitiesToSync {
-            factories: due_factories,
-            belts: due_belts,
-            routers: due_routers,
-            satisfaction_changed_factories: Vec::new(),
-        }
+        //    run_batched reads sync_executed_* bitmaps for due-set membership
+        self.run_batched(networks, stack_size_config, slot_limit_registry);
     }
 
     /// Verifies all internal invariants of the segment, panicking when something is inconsistent.
@@ -1455,18 +1445,29 @@ impl Segment {
         }
     }
 
-    /// Wakes factories on networks with increased satisfaction and collects
-    /// consumer factory IDs on networks with any satisfaction change.
+    /// Clears and resizes all per-tick sync bitmaps to match current entity counts.
     ///
-    /// Single-pass replacement for separate wake + collect operations.
+    /// Must be called at the start of each tick, before the power phase sets
+    /// bits on `sync_satisfaction_changed` and before `run()` populates the
+    /// executed bitmaps. Handles entities added via mutation since the last tick.
+    pub fn prepare_sync_bitmaps(&mut self) {
+        self.sync_executed_factories
+            .clear_and_resize(self.factory_arrays.len());
+        self.sync_executed_belts
+            .clear_and_resize(self.belt_sleep_arrays.len());
+        self.sync_executed_routers
+            .clear_and_resize(self.router_arrays.len());
+        self.sync_satisfaction_changed
+            .clear_and_resize(self.factory_arrays.len());
+    }
+
     /// Called by World during the power phase before segment execution.
     pub fn wake_and_collect_power_changed(
         &mut self,
         networks_to_wake: &HashSet<PowerNetworkId>,
         networks_changed: &HashSet<PowerNetworkId>,
-    ) -> Vec<FactoryId> {
+    ) {
         let next_tick = self.current_tick + 1;
-        let mut changed_consumers = Vec::new();
 
         for i in 0..self.factory_arrays.len() {
             let fid = FactoryId::new(i as u32, 0);
@@ -1484,11 +1485,9 @@ impl Segment {
                 self.factory_arrays.wake(fid, next_tick);
             }
             if changed {
-                changed_consumers.push(fid);
+                self.sync_satisfaction_changed.set(i);
             }
         }
-
-        changed_consumers
     }
 
     /// Wakes factories with active fluid wake thresholds on a given network.
@@ -1530,35 +1529,37 @@ impl Segment {
         }
     }
 
-    /// Process factory timed wakes using WakeableArrays::drain_due.
+    /// Process factory timed wakes into the sync bitmap.
     ///
-    /// Returns factories with wake_at_tick <= current_tick.
-    /// Uses bitmap-accelerated scan over live slots.
-    pub(super) fn process_factory_timed_wakes(&mut self) -> Vec<FactoryId> {
+    /// Sets bits in `sync_executed_factories` for factories with
+    /// `wake_at_tick <= current_tick`. Uses bitmap-accelerated scan.
+    pub(super) fn process_factory_timed_wakes(&mut self) {
         let _span = trace_span!("process_factory_timed_wakes").entered();
         let current_tick = self.current_tick;
-        self.factory_arrays.drain_due(current_tick)
+        self.factory_arrays
+            .drain_due_into(current_tick, &mut self.sync_executed_factories);
     }
 
-    /// Process belt timed wakes using WakeableArrays::drain_due.
+    /// Process belt timed wakes into the sync bitmap.
     ///
-    /// Returns belts with wake_at_tick <= current_tick.
-    /// Uses bitmap-accelerated scan over live slots.
-    pub(super) fn process_belt_timed_wakes(&mut self) -> Vec<BeltId> {
+    /// Sets bits in `sync_executed_belts` for belts with
+    /// `wake_at_tick <= current_tick`. Uses bitmap-accelerated scan.
+    pub(super) fn process_belt_timed_wakes(&mut self) {
         let _span = trace_span!("process_belt_timed_wakes").entered();
         let current_tick = self.current_tick;
-        self.belt_sleep_arrays.drain_due(current_tick)
+        self.belt_sleep_arrays
+            .drain_due_into(current_tick, &mut self.sync_executed_belts);
     }
 
-    /// Process router timed wakes using WakeableArrays::drain_due.
+    /// Process router timed wakes into the sync bitmap.
     ///
-    /// Returns routers with wake_at_tick <= current_tick.
-    /// Uses bitmap-accelerated scan over live slots.
-    pub(super) fn process_router_timed_wakes(&mut self) -> Vec<RouterId> {
+    /// Sets bits in `sync_executed_routers` for routers with
+    /// `wake_at_tick <= current_tick`. Uses bitmap-accelerated scan.
+    pub(super) fn process_router_timed_wakes(&mut self) {
         let _span = trace_span!("process_router_timed_wakes").entered();
         let current_tick = self.current_tick;
-
-        self.router_arrays.drain_due(current_tick)
+        self.router_arrays
+            .drain_due_into(current_tick, &mut self.sync_executed_routers);
     }
 
     /// Returns a reference to the segment's power buffers.
@@ -2032,7 +2033,7 @@ impl Segment {
         }
 
         // clear_recipe sets wake_at_tick = TICK_NEVER. Wake the factory once
-        // so it appears in EntitiesToSync on the next tick and caches sync.
+        // so it appears in the executed bitmap on the next tick and caches sync.
         // The execution loop skips NoRecipe factories (batch_exec.rs:605),
         // so this is a no-op beyond the cache sync.
         self.factory_arrays.wake(id, self.current_tick + 1);
@@ -2068,6 +2069,34 @@ impl Segment {
     /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
         self.current_tick
+    }
+
+    // === Per-Tick Sync Bitmap Accessors ===
+
+    /// Returns the bitmap of factories that executed this tick.
+    ///
+    /// Populated by `run()`. Use `iter_set_bits()` to iterate executed indices.
+    /// Reconstruct generational IDs via `factory_arrays().generations()[idx]`.
+    pub fn executed_factories_bitmap(&self) -> &PackedBitmap {
+        &self.sync_executed_factories
+    }
+
+    /// Returns the bitmap of belts that executed this tick.
+    pub fn executed_belts_bitmap(&self) -> &PackedBitmap {
+        &self.sync_executed_belts
+    }
+
+    /// Returns the bitmap of routers that executed this tick.
+    pub fn executed_routers_bitmap(&self) -> &PackedBitmap {
+        &self.sync_executed_routers
+    }
+
+    /// Returns the bitmap of factories whose power satisfaction changed this tick.
+    ///
+    /// Set by the World power phase before `run()`. May overlap with
+    /// `executed_factories_bitmap()`.
+    pub fn satisfaction_changed_bitmap(&self) -> &PackedBitmap {
+        &self.sync_satisfaction_changed
     }
 
     /// Sets the current tick. Used for deserialization.
@@ -3692,6 +3721,7 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing sink endpoint
         for _ in 0..10 {
+            segment.prepare_sync_bitmaps();
             segment.run(&networks, &StackSizeConfig::default(), &registry);
         }
 
@@ -3712,6 +3742,7 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip the missing source endpoint
         for _ in 0..10 {
+            segment.prepare_sync_bitmaps();
             segment.run(&networks, &StackSizeConfig::default(), &registry);
         }
 
@@ -3732,6 +3763,7 @@ mod dangling_wake_tests {
         // Run for several ticks - belt should advance items without crashing
         // and wake propagation should skip both missing endpoints
         for _ in 0..10 {
+            segment.prepare_sync_bitmaps();
             segment.run(&networks, &StackSizeConfig::default(), &registry);
         }
 

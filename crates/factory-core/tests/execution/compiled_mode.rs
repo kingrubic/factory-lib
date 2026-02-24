@@ -168,6 +168,7 @@ fn decompile_on_no_power() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -182,6 +183,7 @@ fn decompile_on_no_power() {
     {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
     }
     assert!(segment.is_compiled(), "Should still be compiled with power");
@@ -191,6 +193,7 @@ fn decompile_on_no_power() {
     {
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
     }
     assert!(
@@ -231,6 +234,7 @@ fn decompile_restores_state() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -244,6 +248,7 @@ fn decompile_restores_state() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -257,6 +262,7 @@ fn decompile_restores_state() {
     segment.set_network_satisfactions(&[1024]);
     let network_guard = network_arc.read().unwrap();
     let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+    segment.prepare_sync_bitmaps();
     segment.run(&[network_ref], &config, &registry);
     assert!(
         segment.current_tick() > tick_before,
@@ -295,6 +301,7 @@ fn compiled_advances_tick_counter() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -308,6 +315,7 @@ fn compiled_advances_tick_counter() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -367,6 +375,7 @@ fn factory_classification() {
 
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -428,6 +437,7 @@ fn compilation_captures_factory_state() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -638,6 +648,7 @@ fn balanced_chain_compiles() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -656,6 +667,7 @@ fn balanced_chain_compiles() {
         segment.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
     }
@@ -711,7 +723,9 @@ fn compiled_vs_interpreted_output_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
+        compiled.prepare_sync_bitmaps();
         compiled.run(&[network_ref], &config, &registry);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
@@ -736,7 +750,9 @@ fn compiled_vs_interpreted_output_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
+        compiled.prepare_sync_bitmaps();
         compiled.run(&[network_ref], &config, &registry);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
@@ -818,7 +834,9 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
+        compiled.prepare_sync_bitmaps();
         compiled.run(&[network_ref], &config, &registry);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);
@@ -834,7 +852,9 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         compiled.set_network_satisfactions(&[1024]);
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
+        compiled.prepare_sync_bitmaps();
         compiled.run(&[network_ref], &config, &registry);
         checker_interpreted.verify_segment(&interpreted);
         checker_compiled.verify_segment(&compiled);

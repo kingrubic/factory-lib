@@ -31,7 +31,7 @@
 //! for output in client.process(ClientInput::ReceiveTick { tick, incoming_flights }) {
 //!     match output {
 //!         ClientOutput::SendTickAck { tick } => send_to_server(tick),
-//!         ClientOutput::TickCompleted { entities_to_sync, .. } => update_game(entities_to_sync),
+//!         ClientOutput::TickCompleted { tick } => { /* tick completed */ }
 //!         _ => {}
 //!     }
 //! }
@@ -52,7 +52,7 @@
 //! loop {
 //!     let outputs = client.tick();
 //!     for output in outputs {
-//!         if let ClientOutput::TickCompleted { entities_to_sync, .. } = output {
+//!         if let ClientOutput::TickCompleted { tick } = output {
 //!             // Update game state
 //!         }
 //!     }
@@ -114,7 +114,6 @@ pub use factory_core::production::{
 pub use factory_core::world::mutation::{
     CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
-pub use factory_core::world::segment::EntitiesToSync;
 pub use factory_core::world::{AddSegmentError, InsertError};
 
 use std::collections::HashMap;
@@ -184,10 +183,7 @@ pub enum ClientOutput {
     /// Send tick acknowledgment to server.
     SendTickAck { tick: Ticks },
     /// Tick completed locally.
-    TickCompleted {
-        tick: Ticks,
-        entities_to_sync: HashMap<SegmentId, EntitiesToSync>,
-    },
+    TickCompleted { tick: Ticks },
 }
 
 /// Synchronous client simulation state machine.
@@ -1343,26 +1339,22 @@ impl ClientSubsystem {
         // Run the full world simulation
         let world_run_span =
             tracing::info_span!("world_run", tick = self.world.current_tick()).entered();
-        let all_entities_to_sync = self.world.run();
+        self.world.run();
         world_run_span.exit();
 
-        // Sync entities to caches for rendering
-        // Includes executed entities and factories with satisfaction changes
+        // Sync entities to caches for rendering — reads bitmaps directly from segments
         let sync_span = tracing::info_span!("sync_entities").entered();
-        for (segment_id, entities) in &all_entities_to_sync {
-            if let Some(segment_arc) = self.world.segment(*segment_id) {
+        for segment_id in self.world.segment_ids() {
+            if let Some(segment_arc) = self.world.segment(segment_id) {
                 let segment = segment_arc.lock().unwrap();
                 self.services
-                    .sync_entities(entities, &segment, segment.current_tick());
+                    .sync_entities(&segment, segment.current_tick());
             }
         }
         sync_span.exit();
 
         let tick = self.current_tick();
-        vec![ClientOutput::TickCompleted {
-            tick,
-            entities_to_sync: all_entities_to_sync,
-        }]
+        vec![ClientOutput::TickCompleted { tick }]
     }
 }
 

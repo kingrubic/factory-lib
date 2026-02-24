@@ -239,6 +239,7 @@ pub fn run_segment_checked(segment: &mut Segment, networks: &[&PowerNetwork], ti
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut checker = BeltOrderChecker::from_segment(segment);
     for _ in 0..ticks {
+        segment.prepare_sync_bitmaps();
         segment.run(networks, &config, &registry);
         checker.verify_segment(segment);
     }

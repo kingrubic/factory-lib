@@ -7,10 +7,10 @@
 //! Used by all game modes that have a local player (single player, remote client,
 //! listen server host).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use factory_core::logistics::Belt;
-use factory_core::world::EntitiesToSync;
+use factory_core::utils::TombstonedArrays;
+use factory_core::utils::soa_lifecycle::GenerationalId;
 use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, SegmentId, Ticks};
 
@@ -45,8 +45,6 @@ pub struct ClientServices {
     /// Mirrors the factory observation set — observed factories automatically
     /// have their fluid buffers cached for sub-tick interpolation.
     fluid_buffer_caches: HashMap<SegmentId, EntityCache<FactoryId, FluidBufferCacheEntry>>,
-    /// Scratch set reused across `sync_entities` calls to avoid per-tick allocation.
-    sync_scratch: HashSet<FactoryId>,
 }
 
 impl ClientServices {
@@ -128,18 +126,16 @@ impl ClientServices {
     ///
     /// Only syncs factories that are both executed AND observed.
     /// Call this after `segment.run()` to update factory caches.
-    pub fn sync_executed_factories(
-        &mut self,
-        entities: &EntitiesToSync,
-        segment: &Segment,
-        tick: Ticks,
-    ) {
+    pub fn sync_executed_factories(&mut self, segment: &Segment, tick: Ticks) {
         let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
         };
 
-        // Only sync factories that are both executed and observed
-        for &id in &entities.factories {
+        // Iterate executed factory indices from segment bitmap
+        let fa = segment.factory_arrays();
+        for idx in segment.executed_factories_bitmap().iter_set_bits() {
+            let generation = fa.generations().get(idx).copied().unwrap_or(0);
+            let id = FactoryId::from_parts(idx as u32, generation);
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, segment, tick);
@@ -222,15 +218,9 @@ impl ClientServices {
     ///
     /// Call this after `segment.run()` to update belt caches with the latest
     /// positions for belts that changed this tick.
-    pub fn sync_executed_belts(
-        &mut self,
-        segment_id: SegmentId,
-        entities: &EntitiesToSync,
-        belts: &[Belt],
-        tick: Ticks,
-    ) {
-        let cache = self.belt_caches.entry(segment_id).or_default();
-        cache.sync_executed(&entities.belts, belts, tick);
+    pub fn sync_executed_belts(&mut self, segment: &Segment, tick: Ticks) {
+        let cache = self.belt_caches.entry(segment.id()).or_default();
+        cache.sync_executed_bitmap(segment, tick);
     }
 
     // === Combined Sync ===
@@ -243,54 +233,63 @@ impl ClientServices {
     /// - Factory caches for factories with satisfaction changes (observed only)
     /// - Fluid buffer caches for the same set of factories (observed only)
     ///
+    /// Reads per-tick sync bitmaps directly from the segment — zero-copy, zero
+    /// per-tick allocation. Dedup between executed and satisfaction_changed is
+    /// an O(1) bitmap bit-check instead of a HashSet lookup.
+    ///
     /// Call this after `segment.run()` to update all caches in one call.
-    pub fn sync_entities(&mut self, entities: &EntitiesToSync, segment: &Segment, tick: Ticks) {
+    pub fn sync_entities(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
 
-        // Sync belts
+        // Sync belts from bitmap
         let belt_cache = self.belt_caches.entry(segment_id).or_default();
-        belt_cache.sync_executed(&entities.belts, segment.belts(), tick);
+        belt_cache.sync_executed_bitmap(segment, tick);
 
         // Sync factories (only observed ones)
-        // Reuse scratch set to avoid per-tick HashSet allocation (preserves capacity)
-        let mut synced = std::mem::take(&mut self.sync_scratch);
-        synced.clear();
+        let fa = segment.factory_arrays();
+        let executed_bitmap = segment.executed_factories_bitmap();
+        let satisfaction_bitmap = segment.satisfaction_changed_bitmap();
 
-        let fluid_cache = self.fluid_buffer_caches.get_mut(&segment_id);
+        let mut fluid_cache = self.fluid_buffer_caches.get_mut(&segment_id);
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
             // Sync executed factories
-            for &id in &entities.factories {
+            for idx in executed_bitmap.iter_set_bits() {
+                let generation = fa.generations().get(idx).copied().unwrap_or(0);
+                let id = FactoryId::from_parts(idx as u32, generation);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
                     entry.sync(id, segment, tick);
-                    synced.insert(id);
+
+                    // Also sync fluid buffer cache for this factory
+                    if let Some(ref mut fc) = fluid_cache
+                        && fc.is_observed(id)
+                    {
+                        let fluid_entry = fc.get_or_create(id);
+                        fluid_entry.sync(id, segment, tick);
+                    }
                 }
             }
 
-            // Sync factories with satisfaction changes (skip if already synced)
-            for &id in &entities.satisfaction_changed_factories {
-                if factory_cache.is_observed(id) && !synced.contains(&id) {
+            // Sync factories with satisfaction changes (skip if already synced via executed bitmap)
+            for idx in satisfaction_bitmap.iter_set_bits() {
+                if executed_bitmap.get(idx) {
+                    continue; // Already synced above — O(1) bit check replaces HashSet lookup
+                }
+                let generation = fa.generations().get(idx).copied().unwrap_or(0);
+                let id = FactoryId::from_parts(idx as u32, generation);
+                if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
                     entry.sync(id, segment, tick);
-                    synced.insert(id);
-                }
-            }
 
-            // Sync fluid buffer caches for the same set of factories.
-            // Observation sets are kept in sync by all public APIs, so iterating
-            // `synced` (factory-observed IDs) covers the fluid set too.
-            if let Some(fluid_cache) = fluid_cache {
-                for &id in &synced {
-                    if fluid_cache.is_observed(id) {
-                        let entry = fluid_cache.get_or_create(id);
-                        entry.sync(id, segment, tick);
+                    if let Some(ref mut fc) = fluid_cache
+                        && fc.is_observed(id)
+                    {
+                        let fluid_entry = fc.get_or_create(id);
+                        fluid_entry.sync(id, segment, tick);
                     }
                 }
             }
         }
-
-        // Restore scratch set (preserves heap capacity for next call)
-        self.sync_scratch = synced;
     }
 
     // === Single Factory Sync ===

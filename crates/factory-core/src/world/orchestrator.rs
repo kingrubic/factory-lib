@@ -20,10 +20,10 @@ use factory_types::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
-use tracing::{info_span, trace_span};
+use tracing::info_span;
 
 use super::drone_coord::NetworkOutputs;
-use super::segment::{EntitiesToSync, Segment};
+use super::segment::Segment;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
 
@@ -936,16 +936,24 @@ impl World {
     ///    - Drone Networks: process pending requests, advance flights
     /// 3. Sync barrier: swap outgoing -> pending queues
     ///
-    /// Returns the entities to sync for each segment, for client cache synchronization.
-    pub fn run(&mut self) -> HashMap<SegmentId, EntitiesToSync> {
+    /// After `run()`, per-tick sync bitmaps are available on each segment:
+    /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
+    /// - `satisfaction_changed_bitmap()` — factories with power satisfaction changes
+    pub fn run(&mut self) {
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
+
+        // Prepare per-tick sync bitmaps on all segments (clear + resize).
+        // Must happen before the power phase, which sets satisfaction_changed bits.
+        for arc in self.segments.values() {
+            arc.lock().unwrap().prepare_sync_bitmaps();
+        }
 
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation
         // =====================================================================
         // Single pass: wake factories on networks with increased satisfaction,
-        // and collect consumer factory IDs on networks with any change (for cache sync).
-        let satisfaction_changed_per_segment: HashMap<SegmentId, Vec<FactoryId>>;
+        // and set bits on each segment's satisfaction_changed bitmap for consumers
+        // on networks with any change (for cache sync).
         {
             let _span = info_span!("power_phase").entered();
             self.update_power_networks();
@@ -964,12 +972,9 @@ impl World {
                 .map(|(&id, _)| id)
                 .collect();
 
-            satisfaction_changed_per_segment =
-                if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
-                    self.wake_and_collect_power_changes(&networks_to_wake, &networks_changed)
-                } else {
-                    HashMap::new()
-                };
+            if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
+                self.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
+            }
         }
 
         // =====================================================================
@@ -1006,8 +1011,7 @@ impl World {
         //   - Station slots are NOT in segment execution_order; drone IPC uses queues
         //
         // =====================================================================
-        let results = Arc::new(Mutex::new(HashMap::new()));
-        let outputs = self.run_phase2_parallel(&results);
+        let outputs = self.run_phase2_parallel();
 
         // =====================================================================
         // PHASE 3: Sync Barrier
@@ -1016,22 +1020,16 @@ impl World {
 
         self.current_tick = self.current_tick.wrapping_add(1);
 
-        let _span = trace_span!("sync_results_extract").entered();
-        let mut results = Arc::try_unwrap(results)
-            .expect("results should have single owner")
-            .into_inner()
-            .unwrap();
-
-        // Merge pre-collected satisfaction-changed factories into results.
-        // These were collected during Phase 1 alongside the power wake pass.
-        for (segment_id, changed) in satisfaction_changed_per_segment {
-            results
-                .entry(segment_id)
-                .or_default()
-                .satisfaction_changed_factories = changed;
-        }
-
-        results
+        // Per-tick sync bitmaps are now available on each segment:
+        // - sync_executed_factories / sync_executed_belts / sync_executed_routers
+        //   (populated by drain_due_into during segment.run())
+        // - sync_satisfaction_changed
+        //   (populated by wake_and_collect_power_changes during Phase 1)
+        //
+        // Note: Only *power* satisfaction changes are tracked in the bitmap.
+        // Fluid satisfaction changes are handled differently — `targeted_fluid_wake`
+        // (Phase 1b) wakes affected factories, which then appear in the
+        // executed_factories bitmap. Client cache sync happens through that path.
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -1050,10 +1048,7 @@ impl World {
     /// happens in the drone network phase.
     ///
     /// Woken entities from segment execution are collected into `results`.
-    fn run_phase2_parallel(
-        &mut self,
-        results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
-    ) -> NetworkOutputs {
+    fn run_phase2_parallel(&mut self) -> NetworkOutputs {
         let _span = info_span!("phase2_parallel").entered();
 
         // Pre-extract pending messages before parallel execution
@@ -1100,7 +1095,7 @@ impl World {
         drone_network_span.exit();
 
         // Run segment phase (uses the pool for parallel execution)
-        self.run_segments_phase_parallel(&satisfactions, &power_delivered, results);
+        self.run_segments_phase_parallel(&satisfactions, &power_delivered);
 
         // Return the drone network results
         Arc::try_unwrap(drone_result)
@@ -1113,13 +1108,8 @@ impl World {
 
     /// Runs all segments, using the thread pool for parallelism when available.
     ///
-    /// Results are collected into `results` for each segment that runs.
-    fn run_segments_phase_parallel(
-        &mut self,
-        satisfactions: &[u64],
-        power_delivered: &[u64],
-        results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
-    ) {
+    /// Per-tick sync bitmaps are populated on each segment during execution.
+    fn run_segments_phase_parallel(&mut self, satisfactions: &[u64], power_delivered: &[u64]) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
         // Collect fluid data once (into reusable scratch buffers)
@@ -1147,7 +1137,6 @@ impl World {
                 &self.fluid_scratch_satisfactions,
                 &self.fluid_scratch_delivered,
                 &self.fluid_scratch_pool_drain_rates,
-                results,
             );
         } else {
             // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
@@ -1186,7 +1175,7 @@ impl World {
             for seg_id in &all_segments {
                 if let Some(segment_arc) = self.segments.get(seg_id) {
                     let mut segment = segment_arc.lock().unwrap();
-                    let entities_to_sync = Self::prepare_and_run_segment(
+                    Self::prepare_and_run_segment(
                         &mut segment,
                         satisfactions,
                         power_delivered,
@@ -1198,9 +1187,6 @@ impl World {
                         &self.stack_size_config,
                         slot_limit_registry,
                     );
-                    let _span =
-                        trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
-                    results.lock().unwrap().insert(*seg_id, entities_to_sync);
                 }
             }
         }
@@ -1222,7 +1208,7 @@ impl World {
     /// updates. Since these are read locks, multiple segments can access the
     /// same network concurrently for atomic operations.
     ///
-    /// Results are collected into `results` for each segment that runs.
+    /// Per-tick sync bitmaps are populated on each segment during execution.
     #[allow(clippy::too_many_arguments)]
     fn run_wave_with_pool(
         &self,
@@ -1232,7 +1218,6 @@ impl World {
         fluid_satisfactions: &[u64],
         fluid_delivered: &[u64],
         fluid_pool_drain_rates: &[u64],
-        results: &Arc<Mutex<HashMap<SegmentId, EntitiesToSync>>>,
     ) {
         // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
         let satisfactions: Arc<[u64]> = satisfactions.into();
@@ -1261,7 +1246,7 @@ impl World {
         let jobs: Vec<_> = wave
             .iter()
             .filter_map(|seg_id| self.segments.get(seg_id).map(|arc| (*seg_id, arc.clone())))
-            .map(|(seg_id, segment_arc)| {
+            .map(|(_, segment_arc)| {
                 let satisfactions = Arc::clone(&satisfactions);
                 let power_delivered = Arc::clone(&power_delivered);
                 let fluid_satisfactions = Arc::clone(&fluid_satisfactions);
@@ -1269,7 +1254,6 @@ impl World {
                 let fluid_pool_drain_rates = Arc::clone(&fluid_pool_drain_rates);
                 let networks = networks.clone();
                 let fluid_nets = fluid_nets.clone();
-                let results = Arc::clone(results);
                 let stack_size_config = Arc::clone(&stack_size_config);
                 let slot_limit_registry = Arc::clone(&slot_limit_registry);
                 move || {
@@ -1300,7 +1284,7 @@ impl World {
                     }
 
                     let mut segment = segment_arc.lock().unwrap();
-                    let entities_to_sync = Self::prepare_and_run_segment(
+                    Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,
                         &power_delivered,
@@ -1312,9 +1296,6 @@ impl World {
                         &stack_size_config,
                         &slot_limit_registry,
                     );
-                    let _span =
-                        trace_span!("sync_results_insert", segment = seg_id.idx()).entered();
-                    results.lock().unwrap().insert(seg_id, entities_to_sync);
                 }
             })
             .collect();
@@ -1347,7 +1328,7 @@ impl World {
         fluid_networks: &[&FluidNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
-    ) -> EntitiesToSync {
+    ) {
         // Power setup
         segment.set_network_satisfactions(satisfactions);
         segment.set_network_power_delivered(power_delivered);
@@ -1367,7 +1348,8 @@ impl World {
 
         // Run segment (consumer buffers are flushed lazily when factories wake)
         // Producer drain is handled in fluid_flow_phase after all segments run.
-        let entities = segment.run(networks, stack_size_config, slot_limit_registry);
+        // Per-tick sync bitmaps are populated during run().
+        segment.run(networks, stack_size_config, slot_limit_registry);
 
         // Process deferred fluid reports (online/offline)
         for report in segment.fluid_reports() {
@@ -1389,8 +1371,6 @@ impl World {
                 }
             }
         }
-
-        entities
     }
 }
 

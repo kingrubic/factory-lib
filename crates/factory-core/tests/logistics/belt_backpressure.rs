@@ -52,6 +52,7 @@ fn test_factory_to_factory_belt_backup() {
     // With fast producer (5 tick cycle) and slow consumer (10 tick cycle),
     // the producer will eventually get blocked
     for _ in 0..200 {
+        segment.prepare_sync_bitmaps();
         segment.run(&[], &stack_config, &registry);
     }
 
@@ -68,6 +69,7 @@ fn test_factory_to_factory_belt_backup() {
     // Run more ticks - the system should be in steady state now
     let tick_before = segment.current_tick();
     for _ in 0..100 {
+        segment.prepare_sync_bitmaps();
         segment.run(&[], &stack_config, &registry);
     }
     let tick_after = segment.current_tick();
@@ -116,6 +118,7 @@ fn test_merger_output_backup_propagates_upstream() {
 
     // Run until output storage fills (uses custom registry for stack limits)
     for _ in 0..100 {
+        segment.prepare_sync_bitmaps();
         segment.run(&[], &stack_config, &registry);
     }
 
@@ -144,6 +147,7 @@ fn test_merger_output_backup_propagates_upstream() {
     // System should be backed up but not deadlocked
     let tick_before = segment.current_tick();
     for _ in 0..10 {
+        segment.prepare_sync_bitmaps();
         segment.run(&[], &stack_config, &registry);
     }
     assert!(

@@ -160,7 +160,9 @@ fn segment_determinism_with_power_and_routers() {
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
 
         // Run both segments
+        segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
+        segment_b.prepare_sync_bitmaps();
         segment_b.run(&[network_ref], &config, &registry);
 
         // Compare state every 10 ticks to avoid excessive overhead
@@ -246,7 +248,9 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
+        segment_b.prepare_sync_bitmaps();
         segment_b.run(&[network_ref], &config, &registry);
     }
 
@@ -327,7 +331,9 @@ fn segment_determinism_router_distribution() {
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
         let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
+        segment_b.prepare_sync_bitmaps();
         segment_b.run(&[network_ref], &config, &registry);
 
         if tick % 10 == 0 {

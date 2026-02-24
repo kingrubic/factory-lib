@@ -6,12 +6,11 @@
 use crate::execution::ExecutionStep;
 use crate::logistics::{BufferRef, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
-use crate::utils::WakeableArrays;
+use crate::utils::{PackedBitmap, WakeableArrays};
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, NodeId, PowerRole, RouterId, Ticks};
 
 use super::NO_EDGE;
-use fixedbitset::FixedBitSet;
 
 use super::Segment;
 use super::endpoints_for_buffer_refs;
@@ -26,21 +25,21 @@ impl Segment {
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
-        due_factory_set: &FixedBitSet,
-        due_belt_set: &FixedBitSet,
-        due_router_set: &FixedBitSet,
+        due_factory_set: &PackedBitmap,
+        due_belt_set: &PackedBitmap,
+        due_router_set: &PackedBitmap,
     ) {
         let _span = tracing::trace_span!("run_step_scalar").entered();
 
         // Check if component is due to run (was collected by drain_due_* at tick start)
         let is_due = match step {
             ExecutionStep::Node(graph_node) => match graph_node {
-                GraphNode::Factory(fid) => due_factory_set.contains(fid.idx()),
-                GraphNode::Router(rid) => due_router_set.contains(rid.idx()),
+                GraphNode::Factory(fid) => due_factory_set.get(fid.idx()),
+                GraphNode::Router(rid) => due_router_set.get(rid.idx()),
                 GraphNode::Storage(_) => true, // Storages are passive, always run if in order
                 GraphNode::StationSlot(_, _) => false, // Handled at World level
             },
-            ExecutionStep::Belt(bid) => due_belt_set.contains(bid.idx()),
+            ExecutionStep::Belt(bid) => due_belt_set.get(bid.idx()),
         };
 
         if !is_due {

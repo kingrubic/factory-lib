@@ -481,6 +481,27 @@ impl LocalBeltCache {
         }
     }
 
+    /// Syncs belts that were executed this tick, reading from a segment's bitmap.
+    ///
+    /// Iterates the segment's `executed_belts_bitmap()` to find executed belt indices,
+    /// reconstructs generational IDs, and syncs each belt's cache entry.
+    pub fn sync_executed_bitmap(
+        &mut self,
+        segment: &factory_core::world::segment::Segment,
+        tick: Ticks,
+    ) {
+        use factory_core::utils::soa_lifecycle::{GenerationalId, TombstonedArrays};
+        let belts = segment.belts();
+        let belt_sleep = segment.belt_sleep_arrays();
+        for idx in segment.executed_belts_bitmap().iter_set_bits() {
+            let generation = belt_sleep.generations().get(idx).copied().unwrap_or(0);
+            let belt_id = BeltId::from_parts(idx as u32, generation);
+            if let Some(belt) = belts.get(idx) {
+                self.sync(belt_id, belt, tick);
+            }
+        }
+    }
+
     /// Get cached entry for a belt (immutable).
     pub fn get(&self, belt_id: BeltId) -> Option<&BeltCacheEntry> {
         self.belts.get(&belt_id)

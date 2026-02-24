@@ -11,10 +11,10 @@ use crate::power::{
 };
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
-    Energy, EnergyBufferId, FactoryId, FactoryRef, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    PoweredEntityId, SegmentId, Ticks,
+    Energy, EnergyBufferId, FactoryRef, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    PoweredEntityId, Ticks,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use super::World;
@@ -872,25 +872,20 @@ impl World {
     // Power Wake & Network Updates
     // =========================================================================
 
-    /// Wakes factories on networks with increased satisfaction and collects
-    /// consumer factory IDs on networks with any satisfaction change.
+    /// Wakes factories on networks with increased satisfaction and sets bits
+    /// on each segment's `sync_satisfaction_changed` bitmap for consumer factories
+    /// on networks with any satisfaction change.
     ///
     /// Single pass over all segments — replaces separate wake + collect passes.
     pub(super) fn wake_and_collect_power_changes(
         &self,
         networks_to_wake: &HashSet<PowerNetworkId>,
         networks_changed: &HashSet<PowerNetworkId>,
-    ) -> HashMap<SegmentId, Vec<FactoryId>> {
-        let mut result = HashMap::new();
+    ) {
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
-            let changed =
-                segment.wake_and_collect_power_changed(networks_to_wake, networks_changed);
-            if !changed.is_empty() {
-                result.insert(segment.id(), changed);
-            }
+            segment.wake_and_collect_power_changed(networks_to_wake, networks_changed);
         }
-        result
     }
 
     /// Updates all power networks for the current tick, optionally in parallel.

@@ -162,14 +162,7 @@ fn tick_completed_contains_entities_to_sync() {
         .find(|o| matches!(o, FactoryOutput::TickCompleted { .. }));
 
     assert!(tick_completed.is_some());
-    if let Some(FactoryOutput::TickCompleted {
-        tick,
-        entities_to_sync,
-    }) = tick_completed
-    {
+    if let Some(FactoryOutput::TickCompleted { tick }) = tick_completed {
         assert_eq!(*tick, 1);
-        // Entities-to-sync map should have entries for the segments we have
-        // (empty segments won't have anything to sync, but the map exists)
-        assert!(entities_to_sync.is_empty() || entities_to_sync.len() <= 2);
     }
 }

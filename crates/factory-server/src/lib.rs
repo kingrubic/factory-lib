@@ -20,7 +20,7 @@
 //! for output in outputs {
 //!     match output {
 //!         FactoryOutput::SendTick { client, .. } => { /* send via your network */ }
-//!         FactoryOutput::TickCompleted { entities_to_sync, .. } => { /* update caches */ }
+//!         FactoryOutput::TickCompleted { tick } => { /* tick completed */ }
 //!         _ => {}
 //!     }
 //! }
@@ -29,7 +29,6 @@
 use std::collections::HashMap;
 
 use factory_core::world::World;
-use factory_core::world::segment::EntitiesToSync;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{SegmentId, Ticks};
 use tracing::{debug, info, warn};
@@ -71,10 +70,7 @@ pub enum FactoryOutput {
         initial_tick: Ticks,
     },
     /// A tick has completed.
-    TickCompleted {
-        tick: Ticks,
-        entities_to_sync: HashMap<SegmentId, EntitiesToSync>,
-    },
+    TickCompleted { tick: Ticks },
 }
 
 /// Internal state for a connected client.
@@ -235,7 +231,7 @@ impl FactorySubsystem {
 
     fn execute_tick(&mut self) -> Vec<FactoryOutput> {
         // Run the simulation
-        let entities_to_sync = self.world.run();
+        self.world.run();
         let current = self.current_tick();
 
         // Build outputs
@@ -253,11 +249,8 @@ impl FactorySubsystem {
             });
         }
 
-        // TickCompleted event (pushed last to avoid cloning entities_to_sync)
-        outputs.push(FactoryOutput::TickCompleted {
-            tick: current,
-            entities_to_sync,
-        });
+        // TickCompleted event
+        outputs.push(FactoryOutput::TickCompleted { tick: current });
 
         debug!("Tick {} complete", current);
         outputs

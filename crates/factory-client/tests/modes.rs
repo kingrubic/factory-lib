@@ -12,19 +12,14 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId};
 
-/// Extract the entities to sync map from ClientOutput::TickCompleted.
-fn extract_entities(
-    outputs: Vec<ClientOutput>,
-) -> std::collections::HashMap<SegmentId, factory_core::world::segment::EntitiesToSync> {
-    for output in outputs {
-        if let ClientOutput::TickCompleted {
-            entities_to_sync, ..
-        } = output
-        {
-            return entities_to_sync;
-        }
-    }
-    std::collections::HashMap::new()
+/// Assert that a TickCompleted output is present.
+fn assert_tick_completed(outputs: &[ClientOutput]) {
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::TickCompleted { .. })),
+        "Expected TickCompleted output"
+    );
 }
 
 /// Creates an empty segment for testing.
@@ -51,11 +46,7 @@ fn offline_client_runs_ticks() {
     // Run 100 ticks without any networking
     for i in 0..100 {
         let outputs = client.tick();
-        let synced = extract_entities(outputs);
-
-        // Should have one segment's entities to sync
-        assert_eq!(synced.len(), 1);
-        assert!(synced.contains_key(&SegmentId::new(0, 0)));
+        assert_tick_completed(&outputs);
 
         // Verify tick progression via segment
         let segment = client.world().segment(SegmentId::new(0, 0)).unwrap();
@@ -83,10 +74,7 @@ fn offline_client_multiple_segments() {
 
     // Run a tick
     let outputs = client.tick();
-    let synced = extract_entities(outputs);
-
-    // Should have entities to sync for all segments
-    assert_eq!(synced.len(), 3);
+    assert_tick_completed(&outputs);
 }
 
 #[test]
@@ -1919,9 +1907,9 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     // Extend the belt from the back (dangling end created by disconnecting first)
     // Actually, we need a dangling end. Let's use a different approach:
     // Create a belt with a dangling back end, then extend it.
-    // For this test, verify that the belt appears in EntitiesToSync after extend.
+    // For this test, verify that the belt appears in the executed bitmap after extend.
 
-    // Instead, let's verify the wake by checking EntitiesToSync directly.
+    // Verify the wake by checking the executed_belts bitmap directly.
     // Disconnect the back end first, then extend.
     client
         .mutate_segment(segment_id, |mutation| {
@@ -1943,14 +1931,16 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 
     // The belt should appear in executed entities after one tick (because wake was set)
     let outputs = client.tick();
-    let entities = extract_entities(outputs);
-    let synced_belts = &entities[&segment_id].belts;
+    assert_tick_completed(&outputs);
 
+    // Check the segment's executed_belts bitmap for the belt
+    let seg = client.segment(segment_id).unwrap();
+    let seg_lock = seg.lock().unwrap();
     assert!(
-        synced_belts.contains(&belt_id),
-        "extended belt should be in EntitiesToSync.belts after tick, got {:?}",
-        synced_belts
+        seg_lock.executed_belts_bitmap().get(belt_id.idx()),
+        "extended belt should appear in executed_belts bitmap after tick"
     );
+    drop(seg_lock);
 
     // Verify the belt is actually longer
     let length_after = {

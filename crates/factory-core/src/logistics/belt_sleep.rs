@@ -337,6 +337,22 @@ impl WakeableArrays for BeltSleepArrays {
     fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]) {
         (&self.is_alive, &self.generations, &mut self.wake_at_tick)
     }
+
+    /// Overrides the default `drain_due_into` to use [`DRAIN_CLEARED`](BeltSleepArrays::DRAIN_CLEARED)
+    /// instead of `TICK_NEVER`.
+    ///
+    /// This matches the inherent [`drain_due`](BeltSleepArrays::drain_due) semantics:
+    /// wakes arriving between drain and post-execution reschedule don't trigger
+    /// spurious `last_computed_tick` resets.
+    fn drain_due_into(&mut self, current_tick: Ticks, target: &mut PackedBitmap) {
+        let (alive, _generations, wake_ticks) = self.drain_due_parts();
+        for idx in alive.iter_set_bits() {
+            if wake_ticks[idx] <= current_tick {
+                wake_ticks[idx] = BeltSleepArrays::DRAIN_CLEARED;
+                target.set(idx);
+            }
+        }
+    }
 }
 
 // =============================================================================

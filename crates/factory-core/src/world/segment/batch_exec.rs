@@ -6,11 +6,10 @@
 use crate::execution::{BatchGroup, BatchLayer, BatchStep, SccBlock};
 use crate::logistics::{BufferRef, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
-use crate::utils::WakeableArrays;
+use crate::utils::{PackedBitmap, WakeableArrays};
 use crate::world::graph::GraphNode;
 
 use factory_types::{BeltId, FactoryId, PowerRole, RouterId, StorageId, Ticks};
-use fixedbitset::FixedBitSet;
 
 use super::Segment;
 use super::endpoints_for_buffer_refs;
@@ -22,9 +21,9 @@ pub(super) struct BatchExecutionContext<'a> {
     pub networks: &'a [&'a PowerNetwork],
     pub stack_size_config: &'a StackSizeConfig,
     pub slot_limit_registry: &'a SlotLimitConfigRegistry,
-    pub due_factory_set: &'a FixedBitSet,
-    pub due_belt_set: &'a FixedBitSet,
-    pub due_router_set: &'a FixedBitSet,
+    pub due_factory_set: &'a PackedBitmap,
+    pub due_belt_set: &'a PackedBitmap,
+    pub due_router_set: &'a PackedBitmap,
 }
 
 /// Result of processing completed factories through the streaming pipeline.
@@ -52,36 +51,16 @@ impl Segment {
     /// Executes components in topological layers, grouping independent components
     /// within each layer for cache-efficient batch processing.
     ///
-    /// Takes pre-computed lists of components due to run this tick.
-    /// Work set is fixed at tick start - no mid-tick additions (deferred wakes only).
+    /// Reads `sync_executed_*` bitmaps (populated by `drain_due_into` at tick start)
+    /// for O(1) due-set membership checks. No per-tick bitmap allocation.
     pub(super) fn run_batched(
         &mut self,
         networks: &[&PowerNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
-        due_factories: &[FactoryId],
-        due_belts: &[BeltId],
-        due_routers: &[RouterId],
     ) {
         let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
-
-        // Store due lists for batch filtering
-        // Use FixedBitSet for O(1) lookup with no heap allocation
-        let build_due_sets_span = tracing::trace_span!("build_due_sets").entered();
-        let mut due_factory_set = FixedBitSet::with_capacity(self.factory_arrays.len());
-        for &fid in due_factories {
-            due_factory_set.insert(fid.idx());
-        }
-        let mut due_belt_set = FixedBitSet::with_capacity(self.belts.len());
-        for &bid in due_belts {
-            due_belt_set.insert(bid.idx());
-        }
-        let mut due_router_set = FixedBitSet::with_capacity(self.router_arrays.len());
-        for &rid in due_routers {
-            due_router_set.insert(rid.idx());
-        }
-        build_due_sets_span.exit();
 
         // Cache network power delivered once per tick (reused across all factory batches).
         // World path: set_network_power_delivered() pre-fills indexed by PowerNetworkId.
@@ -96,9 +75,14 @@ impl Segment {
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
 
-        // Take schedule out of self to iterate by reference without cloning layers.
-        // This avoids cloning BatchLayer (3 Vecs + Vec<BatchStep>) per layer per tick.
+        // Take schedule and sync bitmaps out of self to iterate by reference
+        // without cloning. This avoids cloning BatchLayer per layer per tick, and
+        // lets us pass bitmap refs to BatchExecutionContext alongside &mut self.
+        // Bitmaps are populated at tick start (drain_due_into) and only read here.
         let schedule = std::mem::take(&mut self.batch_schedule);
+        let due_factory_set = std::mem::take(&mut self.sync_executed_factories);
+        let due_belt_set = std::mem::take(&mut self.sync_executed_belts);
+        let due_router_set = std::mem::take(&mut self.sync_executed_routers);
 
         let ctx = BatchExecutionContext {
             current_tick,
@@ -118,8 +102,11 @@ impl Segment {
             }
         }
 
-        // Put the schedule back (preserves heap allocations for next tick)
+        // Put schedule and bitmaps back (preserves heap allocations for next tick)
         self.batch_schedule = schedule;
+        self.sync_executed_factories = due_factory_set;
+        self.sync_executed_belts = due_belt_set;
+        self.sync_executed_routers = due_router_set;
     }
 
     /// Execute a single batch step.
@@ -235,7 +222,7 @@ impl Segment {
         current_tick: Ticks,
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
-        due_belt_set: &FixedBitSet,
+        due_belt_set: &PackedBitmap,
     ) {
         let _span = tracing::trace_span!("execute_belt_batch").entered();
         // Filter to only due belts (from drain_due_belts at tick start)
@@ -244,7 +231,7 @@ impl Segment {
             .ids
             .iter()
             .copied()
-            .filter(|bid| due_belt_set.contains(bid.idx()))
+            .filter(|bid| due_belt_set.get(bid.idx()))
             .collect();
         filter_due_span.exit();
 
@@ -615,7 +602,7 @@ impl Segment {
         batch: &BatchGroup<FactoryId>,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
-        due_factory_set: &FixedBitSet,
+        due_factory_set: &PackedBitmap,
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
 
@@ -625,7 +612,7 @@ impl Segment {
             .ids
             .iter()
             .copied()
-            .filter(|fid| due_factory_set.contains(fid.idx()))
+            .filter(|fid| due_factory_set.get(fid.idx()))
             .collect();
         filter_due_span.exit();
 
@@ -1145,7 +1132,7 @@ impl Segment {
         &mut self,
         batch: &BatchGroup<RouterId>,
         current_tick: Ticks,
-        due_router_set: &FixedBitSet,
+        due_router_set: &PackedBitmap,
     ) {
         let _span = tracing::trace_span!("execute_router_batch").entered();
 
@@ -1156,7 +1143,7 @@ impl Segment {
             .ids
             .iter()
             .copied()
-            .filter(|rid| due_router_set.contains(rid.idx()))
+            .filter(|rid| due_router_set.get(rid.idx()))
             .collect();
         filter_due_span.exit();
 
