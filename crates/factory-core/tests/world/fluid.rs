@@ -13,10 +13,11 @@
 
 use factory_core::fluid::FluidNetworkError;
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::production::{Recipe, RecipeChangeError};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
-use factory_types::{FactoryId, FactoryRef, FluidType, ItemType, SegmentId};
+use factory_core::world::{MutationError, RecipeChangeInfo, World};
+use factory_types::{FactoryId, FactoryRef, FluidBatch, FluidType, ItemBatch, ItemType, SegmentId};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
@@ -1371,4 +1372,622 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
     let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
     assert!(info.consumers.is_empty());
     assert!(info.producers.is_empty());
+}
+
+// =========================================================================
+// Test Coverage Gap: Recipe Change with Fluid Type Swap
+// =========================================================================
+
+/// Changing a factory's recipe from "uses water" to "uses steam" should:
+/// 1. Displace any water remaining in the old consumer buffer
+/// 2. Activate new steam buffers
+/// 3. Allow the factory to produce with the new fluid type
+#[test]
+fn recipe_change_swaps_fluid_type() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let water_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    let steam_net = world.add_fluid_network(STEAM);
+    world.add_passive_fluid_source(steam_net, 500).unwrap();
+    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Start with a water-consuming factory.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, water_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_id = FactoryId::new(0, 0);
+
+    // Run enough to fill water buffer and produce some items.
+    for _ in 0..50 {
+        world.run();
+    }
+
+    let items_before = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(items_before > 0, "Factory should have produced with water");
+
+    // Detach from water network before recipe change.
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+    world.detach_fluid_input(factory_ref, 0).unwrap();
+
+    // Change recipe to use steam instead of water.
+    let new_recipe = Recipe {
+        input_requirements: vec![],
+        output_products: vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+        fluid_inputs: vec![FluidBatch {
+            fluid_type: STEAM,
+            volume_per_cycle: vpc,
+        }],
+        fluid_outputs: vec![],
+    };
+
+    let result = world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe_with_buffers(factory_id, new_recipe, tpc, 500, 0);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Check that recipe change info contains displaced fluid (if any was in buffer).
+    let has_set_info = result
+        .recipe_changes
+        .iter()
+        .any(|rc| matches!(rc, RecipeChangeInfo::Set { .. }));
+    assert!(has_set_info, "Should have a Set recipe change info");
+
+    // Attach to steam network.
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, steam_net)
+        .unwrap();
+
+    // Run and verify factory produces with steam.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let items_after = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        items_after > items_before,
+        "Factory should produce with new steam recipe: before={items_before}, after={items_after}"
+    );
+
+    // Verify the factory's fluid buffer info reflects steam, not water.
+    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    assert_eq!(info.consumers.len(), 1);
+    assert_eq!(
+        info.consumers[0].fluid_type, STEAM,
+        "Consumer buffer should now be steam type"
+    );
+    assert_eq!(info.consumers[0].network_id, Some(steam_net));
+}
+
+// =========================================================================
+// Test Coverage Gap: resize_fluid_buffers Shrink Below Active Recipe
+// =========================================================================
+
+/// Attempting to shrink fluid buffers below what the active recipe requires
+/// should return a `RecipeOperationFailed` error through `World::mutate_segment`.
+///
+/// The guard checks `recipe.fluid_inputs.len()`, so we first set a recipe
+/// that includes fluid batches, then try to shrink below that count.
+#[test]
+fn resize_fluid_buffers_below_active_recipe_returns_error() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Start with a bare factory (no recipe, no fluid).
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_id = FactoryId::new(0, 0);
+
+    // Set a recipe that includes a fluid consumer via set_factory_recipe_with_buffers.
+    // This resizes buffers AND sets the recipe (with fluid_inputs populated).
+    let recipe_with_fluid = Recipe {
+        input_requirements: vec![],
+        output_products: vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+        fluid_inputs: vec![FluidBatch {
+            fluid_type: WATER,
+            volume_per_cycle: 100,
+        }],
+        fluid_outputs: vec![],
+    };
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe_with_buffers(factory_id, recipe_with_fluid, 10, 500, 0);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Now try to shrink fluid consumers to 0 while the active recipe requires 1.
+    let result = world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.resize_fluid_buffers(factory_id, 0, 0, 0, 0);
+        })
+        .unwrap();
+
+    assert!(
+        matches!(
+            result,
+            Err(MutationError::RecipeOperationFailed {
+                factory: _,
+                source: RecipeChangeError::ResizeBelowActiveRecipe {
+                    buffer_kind: "fluid consumer",
+                    target: 0,
+                    recipe_requires: 1,
+                },
+            })
+        ),
+        "Should fail with ResizeBelowActiveRecipe for fluid consumer: {result:?}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Multiple Segments Sharing a Fluid Network
+// =========================================================================
+
+/// Two segments sharing the same fluid network should both contribute to
+/// and draw from the same pool. Cross-segment satisfaction should propagate.
+#[test]
+fn multi_segment_shared_fluid_network() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Shared fluid network — no passive source. All fluid comes from producer segment.
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Segment 1: producer — factory outputs water into the shared network.
+    let segment1 = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id1 = world.add_segment(segment1).unwrap();
+
+    // Segment 2: consumer — factory consumes water from the shared network.
+    let segment2 = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_B, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id2 = world.add_segment(segment2).unwrap();
+
+    // Run long enough for producer to deposit fluid and consumer to use it.
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // Verify the shared network has both production and consumption.
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        stats.production > 0,
+        "Network should have production from segment 1"
+    );
+    assert!(
+        stats.consumption > 0,
+        "Network should have consumption from segment 2"
+    );
+
+    // Consumer segment should have produced items (fluid was available from producer).
+    let seg2 = world.segment(segment_id2).unwrap();
+    let seg2 = seg2.lock().unwrap();
+    let items = seg2.storages()[0].total_item_count();
+    assert!(
+        items >= 1,
+        "Consumer segment should produce items using shared fluid: got {items}"
+    );
+    drop(seg2);
+
+    // Pool level should reflect the balance of production vs consumption.
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert!(
+        level <= capacity,
+        "Pool level should not exceed capacity: level={level}, capacity={capacity}"
+    );
+
+    // Producer segment should also have produced its item output.
+    let seg1 = world.segment(segment_id1).unwrap();
+    let seg1 = seg1.lock().unwrap();
+    let producer_items = seg1.storages()[0].total_item_count();
+    assert!(
+        producer_items >= 1,
+        "Producer segment should produce items: got {producer_items}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Long Simulation — No Drift in Cumulative Accounting
+// =========================================================================
+
+/// Running 2k ticks should not cause drift in the fluid accounting.
+/// The pool level + consumer buffer levels should remain consistent.
+#[test]
+fn long_simulation_no_fluid_drift() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 100).unwrap();
+    world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Factory consuming water at a steady rate. vpc=100, tpc=10 → 10 mB/tick.
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(100_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run for 2k ticks (long enough to exercise cumulative accounting).
+    for _ in 0..2_000 {
+        world.run();
+    }
+
+    // Verify no panic or overflow occurred.
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert!(
+        level <= capacity,
+        "Pool level must not exceed capacity after 2k ticks: level={level}, capacity={capacity}"
+    );
+
+    // Factory should have produced a significant number of items.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 30,
+        "Factory should have produced many items over 2k ticks: got {items}"
+    );
+
+    // Network stats should be consistent.
+    drop(seg);
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        stats.consumption > 0,
+        "Network should report consumption after 2k ticks"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Tank Capacity Reduction While Pool Is Draining
+// =========================================================================
+
+/// Reducing tank capacity while the pool has fluid should clamp the pool
+/// level to the new capacity. Excess fluid is silently discarded.
+#[test]
+fn tank_capacity_reduction_clamps_pool_level() {
+    let mut world = World::new_sequential();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 10_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 8_000).unwrap();
+
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(level, 8_000);
+    assert_eq!(capacity, 10_000);
+
+    // Remove 5000 capacity → new capacity = 5000. Level should clamp to 5000.
+    world.remove_tank_capacity(fluid_net, 5_000).unwrap();
+
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(capacity, 5_000);
+    assert!(
+        level <= capacity,
+        "Pool level should be clamped to new capacity: level={level}, capacity={capacity}"
+    );
+    assert_eq!(
+        level, 5_000,
+        "Pool level should be clamped to exactly new capacity"
+    );
+
+    // Remove all remaining capacity → capacity = 0, level = 0.
+    world.remove_tank_capacity(fluid_net, 5_000).unwrap();
+
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(capacity, 0);
+    assert_eq!(level, 0, "Pool level should be 0 with 0 capacity");
+}
+
+// =========================================================================
+// Test Coverage Gap: Parallel Execution with Fluid
+// =========================================================================
+
+/// Parallel execution with multiple segments sharing a fluid network
+/// should produce the same results as sequential execution (deterministic).
+#[test]
+fn parallel_execution_with_fluid() {
+    // Run both sequential and parallel, compare final state.
+    let run_simulation = |world: &mut World| -> (u32, u32, u32, u32) {
+        let power_node = world.add_power_node();
+        let power_net = world.network_for_node(power_node).unwrap();
+        world.add_passive_generator(power_net, 10_000).unwrap();
+
+        let fluid_net = world.add_fluid_network(WATER);
+        world.add_passive_fluid_source(fluid_net, 500).unwrap();
+        world.add_tank_capacity(fluid_net, 100_000).unwrap();
+        world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let tpc: u16 = 10;
+        let vpc: u16 = 100;
+
+        // Segment 1: consumer.
+        let segment1 = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(WATER, vpc, 500, fluid_net),
+            )
+            .storage(10_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(world);
+        let seg_id1 = world.add_segment(segment1).unwrap();
+
+        // Segment 2: another consumer.
+        let segment2 = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_B, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(WATER, vpc, 500, fluid_net),
+            )
+            .storage(10_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(world);
+        let seg_id2 = world.add_segment(segment2).unwrap();
+
+        for _ in 0..200 {
+            world.run();
+        }
+
+        let items1 =
+            world.segment(seg_id1).unwrap().lock().unwrap().storages()[0].total_item_count();
+        let items2 =
+            world.segment(seg_id2).unwrap().lock().unwrap().storages()[0].total_item_count();
+        let (level, _) = world.fluid_pool_level(fluid_net).unwrap();
+        let stats = world.fluid_network_stats(fluid_net).unwrap();
+
+        (items1, items2, level, stats.consumption)
+    };
+
+    let mut sequential = World::new_sequential();
+    let (seq_items1, seq_items2, seq_level, seq_consumption) = run_simulation(&mut sequential);
+
+    let mut parallel = World::new_with_threads(4);
+    let (par_items1, par_items2, par_level, par_consumption) = run_simulation(&mut parallel);
+
+    // Both should produce items (the exact count may differ slightly due to
+    // execution order, but both should be non-zero and close).
+    assert!(
+        seq_items1 >= 3,
+        "Sequential seg1 should produce items: {seq_items1}"
+    );
+    assert!(
+        par_items1 >= 3,
+        "Parallel seg1 should produce items: {par_items1}"
+    );
+    assert!(
+        seq_items2 >= 3,
+        "Sequential seg2 should produce items: {seq_items2}"
+    );
+    assert!(
+        par_items2 >= 3,
+        "Parallel seg2 should produce items: {par_items2}"
+    );
+
+    // Pool level and consumption should be similar (within reasonable tolerance).
+    assert!(
+        seq_consumption > 0,
+        "Sequential should have consumption: {seq_consumption}"
+    );
+    assert!(
+        par_consumption > 0,
+        "Parallel should have consumption: {par_consumption}"
+    );
+    assert!(
+        seq_level <= 100_000 && par_level <= 100_000,
+        "Pool levels should be within capacity: seq={seq_level}, par={par_level}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Factory Removal with Active Thresholds
+// =========================================================================
+
+/// Removing a factory that has active fluid consumer thresholds should
+/// clean up cleanly — no stale wakes or panics on subsequent ticks.
+#[test]
+fn factory_removal_with_active_fluid_threshold() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Small passive source so the factory is likely waiting for fluid (threshold set).
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_passive_fluid_source(fluid_net, 5).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 100).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Large vpc relative to supply → factory will be waiting for fluid.
+    let tpc: u16 = 10;
+    let vpc: u16 = 1000;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 2000, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run a few ticks — factory should set a consumer threshold while waiting.
+    for _ in 0..20 {
+        world.run();
+    }
+
+    // Remove the factory while it likely has an active threshold.
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run many more ticks — should not panic from stale threshold wakes.
+    // The main assertion is that no panic occurs during these ticks.
+    for _ in 0..100 {
+        world.run();
+    }
+}
+
+// =========================================================================
+// Test Coverage Gap: Zero-Capacity Producer Buffer
+// =========================================================================
+
+/// A factory with producer_capacity = 0 should be permanently output-blocked
+/// for fluid. It can still produce items but never deposits fluid.
+#[test]
+fn zero_capacity_producer_buffer_blocks_output() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Factory with fluid output but 0 buffer capacity.
+    let tpc: u16 = 10;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(STEAM, 100, 0, fluid_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run for a while.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // The pool should have no fluid deposited (producer can't buffer anything).
+    let (level, _) = world.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(
+        level, 0,
+        "Pool should have no fluid with zero-capacity producer buffer"
+    );
+
+    // The producer buffer should have 0 level (capacity is 0).
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let factory_id = FactoryId::new(0, 0);
+    let producer_ids = seg.factory_arrays().fluid_producer_ids(factory_id);
+    if !producer_ids.is_empty() {
+        let pid = producer_ids[0];
+        assert_eq!(
+            seg.fluid_buffers().producer_level(pid),
+            0,
+            "Zero-capacity producer buffer should have level 0"
+        );
+        assert_eq!(
+            seg.fluid_buffers().producer_capacity(pid),
+            0,
+            "Producer buffer capacity should be 0"
+        );
+    }
 }

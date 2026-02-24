@@ -1686,12 +1686,12 @@ impl Segment {
         self.fluid_pool_drain_rates.extend_from_slice(rates);
     }
 
-    /// Drains accumulated fluid network reports from batch execution.
+    /// Returns accumulated fluid network reports from batch execution.
     ///
-    /// Returns the reports and clears the internal buffer. Called by World
-    /// in `prepare_and_run_segment` after `run()` returns.
-    pub fn drain_fluid_reports(&mut self) -> Vec<FluidReport> {
-        std::mem::take(&mut self.fluid_reports)
+    /// Reports are cleared at the start of the next `run()` call, preserving
+    /// the Vec's heap allocation across ticks.
+    pub fn fluid_reports(&self) -> &[FluidReport] {
+        &self.fluid_reports
     }
 
     /// Accumulates per-network producer level totals into the caller's array.

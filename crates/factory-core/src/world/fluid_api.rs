@@ -232,6 +232,7 @@ impl World {
         let network_arc = self
             .fluid_networks
             .get(&network_id)
+            .cloned()
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         let network_fluid_type = network_arc.read().unwrap().fluid_type();
 
@@ -249,12 +250,12 @@ impl World {
         }
 
         // Attach the buffer
-        let fluid_delivered = self.collect_fluid_delivered();
-        if let Some(existing) =
-            segment
-                .fluid_buffers_mut()
-                .attach_consumer(cid, network_id, &fluid_delivered)
-        {
+        self.collect_fluid_delivered();
+        if let Some(existing) = segment.fluid_buffers_mut().attach_consumer(
+            cid,
+            network_id,
+            &self.fluid_scratch_delivered,
+        ) {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
 
@@ -423,53 +424,63 @@ impl World {
     // Fluid Data Collection
     // =========================================================================
 
-    /// Collects current fluid satisfaction values from all networks.
+    /// Collects current fluid satisfaction values into a reusable scratch buffer.
     ///
-    /// Returns a `Vec<u64>` indexed by `FluidNetworkId`, suitable for passing to
-    /// `Segment::set_fluid_satisfactions`.
-    pub(super) fn collect_fluid_satisfactions(&self) -> Vec<u64> {
+    /// Populates `fluid_scratch_satisfactions` indexed by `FluidNetworkId`,
+    /// suitable for passing to `Segment::set_fluid_satisfactions`.
+    pub(super) fn collect_fluid_satisfactions(&mut self) {
         let max_id = self.fluid_networks.keys().map(|id| id.0).max();
         let Some(max_id) = max_id else {
-            return Vec::new();
+            self.fluid_scratch_satisfactions.clear();
+            return;
         };
-        let mut satisfactions = vec![crate::fluid::FLUID_SCALE; max_id as usize + 1];
+        let len = max_id as usize + 1;
+        self.fluid_scratch_satisfactions.resize(len, 0);
+        self.fluid_scratch_satisfactions
+            .fill(crate::fluid::FLUID_SCALE);
         for (&id, network) in &self.fluid_networks {
-            satisfactions[id.0 as usize] = network.read().unwrap().satisfaction();
+            self.fluid_scratch_satisfactions[id.0 as usize] =
+                network.read().unwrap().satisfaction();
         }
-        satisfactions
     }
 
-    /// Collects cumulative fluid delivered values from all networks.
+    /// Collects cumulative fluid delivered values into a reusable scratch buffer.
     ///
-    /// Returns a `Vec<u64>` indexed by `FluidNetworkId`, suitable for passing to
-    /// `Segment::set_fluid_delivered`.
-    pub(super) fn collect_fluid_delivered(&self) -> Vec<u64> {
+    /// Populates `fluid_scratch_delivered` indexed by `FluidNetworkId`,
+    /// suitable for passing to `Segment::set_fluid_delivered`.
+    pub(super) fn collect_fluid_delivered(&mut self) {
         let max_id = self.fluid_networks.keys().map(|id| id.0).max();
         let Some(max_id) = max_id else {
-            return Vec::new();
+            self.fluid_scratch_delivered.clear();
+            return;
         };
         let current_tick = self.current_tick;
-        let mut delivered = vec![0u64; max_id as usize + 1];
+        let len = max_id as usize + 1;
+        self.fluid_scratch_delivered.resize(len, 0);
+        self.fluid_scratch_delivered.fill(0);
         for (&id, network) in &self.fluid_networks {
-            delivered[id.0 as usize] = network.read().unwrap().fluid_delivered(current_tick);
+            self.fluid_scratch_delivered[id.0 as usize] =
+                network.read().unwrap().fluid_delivered(current_tick);
         }
-        delivered
     }
 
-    /// Collects per-network pool net drain rates (in FLUID_SCALE units).
+    /// Collects per-network pool net drain rates into a reusable scratch buffer.
     ///
-    /// Returns a `Vec<u64>` indexed by `FluidNetworkId`, suitable for passing to
-    /// `Segment::set_fluid_pool_drain_rates`.
-    pub(super) fn collect_fluid_pool_drain_rates(&self) -> Vec<u64> {
+    /// Populates `fluid_scratch_pool_drain_rates` indexed by `FluidNetworkId`,
+    /// suitable for passing to `Segment::set_fluid_pool_drain_rates`.
+    pub(super) fn collect_fluid_pool_drain_rates(&mut self) {
         let max_id = self.fluid_networks.keys().map(|id| id.0).max();
         let Some(max_id) = max_id else {
-            return Vec::new();
+            self.fluid_scratch_pool_drain_rates.clear();
+            return;
         };
-        let mut rates = vec![0u64; max_id as usize + 1];
+        let len = max_id as usize + 1;
+        self.fluid_scratch_pool_drain_rates.resize(len, 0);
+        self.fluid_scratch_pool_drain_rates.fill(0);
         for (&id, network) in &self.fluid_networks {
-            rates[id.0 as usize] = network.read().unwrap().pool_net_drain_rate();
+            self.fluid_scratch_pool_drain_rates[id.0 as usize] =
+                network.read().unwrap().pool_net_drain_rate();
         }
-        rates
     }
 
     // =========================================================================

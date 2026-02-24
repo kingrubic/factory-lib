@@ -136,6 +136,11 @@ pub struct World {
     pub(super) fluid_drain_accepted: Vec<u64>,
     pub(super) fluid_drain_remaining_total: Vec<u64>,
 
+    // Reusable scratch buffers for per-tick fluid data collection
+    pub(super) fluid_scratch_satisfactions: Vec<u64>,
+    pub(super) fluid_scratch_delivered: Vec<u64>,
+    pub(super) fluid_scratch_pool_drain_rates: Vec<u64>,
+
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     pub(super) next_power_network_id: u32,
@@ -177,6 +182,9 @@ impl World {
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
             fluid_drain_remaining_total: Vec::new(),
+            fluid_scratch_satisfactions: Vec::new(),
+            fluid_scratch_delivered: Vec::new(),
+            fluid_scratch_pool_drain_rates: Vec::new(),
             next_segment: 0,
             next_power_network_id: 0,
             next_fluid_network_id: 0,
@@ -297,12 +305,13 @@ impl World {
 
         // Sync fluid consumer buffers so they don't backfill historical
         // fluid_delivered accumulated before this segment was added.
-        let fluid_delivered = self.collect_fluid_delivered();
-        segment.set_fluid_delivered(&fluid_delivered);
+        self.collect_fluid_delivered();
+        segment.set_fluid_delivered(&self.fluid_scratch_delivered);
         for i in 0..segment.fluid_buffers().consumer_count() {
             let cid = FluidConsumerId(i as u32);
             if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
-                let delivered = fluid_delivered
+                let delivered = self
+                    .fluid_scratch_delivered
                     .get(network_id.0 as usize)
                     .copied()
                     .unwrap_or(0);
@@ -1122,10 +1131,10 @@ impl World {
     ) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
-        // Collect fluid data once
-        let fluid_satisfactions = self.collect_fluid_satisfactions();
-        let fluid_delivered = self.collect_fluid_delivered();
-        let fluid_pool_drain_rates = self.collect_fluid_pool_drain_rates();
+        // Collect fluid data once (into reusable scratch buffers)
+        self.collect_fluid_satisfactions();
+        self.collect_fluid_delivered();
+        self.collect_fluid_pool_drain_rates();
 
         // 1. Drain incoming messages from drone networks
         for segment_arc in self.segments.values() {
@@ -1144,9 +1153,9 @@ impl World {
                 &all_segments,
                 satisfactions,
                 power_delivered,
-                &fluid_satisfactions,
-                &fluid_delivered,
-                &fluid_pool_drain_rates,
+                &self.fluid_scratch_satisfactions,
+                &self.fluid_scratch_delivered,
+                &self.fluid_scratch_pool_drain_rates,
                 results,
             );
         } else {
@@ -1174,7 +1183,7 @@ impl World {
                 .iter()
                 .map(|(&id, n)| (id.0 as usize, n.read().unwrap()))
                 .collect();
-            let fluid_max_idx = fluid_satisfactions.len();
+            let fluid_max_idx = self.fluid_scratch_satisfactions.len();
             let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
             for (id, guard) in &fluid_guards {
                 if *id < fluid_max_idx {
@@ -1191,9 +1200,9 @@ impl World {
                         satisfactions,
                         power_delivered,
                         &network_refs,
-                        &fluid_satisfactions,
-                        &fluid_delivered,
-                        &fluid_pool_drain_rates,
+                        &self.fluid_scratch_satisfactions,
+                        &self.fluid_scratch_delivered,
+                        &self.fluid_scratch_pool_drain_rates,
                         &fluid_refs,
                         &self.stack_size_config,
                         slot_limit_registry,
@@ -1370,8 +1379,7 @@ impl World {
         let entities = segment.run(networks, stack_size_config, slot_limit_registry);
 
         // Process deferred fluid reports (online/offline)
-        let fluid_reports = segment.drain_fluid_reports();
-        for report in fluid_reports {
+        for report in segment.fluid_reports() {
             if let Some(network) = fluid_networks.get(report.network_id.0 as usize) {
                 use super::segment::FluidReportKind;
                 match report.kind {
