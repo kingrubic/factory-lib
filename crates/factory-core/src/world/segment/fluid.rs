@@ -1,0 +1,172 @@
+//! Fluid satisfaction APIs for Segment.
+//!
+//! Contains methods for getting/setting fluid network satisfaction ratios,
+//! fluid delivery tracking, factory fluid queries, and targeted fluid wakes.
+
+use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays};
+use crate::utils::WakeableArrays;
+use factory_types::{FactoryId, FluidNetworkId};
+
+use super::Segment;
+
+impl Segment {
+    /// Returns a reference to the segment's fluid buffer arrays.
+    pub fn fluid_buffers(&self) -> &FluidBufferArrays {
+        &self.fluid_buffers
+    }
+
+    /// Returns a mutable reference to the segment's fluid buffer arrays.
+    pub fn fluid_buffers_mut(&mut self) -> &mut FluidBufferArrays {
+        &mut self.fluid_buffers
+    }
+
+    /// Sets the fluid satisfaction ratios for all fluid networks.
+    /// Called by World before segment execution.
+    pub fn set_fluid_satisfactions(&mut self, satisfactions: &[u64]) {
+        self.fluid_satisfactions.clear();
+        self.fluid_satisfactions.extend_from_slice(satisfactions);
+    }
+
+    /// Sets the cumulative fluid delivered for all fluid networks.
+    /// Called by World before segment execution.
+    pub fn set_fluid_delivered(&mut self, delivered: &[u64]) {
+        self.fluid_delivered.clear();
+        self.fluid_delivered.extend_from_slice(delivered);
+        self.fluid_delivered_set_by_world = true;
+    }
+
+    /// Sets the per-network pool drain rates (in FLUID_SCALE units).
+    /// Called by World before segment execution.
+    pub fn set_fluid_pool_drain_rates(&mut self, rates: &[u64]) {
+        self.fluid_pool_drain_rates.clear();
+        self.fluid_pool_drain_rates.extend_from_slice(rates);
+    }
+
+    /// Returns accumulated fluid network reports from batch execution.
+    ///
+    /// Reports are cleared at the start of the next `run()` call, preserving
+    /// the Vec's heap allocation across ticks.
+    pub fn fluid_reports(&self) -> &[super::FluidReport] {
+        &self.fluid_reports
+    }
+
+    /// Accumulates per-network producer level totals into the caller's array.
+    ///
+    /// Delegates to `FluidBufferArrays::sum_producer_levels_by_network`.
+    pub(crate) fn sum_producer_levels_by_network(&self, totals: &mut [u64]) {
+        self.fluid_buffers.sum_producer_levels_by_network(totals);
+    }
+
+    /// Applies proportional producer buffer deductions and inline wake checks.
+    ///
+    /// Uses disjoint field borrows to access `fluid_buffers` (for deduction)
+    /// and `factory_arrays` (for waking) simultaneously without conflict.
+    pub(crate) fn apply_proportional_producer_drain(
+        &mut self,
+        remaining_accepted: &mut [u64],
+        remaining_total: &mut [u64],
+    ) {
+        let next_tick = self.current_tick + 1;
+        let fluid_buffers = &mut self.fluid_buffers;
+        let factory_arrays = &mut self.factory_arrays;
+
+        fluid_buffers.apply_proportional_drain(remaining_accepted, remaining_total, |fid| {
+            factory_arrays.wake(fid, next_tick);
+        });
+    }
+
+    /// Returns the minimum fluid satisfaction across all fluid inputs for a factory.
+    ///
+    /// Returns `FLUID_SCALE` (1024) if the factory has no fluid inputs.
+    /// Returns 0 if any fluid input has no network assigned.
+    pub fn factory_fluid_satisfaction(&self, factory_id: FactoryId) -> u64 {
+        use crate::fluid::FLUID_SCALE;
+
+        let Some(config) = self.factory_arrays.config(factory_id) else {
+            return FLUID_SCALE;
+        };
+        if config.fluid_inputs.is_empty() {
+            return FLUID_SCALE;
+        }
+
+        config
+            .fluid_inputs
+            .iter()
+            .map(|req| {
+                if let Some(network_id) = req.network_id {
+                    self.fluid_satisfactions
+                        .get(network_id.0 as usize)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    0 // No network = no fluid
+                }
+            })
+            .min()
+            .unwrap_or(FLUID_SCALE)
+    }
+
+    /// Returns per-buffer fluid information for a factory's fluid inputs and outputs.
+    ///
+    /// Each slot includes the fluid type, current level, capacity, volume per cycle,
+    /// and network connection. Buffer ordering matches recipe slot ordering.
+    ///
+    /// Returns `None` if the factory doesn't exist.
+    pub fn factory_fluid_buffer_info(
+        &self,
+        factory_id: FactoryId,
+    ) -> Option<FactoryFluidBufferInfo> {
+        self.factory_arrays
+            .fluid_buffer_info(factory_id, &self.fluid_buffers)
+    }
+
+    /// Returns the fluid network satisfaction ratio for a given network.
+    ///
+    /// Returns a value in `0..=1024` where 1024 means 100% satisfied.
+    /// Returns 0 if the network ID is out of range.
+    pub fn fluid_network_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
+        self.fluid_satisfactions
+            .get(network_id.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Wakes factories with active fluid wake thresholds on a given network.
+    ///
+    /// Called by World when a fluid network's satisfaction increases. Only
+    /// factories that previously set a threshold (because they were blocked
+    /// on fluid input/output) are woken — others are unaffected.
+    pub fn targeted_fluid_wake(&mut self, network_id: FluidNetworkId) {
+        use factory_types::FluidConsumerId;
+        use factory_types::FluidProducerId;
+
+        let next_tick = self.current_tick + 1;
+
+        // Wake consumer-blocked factories whose threshold is on this network.
+        // We check threshold *existence* only, not level vs threshold, because
+        // consumer levels aren't up-to-date until flush_consumers() runs inside
+        // the factory execution path. The threshold here acts as a "subscription"
+        // marker — the factory will flush, re-check levels, and re-set thresholds
+        // if still starved.
+        for i in 0..self.fluid_buffers.consumer_count() {
+            let cid = FluidConsumerId(i as u32);
+            if self.fluid_buffers.consumer_network_id(cid) == Some(network_id)
+                && self.fluid_buffers.consumer_has_wake_threshold(cid)
+                && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
+            {
+                self.factory_arrays.wake(owner, next_tick);
+            }
+        }
+
+        // Wake producer-blocked factories whose threshold is on this network
+        for i in 0..self.fluid_buffers.producer_count() {
+            let pid = FluidProducerId(i as u32);
+            if self.fluid_buffers.producer_network_id(pid) == Some(network_id)
+                && self.fluid_buffers.producer_has_wake_threshold(pid)
+                && let Some(owner) = self.fluid_buffers.producer_owner(pid)
+            {
+                self.factory_arrays.wake(owner, next_tick);
+            }
+        }
+    }
+}

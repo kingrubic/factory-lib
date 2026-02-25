@@ -1295,44 +1295,7 @@ impl RouterArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-impl TombstonedArrays for RouterArrays {
-    type Id = RouterId;
-
-    #[inline]
-    fn is_alive(&self) -> &PackedBitmap {
-        &self.is_alive
-    }
-
-    #[inline]
-    fn is_alive_mut(&mut self) -> &mut PackedBitmap {
-        &mut self.is_alive
-    }
-
-    #[inline]
-    fn generations(&self) -> &[u32] {
-        &self.generations
-    }
-
-    #[inline]
-    fn generations_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.generations
-    }
-
-    #[inline]
-    fn dead_count(&self) -> usize {
-        self.dead_count
-    }
-
-    #[inline]
-    fn set_dead_count(&mut self, count: usize) {
-        self.dead_count = count;
-    }
-
-    #[inline]
-    fn free_list_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.free_list
-    }
-}
+crate::utils::soa_macros::impl_tombstoned_arrays!(RouterArrays, RouterId);
 
 impl WakeableArrays for RouterArrays {
     #[inline]

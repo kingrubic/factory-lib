@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod packed_bitmap;
 pub mod simd;
 pub mod soa_lifecycle;
+pub(crate) mod soa_macros;
 
 // Re-export SoA lifecycle traits
 pub use soa_lifecycle::{GenerationalId, TombstonedArrays, WakeableArrays};

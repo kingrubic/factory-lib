@@ -1930,44 +1930,7 @@ impl ConnectionBufferArrays {
 // TombstonedArrays Trait Implementation
 // =============================================================================
 
-impl TombstonedArrays for ConnectionBufferArrays {
-    type Id = ConnectionBufferId;
-
-    #[inline]
-    fn is_alive(&self) -> &PackedBitmap {
-        &self.is_alive
-    }
-
-    #[inline]
-    fn is_alive_mut(&mut self) -> &mut PackedBitmap {
-        &mut self.is_alive
-    }
-
-    #[inline]
-    fn generations(&self) -> &[u32] {
-        &self.generations
-    }
-
-    #[inline]
-    fn generations_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.generations
-    }
-
-    #[inline]
-    fn dead_count(&self) -> usize {
-        self.dead_count
-    }
-
-    #[inline]
-    fn set_dead_count(&mut self, count: usize) {
-        self.dead_count = count;
-    }
-
-    #[inline]
-    fn free_list_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.free_list
-    }
-}
+crate::utils::soa_macros::impl_tombstoned_arrays!(ConnectionBufferArrays, ConnectionBufferId);
 
 #[cfg(test)]
 mod tests {
