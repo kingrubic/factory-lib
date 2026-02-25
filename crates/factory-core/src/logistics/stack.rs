@@ -40,7 +40,8 @@ pub struct MultiStack {
     /// How many items are contained in each stack instance.
     pub item_count: u16,
     /// How many identical stacks are represented by this entry.
-    pub multiplicity: u32,
+    /// Max value = BeltDistance::MAX / ITEM_SIZE = 65535 / 128 = 511.
+    pub multiplicity: u16,
 }
 
 impl MultiStack {
@@ -56,7 +57,7 @@ impl MultiStack {
     }
 
     /// Creates a new multi-stack with an explicit multiplicity.
-    pub fn with_multiplicity(item_type: ItemType, item_count: u16, multiplicity: u32) -> Self {
+    pub fn with_multiplicity(item_type: ItemType, item_count: u16, multiplicity: u16) -> Self {
         Self {
             item_type,
             item_count,
@@ -75,7 +76,7 @@ impl MultiStack {
     /// item_count by multiplicity. If the result would overflow u16,
     /// it saturates at u16::MAX.
     pub fn to_stack(&self) -> Stack {
-        let total = self.item_count as u32 * self.multiplicity;
+        let total = self.item_count as u32 * self.multiplicity as u32;
         debug_assert!(
             total <= u16::MAX as u32,
             "MultiStack::to_stack() overflow: {} items * {} multiplicity = {} exceeds u16::MAX",

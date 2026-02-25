@@ -178,7 +178,7 @@ impl BeltCacheEntry {
 
         for pos in belt.item_positions() {
             for m in 0..pos.multiplicity {
-                let distance = pos.distance_from_front as u32 + m * ITEM_SIZE;
+                let distance = pos.distance_from_front as u32 + m * ITEM_SIZE as u32;
                 debug_assert!(
                     distance < self.length as u32,
                     "Belt item position {} exceeds belt length {} (distance_from_front={}, m={}, multiplicity={})",
@@ -242,7 +242,7 @@ impl BeltCacheEntry {
             belt.visit_back_expanded_items_rev(back_added as u32, |item_type, item_count| {
                 write_idx -= 1;
                 let items_from_back = (new_len - write_idx) as u32;
-                let actual_distance = back_end - items_from_back * ITEM_SIZE;
+                let actual_distance = back_end - items_from_back * ITEM_SIZE as u32;
                 base_distances[write_idx] = actual_distance + elapsed_offset;
                 item_types[write_idx] = item_type;
                 item_counts[write_idx] = item_count;
@@ -353,7 +353,7 @@ impl BeltCacheEntry {
             let clamped = if i == 0 {
                 moved
             } else {
-                moved.max(self.cached_distances[i - 1] + ITEM_SIZE)
+                moved.max(self.cached_distances[i - 1] + ITEM_SIZE as u32)
             };
             self.cached_distances.push(clamped);
         }
@@ -385,13 +385,13 @@ impl BeltCacheEntry {
 /// ```
 impl fmt::Display for BeltCacheEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let num_slots = (self.length as u32 / ITEM_SIZE) as usize;
+        let num_slots = (self.length as u32 / ITEM_SIZE as u32) as usize;
         let mut slots: Vec<char> = vec!['_'; num_slots];
 
         // Fill in items at their cached positions (use offset-aware accessor)
         let types = self.item_types();
         for (i, &distance) in self.cached_distances.iter().enumerate() {
-            let slot_idx = (distance / ITEM_SIZE) as usize;
+            let slot_idx = (distance / ITEM_SIZE as u32) as usize;
             if slot_idx < num_slots {
                 let char_for_item = Belt::item_type_char(types[i]);
                 slots[slot_idx] = char_for_item;
@@ -574,7 +574,7 @@ mod tests {
 
         // After 5 ticks, items should have moved by 5 * speed
         let distances_at_105 = entry.distances(RenderTick::at_tick(105));
-        let expected_offset = 5 * ITEM_SIZE;
+        let expected_offset = 5 * ITEM_SIZE as u32;
         assert_eq!(
             distances_at_105[0],
             base_distance.saturating_sub(expected_offset)
@@ -690,8 +690,8 @@ mod tests {
         // Distances should be spaced by ITEM_SIZE
         let distances = entry.base_distances();
         assert_eq!(distances[0], 0);
-        assert_eq!(distances[1], ITEM_SIZE);
-        assert_eq!(distances[2], ITEM_SIZE * 2);
+        assert_eq!(distances[1], ITEM_SIZE as u32);
+        assert_eq!(distances[2], ITEM_SIZE as u32 * 2);
     }
 
     #[test]
@@ -767,7 +767,7 @@ mod tests {
 
         // Get base distances
         let base = entry.base_distances().to_vec();
-        assert_eq!(base, vec![0, ITEM_SIZE]);
+        assert_eq!(base, vec![0, ITEM_SIZE as u32]);
 
         // Query at future tick - distances should NOT change (stalled)
         let future_distances = entry.distances(RenderTick::at_tick(200)).to_vec();
@@ -809,7 +809,7 @@ mod tests {
 
         // Query at future tick - distance should decrease (normal interpolation)
         let future_distances = entry.distances(RenderTick::at_tick(105));
-        let expected = base.saturating_sub(5 * ITEM_SIZE);
+        let expected = base.saturating_sub(5 * ITEM_SIZE as u32);
         assert_eq!(
             future_distances[0], expected,
             "non-stalled belt should interpolate"
@@ -849,7 +849,13 @@ mod tests {
         let base = entry.base_distances().to_vec();
         assert_eq!(
             base,
-            vec![0, ITEM_SIZE, ITEM_SIZE * 2, ITEM_SIZE * 3, ITEM_SIZE * 4]
+            vec![
+                0,
+                ITEM_SIZE as u32,
+                ITEM_SIZE as u32 * 2,
+                ITEM_SIZE as u32 * 3,
+                ITEM_SIZE as u32 * 4
+            ]
         );
 
         // At a future tick, distances should NOT change (stalled)
@@ -896,11 +902,11 @@ mod tests {
 
         // Base distances: items at slot 6 and slot 7
         let base = entry.base_distances().to_vec();
-        assert_eq!(base, vec![ITEM_SIZE * 6, ITEM_SIZE * 7]);
+        assert_eq!(base, vec![ITEM_SIZE as u32 * 6, ITEM_SIZE as u32 * 7]);
 
         // After 3 ticks at speed=ITEM_SIZE, items should have moved 3 slots closer
         let after_3 = entry.distances(RenderTick::at_tick(103)).to_vec();
-        assert_eq!(after_3, vec![ITEM_SIZE * 3, ITEM_SIZE * 4]);
+        assert_eq!(after_3, vec![ITEM_SIZE as u32 * 3, ITEM_SIZE as u32 * 4]);
 
         // At tick 100.5 (fractional), items should be at 5.5 slots from front
         let frac = entry.distances(RenderTick::new(100, 0.5)).to_vec();
@@ -908,8 +914,8 @@ mod tests {
         assert_eq!(
             frac,
             vec![
-                ITEM_SIZE * 6 - expected_offset,
-                ITEM_SIZE * 7 - expected_offset
+                ITEM_SIZE as u32 * 6 - expected_offset,
+                ITEM_SIZE as u32 * 7 - expected_offset
             ]
         );
     }
@@ -947,7 +953,15 @@ mod tests {
 
         // Base: [0, 128, 640, 768]
         let base = entry.base_distances().to_vec();
-        assert_eq!(base, vec![0, ITEM_SIZE, ITEM_SIZE * 5, ITEM_SIZE * 6]);
+        assert_eq!(
+            base,
+            vec![
+                0,
+                ITEM_SIZE as u32,
+                ITEM_SIZE as u32 * 5,
+                ITEM_SIZE as u32 * 6
+            ]
+        );
 
         // After 2 ticks (offset = 256):
         //   Item 0: sat_sub(0, 256) = 0
@@ -955,7 +969,15 @@ mod tests {
         //   Item 2: max(sat_sub(640, 256)=384, 128+128=256) = 384
         //   Item 3: max(sat_sub(768, 256)=512, 384+128=512) = 512
         let d = entry.distances(RenderTick::at_tick(102)).to_vec();
-        assert_eq!(d, vec![0, ITEM_SIZE, ITEM_SIZE * 3, ITEM_SIZE * 4]);
+        assert_eq!(
+            d,
+            vec![
+                0,
+                ITEM_SIZE as u32,
+                ITEM_SIZE as u32 * 3,
+                ITEM_SIZE as u32 * 4
+            ]
+        );
 
         // Head group [0, IS] stayed put; trailing group moved from [5*IS, 6*IS] to [3*IS, 4*IS]
     }
@@ -985,14 +1007,14 @@ mod tests {
         let entry = cache.get_mut(belt_id).expect("cached");
 
         let base = entry.base_distances().to_vec();
-        assert_eq!(base, vec![0, ITEM_SIZE * 3, ITEM_SIZE * 7]);
+        assert_eq!(base, vec![0, ITEM_SIZE as u32 * 3, ITEM_SIZE as u32 * 7]);
 
         // After 5 ticks (offset = 5*IS = 640):
         //   Item 0: sat_sub(0, 640) = 0
         //   Item 1: max(sat_sub(384, 640)=0, 0+128) = 128
         //   Item 2: max(sat_sub(896, 640)=256, 128+128=256) = 256
         let d = entry.distances(RenderTick::at_tick(105)).to_vec();
-        assert_eq!(d, vec![0, ITEM_SIZE, ITEM_SIZE * 2]);
+        assert_eq!(d, vec![0, ITEM_SIZE as u32, ITEM_SIZE as u32 * 2]);
     }
 
     /// After enough elapsed time, scattered items fully compress to packed positions.
@@ -1023,7 +1045,15 @@ mod tests {
         // After 100 ticks (offset far exceeds all base distances):
         // All sat_sub to 0, then clamp to packed [0, IS, 2*IS, 3*IS]
         let d = entry.distances(RenderTick::at_tick(200)).to_vec();
-        assert_eq!(d, vec![0, ITEM_SIZE, ITEM_SIZE * 2, ITEM_SIZE * 3]);
+        assert_eq!(
+            d,
+            vec![
+                0,
+                ITEM_SIZE as u32,
+                ITEM_SIZE as u32 * 2,
+                ITEM_SIZE as u32 * 3
+            ]
+        );
     }
 
     /// Sub-tick interpolation works correctly during compression.
@@ -1054,7 +1084,7 @@ mod tests {
         //   Item 1: max(sat_sub(512, 192)=320, 0+128) = 320
         let d = entry.distances(RenderTick::new(101, 0.5)).to_vec();
         assert_eq!(d[0], 0);
-        assert_eq!(d[1], ITEM_SIZE * 4 - 192); // 512 - 192 = 320
+        assert_eq!(d[1], ITEM_SIZE as u32 * 4 - 192); // 512 - 192 = 320
     }
 
     /// Regression: fully packed belt at front stays packed (same as before the fix).
@@ -1077,7 +1107,13 @@ mod tests {
         let entry = cache.get_mut(belt_id).expect("cached");
         assert!(entry.is_stalled());
 
-        let expected = vec![0, ITEM_SIZE, ITEM_SIZE * 2, ITEM_SIZE * 3, ITEM_SIZE * 4];
+        let expected = vec![
+            0,
+            ITEM_SIZE as u32,
+            ITEM_SIZE as u32 * 2,
+            ITEM_SIZE as u32 * 3,
+            ITEM_SIZE as u32 * 4,
+        ];
 
         let d = entry.distances(RenderTick::at_tick(200)).to_vec();
         assert_eq!(d, expected);
@@ -1103,7 +1139,7 @@ mod tests {
 
         // After 3 ticks: simple subtraction, no clamping needed
         let d = entry.distances(RenderTick::at_tick(103));
-        assert_eq!(d[0], base.saturating_sub(3 * ITEM_SIZE));
+        assert_eq!(d[0], base.saturating_sub(3 * ITEM_SIZE as u32));
     }
 
     /// Test that an invalid belt state where multiplicity expansion would exceed

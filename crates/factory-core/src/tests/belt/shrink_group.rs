@@ -36,7 +36,7 @@ fn shrink_back_preserves_group_size_for_append() {
     );
 
     // Shrink from back removes only empty space
-    belt.shrink_from_back(ITEM_SIZE * 2);
+    belt.shrink_from_back(ITEM_SIZE as u32 * 2);
     assert_eq!(belt.length(), (ITEM_SIZE * 4) as BeltDistance);
     assert_eq!(belt.empty_space_back(), ITEM_SIZE as BeltDistance);
     belt.sanity_check();
@@ -81,7 +81,7 @@ fn shrink_back_through_group_preserves_group_size() {
     );
 
     // Shrink removes 2 empty + 1 item from back
-    let displaced = belt.shrink_from_back(ITEM_SIZE * 3);
+    let displaced = belt.shrink_from_back(ITEM_SIZE as u32 * 3);
     assert_eq!(displaced.len(), 1);
     assert_eq!(displaced[0].multiplicity, 1);
     assert_eq!(belt.item_count(), 3);
@@ -127,7 +127,7 @@ fn shrink_back_multistack_group_preserves_group_size() {
     );
 
     // Shrink removes 2 empty + 2 items (one full BeltItem with mult=2)
-    let displaced = belt.shrink_from_back(ITEM_SIZE * 4);
+    let displaced = belt.shrink_from_back(ITEM_SIZE as u32 * 4);
     assert_eq!(displaced.len(), 1);
     assert_eq!(displaced[0].multiplicity, 2);
     assert_eq!(belt.item_count(), 4); // 2 BeltItems * 2 multiplicity each
@@ -171,7 +171,7 @@ fn shrink_back_partial_multistack_in_group_then_append() {
     );
 
     // Shrink removes 2 empty + half an item: cuts into B, removes 1 stack
-    let displaced = belt.shrink_from_back(ITEM_SIZE * 2 + ITEM_SIZE / 2);
+    let displaced = belt.shrink_from_back(ITEM_SIZE as u32 * 2 + ITEM_SIZE as u32 / 2);
     assert_eq!(displaced.len(), 1);
     assert_eq!(displaced[0].item_type, 2);
     assert_eq!(displaced[0].multiplicity, 1);
@@ -222,7 +222,7 @@ fn shrink_front_through_group_preserves_group_size() {
     );
 
     // Shrink removes 1 item from front
-    let displaced = belt.shrink_from_front(ITEM_SIZE);
+    let displaced = belt.shrink_from_front(ITEM_SIZE as u32);
     assert_eq!(displaced.len(), 1);
     assert_eq!(displaced[0].multiplicity, 1);
     assert_eq!(belt.item_count(), 3);
@@ -266,7 +266,7 @@ fn shrink_front_multistack_group_preserves_group_size() {
     );
 
     // Shrink removes front BeltItem (2 stacks)
-    let displaced = belt.shrink_from_front(ITEM_SIZE * 2);
+    let displaced = belt.shrink_from_front(ITEM_SIZE as u32 * 2);
     assert_eq!(displaced.len(), 1);
     assert_eq!(displaced[0].multiplicity, 2);
     assert_eq!(belt.item_count(), 4);

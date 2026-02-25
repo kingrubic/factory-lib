@@ -29,7 +29,7 @@ impl BeltSource for MultiTypeSource {
 }
 
 fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
-    Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
+    Belt::new((slots * ITEM_SIZE as u32) as BeltDistance, speed)
 }
 
 fn sample_stack(item_type: u16) -> Stack {
@@ -37,7 +37,7 @@ fn sample_stack(item_type: u16) -> Stack {
 }
 
 fn slot_distance(slots: u32) -> BeltDistance {
-    (slots * ITEM_SIZE) as BeltDistance
+    (slots * ITEM_SIZE as u32) as BeltDistance
 }
 
 // =========================================================================
@@ -221,7 +221,7 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     assert_eq!(belt.item_count(), 1, "should have 1 item");
     assert_eq!(
         belt.empty_space_front() as u32,
-        belt.length() as u32 - ITEM_SIZE,
+        belt.length() as u32 - ITEM_SIZE as u32,
         "front space should be length - item_size"
     );
     assert_eq!(
@@ -231,7 +231,7 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     );
 
     // Verify invariant: front + items + back = length
-    let total = belt.empty_space_front() as u32 + ITEM_SIZE + belt.empty_space_back() as u32;
+    let total = belt.empty_space_front() as u32 + ITEM_SIZE as u32 + belt.empty_space_back() as u32;
     assert_eq!(total, belt.length() as u32, "belt invariant violated");
 
     #[cfg(feature = "sanity-check")]
@@ -267,12 +267,13 @@ fn empty_belt_multi_stack_input_updates_front_space() {
     assert_eq!(belt.item_count(), 2, "should insert two items in one run");
     assert_eq!(
         belt.empty_space_front() as u32,
-        belt.length() as u32 - (2 * ITEM_SIZE),
+        belt.length() as u32 - (2 * ITEM_SIZE as u32),
         "front space should shrink by both inserted items"
     );
     assert_eq!(belt.empty_space_back(), 0);
 
-    let total = belt.empty_space_front() as u32 + (2 * ITEM_SIZE) + belt.empty_space_back() as u32;
+    let total =
+        belt.empty_space_front() as u32 + (2 * ITEM_SIZE as u32) + belt.empty_space_back() as u32;
     assert_eq!(total, belt.length() as u32, "belt invariant violated");
 
     #[cfg(feature = "sanity-check")]
@@ -330,7 +331,7 @@ fn partial_drain_updates_front_space() {
     let front_after = belt.empty_space_front();
     assert_eq!(
         front_after as u32,
-        front_before as u32 + ITEM_SIZE,
+        front_before as u32 + ITEM_SIZE as u32,
         "front space should increase when partial drain creates gap"
     );
 
@@ -342,7 +343,7 @@ fn partial_drain_updates_front_space() {
     );
 
     // Verify invariant holds: front + items + back = length
-    let items_space = item_count_after as u32 * ITEM_SIZE;
+    let items_space = item_count_after as u32 * ITEM_SIZE as u32;
     let total = front_after as u32 + items_space + belt.empty_space_back() as u32;
     assert_eq!(
         total,
@@ -456,7 +457,7 @@ fn multiple_items_back_up_behind_stalled_front() {
     // Back space should be belt length minus occupied slots
     assert_eq!(
         belt.empty_space_back() as u32,
-        belt.length() as u32 - (item_count as u32 * ITEM_SIZE),
+        belt.length() as u32 - (item_count as u32 * ITEM_SIZE as u32),
         "back space should be remaining unoccupied space"
     );
 

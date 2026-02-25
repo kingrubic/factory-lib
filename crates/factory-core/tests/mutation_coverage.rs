@@ -1351,7 +1351,7 @@ fn shrink_displaces_multiple_items() {
     let total_displaced: u32 = result.belt_modifications[0]
         .displaced_items
         .iter()
-        .map(|ms| ms.multiplicity)
+        .map(|ms| ms.multiplicity as u32)
         .sum();
 
     let items_after = segment.belts()[belt_id.idx()].item_count();
@@ -1422,7 +1422,7 @@ fn shrink_from_front_displaces_items() {
     let total_displaced: u32 = result.belt_modifications[0]
         .displaced_items
         .iter()
-        .map(|ms| ms.multiplicity)
+        .map(|ms| ms.multiplicity as u32)
         .sum();
 
     // Item was at the front, so shrinking from front should displace it

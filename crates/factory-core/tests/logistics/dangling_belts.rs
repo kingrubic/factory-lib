@@ -207,8 +207,8 @@ fn dangling_belt_fills_from_factory() {
 
     // Items entered with 4-tick spacing on a 1-slot/tick belt, so there
     // should be gaps between them (items are NOT contiguous yet).
-    let belt_length = ITEM_SIZE * belt_slots as u32;
-    let space_used_by_items = mid_count as u32 * ITEM_SIZE;
+    let belt_length = ITEM_SIZE as u32 * belt_slots as u32;
+    let space_used_by_items = mid_count as u32 * ITEM_SIZE as u32;
     let internal_gaps =
         belt_length - space_used_by_items - mid_front_space as u32 - mid_back_space as u32;
     assert!(
@@ -432,7 +432,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     // Because round-robin alternates, each belt has gaps: item/space/item/space.
     run_checked(&mut world, segment_id, 3);
 
-    let belt_length = ITEM_SIZE * belt_slots as u32;
+    let belt_length = ITEM_SIZE as u32 * belt_slots as u32;
     let (a_count_mid, a_front_mid, a_back_mid, b_count_mid, b_front_mid, b_back_mid) =
         with_segment(&world, segment_id, |seg| {
             let belt_a = &seg.belts()[output_a_id.idx()];
@@ -449,10 +449,10 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 
     // Calculate internal gaps: total_length - front_space - back_space - item_space
     // Round-robin alternation means each belt receives every other item, creating gaps.
-    let a_item_space = a_count_mid as u32 * ITEM_SIZE;
+    let a_item_space = a_count_mid as u32 * ITEM_SIZE as u32;
     let a_internal_gaps =
         belt_length.saturating_sub(a_front_mid as u32 + a_back_mid as u32 + a_item_space);
-    let b_item_space = b_count_mid as u32 * ITEM_SIZE;
+    let b_item_space = b_count_mid as u32 * ITEM_SIZE as u32;
     let b_internal_gaps =
         belt_length.saturating_sub(b_front_mid as u32 + b_back_mid as u32 + b_item_space);
 
@@ -627,9 +627,9 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         });
 
     // If belt is not full and back_space < ITEM_SIZE, check wake timing
-    if item_count < belt_slots && (empty_space_back as u32) < ITEM_SIZE {
+    if item_count < belt_slots && (empty_space_back as u32) < ITEM_SIZE as u32 {
         // Calculate expected wake: when back_space will reach ITEM_SIZE
-        let deficit: u32 = ITEM_SIZE - empty_space_back as u32;
+        let deficit: u32 = ITEM_SIZE as u32 - empty_space_back as u32;
         let ticks_until_space = deficit.div_ceil(belt_speed as u32);
         let expected_wake = current_tick + ticks_until_space;
 
@@ -732,16 +732,16 @@ fn slow_belt_pull_rate_matches_speed() {
         // After first tick, belt is non-empty and follows normal rules
         let max_expected = if tick == 1 {
             // First tick: 1 immediate + (speed / ITEM_SIZE) from distance
-            1 + (belt_speed as u32 / ITEM_SIZE) as usize
+            1 + (belt_speed as u32 / ITEM_SIZE as u32) as usize
         } else {
             // After first item enters, subsequent items need back_space >= ITEM_SIZE
             // Back space accumulates at rate of `speed` per tick
             // So after tick N, total back space accumulated = (N-1) * speed
             // Max items from back space = floor(accumulated / ITEM_SIZE)
-            let first_tick_items = 1 + (belt_speed as u32 / ITEM_SIZE) as usize;
+            let first_tick_items = 1 + (belt_speed as u32 / ITEM_SIZE as u32) as usize;
             let subsequent_ticks = tick - 1;
             let accumulated_space = subsequent_ticks as u32 * belt_speed as u32;
-            let items_from_space = (accumulated_space / ITEM_SIZE) as usize;
+            let items_from_space = (accumulated_space / ITEM_SIZE as u32) as usize;
             first_tick_items + items_from_space
         };
 

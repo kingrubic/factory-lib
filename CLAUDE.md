@@ -508,12 +508,28 @@ Sleep conditions:
 ## Key Type Aliases
 
 ```rust
-pub type ItemType = u16;   // Item identifier
-pub type Energy = u64;     // Joules
-pub type Power = u64;      // Watts (Joules per tick)
-pub type Ticks = u64;      // Simulation time
-pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
+// Simulation primitives
+pub type Ticks = u32;              // Simulation time (~4.29B ticks, ~2.27 years at 60 TPS)
+pub type Energy = u64;             // Joules
+pub type Power = u64;              // Watts (Joules per tick)
+pub const ITEM_SIZE: u32 = 128;    // Size of one item slot on a belt
+pub const TICK_NEVER: Ticks = Ticks::MAX;  // Sentinel: no wake scheduled
+
+// Item types
+pub type ItemType = u16;           // Item identifier
+
+// Belt types
+pub type BeltSpeed = u8;           // Distance units per tick (1..=ITEM_SIZE)
+pub type BeltDistance = u16;       // Belt distance in world units (max ~511 items)
+
+// Fluid types
+pub type FluidType = u16;          // Fluid identifier (parallel to ItemType)
+pub type FluidVolume = u32;        // Volume in millibuckets (mB); 1000 mB = 1 bucket
+pub type CompactFluidVolume = u16; // Narrow FluidVolume for per-factory SoA buffers (max ~65 buckets)
+pub type FluidRate = u32;          // Fluid flow rate in mB/tick
 ```
+
+All ID types (`PowerNetworkId`, `FluidNetworkId`, `StationId`, etc.) use `u32` internally and provide `NONE`/`is_none()`/`to_option()` sentinel methods for Option-free SoA storage.
 
 ## Design Philosophy
 

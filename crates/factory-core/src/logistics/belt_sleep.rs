@@ -331,7 +331,7 @@ mod tests {
     use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE};
 
     fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
-        Belt::new((slots * ITEM_SIZE) as BeltDistance, speed)
+        Belt::new((slots * ITEM_SIZE as u32) as BeltDistance, speed)
     }
 
     #[test]

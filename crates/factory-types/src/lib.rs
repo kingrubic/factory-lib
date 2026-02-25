@@ -283,7 +283,7 @@ pub type BeltDistance = u16;
 
 /// The size of a single item in world units.
 /// This value should remain a power of two for performance reasons.
-pub const ITEM_SIZE: u32 = 128;
+pub const ITEM_SIZE: u16 = 128;
 
 // =============================================================================
 // Item Types

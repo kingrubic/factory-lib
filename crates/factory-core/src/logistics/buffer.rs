@@ -362,7 +362,7 @@ impl ItemBufferState {
             _ => {}
         }
 
-        let stack_items = stack.item_count as u32 * stack.multiplicity;
+        let stack_items = stack.item_count as u32 * stack.multiplicity as u32;
         if stack_items == 0 {
             return true;
         }
@@ -385,7 +385,7 @@ impl ItemBufferState {
             return false;
         }
 
-        let total_items = stack.item_count as u32 * stack.multiplicity;
+        let total_items = stack.item_count as u32 * stack.multiplicity as u32;
         match self.buffer.as_mut() {
             Some(existing) => {
                 existing.item_count += total_items as u16;
@@ -896,7 +896,7 @@ impl OutputItemBuffer {
             Some(MultiStack {
                 item_type: buffer.item_type,
                 item_count: stack_size,
-                multiplicity: full_stack_count,
+                multiplicity: full_stack_count as u16,
             })
         } else {
             None
@@ -1149,7 +1149,7 @@ impl OutputBatch {
     pub fn num_stacks(&self) -> u32 {
         let mut used = 0;
         if let Some(full) = &self.full_stack {
-            used += full.multiplicity;
+            used += full.multiplicity as u32;
         }
         if self.partial_stack.is_some() {
             used += 1;

@@ -412,7 +412,7 @@ fn belt_observation_shows_backup_when_full() {
     // Verify items are contiguous (backed up against each other, no gaps)
     // Each entry is now a single item (multiplicity expanded), so items are ITEM_SIZE apart
     for i in 0..distances.len().saturating_sub(1) {
-        let prev_end = distances[i] + ITEM_SIZE;
+        let prev_end = distances[i] + ITEM_SIZE as u32;
         assert_eq!(
             distances[i + 1],
             prev_end,
@@ -426,9 +426,9 @@ fn belt_observation_shows_backup_when_full() {
     }
 
     // Verify all items fit within belt length (no wrap-around)
-    let belt_length = ITEM_SIZE * belt_slots as u32;
+    let belt_length = ITEM_SIZE as u32 * belt_slots as u32;
     for (i, &distance) in distances.iter().enumerate() {
-        let item_end = distance + ITEM_SIZE;
+        let item_end = distance + ITEM_SIZE as u32;
         assert!(
             item_end <= belt_length,
             "item {} extends past belt end: ends at {} but belt length is {} (wrap-around bug)",
@@ -523,9 +523,9 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Items must be contiguous (piled up against each other)
     // Each entry is now a single item (multiplicity expanded), so items are ITEM_SIZE apart
-    let belt_length = ITEM_SIZE * belt_slots as u32;
+    let belt_length = ITEM_SIZE as u32 * belt_slots as u32;
     for i in 0..distances.len().saturating_sub(1) {
-        let prev_end = distances[i] + ITEM_SIZE;
+        let prev_end = distances[i] + ITEM_SIZE as u32;
         assert_eq!(
             distances[i + 1],
             prev_end,
@@ -636,7 +636,7 @@ fn stalled_belt_interpolation_no_jitter() {
     assert_eq!(initial_distances.len(), 2, "should have 2 items");
     assert_eq!(initial_distances[0], 0, "first item at front (distance 0)");
     assert_eq!(
-        initial_distances[1], ITEM_SIZE,
+        initial_distances[1], ITEM_SIZE as u32,
         "second item one slot behind front"
     );
 
@@ -794,7 +794,7 @@ fn belt_with_source_no_sink_fills_and_stalls() {
 
     // Items should be contiguous at front: 0, ITEM_SIZE, 2*ITEM_SIZE, ...
     for (i, &dist) in initial_distances.iter().enumerate() {
-        let expected = (i as u32) * ITEM_SIZE;
+        let expected = (i as u32) * ITEM_SIZE as u32;
         assert_eq!(
             dist, expected,
             "item {} should be at distance {}, got {}",
@@ -1598,7 +1598,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     for w in distances.windows(2) {
         assert!(w[0] <= w[1], "distances should be ordered, got {:?}", w);
     }
-    let belt_length = ITEM_SIZE * 4;
+    let belt_length = ITEM_SIZE as u32 * 4;
     for &d in &distances {
         assert!(
             d < belt_length,
@@ -2215,7 +2215,7 @@ fn belt_cache_after_reconnect_edge() {
     let entry = cache.get_mut(belt_id).expect("belt entry exists");
     let distances = entry.distances(RenderTick::at_tick(tick));
     // Distances should be within belt length
-    let belt_length = ITEM_SIZE * 4;
+    let belt_length = ITEM_SIZE as u32 * 4;
     for &d in distances {
         assert!(
             d < belt_length,
@@ -2442,7 +2442,7 @@ fn belt_cache_after_shrink_belt() {
         let total_displaced: u32 = shrink_result.belt_modifications[0]
             .displaced_items
             .iter()
-            .map(|ms| ms.multiplicity)
+            .map(|ms| ms.multiplicity as u32)
             .sum();
         // We expect some items to be displaced from the front
         assert!(
@@ -2455,7 +2455,7 @@ fn belt_cache_after_shrink_belt() {
     client.tick();
 
     // Belt cache distances should all be within the new (shorter) belt length
-    let new_length = ITEM_SIZE * 7; // 10 - 3 = 7 slots (u32 for comparison with cache distances)
+    let new_length = ITEM_SIZE as u32 * 7; // 10 - 3 = 7 slots (u32 for comparison with cache distances)
     let tick = client.current_tick();
     let cache = client.belt_cache_mut(segment_id).expect("cache exists");
     if let Some(entry) = cache.get_mut(belt_id) {
