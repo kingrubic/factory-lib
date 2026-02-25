@@ -22,9 +22,8 @@
 //! - Handles router-to-router chains (manifolds) with full graph integration
 
 use super::super::common::{TEST_CFG, count_items, run_segment_checked};
-use factory_core::logistics::{Belt, Stack};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
-use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemType, RouterId};
+use factory_types::ItemType;
 
 // Test item types
 const ITEM_A: ItemType = 1;
@@ -32,14 +31,7 @@ const ITEM_B: ItemType = 2;
 const ITEM_C: ItemType = 3;
 
 // Test configuration
-const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 10;
-const BELT_SPEED: BeltSpeed = ITEM_SIZE as BeltSpeed;
 const STORAGE_CAPACITY: u32 = 1000;
-
-/// Helper to create a standard belt for testing.
-fn standard_belt() -> Belt {
-    Belt::new(BELT_LENGTH, BELT_SPEED)
-}
 
 #[test]
 fn test_1_to_n_split() {
@@ -59,9 +51,6 @@ fn test_1_to_n_split() {
         )
         .build();
 
-    // Verify buffer model is being used
-    let rid = RouterId::new(0, 0);
-    assert!(segment.router_arrays().uses_buffer_model(rid));
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
 
     // Run simulation
@@ -301,210 +290,6 @@ fn test_manifold_merge() {
     assert_eq!(a, 20, "All A items (20) merged");
     assert_eq!(b, 20, "All B items (20) merged");
     assert_eq!(total, 40, "All 40 items merged");
-}
-
-#[test]
-fn test_router_rr_direct() {
-    // Direct test of Router round-robin without segment complexity.
-    //
-    // Key insight: The router can only process items at the belt's front
-    // (empty_space_front == 0). After removing an item, there's a gap
-    // of ITEM_SIZE before the next item. The belt must advance to close
-    // this gap before the router can process the next item.
-    //
-    // So we simulate the belt-router cycle: add items, advance to front,
-    // then repeatedly run router + advance belt.
-    use factory_core::logistics::Router;
-
-    // Create belts: 1 input, 2 outputs
-    let mut input_belt = standard_belt();
-    let mut output_a = standard_belt();
-    let mut output_b = standard_belt();
-
-    // Add 10 items to input belt
-    let mut _added_count = 0;
-    let mut tick = 1;
-    for _ in 0..10 {
-        if input_belt.add_item(Stack::new(ITEM_A, 1)) {
-            _added_count += 1;
-        }
-        input_belt.advance_internal(1, tick);
-        tick += 1;
-    }
-
-    // Advance to move first item to front
-    for _ in 0..10 {
-        input_belt.advance_internal(1, tick);
-        tick += 1;
-    }
-
-    // Track RR index across multiple router runs
-    let mut rr_idx = 0;
-
-    // Process all items: each cycle does router.run() + belt advance
-    for _i in 0..10 {
-        // Run router with current RR index
-        let mut router = Router::new_with_indices(
-            vec![&mut input_belt],
-            vec![],
-            vec![],
-            vec![&mut output_a, &mut output_b],
-            0, // input_rr_index (unused for priority inputs)
-            rr_idx,
-        );
-        router.run();
-        let (_, new_rr_idx) = router.rr_indices();
-        rr_idx = new_rr_idx;
-
-        // Advance all belts: input to bring next item to front,
-        // outputs to create space at back for more items
-        input_belt.advance_internal(1, tick);
-        output_a.advance_internal(1, tick);
-        output_b.advance_internal(1, tick);
-        tick += 1;
-    }
-
-    let a_count = output_a.item_count();
-    let b_count = output_b.item_count();
-
-    // Items should be split evenly (5 each)
-    assert_eq!(a_count, 5, "Output A should have 5 items");
-    assert_eq!(b_count, 5, "Output B should have 5 items");
-}
-
-// =========================================================================
-// Basic Router + Belt Tests
-//
-// Tests for Router struct behavior with direct Belt references.
-// =========================================================================
-
-use factory_core::logistics::Router;
-
-fn stack(item_type: u16, item_count: u16) -> Stack {
-    Stack::new(item_type, item_count)
-}
-
-#[test]
-fn test_priority_input_to_priority_output() {
-    let mut input = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut output = Belt::new(ITEM_SIZE as BeltDistance * 2, 1);
-
-    assert!(input.add_item(stack(10, 3)));
-
-    let mut router = Router::new(vec![&mut input], vec![], vec![&mut output], vec![]);
-
-    router.run();
-
-    drop(router);
-
-    assert!(input.is_empty());
-    assert_eq!(output.item_count(), 1);
-}
-
-#[test]
-fn test_priority_input_round_robins_outputs() {
-    let mut input_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut input_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut output_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut output_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
-
-    // Use two priority inputs, each with one item at the front
-    assert!(input_a.add_item(stack(1, 1)));
-    assert!(input_b.add_item(stack(1, 1)));
-
-    {
-        let mut router = Router::new(
-            vec![&mut input_a, &mut input_b],
-            vec![],
-            vec![],
-            vec![&mut output_a, &mut output_b],
-        );
-
-        router.run();
-    }
-
-    assert!(input_a.is_empty());
-    assert!(input_b.is_empty());
-    assert_eq!(output_a.item_count(), 1);
-    assert_eq!(output_b.item_count(), 1);
-}
-
-#[test]
-fn test_rr_inputs_fill_priority_outputs_first() {
-    let mut input_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut input_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut priority_output_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut priority_output_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
-
-    assert!(input_a.add_item(stack(5, 1)));
-    assert!(input_b.add_item(stack(5, 1)));
-
-    {
-        let mut router = Router::new(
-            vec![],
-            vec![&mut input_a, &mut input_b],
-            vec![&mut priority_output_a, &mut priority_output_b],
-            vec![],
-        );
-
-        // Run multiple times - router now routes one item per run() for fair interleaving
-        for _ in 0..4 {
-            router.run();
-        }
-    }
-
-    assert!(input_a.is_empty());
-    assert!(input_b.is_empty());
-    assert_eq!(priority_output_a.item_count(), 1);
-    assert_eq!(priority_output_b.item_count(), 1);
-}
-
-#[test]
-fn test_rr_inputs_round_robin_to_rr_outputs() {
-    let mut input_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut input_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut rr_output_a = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut rr_output_b = Belt::new(ITEM_SIZE as BeltDistance, 1);
-
-    assert!(input_a.add_item(stack(7, 2)));
-    assert!(input_b.add_item(stack(7, 2)));
-
-    {
-        let mut router = Router::new(
-            vec![],
-            vec![&mut input_a, &mut input_b],
-            vec![],
-            vec![&mut rr_output_a, &mut rr_output_b],
-        );
-
-        // Run multiple times - router now routes one item per run() for fair interleaving
-        for _ in 0..4 {
-            router.run();
-        }
-    }
-
-    assert!(input_a.is_empty());
-    assert!(input_b.is_empty());
-    assert_eq!(rr_output_a.item_count(), 1);
-    assert_eq!(rr_output_b.item_count(), 1);
-}
-
-#[test]
-fn test_input_stalls_when_outputs_full() {
-    let mut input = Belt::new(ITEM_SIZE as BeltDistance, 1);
-    let mut output = Belt::new(ITEM_SIZE as BeltDistance, 1);
-
-    assert!(input.add_item(stack(3, 2)));
-    assert!(output.add_item(stack(3, 2)));
-
-    {
-        let mut router = Router::new(vec![&mut input], vec![], vec![&mut output], vec![]);
-
-        router.run();
-    }
-
-    assert_eq!(input.item_count(), 1);
-    assert_eq!(output.item_count(), 1);
 }
 
 // =========================================================================

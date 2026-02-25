@@ -1816,10 +1816,6 @@ mod tests {
         // 3 belts (one for each connection) and 1 router
         assert_eq!(segment.belts().len(), 3);
         assert_eq!(segment.router_arrays().len(), 1);
-
-        // Verify it's using buffer mode
-        let rid = factory_types::RouterId::new(0, 0);
-        assert!(segment.router_arrays().uses_buffer_model(rid));
     }
 
     #[test]
@@ -1885,12 +1881,6 @@ mod tests {
         // Should have 2 routers and 4 belts (2 per router)
         assert_eq!(segment.router_arrays().len(), 2);
         assert_eq!(segment.belts().len(), 4);
-
-        // Both routers should use buffer mode
-        let rid0 = factory_types::RouterId::new(0, 0);
-        let rid1 = factory_types::RouterId::new(1, 0);
-        assert!(segment.router_arrays().uses_buffer_model(rid0));
-        assert!(segment.router_arrays().uses_buffer_model(rid1));
     }
 
     #[test]
@@ -1924,12 +1914,6 @@ mod tests {
         // Should have 2 routers and 3 belts
         assert_eq!(segment.router_arrays().len(), 2);
         assert_eq!(segment.belts().len(), 3);
-
-        // Both routers should use buffer mode
-        let rid0 = factory_types::RouterId::new(0, 0);
-        let rid1 = factory_types::RouterId::new(1, 0);
-        assert!(segment.router_arrays().uses_buffer_model(rid0));
-        assert!(segment.router_arrays().uses_buffer_model(rid1));
 
         // Should have 3 graph edges (storage->R0, R0->R1, R1->storage)
         assert_eq!(segment.graph_edges().len(), 3);
