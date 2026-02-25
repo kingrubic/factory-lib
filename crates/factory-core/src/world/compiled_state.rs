@@ -73,7 +73,7 @@ pub struct CompiledSegmentState {
 
     /// Snapshot of ALL factory `remaining_ticks_in_cycle` for decompile restoration.
     /// Keyed by FactoryId for O(1) lookup.
-    pub factory_phases: HashMap<FactoryId, Ticks>,
+    pub factory_phases: HashMap<FactoryId, u16>,
 
     /// Router state snapshot for deterministic routing restoration.
     /// Captures round-robin indices at compile time.

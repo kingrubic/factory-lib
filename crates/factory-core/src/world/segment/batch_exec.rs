@@ -715,9 +715,9 @@ impl Segment {
                 continue;
             }
 
-            let tick_progress = (satisfaction >> crate::power::POWER_SHIFT) as Ticks;
+            let tick_progress = (satisfaction >> crate::power::POWER_SHIFT) as u32;
 
-            if remaining <= tick_progress {
+            if (remaining as u32) <= tick_progress {
                 // Completes this tick — needs emission
                 completing_this_tick.push(fid);
             } else {

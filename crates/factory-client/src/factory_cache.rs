@@ -72,7 +72,7 @@ impl FactoryCacheEntry {
         self.sync_tick = tick;
         self.remaining_at_sync = segment
             .factory_arrays()
-            .remaining_ticks_in_cycle(factory_id) as u16;
+            .remaining_ticks_in_cycle(factory_id);
         self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(factory_id);
 
         let status_from_segment = segment.factory_status(factory_id);

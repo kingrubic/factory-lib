@@ -1336,7 +1336,7 @@ pub fn snapshot_router_state(segment: &Segment) -> HashMap<RouterId, RouterState
 }
 
 /// Snapshots all factory remaining_ticks for restoration on decompile.
-pub fn snapshot_factory_phases(segment: &Segment) -> HashMap<FactoryId, Ticks> {
+pub fn snapshot_factory_phases(segment: &Segment) -> HashMap<FactoryId, u16> {
     let mut phases = HashMap::new();
 
     for fid_idx in 0..segment.factory_arrays().len() {

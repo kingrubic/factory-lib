@@ -931,7 +931,7 @@ impl Segment {
 
             if remaining > 0 {
                 let new_remaining =
-                    (remaining as u64).saturating_sub(ticks_to_advance.max(1)) as Ticks;
+                    (remaining as u64).saturating_sub(ticks_to_advance.max(1)) as u16;
                 self.factory_arrays
                     .set_remaining_ticks_in_cycle(fid, new_remaining);
             }
@@ -959,7 +959,7 @@ impl Segment {
                 }
 
                 // Start new cycle
-                let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid) as Ticks;
+                let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid);
                 self.factory_arrays
                     .set_remaining_ticks_in_cycle(fid, ticks_per_cycle);
             }

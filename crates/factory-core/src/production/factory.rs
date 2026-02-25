@@ -753,8 +753,9 @@ pub struct FactoryArrays {
     /// Scheduled wake tick - component runs when wake_at_tick <= current_tick.
     /// Uses TICK_NEVER (u64::MAX) to indicate no wake is scheduled.
     wake_at_tick: Vec<Ticks>,
-    /// Remaining ticks until cycle completes (fast-forward capable)
-    remaining_ticks_in_cycle: Vec<Ticks>,
+    /// Remaining ticks until cycle completes (fast-forward capable).
+    /// Bounded by `ticks_per_cycle_stored` (u16), so u16 is sufficient.
+    remaining_ticks_in_cycle: Vec<u16>,
     /// Last computed tick - for lazy fast-forward
     last_computed_tick: Vec<Ticks>,
 
@@ -906,13 +907,13 @@ impl FactoryArrays {
 
     /// Returns the remaining ticks in cycle for a factory.
     #[inline]
-    pub fn remaining_ticks_in_cycle(&self, id: FactoryId) -> Ticks {
+    pub fn remaining_ticks_in_cycle(&self, id: FactoryId) -> u16 {
         self.remaining_ticks_in_cycle[id.idx()]
     }
 
     /// Sets the remaining ticks in cycle for a factory.
     #[inline]
-    pub(crate) fn set_remaining_ticks_in_cycle(&mut self, id: FactoryId, ticks: Ticks) {
+    pub(crate) fn set_remaining_ticks_in_cycle(&mut self, id: FactoryId, ticks: u16) {
         self.remaining_ticks_in_cycle[id.idx()] = ticks;
     }
 
@@ -970,9 +971,9 @@ impl FactoryArrays {
     /// At partial power, scales: `remaining * POWER_SCALE / satisfaction` (ceiled).
     /// At zero power, returns `None` - caller decides behavior.
     #[inline]
-    fn calculate_expected_ticks(remaining: Ticks, satisfaction: u64) -> Option<Ticks> {
+    fn calculate_expected_ticks(remaining: u16, satisfaction: u64) -> Option<Ticks> {
         if satisfaction >= POWER_SCALE {
-            Some(remaining)
+            Some(remaining as Ticks)
         } else if satisfaction > 0 {
             // Widen to u64 for intermediate math, saturate back to u32
             let expected = (remaining as u64 * POWER_SCALE).div_ceil(satisfaction);
@@ -1112,7 +1113,7 @@ impl FactoryArrays {
             return None;
         }
         Some(FactoryState {
-            remaining_ticks: self.remaining_ticks_in_cycle(id) as u16,
+            remaining_ticks: self.remaining_ticks_in_cycle(id),
             ticks_per_cycle: self.ticks_per_cycle(id),
             is_online: self.is_online(id),
         })
@@ -1166,7 +1167,7 @@ impl FactoryArrays {
             return None;
         }
 
-        let remaining = self.remaining_ticks_in_cycle(id) as u16;
+        let remaining = self.remaining_ticks_in_cycle(id);
         let ticks_per_cycle = self.ticks_per_cycle(id);
 
         // Compute progress
@@ -1416,7 +1417,7 @@ impl FactoryArrays {
             let last_observed = self.last_observed_power(id);
             let power_received = network_power_delivered.saturating_sub(last_observed);
             let effective_elapsed = power_received >> POWER_SHIFT;
-            remaining = (remaining as u64).saturating_sub(effective_elapsed) as Ticks;
+            remaining = (remaining as u64).saturating_sub(effective_elapsed) as u16;
         }
 
         // Mark computed and update power tracking
@@ -1447,7 +1448,7 @@ impl FactoryArrays {
 
         if remaining > 0 {
             // Scale current tick's work by satisfaction
-            let tick_progress = (satisfaction >> POWER_SHIFT) as Ticks;
+            let tick_progress = (satisfaction >> POWER_SHIFT) as u16;
             remaining = remaining.saturating_sub(tick_progress);
 
             if remaining == 0 {
@@ -1461,8 +1462,8 @@ impl FactoryArrays {
                 return true;
             } else {
                 // Still mid-cycle: sleep until expected completion based on current satisfaction
-                let expected_ticks =
-                    Self::calculate_expected_ticks(remaining, satisfaction).unwrap_or(remaining);
+                let expected_ticks = Self::calculate_expected_ticks(remaining, satisfaction)
+                    .unwrap_or(remaining as Ticks);
                 let wake_tick = current_tick + expected_ticks;
                 if self.wake_at_tick[id.idx()] > wake_tick {
                     self.wake_at_tick[id.idx()] = wake_tick;
@@ -1527,7 +1528,7 @@ impl FactoryArrays {
         // Note: Caller (Segment) is responsible for waking upstream belts
 
         // Use full ticks_per_cycle (atomic emit+start semantics)
-        remaining = self.ticks_per_cycle(id) as Ticks;
+        remaining = self.ticks_per_cycle(id);
 
         if remaining == 0 {
             // 1-tick cycle: emit immediately, wake next tick to check for more work
@@ -1539,6 +1540,7 @@ impl FactoryArrays {
             // Multi-tick cycle: sleep until expected completion based on current satisfaction.
             let expected_ticks =
                 Self::calculate_expected_ticks(remaining, satisfaction).unwrap_or(1);
+
             let wake_tick = current_tick + expected_ticks;
             if self.wake_at_tick[id.idx()] > wake_tick {
                 self.wake_at_tick[id.idx()] = wake_tick;
@@ -3024,7 +3026,8 @@ impl FactoryArrays {
                 "current_tick ({current_tick}) < last_computed ({last_computed}) for factory {idx}"
             );
             let elapsed = current_tick - last_computed;
-            let remaining = self.remaining_ticks_in_cycle[idx].saturating_sub(elapsed);
+            let remaining =
+                (self.remaining_ticks_in_cycle[idx] as u32).saturating_sub(elapsed) as u16;
 
             self.remaining_ticks_in_cycle[idx] = remaining;
             self.last_computed_tick[idx] = current_tick;
@@ -3214,7 +3217,7 @@ impl FactoryArrays {
             self.consume_inputs(fid, config.input_requirements(), buffers);
 
             // Start cycle - always use full ticks_per_cycle (atomic emit+start)
-            let remaining = self.ticks_per_cycle(fid) as Ticks;
+            let remaining = self.ticks_per_cycle(fid);
             self.set_remaining_ticks_in_cycle(fid, remaining);
             started.push(fid);
             started_indices.push(fid.idx());
@@ -3247,12 +3250,12 @@ impl FactoryArrays {
     // === Slice Accessors (test-only) ===
 
     #[cfg(test)]
-    pub fn remaining_ticks_slice(&self) -> &[Ticks] {
+    pub fn remaining_ticks_slice(&self) -> &[u16] {
         &self.remaining_ticks_in_cycle
     }
 
     #[cfg(test)]
-    pub fn remaining_ticks_slice_mut(&mut self) -> &mut [Ticks] {
+    pub fn remaining_ticks_slice_mut(&mut self) -> &mut [u16] {
         &mut self.remaining_ticks_in_cycle
     }
 
@@ -3323,7 +3326,7 @@ impl FactoryArrays {
         for idx in self.is_alive.iter_set_bits() {
             // 5a. remaining_ticks_in_cycle <= ticks_per_cycle
             debug_assert!(
-                self.remaining_ticks_in_cycle[idx] <= self.ticks_per_cycle_stored[idx] as Ticks,
+                self.remaining_ticks_in_cycle[idx] <= self.ticks_per_cycle_stored[idx],
                 "factory[{}]: remaining_ticks={} > ticks_per_cycle={}",
                 idx,
                 self.remaining_ticks_in_cycle[idx],
