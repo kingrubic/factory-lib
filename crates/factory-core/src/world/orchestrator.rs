@@ -17,6 +17,7 @@ use factory_types::{
     Coordinates, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
     FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef,
     SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -733,6 +734,27 @@ impl World {
         self.transport_cost_registry.set(id, config)
     }
 
+    /// Sets the transport cost config ID for a drone network.
+    ///
+    /// This switches which config the network uses for cost calculations.
+    /// Useful for upgrading a specific network to a faster config.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the network ID is not found.
+    pub fn set_drone_network_transport_cost_config(
+        &mut self,
+        network_id: DroneNetworkId,
+        config_id: TransportCostConfigId,
+    ) {
+        self.drone_networks
+            .get(&network_id)
+            .expect("drone network not found")
+            .lock()
+            .unwrap()
+            .set_transport_cost_config_id(config_id);
+    }
+
     /// Returns a reference to the transport cost config registry.
     pub fn transport_cost_registry(&self) -> &TransportCostConfigRegistry {
         &self.transport_cost_registry
@@ -750,6 +772,24 @@ impl World {
                 .unwrap()
                 .set_station_coords(station.local, coords);
         }
+    }
+
+    /// Sets the total drone count for a station.
+    ///
+    /// Adjusts available drones by the delta. Returns the previous total count.
+    /// Panics if `count` is less than the number of in-flight drones.
+    pub fn set_station_drone_count(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> u16 {
+        self.segments
+            .get(&station.segment)
+            .expect("segment not found")
+            .lock()
+            .unwrap()
+            .set_station_drone_count(station.local, mode, count)
     }
 
     /// Gets the coordinates of a drone station.

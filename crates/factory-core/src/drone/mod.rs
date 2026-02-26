@@ -311,13 +311,13 @@ impl SegmentDroneState {
             .get(slot_id.0 as usize)
             .is_some_and(|s| s.is_push_enabled());
 
-        let available_drones = self.station_arrays.available_drones(station_id);
+        let available_local_drones = self.station_arrays.available_drones(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = power_buffers.buffer_level(consumer_id);
 
-        let available_warp_drones = self
+        let available_global_drones = self
             .station_arrays
-            .available_drones_for_mode(station_id, TransportMode::Warp);
+            .available_drones_for_mode(station_id, TransportMode::Global);
 
         let update = CapacityUpdate {
             supplier: StationRef {
@@ -331,8 +331,8 @@ impl SegmentDroneState {
             network_id,
             tick,
             push_enabled,
-            available_drones,
-            available_warp_drones,
+            available_local_drones,
+            available_global_drones,
             available_energy,
         };
 
@@ -342,7 +342,7 @@ impl SegmentDroneState {
     /// Processes drone return notifications.
     ///
     /// Called at the start of each tick to return drones to their owner stations.
-    /// Returns the correct drone type (Regular or Warp) based on transport_mode.
+    /// Returns the correct drone type (Local or Global) based on transport_mode.
     /// Wakes the station when a drone becomes available.
     pub fn drain_drone_returns(&mut self, segment: SegmentId) {
         for ret in self.drone_queues.drain_incoming_drone_returns() {
@@ -403,10 +403,10 @@ impl SegmentDroneState {
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
 
         // Check drone availability for both modes
-        let has_available_drone = self.station_arrays.available_drones(station_id) > 0;
-        let has_available_warp_drone = self
+        let has_available_local_drone = self.station_arrays.available_drones(station_id) > 0;
+        let has_available_global_drone = self
             .station_arrays
-            .available_drones_for_mode(station_id, TransportMode::Warp)
+            .available_drones_for_mode(station_id, TransportMode::Global)
             > 0;
         let available_energy = power_buffers.buffer_level(consumer_id);
 
@@ -415,12 +415,12 @@ impl SegmentDroneState {
 
         for (slot_id, item_type, needed, min_batch) in demand_info {
             // Use local cache as optimization to skip obviously-doomed requests.
-            // Use find_supplier_any_dimension to include cross-dimension suppliers
-            // for warp transport when no same-dimension supplier is available.
+            // Use find_supplier_any_global_position to include cross-position suppliers
+            // for global transport when no same-position supplier is available.
             let has_potential_supplier = self
                 .drone_queues
                 .supplier_cache()
-                .find_supplier_any_dimension(item_type, 1, demander_coords)
+                .find_supplier_any_global_position(item_type, 1, demander_coords)
                 .is_some();
 
             if !has_potential_supplier {
@@ -443,8 +443,8 @@ impl SegmentDroneState {
                 quantity: needed,
                 min_batch,
                 tick,
-                has_available_drone,
-                has_available_warp_drone,
+                has_available_local_drone,
+                has_available_global_drone,
                 available_energy,
             };
 
@@ -616,10 +616,10 @@ impl SegmentDroneState {
         let network_id = self.station_arrays.network_id(station_id);
 
         // Station-level info (shared across all slots)
-        let available_drones = self.station_arrays.available_drones(station_id);
-        let available_warp_drones = self
+        let available_local_drones = self.station_arrays.available_drones(station_id);
+        let available_global_drones = self
             .station_arrays
-            .available_drones_for_mode(station_id, TransportMode::Warp);
+            .available_drones_for_mode(station_id, TransportMode::Global);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = power_buffers.buffer_level(consumer_id);
 
@@ -650,8 +650,8 @@ impl SegmentDroneState {
                 network_id,
                 tick,
                 push_enabled: slot_config.is_push_enabled(),
-                available_drones,
-                available_warp_drones,
+                available_local_drones,
+                available_global_drones,
                 available_energy,
             };
 

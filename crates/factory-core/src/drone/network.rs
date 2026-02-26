@@ -202,9 +202,9 @@ impl DroneNetwork {
 
     /// Phase 1: Schedule PULL trips for demanders that have available drones.
     ///
-    /// Considers both Regular and Warp transport modes. Regular is preferred for
-    /// same-dimension trips (lower energy cost). Warp is required for cross-dimension
-    /// trips or when no regular drone is available.
+    /// Considers both Local and Global transport modes. Local is preferred for
+    /// same-global-position trips (lower energy cost). Global is required for cross-global-position
+    /// trips or when no local drone is available.
     fn schedule_pull_trips(
         &mut self,
         cost_config: &TransportCostConfig,
@@ -213,17 +213,17 @@ impl DroneNetwork {
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Collect demands where demander has available drones (regular or warp)
+        // Collect demands where demander has available drones (local or global)
         for (key, request) in &self.pending_demands {
             // Skip if demander has no drones at all
-            if !request.has_available_drone && !request.has_available_warp_drone {
+            if !request.has_available_local_drone && !request.has_available_global_drone {
                 continue;
             }
 
             // Find closest supplier with sufficient capacity.
-            // Uses find_supplier_any_dimension to include cross-dimension suppliers
-            // for warp transport when no same-dimension supplier is available.
-            let supplier_match = self.supplier_cache.find_supplier_any_dimension(
+            // Uses find_supplier_any_global_position to include cross-global-position suppliers
+            // for global transport when no same-global-position supplier is available.
+            let supplier_match = self.supplier_cache.find_supplier_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
                 request.demander_coords,
@@ -240,8 +240,8 @@ impl DroneNetwork {
             // Determine transport mode using per-network cost config
             let Some(transport_mode) = cost_config.determine_transport_mode(
                 distance,
-                request.has_available_drone,
-                request.has_available_warp_drone,
+                request.has_available_local_drone,
+                request.has_available_global_drone,
                 request.available_energy,
             ) else {
                 continue; // No viable mode (insufficient energy or no appropriate drone)
@@ -330,10 +330,10 @@ impl DroneNetwork {
     ///
     /// Find push-enabled suppliers that have:
     /// - The requested item type
-    /// - Available drones (regular or warp)
+    /// - Available drones (local or global)
     /// - Sufficient energy for the round trip
     ///
-    /// Considers both Regular and Warp transport modes for push deliveries.
+    /// Considers both Local and Global transport modes for push deliveries.
     fn schedule_push_trips(
         &mut self,
         cost_config: &TransportCostConfig,
@@ -343,7 +343,7 @@ impl DroneNetwork {
         let mut fulfilled_keys = Vec::new();
 
         // Closure to compute minimum energy needed for a trip.
-        // Local → regular cost, Warp → warp cost. No fallback.
+        // Local → local cost, Global → global cost. No fallback.
         let min_energy_needed = |distance: TransportDistance| -> Energy {
             cost_config
                 .cost_for_distance(distance)
@@ -353,15 +353,15 @@ impl DroneNetwork {
 
         // Collect demands without demander drones
         for (key, request) in &self.pending_demands {
-            // Skip demands that have regular drones (handled in PULL phase)
-            // Also skip if they have warp drones (PULL phase handles warp too now)
-            if request.has_available_drone || request.has_available_warp_drone {
+            // Skip demands that have local drones (handled in PULL phase)
+            // Also skip if they have global drones (PULL phase handles global too now)
+            if request.has_available_local_drone || request.has_available_global_drone {
                 continue; // Already tried in PULL phase
             }
 
-            // Find push-capable suppliers including cross-warp with warp drones.
-            // Same-warp-position suppliers are preferred and returned first.
-            let push_suppliers = self.supplier_cache.find_push_suppliers_any_dimension(
+            // Find push-capable suppliers including cross-global-position with global drones.
+            // Same-global-position suppliers are preferred and returned first.
+            let push_suppliers = self.supplier_cache.find_push_suppliers_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
                 request.demander_coords,
@@ -377,8 +377,8 @@ impl DroneNetwork {
                 // Determine transport mode using supplier's drone availability
                 let Some(transport_mode) = cost_config.determine_transport_mode(
                     distance,
-                    capacity.available_drones > 0,
-                    capacity.available_warp_drones > 0,
+                    capacity.available_local_drones > 0,
+                    capacity.available_global_drones > 0,
                     capacity.available_energy,
                 ) else {
                     continue; // No viable mode for this supplier
@@ -578,8 +578,8 @@ mod tests {
             network_id: DroneNetworkId(0),
             tick,
             push_enabled: false,
-            available_drones: 2,
-            available_warp_drones: 0,
+            available_local_drones: 2,
+            available_global_drones: 0,
             available_energy: 1000,
         }
     }
@@ -599,8 +599,8 @@ mod tests {
             quantity: 0,
             min_batch: 1,
             tick: 0,
-            has_available_drone: false,
-            has_available_warp_drone: false,
+            has_available_local_drone: false,
+            has_available_global_drone: false,
             available_energy: 0,
         }
     }
@@ -637,7 +637,7 @@ mod tests {
             demander,
             item_type: 42,
             quantity: 10,
-            has_available_drone: true, // PULL mode
+            has_available_local_drone: true, // PULL mode
             available_energy: 10000,
             ..base_demand_request()
         };
@@ -688,7 +688,7 @@ mod tests {
             0,
         );
         capacity_update.push_enabled = true;
-        capacity_update.available_drones = 5;
+        capacity_update.available_local_drones = 5;
         capacity_update.available_energy = 10000;
 
         network.ingest_capacity_updates(&[capacity_update]);
@@ -748,7 +748,7 @@ mod tests {
             0,
         );
         capacity_update.push_enabled = true;
-        capacity_update.available_drones = 5;
+        capacity_update.available_local_drones = 5;
         capacity_update.available_energy = 20000;
         network.ingest_capacity_updates(&[capacity_update]);
 
@@ -770,7 +770,7 @@ mod tests {
                 demander: demander1,
                 item_type: 42,
                 quantity: 10,
-                has_available_drone: true, // PULL
+                has_available_local_drone: true, // PULL
                 available_energy: 10000,
                 ..base_demand_request()
             },
@@ -867,16 +867,16 @@ mod tests {
 
     #[test]
     fn schedule_trips_exact_energy_cost() {
-        // Custom config: 0 static + 2 energy/distance for regular
+        // Custom config: 0 static + 2 energy/distance for local
         let cost_config = TransportCostConfig {
-            regular_static_energy: 0,
-            regular_energy_per_distance: 2,
-            regular_static_ticks: 0,
-            regular_ticks_per_distance: 0.1,
-            warp_static_energy: 100,
-            warp_energy_per_distance: 0,
-            warp_static_ticks: 10,
-            warp_ticks_per_distance: 0.0,
+            local_static_energy: 0,
+            local_energy_per_distance: 2,
+            local_static_ticks: 0,
+            local_ticks_per_distance: 0.1,
+            global_static_energy: 100,
+            global_energy_per_distance: 0,
+            global_static_ticks: 10,
+            global_ticks_per_distance: 0.0,
         };
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
@@ -906,7 +906,7 @@ mod tests {
             demander,
             item_type: 42,
             quantity: 10,
-            has_available_drone: true,
+            has_available_local_drone: true,
             available_energy: 10000,
             ..base_demand_request()
         };

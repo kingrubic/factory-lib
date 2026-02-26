@@ -680,14 +680,14 @@ impl GlobalSlotId {
 // Spatial Types
 // =============================================================================
 
-/// Dual-space coordinates: local position + warp-space position.
+/// Dual-space coordinates: local position + global-space position.
 ///
-/// Local coordinates `(x, y, z)` define a station's position within its warp location.
-/// Regular drones travel between stations at the same warp position using local distance.
+/// Local coordinates `(x, y, z)` define a station's position within its global location.
+/// Local drones travel between stations at the same global position using local distance.
 ///
-/// Warp coordinates `(warp_x, warp_y, warp_z)` define position on the integer warp grid.
-/// Warp drones can travel between any two stations; trip cost uses warp distance.
-/// Stations at the same warp position are "same dimension" — regular drones can reach them.
+/// Global coordinates `(global_x, global_y, global_z)` define position on the integer global grid.
+/// Global drones can travel between any two stations; trip cost uses global distance.
+/// Stations at the same global position can be reached by local drones.
 #[derive(
     Debug,
     Clone,
@@ -707,76 +707,85 @@ pub struct Coordinates {
     pub y: f32,
     /// Local position (z).
     pub z: f32,
-    /// Warp-space position (x) on integer grid.
-    pub warp_x: i32,
-    /// Warp-space position (y) on integer grid.
-    pub warp_y: i32,
-    /// Warp-space position (z) on integer grid.
-    pub warp_z: i32,
+    /// Global-space position (x) on integer grid.
+    pub global_x: i32,
+    /// Global-space position (y) on integer grid.
+    pub global_y: i32,
+    /// Global-space position (z) on integer grid.
+    pub global_z: i32,
 }
 
 impl Coordinates {
-    /// Creates 2D local coordinates at the default warp position `(0,0,0)`.
+    /// Creates 2D local coordinates at the default global position `(0,0,0)`.
     pub fn new(x: f32, y: f32) -> Self {
         Self {
             x,
             y,
             z: 0.0,
-            warp_x: 0,
-            warp_y: 0,
-            warp_z: 0,
+            global_x: 0,
+            global_y: 0,
+            global_z: 0,
         }
     }
 
-    /// Creates 3D local coordinates at the default warp position `(0,0,0)`.
+    /// Creates 3D local coordinates at the default global position `(0,0,0)`.
     pub fn new_3d(x: f32, y: f32, z: f32) -> Self {
         Self {
             x,
             y,
             z,
-            warp_x: 0,
-            warp_y: 0,
-            warp_z: 0,
+            global_x: 0,
+            global_y: 0,
+            global_z: 0,
         }
     }
 
-    /// Creates 2D local coordinates at a specific warp position.
-    pub fn with_warp(x: f32, y: f32, warp_x: i32, warp_y: i32, warp_z: i32) -> Self {
+    /// Creates 2D local coordinates at a specific global position.
+    pub fn with_global(x: f32, y: f32, global_x: i32, global_y: i32, global_z: i32) -> Self {
         Self {
             x,
             y,
             z: 0.0,
-            warp_x,
-            warp_y,
-            warp_z,
+            global_x,
+            global_y,
+            global_z,
         }
     }
 
-    /// Creates 3D local coordinates at a specific warp position.
-    pub fn with_warp_3d(x: f32, y: f32, z: f32, warp_x: i32, warp_y: i32, warp_z: i32) -> Self {
+    /// Creates 3D local coordinates at a specific global position.
+    pub fn with_global_3d(
+        x: f32,
+        y: f32,
+        z: f32,
+        global_x: i32,
+        global_y: i32,
+        global_z: i32,
+    ) -> Self {
         Self {
             x,
             y,
             z,
-            warp_x,
-            warp_y,
-            warp_z,
+            global_x,
+            global_y,
+            global_z,
         }
     }
 
-    /// Returns true if both coordinates share the same warp position.
+    /// Returns true if both coordinates share the same global position.
     ///
-    /// Stations at the same warp position can use regular drones.
-    pub fn same_dimension(&self, other: &Coordinates) -> bool {
-        self.warp_x == other.warp_x && self.warp_y == other.warp_y && self.warp_z == other.warp_z
+    /// Stations at the same global position can use local drones.
+    pub fn same_global_position(&self, other: &Coordinates) -> bool {
+        self.global_x == other.global_x
+            && self.global_y == other.global_y
+            && self.global_z == other.global_z
     }
 
-    /// Calculates Euclidean local distance within the same warp position.
+    /// Calculates Euclidean local distance within the same global position.
     ///
-    /// Returns `None` if the coordinates have different warp positions,
-    /// since local distance is only meaningful within the same warp location.
+    /// Returns `None` if the coordinates have different global positions,
+    /// since local distance is only meaningful within the same global location.
     pub fn distance_to(&self, other: &Coordinates) -> Option<f32> {
-        if !self.same_dimension(other) {
+        if !self.same_global_position(other) {
             return None;
         }
         let dx = self.x - other.x;
@@ -785,11 +794,11 @@ impl Coordinates {
         Some((dx * dx + dy * dy + dz * dz).sqrt())
     }
 
-    /// Calculates Manhattan local distance within the same warp position.
+    /// Calculates Manhattan local distance within the same global position.
     ///
-    /// Returns `None` if the coordinates have different warp positions.
+    /// Returns `None` if the coordinates have different global positions.
     pub fn linear_distance_to(&self, other: &Coordinates) -> Option<f32> {
-        if !self.same_dimension(other) {
+        if !self.same_global_position(other) {
             return None;
         }
         let dx = (self.x - other.x).abs();
@@ -798,14 +807,14 @@ impl Coordinates {
         Some(dx + dy + dz)
     }
 
-    /// Calculates Euclidean distance between warp-space positions.
+    /// Calculates Euclidean distance between global-space positions.
     ///
-    /// Always returns a value — warp distance is defined between any two points.
+    /// Always returns a value — global distance is defined between any two points.
     /// Uses `f64` intermediates to avoid precision loss from squaring `i32` values.
-    pub fn warp_distance_to(&self, other: &Coordinates) -> f32 {
-        let dx = (self.warp_x - other.warp_x) as f64;
-        let dy = (self.warp_y - other.warp_y) as f64;
-        let dz = (self.warp_z - other.warp_z) as f64;
+    pub fn global_distance_to(&self, other: &Coordinates) -> f32 {
+        let dx = (self.global_x - other.global_x) as f64;
+        let dy = (self.global_y - other.global_y) as f64;
+        let dz = (self.global_z - other.global_z) as f64;
         (dx * dx + dy * dy + dz * dz).sqrt() as f32
     }
 }
@@ -816,8 +825,8 @@ impl Coordinates {
 
 /// Transport mode for drone trips.
 ///
-/// - **Regular**: Same-dimension only, linear energy cost based on distance.
-/// - **Warp**: Can cross dimensions (or expensive same-dimension shortcut), fixed energy cost.
+/// - **Local**: Same global position only, linear energy cost based on distance.
+/// - **Global**: Can cross global positions, fixed energy cost.
 #[derive(
     Debug,
     Clone,
@@ -833,9 +842,9 @@ impl Coordinates {
     RkyvSerialize,
 )]
 pub enum TransportMode {
-    /// Regular transport: same-dimension only, linear energy cost.
+    /// Local transport: same global position only, linear energy cost.
     #[default]
-    Regular,
-    /// Warp transport: any dimension, fixed energy cost.
-    Warp,
+    Local,
+    /// Global transport: any global position, fixed energy cost.
+    Global,
 }

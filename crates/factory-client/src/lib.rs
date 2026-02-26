@@ -128,7 +128,7 @@ use factory_types::{
     Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidNetworkId,
     FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId,
     PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
-    TransportCostConfigId,
+    TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -1182,6 +1182,30 @@ impl ClientSubsystem {
         self.world.add_transport_cost_config(config)
     }
 
+    /// Replaces the transport cost config at the given ID.
+    ///
+    /// All networks sharing this config ID see the change immediately.
+    /// Returns `true` if the ID was valid.
+    pub fn set_transport_cost_config(
+        &mut self,
+        id: TransportCostConfigId,
+        config: factory_core::drone::TransportCostConfig,
+    ) -> bool {
+        self.world.set_transport_cost_config(id, config)
+    }
+
+    /// Sets the transport cost config ID for a drone network.
+    ///
+    /// Switches which config the network uses for cost calculations.
+    pub fn set_drone_network_transport_cost_config(
+        &mut self,
+        network_id: DroneNetworkId,
+        config_id: TransportCostConfigId,
+    ) {
+        self.world
+            .set_drone_network_transport_cost_config(network_id, config_id)
+    }
+
     /// Adds a drone network with a specific transport cost config.
     pub fn add_drone_network_with_config(
         &mut self,
@@ -1194,6 +1218,19 @@ impl ClientSubsystem {
     /// Sets coordinates for a drone station.
     pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
         self.world.set_station_coords(station, coords);
+    }
+
+    /// Sets the total drone count for a station.
+    ///
+    /// Adjusts available drones by the delta. Returns the previous total count.
+    /// Panics if `count` is less than the number of in-flight drones.
+    pub fn set_station_drone_count(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> u16 {
+        self.world.set_station_drone_count(station, mode, count)
     }
 
     // === Private Implementation ===

@@ -138,7 +138,7 @@ pub struct FlightArrays {
     dest_slots: Vec<StationSlotId>,
     /// Network this flight belongs to.
     network_ids: Vec<DroneNetworkId>,
-    /// Transport mode used for this flight (Regular or Warp).
+    /// Transport mode used for this flight (Local or Global).
     transport_modes: Vec<TransportMode>,
 
     // === FREE LIST ===
@@ -491,7 +491,7 @@ mod tests {
             arrival_tick: 10,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         assert!(flights.is_active(id));
@@ -519,7 +519,7 @@ mod tests {
             arrival_tick: 10,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         flights.complete_flight(id1);
@@ -536,7 +536,7 @@ mod tests {
             arrival_tick: 20,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         assert_eq!(id1.0, id2.0); // Same slot reused
@@ -559,7 +559,7 @@ mod tests {
             arrival_tick: 5,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         let _id2 = flights.start_flight(FlightRequest {
@@ -573,7 +573,7 @@ mod tests {
             arrival_tick: 10,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         let _id3 = flights.start_flight(FlightRequest {
@@ -587,7 +587,7 @@ mod tests {
             arrival_tick: 15,
             travel_ticks: 1,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         // At tick 7, only id1 should have arrived
@@ -615,7 +615,7 @@ mod tests {
             arrival_tick: 10,
             travel_ticks: 5,
             network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Regular,
+            transport_mode: TransportMode::Local,
         });
 
         // Verify travel_ticks is stored correctly

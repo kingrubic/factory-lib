@@ -16,7 +16,7 @@ use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId, RouterId,
-    SegmentId, SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
+    SegmentId, SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::HashMap;
@@ -1083,6 +1083,21 @@ impl Segment {
         self.drone_state
             .station_arrays_mut()
             .set_coordinates(station_id, coords);
+    }
+
+    /// Sets the total drone count for a station in this segment.
+    ///
+    /// Adjusts available drones by the delta. Returns the previous total count.
+    /// Panics if `count` is less than the number of in-flight drones.
+    pub fn set_station_drone_count(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        mode: TransportMode,
+        count: u16,
+    ) -> u16 {
+        self.drone_state
+            .station_arrays_mut()
+            .set_drone_count(station_id, mode, count)
     }
 
     /// Gets the coordinates of a station in this segment.

@@ -35,7 +35,7 @@ pub struct DemanderMatch {
 /// Finds the closest supplier for a given item type and minimum quantity.
 ///
 /// Returns the best match based on distance (closest first).
-/// Only finds suppliers in the same dimension as the demander.
+/// Only finds suppliers at the same global position as the demander.
 pub fn find_closest_supplier(
     demander_id: StationId,
     item_type: ItemType,
@@ -57,9 +57,9 @@ pub fn find_closest_supplier(
             stations.find_supply_slot_for_item(station_id, item_type, min_quantity)
         {
             let supplier_coords = stations.coordinates(station_id);
-            // distance_to returns None for different dimensions
+            // distance_to returns None for different global positions
             let Some(distance) = demander_coords.distance_to(&supplier_coords) else {
-                continue; // Skip suppliers in different dimensions
+                continue; // Skip suppliers at different global positions
             };
 
             // Check if this is closer than current best
@@ -85,7 +85,7 @@ pub fn find_closest_supplier(
 /// Finds the closest demander for a given item type.
 ///
 /// Returns the best match based on distance (closest first).
-/// Only finds demanders in the same dimension as the supplier.
+/// Only finds demanders at the same global position as the supplier.
 pub fn find_closest_demander(
     supplier_id: StationId,
     item_type: ItemType,
@@ -106,9 +106,9 @@ pub fn find_closest_demander(
             stations.find_demand_slot_for_item(station_id, item_type)
         {
             let demander_coords = stations.coordinates(station_id);
-            // distance_to returns None for different dimensions
+            // distance_to returns None for different global positions
             let Some(distance) = supplier_coords.distance_to(&demander_coords) else {
-                continue; // Skip demanders in different dimensions
+                continue; // Skip demanders at different global positions
             };
 
             // Check if this is closer than current best

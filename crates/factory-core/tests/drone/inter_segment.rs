@@ -43,10 +43,10 @@ struct PowerSetup {
     network_id: PowerNetworkId,
 }
 
-/// Warp drone configuration for test helper functions.
-struct WarpDroneConfig {
-    regular_drones: u16,
-    warp_drones: u16,
+/// Drone fleet configuration for test helper functions.
+struct DroneFleetConfig {
+    local_drones: u16,
+    global_drones: u16,
 }
 
 /// Creates a source factory with one output using FactoryBuilder.
@@ -968,7 +968,7 @@ fn distance_based_routing_across_segments() {
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
     // Run enough ticks for at least one close trip to complete.
-    // Default config: regular_static_ticks=30, ticks_per_distance=0.1
+    // Default config: local_static_ticks=30, ticks_per_distance=0.1
     // Close supplier (distance 10): 30 + ceil(10*0.1) = 31 ticks one-way, 62 round-trip
     // Far supplier (distance 150): 30 + ceil(150*0.1) = 45 ticks one-way, 90 round-trip
     // Need extra ticks for capacity broadcast + demand scheduling overhead.
@@ -1701,14 +1701,14 @@ fn power_satisfaction_impact_on_drone_operations() {
 use factory_core::drone::station::DroneModeConfig;
 use factory_types::TransportMode;
 
-/// Helper to build a supplier segment with warp drone capability.
-fn build_warp_supplier_segment(
+/// Helper to build a supplier segment with global drone capability.
+fn build_global_supplier_segment(
     segment_id: SegmentId,
     item_type: ItemType,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u16,
-    drones: WarpDroneConfig,
+    drones: DroneFleetConfig,
     drone_network: DroneNetworkId,
 ) -> Segment {
     let mut segment = Segment::with_id(
@@ -1725,8 +1725,8 @@ fn build_warp_supplier_segment(
         vec![StationSlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
-    .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+    .with_local_drones(DroneModeConfig::new(drones.local_drones))
+    .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
@@ -1746,13 +1746,13 @@ fn build_warp_supplier_segment(
     segment
 }
 
-/// Helper to build a demander segment with warp drone capability.
-fn build_warp_demander_segment(
+/// Helper to build a demander segment with global drone capability.
+fn build_global_demander_segment(
     segment_id: SegmentId,
     item_type: ItemType,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
-    drones: WarpDroneConfig,
+    drones: DroneFleetConfig,
     drone_network: DroneNetworkId,
 ) -> Segment {
     let mut segment = Segment::with_id(
@@ -1769,8 +1769,8 @@ fn build_warp_demander_segment(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
-    .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
-    .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+    .with_local_drones(DroneModeConfig::new(drones.local_drones))
+    .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000);
     segment.add_station(
         demander_config,
@@ -1786,55 +1786,55 @@ fn build_warp_demander_segment(
 // Test 13: Cross-Dimension Transfer Requires Warp
 // ============================================================================
 
-/// Tests that cross-dimension transfers only work with warp drones.
-/// Regular drones cannot cross dimensions.
+/// Tests that cross-global-position transfers only work with global drones.
+/// Local drones cannot cross global positions.
 #[test]
-fn cross_dimension_transfer_requires_warp() {
+fn cross_global_position_transfer_requires_global_drones() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Supplier in dimension 0 with warp drones
-    let segment_0 = build_warp_supplier_segment(
+    // Segment 0: Supplier at global position 0 with global drones
+    let segment_0 = build_global_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
         50,
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 2,
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in dimension 1 (different dimension!) with warp drones
-    let segment_1 = build_warp_demander_segment(
+    // Segment 1: Demander at global position 1 (different global pos!) with global drones
+    let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 2,
+        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    // Run simulation - more ticks for cross-dimension due to scheduling overhead
+    // Run simulation - more ticks for cross-global-position due to scheduling overhead
     for _ in 0..200 {
         world.run();
     }
 
-    // Items should have been transferred via warp (cross-dimension)
+    // Items should have been transferred via global transport (cross-global-position)
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
-        "Cross-dimension transfer should work with warp drones, got {}",
+        "Cross-global-position transfer should work with global drones, got {}",
         demander_items
     );
 
@@ -1842,7 +1842,7 @@ fn cross_dimension_transfer_requires_warp() {
     let supplier_items = get_station_slot_items(&world, seg_0_id, 0, 0);
     assert!(
         supplier_items < 50,
-        "Supplier should have sent items via warp, remaining: {}",
+        "Supplier should have sent items via global transport, remaining: {}",
         supplier_items
     );
 }
@@ -1851,39 +1851,39 @@ fn cross_dimension_transfer_requires_warp() {
 // Test 14: Cross-Dimension Transfer Fails Without Warp
 // ============================================================================
 
-/// Tests that cross-dimension transfers fail when only regular drones are available.
+/// Tests that cross-global-position transfers fail when only local drones are available.
 #[test]
-fn cross_dimension_transfer_fails_without_warp() {
+fn cross_global_position_transfer_fails_without_global_drones() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Supplier in dimension 0 with ONLY regular drones
-    let segment_0 = build_warp_supplier_segment(
+    // Segment 0: Supplier at global position 0 with ONLY local drones
+    let segment_0 = build_global_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
         50,
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 0,
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 0,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in dimension 1 with ONLY regular drones
-    let segment_1 = build_warp_demander_segment(
+    // Segment 1: Demander at global position 1 with ONLY local drones
+    let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 0,
+        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 0,
         },
         DroneNetworkId(0),
     );
@@ -1894,11 +1894,11 @@ fn cross_dimension_transfer_fails_without_warp() {
         world.run();
     }
 
-    // No transfer should occur (regular drones can't cross dimensions)
+    // No transfer should occur (local drones can't cross global positions)
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert_eq!(
         demander_items, 0,
-        "Cross-dimension transfer should fail without warp drones, got {}",
+        "Cross-global-position transfer should fail without global drones, got {}",
         demander_items
     );
 
@@ -1915,40 +1915,40 @@ fn cross_dimension_transfer_fails_without_warp() {
 // Test 15: Same-Dimension Prefers Regular Over Warp
 // ============================================================================
 
-/// Tests that same-dimension transfers prefer regular drones over warp.
-/// Regular drones are more energy-efficient for same-dimension.
+/// Tests that same-global-position transfers prefer local drones over global.
+/// Local drones are more energy-efficient for same-global-position.
 #[test]
-fn same_dimension_prefers_regular_over_warp() {
+fn same_global_position_prefers_local_over_global() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Supplier in dimension 0 with both drone types
-    let segment_0 = build_warp_supplier_segment(
+    // Segment 0: Supplier at global position 0 with both drone types
+    let segment_0 = build_global_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
         50,
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 2,
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in SAME dimension with both drone types
-    let segment_1 = build_warp_demander_segment(
+    // Segment 1: Demander at SAME global position with both drone types
+    let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 0, 0, 0), // dimension 0 (same!)
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 2,
+        Coordinates::with_global(50.0, 0.0, 0, 0, 0), // global position 0 (same!)
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
@@ -1963,26 +1963,26 @@ fn same_dimension_prefers_regular_over_warp() {
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
-        "Same-dimension transfer should work with regular drones, got {}",
+        "Same-global-position transfer should work with local drones, got {}",
         demander_items
     );
 
-    // Both regular and warp drones should still be available (or just warp)
-    // because regular is preferred for same-dimension
+    // Both local and global drones should still be available (or just global)
+    // because local is preferred for same-global-position
     let seg_0_ref = world.segment(seg_0_id).unwrap();
     let seg_0_guard = seg_0_ref.lock().unwrap();
-    let warp_drones_seg0 = seg_0_guard
+    let global_drones_seg0 = seg_0_guard
         .drone_state()
         .station_arrays()
-        .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Warp);
+        .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Global);
     drop(seg_0_guard);
 
-    // If regular was used, warp drones should remain mostly unused
-    // (might have one in flight as fallback, but generally warp should be preserved)
+    // If local was used, global drones should remain mostly unused
+    // (might have one in flight as fallback, but generally global should be preserved)
     assert!(
-        warp_drones_seg0 >= 1,
-        "Warp drones should be mostly unused for same-dimension, available: {}",
-        warp_drones_seg0
+        global_drones_seg0 >= 1,
+        "Global drones should be mostly unused for same-global-position, available: {}",
+        global_drones_seg0
     );
 }
 
@@ -1990,11 +1990,11 @@ fn same_dimension_prefers_regular_over_warp() {
 // Test 16: Warp Fallback When Regular Energy Insufficient
 // ============================================================================
 
-/// Tests that local trips do NOT fall back to warp when regular energy is insufficient.
-/// Same-dimension trips can only use regular transport — warp is reserved for
-/// cross-dimension trips.
+/// Tests that local trips do NOT fall back to global when local energy is insufficient.
+/// Same-global-position trips can only use local transport — global is reserved for
+/// cross-global-position trips.
 #[test]
-fn no_warp_fallback_for_local_trips() {
+fn no_global_fallback_for_local_trips() {
     let mut world = World::new();
 
     // Create a low-power network
@@ -2024,12 +2024,12 @@ fn no_warp_fallback_for_local_trips() {
         vec![StationSlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_regular_drones(DroneModeConfig::new(2))
-    .with_warp_drones(DroneModeConfig::new(2))
+    .with_local_drones(DroneModeConfig::new(2))
+    .with_global_drones(DroneModeConfig::new(2))
     .with_energy_buffer_capacity(200);
     let supplier_id = segment_0.add_station(
         supplier_config,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -2054,12 +2054,12 @@ fn no_warp_fallback_for_local_trips() {
         vec![StationSlotConfig::demand(ITEM_A, 100)],
         SlotLimitConfigId(0),
     )
-    .with_regular_drones(DroneModeConfig::new(2))
-    .with_warp_drones(DroneModeConfig::new(2))
+    .with_local_drones(DroneModeConfig::new(2))
+    .with_global_drones(DroneModeConfig::new(2))
     .with_energy_buffer_capacity(200);
     segment_1.add_station(
         demander_config,
-        Coordinates::with_warp(100.0, 0.0, 0, 0, 0), // distance 100
+        Coordinates::with_global(100.0, 0.0, 0, 0, 0), // distance 100
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -2070,11 +2070,11 @@ fn no_warp_fallback_for_local_trips() {
         world.run();
     }
 
-    // No transfer: regular is too expensive, and local trips don't fall back to warp
+    // No transfer: local is too expensive, and local trips don't fall back to global
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert_eq!(
         demander_items, 0,
-        "Local trips should not fall back to warp transport, got {}",
+        "Local trips should not fall back to global transport, got {}",
         demander_items
     );
 }
@@ -2083,9 +2083,9 @@ fn no_warp_fallback_for_local_trips() {
 // Test 17: Mixed Fleet Cross and Same Dimension
 // ============================================================================
 
-/// Tests a scenario with mixed fleet handling both cross-dimension and same-dimension transfers.
+/// Tests a scenario with mixed fleet handling both cross-global-position and same-global-position transfers.
 #[test]
-fn mixed_fleet_cross_and_same_dimension() {
+fn mixed_fleet_cross_and_same_global_position() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
@@ -2093,45 +2093,45 @@ fn mixed_fleet_cross_and_same_dimension() {
     let (_power_node_2, power_net_2) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Supplier in dimension 0 with both drone types
+    // Segment 0: Supplier at global position 0 with both drone types
     // Use 100 items so both demanders can receive some (they compete for the same supplier)
-    let segment_0 = build_warp_supplier_segment(
+    let segment_0 = build_global_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
         100, // enough items for both demanders
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 2,
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in SAME dimension (should use regular)
-    let segment_1 = build_warp_demander_segment(
+    // Segment 1: Demander at SAME global position (should use local)
+    let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 0, 0, 0), // dimension 0 (same)
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 2,
+        Coordinates::with_global(50.0, 0.0, 0, 0, 0), // global position 0 (same)
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    // Segment 2: Demander in DIFFERENT dimension (must use warp)
-    let segment_2 = build_warp_demander_segment(
+    // Segment 2: Demander at DIFFERENT global position (must use global)
+    let segment_2 = build_global_demander_segment(
         SegmentId::new(2, 0),
         ITEM_A,
         power_net_2,
-        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1 (different)
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 2,
+        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1 (different)
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
@@ -2178,53 +2178,53 @@ fn mixed_fleet_cross_and_same_dimension() {
 // Test 18: Warp Fixed Travel Time
 // ============================================================================
 
-/// Tests that warp trips use fixed travel time regardless of distance.
+/// Tests that global trips use fixed travel time regardless of distance.
 #[test]
-fn warp_fixed_travel_time() {
+fn global_fixed_travel_time() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Supplier in dimension 0 with warp drones only
-    let segment_0 = build_warp_supplier_segment(
+    // Segment 0: Supplier at global position 0 with global drones only
+    let segment_0 = build_global_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
         50,
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 2,
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in dimension 1 (cross-dimension)
-    // Even at distance 1000, warp should still take only 5 ticks one way
-    let segment_1 = build_warp_demander_segment(
+    // Segment 1: Demander at global position 1 (cross-global-position)
+    // Even at distance 1000, global should still take only 5 ticks one way
+    let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(1000.0, 0.0, 1, 0, 0), // far away!
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 2,
+        Coordinates::with_global(1000.0, 0.0, 1, 0, 0), // far away!
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    // Run just enough ticks for warp travel + some scheduling overhead
+    // Run just enough ticks for global travel + some scheduling overhead
     // Warp is 5 ticks one way = 10 ticks round trip
     // Add ~30 ticks for scheduling and capacity broadcast
     for _ in 0..40 {
         world.run();
     }
 
-    // Items should have arrived (warp ignores distance for travel time)
+    // Items should have arrived (global ignores distance for travel time)
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
@@ -2236,7 +2236,7 @@ fn warp_fixed_travel_time() {
     let supplier_items = get_station_slot_items(&world, seg_0_id, 0, 0);
     assert!(
         supplier_items < 50,
-        "Supplier should have sent items via warp, remaining: {}",
+        "Supplier should have sent items via global transport, remaining: {}",
         supplier_items
     );
 }
@@ -2245,39 +2245,39 @@ fn warp_fixed_travel_time() {
 // Test 19: Warp Drone Return to Correct Pool
 // ============================================================================
 
-/// Tests that warp drones return to the warp pool, not the regular pool.
+/// Tests that global drones return to the global pool, not the local pool.
 #[test]
-fn warp_drone_returns_to_warp_pool() {
+fn global_drone_returns_to_global_pool() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Supplier with ONLY warp drones
-    let segment_0 = build_warp_supplier_segment(
+    // Segment 0: Supplier with ONLY global drones
+    let segment_0 = build_global_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
         20,
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 1,
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 1,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in different dimension
-    let segment_1 = build_warp_demander_segment(
+    // Segment 1: Demander at different global position
+    let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 1,
+        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 1,
         },
         DroneNetworkId(0),
     );
@@ -2287,16 +2287,16 @@ fn warp_drone_returns_to_warp_pool() {
     {
         let seg_0_ref = world.segment(seg_0_id).unwrap();
         let seg_0_guard = seg_0_ref.lock().unwrap();
-        let initial_warp = seg_0_guard
+        let initial_global = seg_0_guard
             .drone_state()
             .station_arrays()
-            .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Warp);
-        let initial_regular = seg_0_guard
+            .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Global);
+        let initial_local = seg_0_guard
             .drone_state()
             .station_arrays()
             .available_drones(SegmentLocalStationId(0));
-        assert_eq!(initial_warp, 1, "Should start with 1 warp drone");
-        assert_eq!(initial_regular, 0, "Should have no regular drones");
+        assert_eq!(initial_global, 1, "Should start with 1 global drone");
+        assert_eq!(initial_local, 0, "Should have no local drones");
     }
 
     // Run enough ticks for dispatch + round trip + return
@@ -2309,29 +2309,29 @@ fn warp_drone_returns_to_warp_pool() {
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert!(demander_items > 0, "Transfer should have occurred");
 
-    // Warp drone should be back in the warp pool
+    // Global drone should be back in the global pool
     {
         let seg_1_ref = world.segment(seg_1_id).unwrap();
         let seg_1_guard = seg_1_ref.lock().unwrap();
-        let final_warp = seg_1_guard
+        let final_global = seg_1_guard
             .drone_state()
             .station_arrays()
-            .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Warp);
-        let final_regular = seg_1_guard
+            .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Global);
+        let final_local = seg_1_guard
             .drone_state()
             .station_arrays()
             .available_drones(SegmentLocalStationId(0));
 
-        // Warp drone should have returned to warp pool (at demander since PULL mode)
+        // Global drone should have returned to global pool (at demander since PULL mode)
         // or supplier (if PUSH mode was used)
-        // Either way, regular pool should still be 0
+        // Either way, local pool should still be 0
         assert_eq!(
-            final_regular, 0,
-            "Regular drone pool should remain empty (warp drone shouldn't go there)"
+            final_local, 0,
+            "Regular drone pool should remain empty (global drone shouldn't go there)"
         );
-        // Note: final_warp is u16, always >= 0, so just verify this executed correctly
+        // Note: final_global is u16, always >= 0, so just verify this executed correctly
         // The real assertion is that the drone returned somewhere (not lost)
-        let _ = final_warp; // Acknowledge we've checked this value
+        let _ = final_global; // Acknowledge we've checked this value
     }
 }
 
@@ -2339,14 +2339,14 @@ fn warp_drone_returns_to_warp_pool() {
 // Test 20: Cross-Dimension PUSH Transfer
 // ============================================================================
 
-/// Helper to build a push-enabled supplier with warp drones.
-fn build_warp_push_supplier_segment(
+/// Helper to build a push-enabled supplier with global drones.
+fn build_global_push_supplier_segment(
     segment_id: SegmentId,
     item_type: ItemType,
     network_id: PowerNetworkId,
     station_coords: Coordinates,
     initial_items: u16,
-    drones: WarpDroneConfig,
+    drones: DroneFleetConfig,
     drone_network: DroneNetworkId,
 ) -> Segment {
     let mut segment = Segment::with_id(
@@ -2359,13 +2359,13 @@ fn build_warp_push_supplier_segment(
         vec![],
     );
 
-    // Push-enabled supplier with warp drones
+    // Push-enabled supplier with global drones
     let supplier_config = StationConfig::new(
         vec![StationSlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     ) // push_enabled
-    .with_regular_drones(DroneModeConfig::new(drones.regular_drones))
-    .with_warp_drones(DroneModeConfig::new(drones.warp_drones))
+    .with_local_drones(DroneModeConfig::new(drones.local_drones))
+    .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000);
     let supplier_id = segment.add_station(
         supplier_config,
@@ -2420,51 +2420,51 @@ fn build_no_drone_demander_segment(
     segment
 }
 
-/// Tests that cross-dimension PUSH works when supplier has warp drones
+/// Tests that cross-global-position PUSH works when supplier has global drones
 /// and demander has no drones (PULL not possible).
 #[test]
-fn cross_dimension_push_with_warp_drones() {
+fn cross_global_position_push_with_global_drones() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Push-enabled supplier in dimension 0 with warp drones
-    let segment_0 = build_warp_push_supplier_segment(
+    // Segment 0: Push-enabled supplier at global position 0 with global drones
+    let segment_0 = build_global_push_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
         50,
-        WarpDroneConfig {
-            regular_drones: 0,
-            warp_drones: 2,
+        DroneFleetConfig {
+            local_drones: 0,
+            global_drones: 2,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in dimension 1 with NO drones (must use PUSH)
+    // Segment 1: Demander at global position 1 with NO drones (must use PUSH)
     let segment_1 = build_no_drone_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1 (different!)
+        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1 (different!)
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
-    // Run simulation - cross-dimension PUSH needs time for cache propagation
+    // Run simulation - cross-global-position PUSH needs time for cache propagation
     for _ in 0..200 {
         world.run();
     }
 
-    // Demander should have received items via cross-dimension PUSH
+    // Demander should have received items via cross-global-position PUSH
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
-        "Cross-dimension PUSH should deliver items via warp, got {}",
+        "Cross-global-position PUSH should deliver items via global transport, got {}",
         demander_items
     );
 
@@ -2472,41 +2472,41 @@ fn cross_dimension_push_with_warp_drones() {
     let supplier_items = get_station_slot_items(&world, seg_0_id, 0, 0);
     assert!(
         supplier_items < 50,
-        "Supplier should have sent items via cross-dimension PUSH, remaining: {}",
+        "Supplier should have sent items via cross-global-position PUSH, remaining: {}",
         supplier_items
     );
 }
 
-/// Tests that cross-dimension PUSH fails when supplier has no warp drones.
+/// Tests that cross-global-position PUSH fails when supplier has no global drones.
 #[test]
-fn cross_dimension_push_fails_without_warp_drones() {
+fn cross_global_position_push_fails_without_global_drones() {
     let mut world = World::new();
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 
-    // Segment 0: Push-enabled supplier with ONLY regular drones (no warp)
-    let segment_0 = build_warp_push_supplier_segment(
+    // Segment 0: Push-enabled supplier with ONLY local drones (no global)
+    let segment_0 = build_global_push_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_warp(0.0, 0.0, 0, 0, 0), // dimension 0
+        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
         50,
-        WarpDroneConfig {
-            regular_drones: 2,
-            warp_drones: 0,
+        DroneFleetConfig {
+            local_drones: 2,
+            global_drones: 0,
         },
         DroneNetworkId(0),
     );
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
-    // Segment 1: Demander in dimension 1 with NO drones
+    // Segment 1: Demander at global position 1 with NO drones
     let segment_1 = build_no_drone_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_warp(50.0, 0.0, 1, 0, 0), // dimension 1 (different!)
+        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1 (different!)
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
@@ -2516,11 +2516,11 @@ fn cross_dimension_push_fails_without_warp_drones() {
         world.run();
     }
 
-    // No transfer should occur (regular drones can't cross dimensions)
+    // No transfer should occur (local drones can't cross global positions)
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert_eq!(
         demander_items, 0,
-        "Cross-dimension PUSH should fail without warp drones, got {}",
+        "Cross-global-position PUSH should fail without global drones, got {}",
         demander_items
     );
 

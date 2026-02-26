@@ -10,44 +10,44 @@ use factory_types::Coordinates;
 // through the inter_segment tests which create full station infrastructure.
 
 #[test]
-fn transport_cost_config_regular_same_dimension() {
+fn transport_cost_config_local_same_global_position() {
     let config = TransportCostConfig::default_config();
     let distance = Some(50.0);
 
-    let cost = config.regular_cost(distance);
+    let cost = config.local_cost(distance);
 
-    // regular_static_energy=0, regular_energy_per_distance=2
+    // local_static_energy=0, local_energy_per_distance=2
     // energy = 0 + ceil(50 * 2) = 100
     assert_eq!(cost.energy_cost, 100);
 
-    // regular_static_ticks=30, regular_ticks_per_distance=0.1
+    // local_static_ticks=30, local_ticks_per_distance=0.1
     // ticks = 30 + ceil(50 * 0.1) = 35
     assert_eq!(cost.travel_ticks, 35);
 }
 
 #[test]
-fn transport_cost_config_regular_cross_dimension_impossible() {
+fn transport_cost_config_local_cross_global_position_impossible() {
     let config = TransportCostConfig::default_config();
-    let cost = config.regular_cost(None);
+    let cost = config.local_cost(None);
     assert!(cost.is_impossible());
 }
 
 #[test]
-fn transport_cost_config_warp_cross_warp() {
+fn transport_cost_config_global_cross_global_position() {
     let config = TransportCostConfig::default_config();
-    // Cross-warp: warp_distance=5.0, default per-distance=0 so only static costs
-    let cost = config.warp_cost(5.0);
+    // Cross-global-position: global_distance=5.0, default per-distance=0 so only static costs
+    let cost = config.global_cost(5.0);
 
-    // warp_static_energy=100, warp_energy_per_distance=0
+    // global_static_energy=100, global_energy_per_distance=0
     assert_eq!(cost.energy_cost, 100);
-    // warp_static_ticks=30, warp_ticks_per_distance=0
+    // global_static_ticks=30, global_ticks_per_distance=0
     assert_eq!(cost.travel_ticks, 30);
 }
 
 #[test]
 fn transport_cost_config_round_trip() {
     let config = TransportCostConfig::default_config();
-    let one_way = config.regular_cost(Some(50.0));
+    let one_way = config.local_cost(Some(50.0));
     let round_trip = one_way.round_trip();
 
     assert_eq!(round_trip.energy_cost, one_way.energy_cost * 2);
@@ -60,19 +60,19 @@ fn transport_cost_config_registry_via_world() {
 
     let mut world = World::new_sequential();
     let config_id = world.add_transport_cost_config(TransportCostConfig {
-        regular_static_energy: 10,
-        regular_energy_per_distance: 5,
-        regular_static_ticks: 20,
-        regular_ticks_per_distance: 0.2,
-        warp_static_energy: 200,
-        warp_energy_per_distance: 0,
-        warp_static_ticks: 15,
-        warp_ticks_per_distance: 0.0,
+        local_static_energy: 10,
+        local_energy_per_distance: 5,
+        local_static_ticks: 20,
+        local_ticks_per_distance: 0.2,
+        global_static_energy: 200,
+        global_energy_per_distance: 0,
+        global_static_ticks: 15,
+        global_ticks_per_distance: 0.0,
     });
 
     let config = world.transport_cost_registry().get(config_id);
-    assert_eq!(config.regular_static_energy, 10);
-    assert_eq!(config.warp_static_energy, 200);
+    assert_eq!(config.local_static_energy, 10);
+    assert_eq!(config.global_static_energy, 200);
 
     // Create a drone network using this config
     let _network_id = world.add_drone_network_with_config(config_id);

@@ -18,7 +18,7 @@ use factory_types::{
 /// The network aggregates these and broadcasts to all segment supplier caches.
 ///
 /// Includes station-level drone/energy info for PUSH scheduling.
-/// Cost parameters (energy per distance, warp costs) are per-network via
+/// Cost parameters (energy per distance) are per-network via
 /// `TransportCostConfig`, not per-station.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapacityUpdate {
@@ -38,10 +38,10 @@ pub struct CapacityUpdate {
     pub tick: Ticks,
     /// Whether this slot has push mode enabled.
     pub push_enabled: bool,
-    /// Number of regular drones available at this station.
-    pub available_drones: u16,
-    /// Number of warp drones available at this station.
-    pub available_warp_drones: u16,
+    /// Number of local drones available at this station.
+    pub available_local_drones: u16,
+    /// Number of global drones available at this station.
+    pub available_global_drones: u16,
     /// Energy available in this station's buffer (shared across all modes).
     pub available_energy: Energy,
 }
@@ -56,7 +56,7 @@ pub struct CapacityUpdate {
 /// The network decides who dispatches (demander for PULL, supplier for PUSH)
 /// and notifies the appropriate segment via `DispatchNotification`.
 ///
-/// Cost parameters (energy per distance, warp costs) are per-network via
+/// Cost parameters (energy per distance) are per-network via
 /// `TransportCostConfig`, not per-station.
 ///
 /// Priority model:
@@ -82,10 +82,10 @@ pub struct DemandRequest {
     pub min_batch: u16,
     /// Tick when this request was submitted.
     pub tick: Ticks,
-    /// Whether demander has available regular drones.
-    pub has_available_drone: bool,
-    /// Whether demander has available warp drones.
-    pub has_available_warp_drone: bool,
+    /// Whether demander has available local drones.
+    pub has_available_local_drone: bool,
+    /// Whether demander has available global drones.
+    pub has_available_global_drone: bool,
     /// Available energy in demander's power buffer.
     pub available_energy: Energy,
 }
@@ -124,7 +124,7 @@ pub struct DispatchNotification {
     pub flight_id: FlightId,
     /// Where the drone returns after delivery.
     pub drone_owner: StationRef,
-    /// Transport mode for this trip (Regular or Warp).
+    /// Transport mode for this trip (Local or Global).
     pub transport_mode: TransportMode,
 }
 
@@ -208,7 +208,7 @@ pub struct CargoDelivery {
 pub struct DroneReturn {
     /// The station that owns this drone.
     pub owner_station: StationRef,
-    /// Transport mode of the returning drone (Regular or Warp).
+    /// Transport mode of the returning drone (Local or Global).
     pub transport_mode: TransportMode,
 }
 
@@ -231,15 +231,15 @@ mod tests {
             network_id: DroneNetworkId(0),
             tick: 1000,
             push_enabled: true,
-            available_drones: 5,
-            available_warp_drones: 2,
+            available_local_drones: 5,
+            available_global_drones: 2,
             available_energy: 1000,
         };
 
         assert_eq!(update.item_type, 42);
         assert_eq!(update.available, 100);
         assert!(update.push_enabled);
-        assert_eq!(update.available_drones, 5);
-        assert_eq!(update.available_warp_drones, 2);
+        assert_eq!(update.available_local_drones, 5);
+        assert_eq!(update.available_global_drones, 2);
     }
 }

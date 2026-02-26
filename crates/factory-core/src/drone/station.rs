@@ -481,11 +481,11 @@ impl SlotStateArrays {
 // Station Configuration
 // =============================================================================
 
-/// Configuration for a drone mode (Regular or Warp).
+/// Configuration for a drone mode (Local or Global).
 ///
-/// Each station can have separate drone fleets for regular (same-dimension)
-/// and warp (cross-dimension) transport. Cost parameters (energy per distance,
-/// speed, warp costs) are per-network via `TransportCostConfig`.
+/// Each station can have separate drone fleets for local (same global position)
+/// and global (cross-position) transport. Cost parameters (energy per distance,
+/// speed) are per-network via `TransportCostConfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DroneModeConfig {
     /// Number of drones in this fleet.
@@ -501,17 +501,17 @@ impl DroneModeConfig {
 
 /// Immutable configuration for a logistics station.
 ///
-/// Cost parameters (energy per distance, drone speed, warp costs) are per-network
+/// Cost parameters (energy per distance, drone speed) are per-network
 /// via `TransportCostConfig`, not per-station.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StationConfig {
     /// Slot configurations for this station.
     pub slots: Vec<StationSlotConfig>,
-    /// Regular drone configuration (same-dimension transport).
-    pub regular_drones: DroneModeConfig,
-    /// Warp drone configuration (cross-dimension transport).
-    pub warp_drones: DroneModeConfig,
-    /// Energy buffer capacity (shared between regular and warp drones).
+    /// Local drone configuration (same global position transport).
+    pub local_drones: DroneModeConfig,
+    /// Global drone configuration (cross-position transport).
+    pub global_drones: DroneModeConfig,
+    /// Energy buffer capacity (shared between local and global drones).
     pub energy_buffer_capacity: Energy,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
@@ -522,28 +522,28 @@ impl StationConfig {
     pub fn new(slots: Vec<StationSlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             slots,
-            regular_drones: DroneModeConfig::default(),
-            warp_drones: DroneModeConfig::default(),
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
             energy_buffer_capacity: 1000,
             slot_limit_config_id,
         }
     }
 
-    /// Sets the number of regular drones.
+    /// Sets the number of local drones.
     pub fn with_drones(mut self, count: u16) -> Self {
-        self.regular_drones.drone_count = count;
+        self.local_drones.drone_count = count;
         self
     }
 
-    /// Sets the regular drone configuration.
-    pub fn with_regular_drones(mut self, config: DroneModeConfig) -> Self {
-        self.regular_drones = config;
+    /// Sets the local drone configuration.
+    pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
+        self.local_drones = config;
         self
     }
 
-    /// Sets the warp drone configuration.
-    pub fn with_warp_drones(mut self, config: DroneModeConfig) -> Self {
-        self.warp_drones = config;
+    /// Sets the global drone configuration.
+    pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
+        self.global_drones = config;
         self
     }
 
@@ -553,9 +553,9 @@ impl StationConfig {
         self
     }
 
-    /// Returns the total number of drones (regular + warp).
+    /// Returns the total number of drones (local + global).
     pub fn total_drones(&self) -> u16 {
-        self.regular_drones.drone_count + self.warp_drones.drone_count
+        self.local_drones.drone_count + self.global_drones.drone_count
     }
 }
 
@@ -718,14 +718,14 @@ pub struct StationArrays {
     /// Scheduled wake tick (if sleeping).
     /// Uses `TICK_NEVER` to indicate no wake is scheduled.
     wake_at_tick: Vec<Ticks>,
-    /// Number of regular drones currently available at this station.
-    available_regular_drones: Vec<u16>,
-    /// Number of regular drones currently in flight from this station.
-    in_flight_regular_drones: Vec<u16>,
-    /// Number of warp drones currently available at this station.
-    available_warp_drones: Vec<u16>,
-    /// Number of warp drones currently in flight from this station.
-    in_flight_warp_drones: Vec<u16>,
+    /// Number of local drones currently available at this station.
+    available_local_drones: Vec<u16>,
+    /// Number of local drones currently in flight from this station.
+    in_flight_local_drones: Vec<u16>,
+    /// Number of global drones currently available at this station.
+    available_global_drones: Vec<u16>,
+    /// Number of global drones currently in flight from this station.
+    in_flight_global_drones: Vec<u16>,
     /// Flat SoA storage for slot state (item_counts, reserved_outgoing, reserved_incoming).
     slot_states: SlotStateArrays,
 
@@ -777,16 +777,16 @@ impl StationArrays {
     ) -> StationId {
         let id = StationId(self.is_awake.len() as u32);
 
-        let regular_drones = config.regular_drones.drone_count;
-        let warp_drones = config.warp_drones.drone_count;
+        let local_drones = config.local_drones.drone_count;
+        let global_drones = config.global_drones.drone_count;
         let slot_count = config.slots.len();
 
         self.is_awake.push(true); // Start awake
         self.wake_at_tick.push(TICK_NEVER);
-        self.available_regular_drones.push(regular_drones);
-        self.in_flight_regular_drones.push(0);
-        self.available_warp_drones.push(warp_drones);
-        self.in_flight_warp_drones.push(0);
+        self.available_local_drones.push(local_drones);
+        self.in_flight_local_drones.push(0);
+        self.available_global_drones.push(global_drones);
+        self.in_flight_global_drones.push(0);
         self.slot_states.add_station(slot_count);
         self.coordinates.push(coordinates);
         self.network_ids.push(network_id);
@@ -927,13 +927,13 @@ impl StationArrays {
     #[inline]
     fn drone_arrays_for_mode_mut(&mut self, mode: TransportMode) -> (&mut Vec<u16>, &mut Vec<u16>) {
         match mode {
-            TransportMode::Regular => (
-                &mut self.available_regular_drones,
-                &mut self.in_flight_regular_drones,
+            TransportMode::Local => (
+                &mut self.available_local_drones,
+                &mut self.in_flight_local_drones,
             ),
-            TransportMode::Warp => (
-                &mut self.available_warp_drones,
-                &mut self.in_flight_warp_drones,
+            TransportMode::Global => (
+                &mut self.available_global_drones,
+                &mut self.in_flight_global_drones,
             ),
         }
     }
@@ -942,19 +942,16 @@ impl StationArrays {
     #[inline]
     fn drone_arrays_for_mode(&self, mode: TransportMode) -> (&Vec<u16>, &Vec<u16>) {
         match mode {
-            TransportMode::Regular => (
-                &self.available_regular_drones,
-                &self.in_flight_regular_drones,
-            ),
-            TransportMode::Warp => (&self.available_warp_drones, &self.in_flight_warp_drones),
+            TransportMode::Local => (&self.available_local_drones, &self.in_flight_local_drones),
+            TransportMode::Global => (&self.available_global_drones, &self.in_flight_global_drones),
         }
     }
 
-    /// Returns the number of available regular drones at a station.
-    /// For backwards compatibility, defaults to regular drones.
+    /// Returns the number of available local drones at a station.
+    /// Defaults to local drones.
     #[inline]
     pub fn available_drones(&self, id: StationId) -> u16 {
-        self.available_regular_drones
+        self.available_local_drones
             .get(id.0 as usize)
             .copied()
             .unwrap_or(0)
@@ -967,10 +964,32 @@ impl StationArrays {
         available.get(id.0 as usize).copied().unwrap_or(0)
     }
 
-    /// Dispatches a regular drone from a station (moves from available to in-flight).
-    /// For backwards compatibility.
+    /// Sets the total drone count for the given transport mode.
+    ///
+    /// Adjusts available drones by the delta (`new_count - current_total`).
+    /// Returns the previous total count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_count` is less than the number of in-flight drones
+    /// (cannot recall drones mid-flight).
+    pub fn set_drone_count(&mut self, id: StationId, mode: TransportMode, new_count: u16) -> u16 {
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
+        let idx = id.0 as usize;
+        let avail = available.get(idx).copied().unwrap_or(0);
+        let flying = in_flight.get(idx).copied().unwrap_or(0);
+        let old_total = avail + flying;
+        assert!(
+            new_count >= flying,
+            "Cannot set drone count to {new_count}: {flying} drones are in flight"
+        );
+        available[idx] = new_count - flying;
+        old_total
+    }
+
+    /// Dispatches a local drone from a station (moves from available to in-flight).
     pub fn dispatch_drone(&mut self, id: StationId) -> bool {
-        self.dispatch_drone_for_mode(id, TransportMode::Regular)
+        self.dispatch_drone_for_mode(id, TransportMode::Local)
     }
 
     /// Dispatches a drone for a specific transport mode.
@@ -988,10 +1007,9 @@ impl StationArrays {
         true
     }
 
-    /// Returns a regular drone to a station (moves from in-flight to available).
-    /// For backwards compatibility.
+    /// Returns a local drone to a station (moves from in-flight to available).
     pub fn return_drone(&mut self, id: StationId) {
-        self.return_drone_for_mode(id, TransportMode::Regular);
+        self.return_drone_for_mode(id, TransportMode::Local);
     }
 
     /// Returns a drone for a specific transport mode.
@@ -1007,10 +1025,10 @@ impl StationArrays {
         }
     }
 
-    /// Returns whether any drone is available (regular or warp).
+    /// Returns whether any drone is available (local or global).
     pub fn has_any_drone(&self, id: StationId) -> bool {
-        self.available_drones_for_mode(id, TransportMode::Regular) > 0
-            || self.available_drones_for_mode(id, TransportMode::Warp) > 0
+        self.available_drones_for_mode(id, TransportMode::Local) > 0
+            || self.available_drones_for_mode(id, TransportMode::Global) > 0
     }
 
     // -------------------------------------------------------------------------
@@ -1080,25 +1098,25 @@ impl StationArrays {
 
     /// Calculates local distance between two stations.
     ///
-    /// Returns `None` if the stations are at different warp positions.
+    /// Returns `None` if the stations are at different global positions.
     pub fn distance(&self, from: StationId, to: StationId) -> Option<f32> {
         let from_coords = self.coordinates(from);
         let to_coords = self.coordinates(to);
         from_coords.distance_to(&to_coords)
     }
 
-    /// Calculates warp-space distance between two stations.
+    /// Calculates global-space distance between two stations.
     ///
-    /// Always returns a value — warp distance is defined between any two stations.
-    pub fn warp_distance(&self, from: StationId, to: StationId) -> f32 {
+    /// Always returns a value — global distance is defined between any two stations.
+    pub fn global_distance(&self, from: StationId, to: StationId) -> f32 {
         let from_coords = self.coordinates(from);
         let to_coords = self.coordinates(to);
-        from_coords.warp_distance_to(&to_coords)
+        from_coords.global_distance_to(&to_coords)
     }
 
     /// Calculates the transport distance between two stations.
     ///
-    /// Same warp position → `Local(euclidean)`, different → `Warp(warp_distance)`.
+    /// Same global position → `Local(euclidean)`, different → `Global(global_distance)`.
     pub fn transport_distance(&self, from: StationId, to: StationId) -> TransportDistance {
         let from_coords = self.coordinates(from);
         let to_coords = self.coordinates(to);
@@ -1122,8 +1140,8 @@ impl StationArrays {
     ) -> Option<&DroneModeConfig> {
         let config = self.configs.get(id.0 as usize)?;
         Some(match mode {
-            TransportMode::Regular => &config.regular_drones,
-            TransportMode::Warp => &config.warp_drones,
+            TransportMode::Local => &config.local_drones,
+            TransportMode::Global => &config.global_drones,
         })
     }
 
@@ -1303,13 +1321,13 @@ impl StationArrays {
             .collect()
     }
 
-    /// Returns all station IDs with available regular drones in a given network.
+    /// Returns all station IDs with available local drones in a given network.
     /// For backwards compatibility.
     pub fn stations_with_available_drones(&self, network_id: DroneNetworkId) -> Vec<StationId> {
         self.network_ids
             .iter()
             .enumerate()
-            .filter(|(i, nid)| **nid == network_id && self.available_regular_drones[*i] > 0)
+            .filter(|(i, nid)| **nid == network_id && self.available_local_drones[*i] > 0)
             .map(|(i, _)| StationId(i as u32))
             .collect()
     }
@@ -1413,7 +1431,7 @@ mod tests {
         let b = arrays.add(config, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
 
         // Distance should be 50 (3-4-5 triangle scaled by 10)
-        let distance = arrays.distance(a, b).expect("same dimension");
+        let distance = arrays.distance(a, b).expect("same global position");
         assert!((distance - 50.0).abs() < 0.001);
     }
 
@@ -1594,14 +1612,14 @@ pub struct SegmentStationArrays {
     /// Scheduled wake tick (if sleeping).
     /// Uses `TICK_NEVER` to indicate no wake is scheduled.
     wake_at_tick: Vec<Ticks>,
-    /// Number of regular drones currently available at this station.
-    available_regular_drones: Vec<u16>,
-    /// Number of regular drones currently in flight from this station.
-    in_flight_regular_drones: Vec<u16>,
-    /// Number of warp drones currently available at this station.
-    available_warp_drones: Vec<u16>,
-    /// Number of warp drones currently in flight from this station.
-    in_flight_warp_drones: Vec<u16>,
+    /// Number of local drones currently available at this station.
+    available_local_drones: Vec<u16>,
+    /// Number of local drones currently in flight from this station.
+    in_flight_local_drones: Vec<u16>,
+    /// Number of global drones currently available at this station.
+    available_global_drones: Vec<u16>,
+    /// Number of global drones currently in flight from this station.
+    in_flight_global_drones: Vec<u16>,
     /// Flat SoA storage for slot state (item_counts, reserved_outgoing, reserved_incoming).
     slot_states: SlotStateArrays,
 
@@ -1647,16 +1665,16 @@ impl SegmentStationArrays {
     ) -> SegmentLocalStationId {
         let local = SegmentLocalStationId(self.is_awake.len() as u32);
 
-        let regular_drones = config.regular_drones.drone_count;
-        let warp_drones = config.warp_drones.drone_count;
+        let local_drones = config.local_drones.drone_count;
+        let global_drones = config.global_drones.drone_count;
         let slot_count = config.slots.len();
 
         self.is_awake.push(true); // Start awake
         self.wake_at_tick.push(TICK_NEVER);
-        self.available_regular_drones.push(regular_drones);
-        self.in_flight_regular_drones.push(0);
-        self.available_warp_drones.push(warp_drones);
-        self.in_flight_warp_drones.push(0);
+        self.available_local_drones.push(local_drones);
+        self.in_flight_local_drones.push(0);
+        self.available_global_drones.push(global_drones);
+        self.in_flight_global_drones.push(0);
         self.slot_states.add_station(slot_count);
         self.coordinates.push(coordinates);
         self.network_ids.push(network_id);
@@ -1711,13 +1729,13 @@ impl SegmentStationArrays {
     #[inline]
     fn drone_arrays_for_mode_mut(&mut self, mode: TransportMode) -> (&mut Vec<u16>, &mut Vec<u16>) {
         match mode {
-            TransportMode::Regular => (
-                &mut self.available_regular_drones,
-                &mut self.in_flight_regular_drones,
+            TransportMode::Local => (
+                &mut self.available_local_drones,
+                &mut self.in_flight_local_drones,
             ),
-            TransportMode::Warp => (
-                &mut self.available_warp_drones,
-                &mut self.in_flight_warp_drones,
+            TransportMode::Global => (
+                &mut self.available_global_drones,
+                &mut self.in_flight_global_drones,
             ),
         }
     }
@@ -1726,19 +1744,16 @@ impl SegmentStationArrays {
     #[inline]
     fn drone_arrays_for_mode(&self, mode: TransportMode) -> (&Vec<u16>, &Vec<u16>) {
         match mode {
-            TransportMode::Regular => (
-                &self.available_regular_drones,
-                &self.in_flight_regular_drones,
-            ),
-            TransportMode::Warp => (&self.available_warp_drones, &self.in_flight_warp_drones),
+            TransportMode::Local => (&self.available_local_drones, &self.in_flight_local_drones),
+            TransportMode::Global => (&self.available_global_drones, &self.in_flight_global_drones),
         }
     }
 
-    /// Returns the number of available regular drones.
-    /// For backwards compatibility, defaults to regular drones.
+    /// Returns the number of available local drones.
+    /// Defaults to local drones.
     #[inline]
     pub fn available_drones(&self, id: SegmentLocalStationId) -> u16 {
-        self.available_regular_drones
+        self.available_local_drones
             .get(id.0 as usize)
             .copied()
             .unwrap_or(0)
@@ -1751,11 +1766,39 @@ impl SegmentStationArrays {
         available.get(id.0 as usize).copied().unwrap_or(0)
     }
 
-    /// Dispatches a regular drone (decrements available, increments in-flight).
+    /// Sets the total drone count for the given transport mode.
+    ///
+    /// Adjusts available drones by the delta (`new_count - current_total`).
+    /// Returns the previous total count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_count` is less than the number of in-flight drones
+    /// (cannot recall drones mid-flight).
+    pub fn set_drone_count(
+        &mut self,
+        id: SegmentLocalStationId,
+        mode: TransportMode,
+        new_count: u16,
+    ) -> u16 {
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
+        let idx = id.0 as usize;
+        let avail = available.get(idx).copied().unwrap_or(0);
+        let flying = in_flight.get(idx).copied().unwrap_or(0);
+        let old_total = avail + flying;
+        assert!(
+            new_count >= flying,
+            "Cannot set drone count to {new_count}: {flying} drones are in flight"
+        );
+        available[idx] = new_count - flying;
+        old_total
+    }
+
+    /// Dispatches a local drone (decrements available, increments in-flight).
     /// Returns true if successful. For backwards compatibility.
     #[inline]
     pub fn dispatch_drone(&mut self, id: SegmentLocalStationId) -> bool {
-        self.dispatch_drone_for_mode(id, TransportMode::Regular)
+        self.dispatch_drone_for_mode(id, TransportMode::Local)
     }
 
     /// Dispatches a drone for a specific transport mode.
@@ -1778,11 +1821,11 @@ impl SegmentStationArrays {
         true
     }
 
-    /// Returns a regular drone to the station (increments available, decrements in-flight).
+    /// Returns a local drone to the station (increments available, decrements in-flight).
     /// For backwards compatibility.
     #[inline]
     pub fn return_drone(&mut self, id: SegmentLocalStationId) {
-        self.return_drone_for_mode(id, TransportMode::Regular);
+        self.return_drone_for_mode(id, TransportMode::Local);
     }
 
     /// Returns a drone for a specific transport mode.
@@ -1797,10 +1840,10 @@ impl SegmentStationArrays {
         in_flight[idx] = in_flight[idx].saturating_sub(1);
     }
 
-    /// Returns whether any drone is available (regular or warp).
+    /// Returns whether any drone is available (local or global).
     pub fn has_any_drone(&self, id: SegmentLocalStationId) -> bool {
-        self.available_drones_for_mode(id, TransportMode::Regular) > 0
-            || self.available_drones_for_mode(id, TransportMode::Warp) > 0
+        self.available_drones_for_mode(id, TransportMode::Local) > 0
+            || self.available_drones_for_mode(id, TransportMode::Global) > 0
     }
 
     /// Returns the coordinates of a station.
